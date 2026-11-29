@@ -6,6 +6,35 @@ import { expectPtyTerminalMounted, readRawPtyInput, setupPtyChat } from "../pty-
 const SESSION_ID = "pty-input";
 
 test.describe("PTY input: keyboard, mobile soft controls, IME", () => {
+  for (const platform of ["Win32", "MacIntel", "Linux x86_64"]) {
+    test(`forwards physical Ctrl+/ to Codex on ${platform}`, async ({ page }) => {
+      await page.addInitScript((value) => {
+        Object.defineProperty(navigator, "platform", { get: () => value });
+      }, platform);
+      await setupPtyChat(page, {
+        sessionId: SESSION_ID,
+        sessionKind: "agent",
+        provider: "codex",
+        ptyOwner: "proxy-hosted",
+        cols: 80,
+        rows: 24,
+      });
+      await expectPtyTerminalMounted(page);
+      const input = page.getByRole("textbox", { name: "Terminal input" });
+      await input.evaluate((element) => {
+        element.addEventListener("keydown", (event) => {
+          if (event instanceof KeyboardEvent && event.key === "/" && event.ctrlKey) {
+            element.setAttribute("data-control-slash-received", "true");
+          }
+        });
+      });
+      const before = await readRawPtyInput(page);
+      await input.press("Control+/");
+      await expect(input).toHaveAttribute("data-control-slash-received", "true");
+      await expect.poll(() => readRawPtyInput(page)).toBe(before + "\x1b[47;5u");
+    });
+  }
+
   test("sends raw keystrokes and exposes touch-only on-screen keys when pointer is coarse", async ({
     page,
   }) => {

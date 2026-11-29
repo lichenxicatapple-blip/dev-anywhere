@@ -54,12 +54,26 @@ interface PtyShortcutPreset {
 // https://moonshotai.github.io/kimi-code/en/reference/keyboard.html
 const shiftTab = key("shift-tab", "Shift+Tab", "⇧⇥", "\x1b[Z");
 const ctrlD = key("ctrl-d", "Ctrl+D", "^D", "\x04");
+const switchMode = { ...shiftTab, action: "切换模式", mobileLabel: "模式" };
+
+const codexTranscript = { ...ctrlT, action: "查看记录", mobileLabel: "记录" };
+const codexHistory = { ...ctrlR, action: "搜索历史", mobileLabel: "历史" };
+const codexDeleteToLineEnd = { ...ctrlK, action: "删到行尾", mobileLabel: "删行尾" };
+// CSI-u distinguishes Ctrl+/ from the legacy 0x1f, which Codex can decode as Ctrl+7.
+export const codexToggleSide = key("ctrl-slash", "Ctrl+/", "^/", "\x1b[47;5u", "主/侧切换");
+const codexMenuOnly = [
+  key("shift-left", "Shift+←", "⇧←", "\x1b[1;2D", "问题/队列"),
+  key("shift-right", "Shift+→", "⇧→", "\x1b[1;2C", "返回输入"),
+  key("ctrl-bracket", "Ctrl+]", "^]", "\x1d", "跳过问题"),
+  key("shift-up", "Shift+↑", "⇧↑", "\x1b[1;2A", "提高推理"),
+  key("shift-down", "Shift+↓", "⇧↓", "\x1b[1;2B", "降低推理"),
+  codexToggleSide,
+];
 
 // https://antigravity.google/docs/cli/using#keybindings
 const antigravityDetails = { ...ctrlO, action: "工具详情", mobileLabel: "详情" };
 const antigravityReview = { ...ctrlR, action: "审查产物", mobileLabel: "审查" };
 const antigravityNewline = key("ctrl-j", "Ctrl+J", "^J", "\x0a", "换行");
-const antigravityMode = { ...shiftTab, action: "切换模式", mobileLabel: "模式" };
 // agy recognizes two explicit Escape sequences in one PTY write. Two bare ESC bytes
 // sent together leave the draft in place.
 const antigravityClear = key("clear", "Esc ×2", "Esc", "\x1b[27u\x1b[27u", "清空");
@@ -73,32 +87,23 @@ const antigravityEditing = [
 const agentPresets: Record<SessionProvider, PtyShortcutPreset> = {
   claude: { menu: [ctrlO, ctrlR, ctrlT, ctrlS, ctrlB], mobile: [ctrlO, ctrlR, "clear", ctrlS] },
   codex: {
-    menu: [
-      ctrlT,
-      ctrlR,
-      // Match Codex's question hints. Alt+Up/Down are aliases for these actions.
-      key("shift-left", "Shift+←", "⇧←", "\x1b[1;2D"),
-      key("shift-right", "Shift+→", "⇧→", "\x1b[1;2C"),
-      key("ctrl-bracket", "Ctrl+]", "^]", "\x1d"),
-      key("shift-up", "Shift+↑", "⇧↑", "\x1b[1;2A"),
-      key("shift-down", "Shift+↓", "⇧↓", "\x1b[1;2B"),
-      // CSI-u distinguishes Ctrl+/ from the legacy 0x1f decoded as Ctrl+7 by Codex.
-      key("ctrl-slash", "Ctrl+/", "^/", "\x1b[47;5u"),
-    ],
-    mobile: [ctrlT, ctrlR, "clear", ctrlK],
+    menu: [codexTranscript, codexHistory, ...codexMenuOnly],
+    menuWithMobileControls: codexMenuOnly,
+    mobileShiftTab: switchMode,
+    mobile: [codexTranscript, codexHistory, "clear", codexDeleteToLineEnd],
   },
   kimi: { menu: [ctrlO, ctrlE, ctrlT, ctrlS, ctrlB], mobile: [ctrlO, ctrlS, "clear", ctrlT] },
   antigravity: {
     menu: [
       antigravityDetails,
       antigravityReview,
-      antigravityMode,
+      switchMode,
       antigravityNewline,
       antigravityClear,
       ...antigravityEditing,
     ],
     menuWithMobileControls: antigravityEditing,
-    mobileShiftTab: antigravityMode,
+    mobileShiftTab: switchMode,
     mobile: [antigravityDetails, antigravityReview, antigravityClear, antigravityNewline],
   },
   cursor: {

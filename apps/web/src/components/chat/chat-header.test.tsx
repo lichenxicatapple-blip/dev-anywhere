@@ -784,12 +784,14 @@ describe("ChatHeader PTY upload menu", () => {
       render(<ChatHeader onFind={() => {}} sessionId="s1" mode="pty" />);
 
       for (const [name, data] of [
-        ["发送 Shift+←", "\x1b[1;2D"],
-        ["发送 Shift+→", "\x1b[1;2C"],
-        ["发送 Ctrl+]", "\x1d"],
-        ["发送 Shift+↑", "\x1b[1;2A"],
-        ["发送 Shift+↓", "\x1b[1;2B"],
-        ["发送 Ctrl+/", "\x1b[47;5u"],
+        ["查看记录 Ctrl+T", "\x14"],
+        ["搜索历史 Ctrl+R", "\x12"],
+        ["主/侧切换 Ctrl+/", "\x1b[47;5u"],
+        ["提高推理 Shift+↑", "\x1b[1;2A"],
+        ["降低推理 Shift+↓", "\x1b[1;2B"],
+        ["问题/队列 Shift+←", "\x1b[1;2D"],
+        ["返回输入 Shift+→", "\x1b[1;2C"],
+        ["跳过问题 Ctrl+]", "\x1d"],
       ]) {
         sendRawSpy.mockClear();
         fireEvent.keyDown(screen.getByRole("button", { name: "会话操作" }), { key: "Enter" });
@@ -807,6 +809,22 @@ describe("ChatHeader PTY upload menu", () => {
       }
     },
   );
+
+  it("hides Codex menu actions already accessible from the visible mobile controls", async () => {
+    configureCodexQuestionSession();
+    const { input, trigger } = renderHeaderWithPtyFocus();
+    const controls = document.createElement("div");
+    controls.dataset.slot = "pty-mobile-controls";
+    input.closest('[data-slot="pty-keepalive-entry"]')?.append(controls);
+    input.focus();
+    await openMenuWithPointer(trigger);
+    await openShortcutsMenu();
+
+    for (const name of ["查看记录 Ctrl+T", "搜索历史 Ctrl+R"]) {
+      expect(screen.queryByRole("menuitem", { name })).toBeNull();
+    }
+    expect(screen.getByRole("menuitem", { name: "主/侧切换 Ctrl+/" })).toBeVisible();
+  });
 
   it.each(["claude", "kimi", "terminal", "codex-json"] as const)(
     "does not offer Codex-specific shortcuts for %s sessions",
@@ -857,12 +875,12 @@ describe("ChatHeader PTY upload menu", () => {
       await screen.findByRole("menu");
       if (kind !== "codex-json") await openShortcutsMenu();
       for (const name of [
-        "发送 Shift+←",
-        "发送 Shift+→",
-        "发送 Ctrl+]",
-        "发送 Shift+↑",
-        "发送 Shift+↓",
-        "发送 Ctrl+/",
+        "问题/队列 Shift+←",
+        "返回输入 Shift+→",
+        "跳过问题 Ctrl+]",
+        "提高推理 Shift+↑",
+        "降低推理 Shift+↓",
+        "主/侧切换 Ctrl+/",
       ]) {
         expect(screen.queryByRole("menuitem", { name })).toBeNull();
       }
@@ -883,12 +901,12 @@ describe("ChatHeader PTY upload menu", () => {
       await openShortcutsMenu();
 
       for (const name of [
-        "发送 Shift+←",
-        "发送 Shift+→",
-        "发送 Ctrl+]",
-        "发送 Shift+↑",
-        "发送 Shift+↓",
-        "发送 Ctrl+/",
+        "问题/队列 Shift+←",
+        "返回输入 Shift+→",
+        "跳过问题 Ctrl+]",
+        "提高推理 Shift+↑",
+        "降低推理 Shift+↓",
+        "主/侧切换 Ctrl+/",
       ]) {
         const item = screen.getByRole("menuitem", { name });
         expect(item).toHaveAttribute("aria-disabled", "true");

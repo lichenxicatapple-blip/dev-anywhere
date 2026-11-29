@@ -1,4 +1,5 @@
 import { sendRemoteInputRaw } from "./ansi-keys";
+import { codexToggleSide } from "./pty-shortcuts";
 
 type Disposable = {
   dispose: () => void;
@@ -33,6 +34,7 @@ interface XtermRawInputOptions {
   physicalKeyboardMode?: boolean;
   isPhysicalKeyboardMode?: () => boolean;
   isInputEnabled?: () => boolean;
+  isCodexSession?: () => boolean;
 }
 
 type ImeAnchorCompensation = {
@@ -512,6 +514,21 @@ export function attachXtermRawInput(
     // preventDefault: the browser must deliver its actual clipboard data to the paste handler.
     // This also preserves Ctrl+Shift+V on non-Apple clients without reading a remote clipboard.
     if (shouldPreserveBrowserPasteShortcut(event)) return false;
+    if (
+      event.type === "keydown" &&
+      event.key === "/" &&
+      event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey &&
+      !event.isComposing &&
+      !isComposing &&
+      options.isCodexSession?.()
+    ) {
+      // xterm's legacy Ctrl encoding has no mapping for the slash key.
+      event.preventDefault();
+      sendRawInput(codexToggleSide.data);
+      return false;
+    }
     if (isPhysicalKeyboardMode()) {
       if (
         shouldPreserveSystemInputSourceShortcut(event) ||

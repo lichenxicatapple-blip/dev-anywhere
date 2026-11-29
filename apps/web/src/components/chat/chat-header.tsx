@@ -721,6 +721,7 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                         // Move only the overflowing width back inside the viewport.
                         className={cn(
                           "min-w-44 max-w-[calc(100vw-1rem)] max-h-(--radix-dropdown-menu-content-available-height) overflow-y-auto",
+                          session?.provider === "codex" && "max-sm:w-44",
                           "data-[side=left]:translate-x-[max(0px,calc(100%-var(--radix-dropdown-menu-content-available-width)))]",
                           "data-[side=right]:-translate-x-[max(0px,calc(100%-var(--radix-dropdown-menu-content-available-width)))]",
                         )}
@@ -733,7 +734,10 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                         {shortcuts.map((shortcut) => (
                           <DropdownMenuItem
                             key={shortcut.id}
-                            className={menuItemClass}
+                            className={cn(
+                              menuItemClass,
+                              session?.provider === "codex" && "max-sm:gap-1.5",
+                            )}
                             data-slot={`chat-menu-send-${shortcut.id}`}
                             disabled={
                               !connected ||

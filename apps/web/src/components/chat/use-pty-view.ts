@@ -923,6 +923,15 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           getPlainEnterBehavior: getPtyPlainEnterBehavior,
           isPhysicalKeyboardMode: isPtyPhysicalKeyboardMode,
           physicalKeyboardMode: forceHardwareInput,
+          isCodexSession: () =>
+            useSessionStore
+              .getState()
+              .sessions.some(
+                (session) =>
+                  session.sessionId === rawSessionId &&
+                  session.kind === "agent" &&
+                  session.provider === "codex",
+              ),
         }),
       isInputEnabled: canAcceptInput,
       canFocus: canAcceptInput,

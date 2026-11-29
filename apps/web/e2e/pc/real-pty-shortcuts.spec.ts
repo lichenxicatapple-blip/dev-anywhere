@@ -72,11 +72,13 @@ async function type(page: Page, text: string) {
   await page.keyboard.type(text);
 }
 
-async function mobile(page: Page, key: string) {
+async function mobile(page: Page, key: string, action?: string) {
   await expect(page.locator('[data-slot="chat-overflow-menu"]')).toHaveCount(0);
   await page.locator('[data-slot="pty-terminal"]:visible').click();
   await page.evaluate(() => window.__devAnywhereSetVisualViewport?.({ height: 400, offsetTop: 0 }));
-  await page.getByRole("button", { name: `发送 ${key}`, exact: true }).click();
+  await page
+    .getByRole("button", { name: action ? `${action}（${key}）` : `发送 ${key}`, exact: true })
+    .click();
 }
 
 async function clearDraft(page: Page) {
@@ -87,10 +89,10 @@ async function clearDraft(page: Page) {
   await clear.click();
 }
 
-async function menu(page: Page, key: string) {
+async function menu(page: Page, key: string, action?: string) {
   await page.locator('[data-slot="chat-overflow-trigger"]').click();
   await page.getByRole("menuitem", { name: "发送快捷键", exact: true }).click();
-  await page.getByRole("menuitem", { name: `发送 ${key}`, exact: true }).click();
+  await page.getByRole("menuitem", { name: `${action ?? "发送"} ${key}`, exact: true }).click();
   await expect(page.locator('[data-slot="chat-overflow-menu"]')).toHaveCount(0);
 }
 
@@ -251,19 +253,19 @@ for (const provider of ["claude", "codex", "kimi"] as const) {
         await expect.poll(async () => (await state())?.line).toContain("LEFT RIGHT");
         send("\x01" + "\x1b[C".repeat(5));
         await expect.poll(async () => (await state())?.x).toBe(7);
-        await mobile(page, "Ctrl+K");
+        await mobile(page, "Ctrl+K", "删到行尾");
         await expect.poll(async () => (await state())?.line).toMatch(/LEFT\s*$/);
         await type(page, "EDITING");
         await expect.poll(async () => (await state())?.line).toContain("LEFT EDITING");
         await clearDraft(page);
       }
       if (provider !== "kimi") {
-        await mobile(page, "Ctrl+R");
+        await mobile(page, "Ctrl+R", provider === "codex" ? "搜索历史" : undefined);
         await expect.poll(async () => (await state())?.text ?? "").toMatch(/history|search/i);
         await mobile(page, "Escape");
       }
       if (provider === "codex") {
-        await menu(page, "Ctrl+T");
+        await mobile(page, "Ctrl+T", "查看记录");
         await expect
           .poll(async () => ((await state())?.screen ?? "").replace(/\s+/g, ""))
           .toContain("TRANSCRIPT");
@@ -275,7 +277,11 @@ for (const provider of ["claude", "codex", "kimi"] as const) {
         expect(reasoningLevels).toContain(originalEffort);
         const increaseFirst = ["none", "minimal", "low"].includes(originalEffort);
         await page.screenshot({ path: testInfo.outputPath("codex-effort-before.png") });
-        await menu(page, increaseFirst ? "Shift+↑" : "Shift+↓");
+        await menu(
+          page,
+          increaseFirst ? "Shift+↑" : "Shift+↓",
+          increaseFirst ? "提高推理" : "降低推理",
+        );
         await expect
           .poll(async () => {
             const effort = codexEffort((await state())?.screen ?? "");
@@ -294,7 +300,11 @@ for (const provider of ["claude", "codex", "kimi"] as const) {
           );
         }
         await page.screenshot({ path: testInfo.outputPath("codex-effort-changed.png") });
-        await menu(page, increaseFirst ? "Shift+↓" : "Shift+↑");
+        await menu(
+          page,
+          increaseFirst ? "Shift+↓" : "Shift+↑",
+          increaseFirst ? "降低推理" : "提高推理",
+        );
         await expect
           .poll(async () => codexEffort((await state())?.screen ?? ""))
           .toBe(originalEffort);
@@ -309,8 +319,12 @@ for (const provider of ["claude", "codex", "kimi"] as const) {
 
         // No pending question or side conversation exists here. Check only that these
         // raw keys do not become draft text, and that ordinary typing still works.
-        for (const [index, shortcut] of ["Shift+←", "Shift+→", "Ctrl+/"].entries()) {
-          await menu(page, shortcut);
+        for (const [index, [shortcut, action]] of [
+          ["Shift+←", "问题/队列"],
+          ["Shift+→", "返回输入"],
+          ["Ctrl+/", "主/侧切换"],
+        ].entries()) {
+          await menu(page, shortcut, action);
           const draft = `DA_IDLE_SHORTCUT_${index}`;
           await type(page, draft);
           await expect.poll(async () => (await state())?.line).toBe(`› ${draft}`);
@@ -325,7 +339,7 @@ for (const provider of ["claude", "codex", "kimi"] as const) {
         .getByRole("menuitem")
         .allTextContents();
       expect(names.some((name) => name.includes("Ctrl+O"))).toBe(provider !== "codex");
-      expect(names.some((name) => name.includes("Ctrl+R"))).toBe(provider !== "kimi");
+      expect(names.some((name) => name.includes("Ctrl+R"))).toBe(provider === "claude");
       await page.evaluate(() =>
         window.__devAnywhereSetVisualViewport?.({ height: window.innerHeight, offsetTop: 0 }),
       );
@@ -385,7 +399,7 @@ test("switches real codex side and parent conversations with Ctrl+/", async ({
 
     await type(page, "DA_SIDE_DRAFT");
     await expect.poll(async () => (await state())?.line).toBe("› DA_SIDE_DRAFT");
-    await menu(page, "Ctrl+/");
+    await page.getByRole("textbox", { name: "Terminal input" }).press("Control+/");
     await expect.poll(async () => (await state())?.screen ?? "").toMatch(codexFooterPattern);
     await expect
       .poll(async () => (await state())?.screen ?? "")
@@ -393,11 +407,11 @@ test("switches real codex side and parent conversations with Ctrl+/", async ({
     await expect.poll(async () => (await state())?.line).not.toContain("DA_SIDE_DRAFT");
     await type(page, "DA_PARENT_DRAFT");
     await expect.poll(async () => (await state())?.line).toBe("› DA_PARENT_DRAFT");
-    await menu(page, "Ctrl+/");
+    await menu(page, "Ctrl+/", "主/侧切换");
     await expect.poll(async () => (await state())?.screen ?? "").toContain("Side from main thread");
     await expect.poll(async () => (await state())?.line).toBe("› DA_SIDE_DRAFT");
     await page.screenshot({ path: testInfo.outputPath("codex-side-restored.png") });
-    await menu(page, "Ctrl+/");
+    await page.getByRole("textbox", { name: "Terminal input" }).press("Control+/");
     await expect.poll(async () => (await state())?.screen ?? "").toMatch(codexFooterPattern);
     await expect
       .poll(async () => (await state())?.screen ?? "")

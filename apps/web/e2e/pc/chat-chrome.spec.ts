@@ -3,22 +3,22 @@ import { BASE_URL, gotoWithFakeProxy, installFakeRelay, sentFakeRelayMessages } 
 import { installVisualViewportMock } from "../mobile-helpers";
 import { installWakeLockMock, wakeLockTestCount } from "../wake-lock-test-helper";
 
-const codexShortcutKeys = [
-  "Ctrl+T",
-  "Ctrl+R",
-  "Shift+←",
-  "Shift+→",
-  "Ctrl+]",
-  "Shift+↑",
-  "Shift+↓",
-  "Ctrl+/",
+const codexShortcutNames = [
+  "查看记录 Ctrl+T",
+  "搜索历史 Ctrl+R",
+  "问题/队列 Shift+←",
+  "返回输入 Shift+→",
+  "跳过问题 Ctrl+]",
+  "提高推理 Shift+↑",
+  "降低推理 Shift+↓",
+  "主/侧切换 Ctrl+/",
 ];
 
 async function expectCodexShortcuts(shortcuts: Locator): Promise<void> {
   const items = shortcuts.getByRole("menuitem");
-  await expect(items).toHaveCount(8);
-  for (const [index, key] of codexShortcutKeys.entries()) {
-    await expect(items.nth(index)).toHaveAccessibleName(`发送 ${key}`);
+  await expect(items).toHaveCount(codexShortcutNames.length);
+  for (const [index, name] of codexShortcutNames.entries()) {
+    await expect(items.nth(index)).toHaveAccessibleName(name);
   }
 }
 
@@ -248,7 +248,7 @@ test.describe("ChatHeader compact navigation controls", () => {
         const inputCount = (await sentFakeRelayMessages(page)).filter(
           (message) => message.type === "remote_input_raw",
         ).length;
-        const ctrlR = shortcuts.getByRole("menuitem", { name: "发送 Ctrl+R" });
+        const ctrlR = shortcuts.getByRole("menuitem", { name: "搜索历史 Ctrl+R" });
         if (width >= 768) await ctrlR.click();
         else await ctrlR.tap();
         await expect(page.getByRole("menu")).toHaveCount(0);
@@ -288,7 +288,7 @@ test.describe("ChatHeader compact navigation controls", () => {
         await expectWithinVisualViewport(menu);
 
         if (scenario === "short screen") {
-          // The parent menu exceeds a 480px screen even when the eight shortcuts fit.
+          // The parent menu can extend beyond a 480px screen.
           expect(
             await menu.evaluate((node) => node.scrollHeight - node.clientHeight),
           ).toBeGreaterThan(0);
@@ -315,7 +315,10 @@ test.describe("ChatHeader compact navigation controls", () => {
         await expectWithinVisualViewport(shortcuts);
         // Native menu keyboard navigation scrolls the final item into view without selecting it.
         await shortcuts.getByRole("menuitem").first().press("End");
-        const lastShortcut = shortcuts.getByRole("menuitem", { name: "发送 Ctrl+/", exact: true });
+        const lastShortcut = shortcuts.getByRole("menuitem", {
+          name: "主/侧切换 Ctrl+/",
+          exact: true,
+        });
         await expect(lastShortcut).toBeFocused();
         await expectWithinVisualViewport(lastShortcut);
         if (scenario === "software keyboard") {

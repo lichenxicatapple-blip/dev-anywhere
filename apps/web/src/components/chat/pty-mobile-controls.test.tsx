@@ -118,14 +118,15 @@ describe("PtyMobileControls", () => {
       <PtyMobileControls {...props} sessionKind="agent" provider="codex" />,
     );
     expect(queryByRole("button", { name: "发送 Ctrl+S" })).toBeNull();
-    fireEvent.click(getByRole("button", { name: "发送 Ctrl+R" }));
+    fireEvent.click(getByRole("button", { name: "搜索历史（Ctrl+R）" }));
+    fireEvent.click(getByRole("button", { name: "删到行尾（Ctrl+K）" }));
     rerender(
       <PtyMobileControls {...props} sessionKind="terminal" provider="claude" shellFamily="cmd" />,
     );
-    expect(queryByRole("button", { name: "发送 Ctrl+R" })).toBeNull();
+    expect(queryByRole("button", { name: "搜索历史（Ctrl+R）" })).toBeNull();
     expect(queryByRole("button", { name: "发送 Ctrl+U" })).toBeNull();
     fireEvent.click(getByRole("button", { name: "发送 F7" }));
-    expect(onInput.mock.calls).toEqual([["\x12"], ["\x1b[18~"]]);
+    expect(onInput.mock.calls).toEqual([["\x12"], ["\x0b"], ["\x1b[18~"]]);
   });
 
   it("repeats arrow input immediately after the long-press threshold", () => {
