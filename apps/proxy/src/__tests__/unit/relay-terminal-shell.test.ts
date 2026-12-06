@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ControlErrorCode,
@@ -10,6 +13,7 @@ import { tildify } from "#src/common/paths.js";
 import { RelaySessionCreateHandler } from "#src/serve/relay-session-create-handler.js";
 import { RelayResourceHandlers } from "#src/serve/relay-resource-handlers.js";
 import type { SessionManager } from "#src/serve/session-manager.js";
+import { TerminalWorkerSpawner } from "#src/serve/terminal-worker-spawner.js";
 
 vi.mock("#src/common/terminal-shell.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#src/common/terminal-shell.js")>()),
@@ -17,7 +21,7 @@ vi.mock("#src/common/terminal-shell.js", async (importOriginal) => ({
   resolveTerminalShell: vi.fn(),
 }));
 
-function createHandler() {
+function createHandler(spawner?: TerminalWorkerSpawner) {
   const relaySend = vi.fn();
   const start = vi.fn((_options: unknown) => ({ pid: 5678, abort: vi.fn() }));
   const createSession = vi.fn(
@@ -49,7 +53,7 @@ function createHandler() {
   const env = { PATH: "shell-search-path" };
   const handler = new RelaySessionCreateHandler({
     relaySend,
-    terminalWorkerSpawner: { start } as never,
+    terminalWorkerSpawner: spawner ?? ({ start } as never),
     sessionManager: { createSession } as unknown as SessionManager,
     workerRegistry: {} as never,
     controlHandlers: {} as never,
@@ -165,6 +169,30 @@ describe("terminal session shell selection", () => {
       });
     },
   );
+
+  it("reports the OS spawn error when the worker cannot start", async () => {
+    vi.mocked(resolveTerminalShell).mockReturnValue({ command: "cmd.exe", label: "CMD" });
+    const { handler, relaySend, createSession } = createHandler(new TerminalWorkerSpawner());
+    const dir = mkdtempSync(join(tmpdir(), "terminal-worker-spawn-"));
+    const originalExecPath = process.execPath;
+    try {
+      process.execPath = join(dir, "missing-node");
+      handler.onSessionCreate(request);
+      await vi.waitFor(() => expect(relaySend).toHaveBeenCalledOnce());
+      expect(createSession).not.toHaveBeenCalled();
+      const response = RelayControlSchema.parse(JSON.parse(relaySend.mock.calls[0]![0]));
+      expect(response).toMatchObject({
+        type: "session_create_response",
+        requestId: "create-shell",
+        success: false,
+        errorCode: ControlErrorCode.PROCESS_START_FAILED,
+        error: expect.stringContaining("ENOENT"),
+      });
+    } finally {
+      process.execPath = originalExecPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("proxy terminal shell capabilities", () => {

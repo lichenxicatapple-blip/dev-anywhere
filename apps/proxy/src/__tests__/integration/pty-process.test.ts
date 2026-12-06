@@ -1,4 +1,4 @@
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,6 +6,59 @@ import { stripVTControlCharacters } from "node:util";
 import { spawn } from "node-pty";
 import { expect, it } from "vitest";
 import { PtyRuntime } from "#src/common/pty-runtime.js";
+
+it.skipIf(process.platform !== "darwin")(
+  "loads the user's zsh login PATH before starting the interactive Shell",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "dev-anywhere-pty-login-"));
+    const binDir = join(root, "bin");
+    const profileTool = join(binDir, "da-profile-probe");
+    mkdirSync(binDir);
+    writeFileSync(profileTool, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    writeFileSync(join(root, ".zprofile"), 'export PATH="$ZDOTDIR/bin:$PATH"\n');
+    writeFileSync(
+      join(root, ".zshrc"),
+      'printf "DA_PROFILE_TOOL=<%s>\\n" "$(command -v da-profile-probe)"\n',
+    );
+
+    let output = "";
+    const runtime = new PtyRuntime(
+      {
+        sessionId: "native-zsh-login-profile",
+        kind: "terminal",
+        shell: "/bin/zsh",
+        cwd: root,
+        cols: 120,
+        rows: 24,
+        env: {
+          ...process.env,
+          HOME: root,
+          ZDOTDIR: root,
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+          SHELL: "/bin/zsh",
+        },
+      },
+      {
+        output: (data) => (output += data),
+        resize() {},
+        title() {},
+        cwd() {},
+        semantic() {},
+        exit() {},
+      },
+    );
+
+    try {
+      runtime.start();
+      const observedPath = () =>
+        stripVTControlCharacters(output).match(/DA_PROFILE_TOOL=<(.*)>/)?.[1];
+      await expect.poll(observedPath, { timeout: 3_000 }).toBe(profileTool);
+    } finally {
+      await runtime.terminate();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 it("starts a real PTY, accepts input, resizes its child and exits normally", async () => {
   const root = mkdtempSync(join(tmpdir(), "dev-anywhere-pty-"));

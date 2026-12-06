@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { TerminalWorkerSpawner } from "#src/serve/terminal-worker-spawner.js";
 
 const fixture = vi.hoisted(() => ({
@@ -49,6 +49,7 @@ describe("terminal worker spawner", () => {
       name: "--option-looking",
     });
     expect(bootstrap).not.toHaveProperty("env");
+    assert("pid" in started);
     expect(started.pid).toBe(1234);
     expect(fixture.child.kill).not.toHaveBeenCalled();
     started.abort();
@@ -65,7 +66,7 @@ describe("terminal worker spawner", () => {
       cols: 80,
       rows: 24,
     });
-    expect(started.pid).toBe(1234);
+    expect(started).toMatchObject({ pid: 1234 });
     expect(JSON.parse(fixture.child.stdin.end.mock.calls[0][0])).toMatchObject({
       kind: "terminal",
       provider: "claude",

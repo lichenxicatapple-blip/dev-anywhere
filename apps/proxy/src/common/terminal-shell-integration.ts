@@ -1,5 +1,6 @@
 import { win32 } from "node:path";
 import { environmentValue, normalizeProcessEnvironment } from "./executable.js";
+import { getTerminalShellFamily } from "./terminal-shell.js";
 
 // Run after the user's PowerShell profile has installed its prompt. Keep the
 // existing prompt and report the FileSystem provider's location, not the process
@@ -21,6 +22,10 @@ export function buildTerminalShellCommand(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
 ): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
+  // macOS zsh users often set up their PATH in .zprofile, which is read on login.
+  if (platform === "darwin" && getTerminalShellFamily(shell) === "zsh") {
+    return { command: shell, args: ["-l"], env };
+  }
   if (platform !== "win32") return { command: shell, args: [], env };
   const name = win32
     .basename(shell)

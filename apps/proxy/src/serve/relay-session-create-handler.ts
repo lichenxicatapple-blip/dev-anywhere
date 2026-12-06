@@ -48,7 +48,7 @@ import type { PermissionBroker } from "./permission-broker.js";
 import type { RelaySend } from "./relay-router-types.js";
 import type { SessionInfo, SessionManager } from "./session-manager.js";
 import { readSessionMessagesPage } from "./session-history.js";
-import type { TerminalWorkerSpawner } from "./terminal-worker-spawner.js";
+import type { TerminalWorkerHandle, TerminalWorkerSpawner } from "./terminal-worker-spawner.js";
 import { WorkerStartupError, type WorkerRegistry } from "./worker-registry.js";
 import type { AgentStatusRegistry } from "./agent-status-registry.js";
 import { classifyPathError } from "./path-errors.js";
@@ -176,7 +176,7 @@ export class RelaySessionCreateHandler {
 
   onSessionCreate(msg: SessionCreateMessage): void {
     if (msg.kind === "terminal") {
-      this.createShellTerminalSession(msg);
+      void this.createShellTerminalSession(msg);
       return;
     }
 
@@ -356,7 +356,7 @@ export class RelaySessionCreateHandler {
     const sessionCwd = cwd.trim();
 
     if (mode === "pty") {
-      this.createHostedPtySession(msg, sessionCwd, provider, permissionMode);
+      void this.createHostedPtySession(msg, sessionCwd, provider, permissionMode);
       return;
     }
 
@@ -599,12 +599,12 @@ export class RelaySessionCreateHandler {
     );
   }
 
-  private createHostedPtySession(
+  private async createHostedPtySession(
     msg: AgentPtySessionCreateMessage,
     cwd: string,
     provider: ProviderId,
     permissionMode?: string,
-  ): void {
+  ): Promise<void> {
     const resumeSessionId = msg.resumeSessionId;
     const pendingId = nanoid();
     const requestedName = normalizeSessionName(msg.name);
@@ -613,12 +613,12 @@ export class RelaySessionCreateHandler {
     const { cols, rows } = msg;
     const geometry = resolveInitialPtyGeometry({ cols, rows });
     let session: SessionInfo;
-    let startup: ReturnType<TerminalWorkerSpawner["start"]> | undefined;
+    let startup: TerminalWorkerHandle | undefined;
     try {
       const hook = supportsProviderHooks(provider)
         ? this.deps.createHookContext(pendingId, provider)
         : undefined;
-      startup = this.deps.terminalWorkerSpawner.start({
+      const started = this.deps.terminalWorkerSpawner.start({
         sessionId: pendingId,
         kind: "agent",
         provider,
@@ -631,6 +631,8 @@ export class RelaySessionCreateHandler {
         env: this.deps.getProviderEnv(),
         ...geometry,
       });
+      if ("error" in started) throw await started.error;
+      startup = started;
       session = this.deps.sessionManager.createSession(
         "agent",
         "pty",
@@ -718,19 +720,19 @@ export class RelaySessionCreateHandler {
     );
   }
 
-  private createShellTerminalSession(msg: TerminalSessionCreateMessage): void {
+  private async createShellTerminalSession(msg: TerminalSessionCreateMessage): Promise<void> {
     const pendingId = nanoid();
     const cwd = resolveTerminalCwd();
     const requestedName = normalizeSessionName(msg.name);
     const nameLocked = requestedName !== undefined;
     const { cols, rows } = msg;
     const geometry = resolveInitialPtyGeometry({ cols, rows });
-    let startup: ReturnType<TerminalWorkerSpawner["start"]> | undefined;
+    let startup: TerminalWorkerHandle | undefined;
     try {
       const shell = resolveTerminalShell(msg.shell, this.deps.getProviderEnv());
       const shellFamily = getTerminalShellFamily(shell.command);
       const name = requestedName ?? shell.label ?? tildify(cwd);
-      startup = this.deps.terminalWorkerSpawner.start({
+      const started = this.deps.terminalWorkerSpawner.start({
         sessionId: pendingId,
         kind: "terminal",
         shell: shell.command,
@@ -739,6 +741,8 @@ export class RelaySessionCreateHandler {
         name,
         ...geometry,
       });
+      if ("error" in started) throw await started.error;
+      startup = started;
       const session = this.deps.sessionManager.createSession(
         "terminal",
         "pty",

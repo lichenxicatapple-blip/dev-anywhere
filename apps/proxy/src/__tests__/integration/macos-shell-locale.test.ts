@@ -12,8 +12,7 @@ it.skipIf(process.platform !== "darwin")(
     const filename = "微信图片_2026-06-19.jpg";
     writeFileSync(join(root, filename), "fixture");
     mkdirSync(join(root, "中文目录"));
-    // An ordinary interactive shell, as launched by the service: no login profile and
-    // no user startup files that could silently supply LANG and hide the regression.
+    // Use a clean startup directory so the user's zsh configuration cannot supply LANG.
     writeFileSync(join(root, ".zshrc"), "PROMPT='DA_READY> '\nRPROMPT=''\n");
     const env = Object.fromEntries(
       Object.entries(process.env).filter(([key]) => key !== "LANG" && !key.startsWith("LC_")),
