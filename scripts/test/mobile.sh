@@ -220,6 +220,38 @@ mobile_wait_for_cdp_page() {
   mobile_cdp_ready && mobile_cdp_has_page
 }
 
+mobile_create_page_over_websocket() {
+  node --input-type=module - "$CDP_PORT" <<'JS'
+const response = await fetch(`http://127.0.0.1:${process.argv[2]}/json/version`, {
+  signal: AbortSignal.timeout(2_000),
+});
+if (!response.ok) throw new Error(`Chrome DevTools version request returned ${response.status}`);
+const { webSocketDebuggerUrl } = await response.json();
+const socket = new WebSocket(webSocketDebuggerUrl);
+const timeout = AbortSignal.timeout(5_000);
+
+try {
+  const targetId = await new Promise((resolve, reject) => {
+    timeout.addEventListener("abort", () => reject(timeout.reason), { once: true });
+    socket.addEventListener("error", () => reject(new Error("Chrome DevTools connection failed")));
+    socket.addEventListener("close", () => reject(new Error("Chrome DevTools connection closed")));
+    socket.addEventListener("open", () => {
+      socket.send(JSON.stringify({ id: 1, method: "Target.createTarget", params: { url: "about:blank" } }));
+    });
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(data);
+      if (message.id !== 1) return;
+      if (message.result?.targetId) resolve(message.result.targetId);
+      else reject(new Error(message.error?.message ?? "Chrome DevTools returned no target ID"));
+    });
+  });
+  console.log(targetId);
+} finally {
+  socket.close();
+}
+JS
+}
+
 mobile_replace_page_target() {
   # A new CDP target gets a fresh document and fresh addInitScript registry, so
   # spec isolation does not require restarting Chrome. Restarting per spec makes
@@ -229,6 +261,10 @@ mobile_replace_page_target() {
   new_id="$(curl --noproxy '*' -sS -m 5 -X PUT \
     "http://localhost:$CDP_PORT/json/new?about%3Ablank" | python3 -c \
     "import json, sys; print(json.load(sys.stdin).get('id', ''))" 2>/dev/null || true)"
+  # Android Chrome can reject /json/new while still accepting Target.createTarget.
+  if [[ -z "$new_id" ]]; then
+    new_id="$(mobile_create_page_over_websocket || true)"
+  fi
   if [[ -z "$new_id" ]]; then
     echo "ERROR: failed to create a clean Chrome page target" >&2
     return 1
@@ -286,7 +322,7 @@ mobile_wait_for_chrome_exit() {
 }
 
 # Android Chrome over CDP 不支持 newContext 隔离，addInitScript 也不能 unregister。
-# 每个 spec 用 /json/new 创建干净 target、关闭旧 target；Chrome 进程只在整套首次
+# 每个 spec 创建干净 target、关闭旧 target；Chrome 进程只在整套首次
 # 不可用时冷启动。这样既隔离 init script，也不会因逐 spec force-stop 累积 hidden task。
 reset_chrome() {
   # A failed/interrupted orientation test cannot poison later specs.
