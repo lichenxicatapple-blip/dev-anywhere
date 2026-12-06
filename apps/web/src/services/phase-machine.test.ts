@@ -900,6 +900,7 @@ describe("phase-machine explicit proxy removal", () => {
       bySessionId: {
         s1: {
           messages: [],
+          readingScrollTop: null,
           followLatestRequest: 0,
           turnCompletionVersion: 0,
           historyInitialized: false,

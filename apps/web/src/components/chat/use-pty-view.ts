@@ -166,7 +166,7 @@ interface ScrollControllerHandle {
   relayout: () => void;
   scrollToBottom: (reason?: string, opts?: { force?: boolean }) => void;
   preparePageResumeRestore: () => void;
-  restorePageResume: () => void;
+  restorePageResume: () => boolean;
   scrollToRatio: (ratio: number) => void;
   scrollToXRatio: (ratio: number) => void;
   resetHorizontalScroll: (reason?: string, opts?: { holdUntilCursorVisible?: boolean }) => void;
@@ -541,17 +541,9 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   }
 
   const rememberHiddenPtyState = useCallback((): void => {
-    // `active=false`, `visibilitychange` and `pagehide` can all describe the same lifecycle edge.
-    // Keep one boolean marker only; no pixel, row, font metric or historical review coordinate is
-    // retained across it.
     if (pageResumePendingRef.current) return;
-    const scroll = scrollControllerRef.current;
-    if (scroll) {
-      // Lifecycle restore does not retain a historical pixel/row coordinate. Mark the interval so
-      // Chrome's hidden DOM replay cannot mutate the active scroll model before we return live.
-      scroll.preparePageResumeRestore();
-    }
     pageResumePendingRef.current = true;
+    scrollControllerRef.current?.preparePageResumeRestore();
   }, []);
 
   const scheduleResumeRestore = useCallback((): void => {
@@ -561,8 +553,8 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     if (!activeRef.current || !readyRef.current) return;
     const scroll = scrollControllerRef.current;
     if (!scroll) return;
-    scroll.restorePageResume();
-    clearNewFramesWhileAway();
+    const restoredReview = scroll.restorePageResume();
+    if (!restoredReview) clearNewFramesWhileAway();
     pageResumePendingRef.current = false;
   }, [clearNewFramesWhileAway]);
 
@@ -576,26 +568,22 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   }, []);
 
   useEffect(() => {
-    const rememberHiddenState = (): void => {
-      rememberHiddenPtyState();
-    };
-
     const handleVisibilityChange = (): void => {
       if (document.visibilityState === "hidden") {
-        rememberHiddenState();
+        rememberHiddenPtyState();
         return;
       }
       scheduleResumeRestore();
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    window.addEventListener("pagehide", rememberHiddenState);
+    window.addEventListener("pagehide", rememberHiddenPtyState);
     window.addEventListener("pageshow", scheduleResumeRestore);
     window.addEventListener("focus", scheduleResumeRestore);
 
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      window.removeEventListener("pagehide", rememberHiddenState);
+      window.removeEventListener("pagehide", rememberHiddenPtyState);
       window.removeEventListener("pageshow", scheduleResumeRestore);
       window.removeEventListener("focus", scheduleResumeRestore);
     };
@@ -1025,9 +1013,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           setNewFramesWhileAway: follow.setHasNewFramesWhileAway,
           onAtBottomChange: follow.handleAtBottomChange,
           onScrollStateChange: setScrollState,
-          initialUserHasVerticalScrollIntent: shouldRestorePageResumeOnAttach
-            ? false
-            : userHasVerticalScrollIntentRef.current,
+          initialUserHasVerticalScrollIntent: userHasVerticalScrollIntentRef.current,
           onUserVerticalScrollIntentChange: (value) => {
             userHasVerticalScrollIntentRef.current = value;
           },
@@ -1063,9 +1049,8 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         searchSelectionRegistration = xterm.onSelectionChange(refreshProjectedSearchSelection);
         refreshProjectedSearchSelection();
         if (shouldRestorePageResumeOnAttach) {
-          scrollCtrl.restorePageResume();
-          clearNewFramesWhileAway();
-          pageResumePendingRef.current = false;
+          scrollCtrl.preparePageResumeRestore();
+          scheduleResumeRestore();
         }
 
         registerPtyDebugSnapshotProvider(() => {
@@ -1220,6 +1205,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     openMediaPreview,
     suppressPtyFocus,
     scheduleRawInputFollow,
+    scheduleResumeRestore,
     followHorizontalScrollAfterInput,
     clearPtySelection,
     refreshProjectedSearchSelection,

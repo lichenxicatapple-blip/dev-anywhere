@@ -71,6 +71,7 @@ export interface ChatMessage {
 
 interface ChatSessionSlice {
   messages: ChatMessage[];
+  readingScrollTop: number | null;
   followLatestRequest: number;
   turnCompletionVersion: number;
   historyInitialized: boolean;
@@ -89,6 +90,7 @@ interface ChatSessionSlice {
 
 export const EMPTY_SLICE: ChatSessionSlice = {
   messages: [],
+  readingScrollTop: null,
   followLatestRequest: 0,
   turnCompletionVersion: 0,
   historyInitialized: false,
@@ -147,6 +149,7 @@ interface ChatStoreState {
   removeDraftAttachment: (sessionId: string, attachmentId: string) => void;
   clearDraftAttachments: (sessionId: string) => void;
   changePendingAttachmentUploads: (sessionId: string, delta: number) => void;
+  setReadingScrollTop: (sessionId: string, scrollTop: number | null) => void;
   requestFollowLatest: (sessionId: string) => void;
   loadHistory: (sessionId: string, messages: SessionHistoryMessage[]) => void;
   loadHistoryPage: (
@@ -560,6 +563,16 @@ export const useChatStore = create<ChatStoreState>()(
             pendingAttachmentUploads: Math.max(0, slice.pendingAttachmentUploads + delta),
           })),
         ),
+
+      setReadingScrollTop: (sessionId, scrollTop) =>
+        set((state) => {
+          const slice = state.bySessionId[sessionId];
+          if (!slice || slice.readingScrollTop === scrollTop) return state;
+          return updateSlice(state, sessionId, (current) => ({
+            ...current,
+            readingScrollTop: scrollTop,
+          }));
+        }),
 
       requestFollowLatest: (sessionId) =>
         set((state) =>

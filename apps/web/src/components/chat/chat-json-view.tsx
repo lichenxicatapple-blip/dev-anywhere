@@ -16,7 +16,7 @@ import { ThinkingIndicator } from "./thinking-indicator";
 import { StopButton } from "./send-button";
 import { ChatFindBar } from "./chat-find-bar";
 import { useChatFindShortcuts } from "./use-chat-find-shortcuts";
-import { useFollowOutput } from "@/hooks/use-follow-output";
+import { FOLLOW_OUTPUT_BOTTOM_THRESHOLD, useFollowOutput } from "@/hooks/use-follow-output";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useVisualViewportBottomOffset } from "@/hooks/use-visual-viewport";
 import { EmptyState } from "@/components/shell/empty-state";
@@ -93,7 +93,17 @@ export function ChatJsonView({
     observer.observe(scrollEl);
     return () => observer.disconnect();
   }, [scrollEl, onScrollbarWidthChange]);
-  const { isAtBottom, scrollToBottom, releaseFollowLock } = useFollowOutput(scrollEl);
+  const [savedReadingTop] = useState(
+    () => useChatStore.getState().bySessionId[sessionId]?.readingScrollTop ?? null,
+  );
+  const readingTopRef = useRef(savedReadingTop);
+  useLayoutEffect(
+    () => () => useChatStore.getState().setReadingScrollTop(sessionId, readingTopRef.current),
+    [sessionId],
+  );
+  const { isAtBottom, scrollToBottom, releaseFollowLock } = useFollowOutput(scrollEl, {
+    initialAtBottom: savedReadingTop === null,
+  });
   const [newMsgsWhileAway, setNewMsgsWhileAway] = useState(false);
   const [traceEnabled, setTraceEnabled] = useState(() => isJsonScrollTraceEnabled());
   const [stopPending, setStopPending] = useState(false);
@@ -331,8 +341,13 @@ export function ChatJsonView({
 
   const handleMessageListScroll = useCallback(() => {
     if (!scrollEl) return;
+    const { scrollTop, scrollHeight, clientHeight } = scrollEl;
+    if (clientHeight > 0) {
+      readingTopRef.current =
+        scrollHeight - clientHeight - scrollTop > FOLLOW_OUTPUT_BOTTOM_THRESHOLD ? scrollTop : null;
+    }
     traceJsonScrollRef.current("scroll");
-    if (scrollEl.scrollTop <= HISTORY_LOAD_TOP_THRESHOLD) {
+    if (scrollTop <= HISTORY_LOAD_TOP_THRESHOLD) {
       traceJsonScrollRef.current("scroll:top-threshold");
       loadOlderHistory();
     }
@@ -566,9 +581,7 @@ export function ChatJsonView({
     };
   }, [messages.length, scrollEl, virtualizer]);
 
-  // 首屏 messages 从 0 到非 0 时强制滚到底: virtualizer.scrollToIndex 在
-  // estimate→measure 过渡期定位不稳 (target 可能被 clamp 到 0), 直接设
-  // scrollTop = scrollHeight 最可靠; 多轮 raf 补偿 measure 后 scrollHeight 收缩
+  // Reapply the starting position while estimated rows are replaced by measured rows.
   const initialScrollDoneRef = useRef(false);
   const handledFollowLatestRequestRef = useRef(followLatestRequest);
   useEffect(() => {
@@ -587,18 +600,24 @@ export function ChatJsonView({
   useLayoutEffect(() => {
     if (!scrollEl || messages.length === 0 || initialScrollDoneRef.current) return;
     initialScrollDoneRef.current = true;
-    const pin = () => {
-      scrollEl.scrollTop = scrollEl.scrollHeight;
-      traceJsonScrollRef.current("initial-pin");
+    const position = () => {
+      scrollEl.scrollTop = savedReadingTop ?? scrollEl.scrollHeight;
+      traceJsonScrollRef.current(
+        savedReadingTop === null ? "initial-pin" : "restore-reading-position",
+      );
     };
-    pin();
+    position();
+    let r2 = 0;
     const r1 = requestAnimationFrame(() => {
-      pin();
-      requestAnimationFrame(pin);
+      position();
+      r2 = requestAnimationFrame(position);
     });
     setNewMsgsWhileAway(false);
-    return () => cancelAnimationFrame(r1);
-  }, [scrollEl, messages.length]);
+    return () => {
+      cancelAnimationFrame(r1);
+      cancelAnimationFrame(r2);
+    };
+  }, [scrollEl, messages.length, savedReadingTop]);
 
   // 本机用户主动发送/排队是明确的“回到最新”意图。它与远端/助手新消息分开处理：
   // 后者仍尊重用户正在阅读历史的位置，前者无论发送前在哪都定位到刚发出的气泡。
@@ -625,6 +644,7 @@ export function ChatJsonView({
   // isAtBottom 用 ref 传到下方新消息 effect: 新消息到达时只看"当前是否在底",
   // isAtBottom 自身变化不应触发 amber (离底仅代表用户在看旧消息, 不是有新消息)
   const isAtBottomRef = useRef(isAtBottom);
+  const restoringReadingPositionRef = useRef(savedReadingTop !== null);
   useEffect(() => {
     isAtBottomRef.current = isAtBottom;
     if (isAtBottom) setNewMsgsWhileAway(false);
@@ -633,6 +653,10 @@ export function ChatJsonView({
   // 新消息/streaming delta 到达: 若当前在底则追随, 否则记 "有新消息" (amber)
   useEffect(() => {
     if (!initialScrollDoneRef.current || messages.length === 0) return;
+    if (restoringReadingPositionRef.current) {
+      restoringReadingPositionRef.current = false;
+      return;
+    }
     if (findOpen && findQuery) return;
     if (preservePrependRef.current) return;
     const followLiveVoiceTranscript = isLiveVoiceTranscript(lastMsg);

@@ -100,10 +100,9 @@ interface PtyScrollController {
   // 默认被动 caller (pendingFrame / relayout / termScroll) 在 intent=true
   // 时整段 no-op。把 invariant 收到 controller 内部, 新加 caller 默认就对。
   scrollToBottom: (reason?: string, opts?: { force?: boolean }) => void;
-  // 浏览器从后台 / bfcache 恢复时可能回放旧 DOM 坐标。生命周期恢复不保存像素或
-  // buffer 行；重新激活统一回到当前 live tail，避免旧 buffer 坐标污染新终端。
+  // Ignore browser scroll replay while hidden, then resume the terminal's current scroll intent.
   preparePageResumeRestore: () => void;
-  restorePageResume: () => void;
+  restorePageResume: () => boolean;
   scrollToRatio: (ratio: number) => void;
   scrollToXRatio: (ratio: number) => void;
   resetHorizontalScroll: (reason?: string, opts?: { holdUntilCursorVisible?: boolean }) => void;
@@ -251,8 +250,7 @@ export function attachPtyScrollController(
   // 仅看 atBottom + 时间窗会把刚 set 的 intent 立刻清掉。改成跟 onContainerScroll 拿到的
   // delta 比对: 只有 scrollTop 真的增大且抵达 atBottom 时才认为用户主动收起回看意图。
   let lastSeenScrollTop = 0;
-  // 页面从后台 / keepalive 隐藏层恢复时，浏览器可能先回放旧 scrollTop / scrollLeft。
-  // 这段生命周期没有用户输入所有权；恢复完成前忽略 DOM 回放，激活后统一回 live tail。
+  // The browser can replay stale scroll coordinates while a page or session is hidden.
   let pageResumeRestorePending = false;
   // 进入页面时按"几何贴底"一次定锚 (终端心智), 之后只在"光标行真的变了"时让
   // followCursorY 接管把光标拉回视野。无变动的 onRender 帧 (focus 切换 / theme 重绘 /
@@ -972,12 +970,19 @@ export function attachPtyScrollController(
     trace("page-resume:prepare");
   };
 
-  const restorePageResume = (): void => {
+  const restorePageResume = (): boolean => {
     preparePageResumeRestore();
+    if (liveReviewAnchor && userHasVerticalScrollIntent()) {
+      pageResumeRestorePending = false;
+      pendingContainerSyncRetry = false;
+      relayout();
+      return userHasVerticalScrollIntent();
+    }
     updateSpacer();
     scrollToBottom("pageResume", { force: true });
     resetHorizontalScroll("pageResume");
     pageResumeRestorePending = false;
+    return false;
   };
 
   const scrollToRatio = (ratio: number): void => {
@@ -1542,9 +1547,8 @@ export function attachPtyScrollController(
       trace("container-scroll:page-resume-pending", {
         details: `scrollTop=${effectiveScrollTop} bottom=${getCurrentAnchor().bottomScrollTop}`,
       });
-      // Lifecycle DOM replay has no user-input ownership. Do not project it into the logical
-      // review state and do not write an older saved coordinate back; activation performs one
-      // canonical live-tail commit.
+      // Lifecycle DOM replay has no user-input ownership. Activation reconciles the viewport
+      // from the live buffer and the controller's review anchor.
       notifyScroll();
       return;
     }

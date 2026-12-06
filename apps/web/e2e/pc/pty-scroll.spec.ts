@@ -117,7 +117,9 @@ test.describe("PTY scroll: back-to-bottom, new-message hint, approval, resize, t
     await expectPtySessionSubscribeCount(page, 1);
   });
 
-  test("discards stale browser positions and resumes the current live tail", async ({ page }) => {
+  test("discards stale browser positions and restores the current scroll intent", async ({
+    page,
+  }) => {
     await setupPtyChat(page, {
       sessionId: SESSION_ID,
       sessionKind: "agent",
@@ -152,14 +154,20 @@ test.describe("PTY scroll: back-to-bottom, new-message hint, approval, resize, t
     await scrollPtyToTop(page);
     await expect(backToBottom(page)).toBeVisible();
 
-    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    const reviewedScrollTop = await ptyTerminal(page).evaluate((el) => el.scrollTop);
+    await ptyTerminal(page).evaluate((el) => {
+      window.dispatchEvent(new Event("pagehide"));
+      el.scrollTop = el.scrollHeight;
+      el.dispatchEvent(new Event("scroll", { bubbles: true }));
+    });
     await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
 
-    await expectPtyCursorAwareBottom(page);
     await expect
-      .poll(() => ptyTerminal(page).evaluate((el) => (el as HTMLElement).scrollLeft))
-      .toBe(0);
-    await expect(backToBottom(page)).toHaveJSProperty("inert", true);
+      .poll(async () =>
+        Math.abs((await ptyTerminal(page).evaluate((el) => el.scrollTop)) - reviewedScrollTop),
+      )
+      .toBeLessThanOrEqual(2);
+    await expect(backToBottom(page)).toHaveJSProperty("inert", false);
     await expectPtyRendered(page);
   });
 

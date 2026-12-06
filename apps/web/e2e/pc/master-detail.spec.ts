@@ -28,4 +28,33 @@ test.describe("Master-detail — 桌面端即时会话切换", () => {
     );
     await expect(selectedRow).toBeVisible();
   });
+
+  test("返回聊天会话时恢复上次的阅读位置", async ({ page }) => {
+    await gotoWithFakeProxy(page, "/#/chat/hist-sess?mode=json");
+    const messages = page.locator('[data-slot="message-list"]');
+    const distanceToBottom = () =>
+      messages.evaluate((list) => list.scrollHeight - list.clientHeight - list.scrollTop);
+    await expect
+      .poll(() => messages.evaluate((list) => list.scrollHeight - list.clientHeight))
+      .toBeGreaterThan(300);
+    await expect.poll(distanceToBottom).toBeLessThanOrEqual(8);
+
+    await messages.hover();
+    await page.mouse.wheel(0, -250);
+    await expect.poll(distanceToBottom).toBeGreaterThan(150);
+    const readingTop = await messages.evaluate((list) => list.scrollTop);
+
+    await page.locator('[data-session-id="fo-sess"][data-slot="session-row"]:visible').click();
+    await expect(page).toHaveURL(/\/chat\/fo-sess/);
+    await expect(messages).toHaveCount(0);
+    await page.locator('[data-session-id="hist-sess"][data-slot="session-row"]:visible').click();
+    await expect(page).toHaveURL(/\/chat\/hist-sess/);
+
+    await expect
+      .poll(async () => Math.abs((await messages.evaluate((list) => list.scrollTop)) - readingTop))
+      .toBeLessThanOrEqual(8);
+    const backToBottom = page.locator('[data-slot="back-to-bottom"]');
+    await expect(backToBottom).toHaveJSProperty("inert", false);
+    await expect(backToBottom).toHaveAccessibleName("回到底部");
+  });
 });

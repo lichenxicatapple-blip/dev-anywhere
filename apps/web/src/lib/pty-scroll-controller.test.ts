@@ -3190,7 +3190,7 @@ describe("attachPtyScrollController", () => {
     expect(onAtBottomChange).toHaveBeenLastCalledWith(true);
   });
 
-  it("returns lifecycle resume to the current live tail instead of restoring review pixels", () => {
+  it("restores the review anchor after the browser replays a stale scroll position", () => {
     const { container, spacer, host } = createDom();
     const onUserVerticalScrollIntentChange = vi.fn();
     const { terminal } = createTerminal({ 99: "prompt" });
@@ -3209,7 +3209,6 @@ describe("attachPtyScrollController", () => {
     expect(container.scrollTop).toBe(1600);
     controller.scrollToRatio(100 / 1600);
     expect(controller.getDebugProbe().verticalIntentMode).toBe("reviewing");
-    terminal.scrollToLine.mockClear();
     onUserVerticalScrollIntentChange.mockClear();
 
     controller.preparePageResumeRestore();
@@ -3218,10 +3217,10 @@ describe("attachPtyScrollController", () => {
     container.dispatchEvent(new Event("scroll"));
     controller.restorePageResume();
 
-    expect(container.scrollTop).toBe(1600);
-    expect(terminal.scrollToLine).toHaveBeenLastCalledWith(80);
-    expect(onUserVerticalScrollIntentChange).toHaveBeenCalledWith(false);
-    expect(controller.getDebugProbe().verticalIntentMode).toBe("following");
+    expect(container.scrollTop).toBe(100);
+    expect(terminal.buffer.active.viewportY).toBe(5);
+    expect(onUserVerticalScrollIntentChange).not.toHaveBeenCalled();
+    expect(controller.getDebugProbe().verticalIntentMode).toBe("reviewing");
   });
 
   it("does not let a completed lifecycle resume keep overriding later vertical or horizontal input", () => {

@@ -3,7 +3,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 interface Options {
   threshold?: number;
+  initialAtBottom?: boolean;
 }
+
+export const FOLLOW_OUTPUT_BOTTOM_THRESHOLD = 8;
 
 interface ScrollToBottomOptions {
   lockUntilUserInteraction?: boolean;
@@ -17,11 +20,11 @@ export function useFollowOutput(
   scrollToBottom: (options?: ScrollToBottomOptions) => void;
   releaseFollowLock: () => void;
 } {
-  const [isAtBottom, setIsAtBottom] = useState(true);
-  const isAtBottomRef = useRef(true);
+  const [isAtBottom, setIsAtBottom] = useState(opts.initialAtBottom ?? true);
+  const isAtBottomRef = useRef(isAtBottom);
   const forceFollowRef = useRef(false);
   // 8px 吸收 subpixel rounding 与 virtualizer 重测量噪音, 任何更大回拉即出按钮
-  const thresholdRef = useRef(opts.threshold ?? 8);
+  const thresholdRef = useRef(opts.threshold ?? FOLLOW_OUTPUT_BOTTOM_THRESHOLD);
 
   useEffect(() => {
     if (!el) return;

@@ -90,9 +90,7 @@ test.describe("PTY keep-alive", () => {
     await expectPtyCursorAwareBottom(page);
   });
 
-  test("returns a re-activated reviewing PTY to live output without retaining restore state", async ({
-    page,
-  }) => {
+  test("restores the reviewed terminal rows when switching back to a session", async ({ page }) => {
     await expect(activePty(page).locator('[data-slot="pty-host"] .xterm')).toBeVisible();
     await page.evaluate(() => {
       window.__devAnywhereE2E?.socket?.emitPty(
@@ -115,12 +113,13 @@ test.describe("PTY keep-alive", () => {
       false,
     );
     await expectPtyRendered(page);
+    const reviewedScrollTop = await terminal.evaluate((el) => el.scrollTop);
 
     await page.locator('[data-slot="session-row"][data-session-id="codex-pty"]:visible').click();
     await expect(page).toHaveURL(/\/chat\/codex-pty\?mode=pty/);
     await expect(claudePty).toHaveAttribute("data-active", "false");
 
-    // 模拟隐藏标签页期间 Chrome 回放错误 DOM 位置，同时终端继续产生输出。
+    // 模拟会话隐藏期间 Chrome 回放错误 DOM 位置，同时终端继续产生输出。
     await ptyEntry(page, "claude-pty")
       .locator('[data-slot="pty-terminal"]')
       .evaluate((el) => {
@@ -138,19 +137,24 @@ test.describe("PTY keep-alive", () => {
     // Bind every post-activation assertion to this session and wait for that second transition so
     // a retiring session can never supply the scroll baseline for the resumed one.
     await expect(claudePty).toHaveAttribute("data-active", "true");
-    await expectPtyCursorAwareBottom(page);
-    await expect(claudePty.locator('[data-slot="back-to-bottom"]')).toHaveJSProperty("inert", true);
-    await expect(claudePty.locator('[data-slot="back-to-bottom-new-indicator"]')).toBeHidden();
+    await expect
+      .poll(async () =>
+        Math.abs((await terminal.evaluate((el) => el.scrollTop)) - reviewedScrollTop),
+      )
+      .toBeLessThanOrEqual(2);
+    await expect(claudePty.locator('[data-slot="back-to-bottom"]')).toHaveJSProperty(
+      "inert",
+      false,
+    );
     await expectPtyRendered(page);
 
     // The lifecycle transaction is finished. A later user wheel must own the viewport instead of
     // being pulled back by another render.
-    const liveScrollTop = await terminal.evaluate((el) => (el as HTMLElement).scrollTop);
     await terminalScreen.hover();
     await page.mouse.wheel(0, -120);
     await expect
       .poll(() => terminal.evaluate((el) => (el as HTMLElement).scrollTop))
-      .toBeLessThan(liveScrollTop);
+      .toBeLessThan(reviewedScrollTop);
     await expect(claudePty.locator('[data-slot="back-to-bottom"]')).toHaveJSProperty(
       "inert",
       false,
@@ -241,9 +245,7 @@ test.describe("PTY keep-alive", () => {
     ).toBeHidden();
   });
 
-  test("returns a reviewing PTY to live output after Chrome visibility background reconnect", async ({
-    page,
-  }) => {
+  test("restores the reviewed terminal rows when returning to a browser tab", async ({ page }) => {
     await expect(activePty(page).locator('[data-slot="pty-host"] .xterm')).toBeVisible();
     await page.evaluate(() => {
       window.__devAnywhereE2E?.socket?.emitPty(
@@ -261,6 +263,7 @@ test.describe("PTY keep-alive", () => {
       false,
     );
     await expectPtyRendered(page);
+    const reviewedScrollTop = await terminal.evaluate((el) => el.scrollTop);
 
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", {
@@ -277,7 +280,8 @@ test.describe("PTY keep-alive", () => {
       }
       window.__devAnywhereE2E?.socket?.emitPty("claude-pty", "TAB-BACKGROUND-FRAME\r\n");
     });
-    await page.waitForTimeout(5_200);
+    const newOutput = activePty(page).locator('[data-slot="back-to-bottom-new-indicator"]');
+    await expect(newOutput).toBeVisible();
 
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", {
@@ -286,14 +290,16 @@ test.describe("PTY keep-alive", () => {
       });
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    await expectPtyCursorAwareBottom(page);
+    await expect
+      .poll(async () =>
+        Math.abs((await terminal.evaluate((el) => el.scrollTop)) - reviewedScrollTop),
+      )
+      .toBeLessThanOrEqual(2);
     await expect(activePty(page).locator('[data-slot="back-to-bottom"]')).toHaveJSProperty(
       "inert",
-      true,
+      false,
     );
-    await expect(
-      activePty(page).locator('[data-slot="back-to-bottom-new-indicator"]'),
-    ).toBeHidden();
+    await expect(newOutput).toBeVisible();
     await expectPtyRendered(page);
   });
 
