@@ -118,10 +118,6 @@ case "$url" in
     printf '{"Browser":"Chrome"}\n'
     exit 0
     ;;
-  "http://localhost:${TIER_MOBILE_CDP_PORT}/json/new"*)
-    printf '{"id":"new-page"}\n'
-    exit 0
-    ;;
   "http://localhost:${TIER_MOBILE_CDP_PORT}/json")
     printf '[{"id":"new-page","type":"page"}]\n'
     exit 0
@@ -221,7 +217,17 @@ cat >"$TEST_ROOT/bash-env" <<'SH'
 pnpm() {
   "$MOBILE_RUNNER_TEST_FAKE_BIN/pnpm" "$@"
 }
-export -f pnpm
+node() {
+  if [[ "$#" -eq 3 && "$1" == "--input-type=module" && "$2" == "-" && "$3" == "$TIER_MOBILE_CDP_PORT" ]]; then
+    if [[ "${FAKE_CDP_CREATE_TARGET_FAIL:-0}" == "1" ]]; then
+      return 9
+    fi
+    printf 'new-page\n'
+    return 0
+  fi
+  command node "$@"
+}
+export -f pnpm node
 SH
 
 allocate_ports() {
@@ -252,6 +258,7 @@ CASE_ADB_FAIL_MATCH=""
 CASE_RACE_LISTENER=0
 CASE_FAIL_FAST=1
 CASE_COLD_START=0
+CASE_CREATE_TARGET_FAIL=0
 
 prepare_case() {
   local name="$1"
@@ -264,6 +271,7 @@ prepare_case() {
   CASE_RACE_LISTENER=0
   CASE_FAIL_FAST=1
   CASE_COLD_START=0
+  CASE_CREATE_TARGET_FAIL=0
   : >"$CASE_DIR/adb.log"
   : >"$CASE_DIR/pnpm.log"
   : >"$CASE_DIR/rmdir.log"
@@ -299,6 +307,7 @@ run_mobile() {
     FAKE_PLAYWRIGHT_LOG="$CASE_DIR/playwright.log" \
     FAKE_ADB_FAIL_MATCH="$CASE_ADB_FAIL_MATCH" \
     FAKE_CDP_COLD_START="$CASE_COLD_START" \
+    FAKE_CDP_CREATE_TARGET_FAIL="$CASE_CREATE_TARGET_FAIL" \
     FAKE_PNPM_RACE_LISTENER="$CASE_RACE_LISTENER" \
     FAKE_PLAYWRIGHT_FAIL_SPEC="$CASE_FAIL_SPEC" \
     FAKE_PLAYWRIGHT_POISON_LOCK="$CASE_POISON_LOCK" \
@@ -401,6 +410,14 @@ assert_eq 1 "$RUN_RC" "cold forward removal exit"
 assert_contains "$CASE_DIR/output.log" "failed to remove the stale Chrome DevTools forward"
 assert_contains "$CASE_DIR/artifacts/mobile-timing.tsv" $'reset-failed'
 [[ ! -f "$CASE_DIR/playwright.log" ]] || fail "Playwright ran after stale forward removal failure"
+
+prepare_case create-target-failure
+CASE_CREATE_TARGET_FAIL=1
+run_mobile e2e/mobile/one.spec.ts
+assert_eq 1 "$RUN_RC" "CDP target creation failure exit"
+assert_contains "$CASE_DIR/output.log" "failed to create a clean Chrome page target"
+assert_contains "$CASE_DIR/artifacts/mobile-timing.tsv" $'reset-failed'
+[[ ! -f "$CASE_DIR/playwright.log" ]] || fail "Playwright ran without a clean target"
 
 # A successful spec followed by a cleanup failure must not return success.
 prepare_case cleanup-failure

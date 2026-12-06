@@ -19,7 +19,10 @@ SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$DEFAULT_SDK_ROOT}}"
 EMULATOR_BIN="${ANDROID_EMULATOR:-$SDK_ROOT/emulator/emulator}"
 AVD_ROOT="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
 AVD_PREFIX="${DEV_ANYWHERE_MOBILE_AVD_PREFIX:-dev-anywhere-mobile}"
-SYSTEM_IMAGE_REL="${DEV_ANYWHERE_MOBILE_SYSTEM_IMAGE:-system-images/android-36.1/google_apis_playstore/$DEFAULT_IMAGE_ABI/}"
+DEFAULT_TARGET="android-37.2"
+SYSTEM_IMAGE_REL="${DEV_ANYWHERE_MOBILE_SYSTEM_IMAGE:-system-images/$DEFAULT_TARGET/google_apis_playstore_ps16k/$DEFAULT_IMAGE_ABI/}"
+IMAGE_VARIANT_DIR="$(dirname "${SYSTEM_IMAGE_REL%/}")"
+IMAGE_TARGET="$(basename "$(dirname "$IMAGE_VARIANT_DIR")")"
 IMAGE_ABI="$(basename "${SYSTEM_IMAGE_REL%/}")"
 case "$IMAGE_ABI" in
   arm64-v8a) IMAGE_CPU_ARCH="arm64" ;;
@@ -29,7 +32,14 @@ case "$IMAGE_ABI" in
     exit 2
     ;;
 esac
-TARGET="${DEV_ANYWHERE_MOBILE_TARGET:-android-36.1}"
+[[ "$IMAGE_TARGET" == android-* ]] || IMAGE_TARGET="$DEFAULT_TARGET"
+TARGET="${DEV_ANYWHERE_MOBILE_TARGET:-$IMAGE_TARGET}"
+IMAGE_TAG_IDS="google_apis_playstore"
+IMAGE_TAG_DISPLAYS="Google Play"
+if [[ "$(basename "$IMAGE_VARIANT_DIR")" == google_apis_playstore_ps16k ]]; then
+  IMAGE_TAG_IDS="$IMAGE_TAG_IDS,page_size_16kb"
+  IMAGE_TAG_DISPLAYS="$IMAGE_TAG_DISPLAYS,Page Size 16KB"
+fi
 COUNT_ARG="${2:-}"
 if [[ "$COUNT_ARG" == "--" ]]; then
   COUNT_ARG="${3:-}"
@@ -51,7 +61,7 @@ Usage: $0 <create|start|stop|list> [count]
 
 Environment:
   ANDROID_HOME                         Android SDK root. Falls back to ANDROID_SDK_ROOT, then $DEFAULT_SDK_ROOT
-  DEV_ANYWHERE_MOBILE_SYSTEM_IMAGE      SDK-relative image directory. Defaults to API 36.1 Google Play for the host architecture
+  DEV_ANYWHERE_MOBILE_SYSTEM_IMAGE      SDK-relative image directory. Defaults to API 37.2 Google Play (16 KB) for the host architecture
   DEV_ANYWHERE_MOBILE_EMULATORS         Default count. Default: 1; set explicitly for parallel tests
   DEV_ANYWHERE_MOBILE_BASE_PORT         First emulator console port. Default: 5570
   DEV_ANYWHERE_MOBILE_AVD_PREFIX        AVD name prefix. Default: dev-anywhere-mobile
@@ -130,7 +140,7 @@ hw.lcd.density=420
 hw.lcd.height=2400
 hw.lcd.width=1080
 hw.mainKeys=no
-hw.ramSize=2048
+hw.ramSize=4096
 hw.sdCard=yes
 hw.sensors.light=yes
 hw.sensors.magnetic_field=yes
@@ -147,9 +157,9 @@ skin.dynamic=yes
 skin.name=1080x2400
 skin.path=1080x2400
 tag.display=Google Play
-tag.displaynames=Google Play
+tag.displaynames=$IMAGE_TAG_DISPLAYS
 tag.id=google_apis_playstore
-tag.ids=google_apis_playstore
+tag.ids=$IMAGE_TAG_IDS
 target=$TARGET
 vm.heapSize=336
 EOF

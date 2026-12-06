@@ -220,7 +220,7 @@ mobile_wait_for_cdp_page() {
   mobile_cdp_ready && mobile_cdp_has_page
 }
 
-mobile_create_page_over_websocket() {
+mobile_create_page_target() {
   node --input-type=module - "$CDP_PORT" <<'JS'
 const response = await fetch(`http://127.0.0.1:${process.argv[2]}/json/version`, {
   signal: AbortSignal.timeout(2_000),
@@ -257,15 +257,9 @@ mobile_replace_page_target() {
   # spec isolation does not require restarting Chrome. Restarting per spec makes
   # Android accumulate hidden Chrome document tasks until DevTools stops exposing
   # a page even though its socket is alive.
+  # Use the browser protocol on Android, where /json/new can reject tab creation.
   local new_id stale_ids
-  new_id="$(curl --noproxy '*' -sS -m 5 -X PUT \
-    "http://localhost:$CDP_PORT/json/new?about%3Ablank" | python3 -c \
-    "import json, sys; print(json.load(sys.stdin).get('id', ''))" 2>/dev/null || true)"
-  # Android Chrome can reject /json/new while still accepting Target.createTarget.
-  if [[ -z "$new_id" ]]; then
-    new_id="$(mobile_create_page_over_websocket || true)"
-  fi
-  if [[ -z "$new_id" ]]; then
+  if ! new_id="$(mobile_create_page_target)" || [[ -z "$new_id" ]]; then
     echo "ERROR: failed to create a clean Chrome page target" >&2
     return 1
   fi

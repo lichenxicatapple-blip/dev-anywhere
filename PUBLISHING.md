@@ -76,7 +76,7 @@ pnpm run release -- --emergency X.Y.Z
 
 在 WSL 的 Linux 文件系统中建立独立 checkout，使用 Node.js 22.22.2、pnpm 9，并安装 `build-essential`、`screen`、`lsof`、Playwright Chromium 及其依赖。不要复用 Windows checkout 的 `node_modules`，其中的原生模块与 Linux 不兼容。
 
-Android 门禁需要 Linux Android SDK、可访问的 `/dev/kvm` 和 Android 36.1 Google Play 系统镜像。x86_64 主机使用 x86_64 镜像，ARM64 主机使用 ARM64 镜像。设置 `ANDROID_HOME` 并将其 `platform-tools` 加入 `PATH` 后，仍使用同一个 `pnpm release X.Y.Z` 入口。
+Android 门禁默认使用 Android 17 QPR2（API 37.2）的 Google Play 16 KB 系统镜像。Linux 需要 Android SDK 和可访问的 `/dev/kvm`。安装 `system-images;android-37.2;google_apis_playstore_ps16k;<ABI>`，其中 x86_64 主机使用 `x86_64`，ARM64 主机使用 `arm64-v8a`。设置 `ANDROID_HOME` 并将 SDK 的 `platform-tools` 加入 `PATH` 后，仍使用同一个 `pnpm release X.Y.Z` 入口。
 
 ## First-time repo setup
 
