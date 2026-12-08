@@ -118,12 +118,20 @@ interface MobileWorkerFixtures {
   emuPage: Page;
 }
 
-// emu 上 page.goto 偶发 ERR_ABORTED / Target closed (CDP-over-Android 的 navigation
-// race 限制). 失败 sleep 后重试一次, 配合 worker scope 单 page 实测能把全套稳住.
-async function safeGoto(page: Page, url: string): Promise<void> {
-  await page.waitForLoadState("domcontentloaded", { timeout: 10_000 }).catch(() => {});
-  for (let attempt = 0; attempt < 3; attempt++) {
+// Recover a closed CDP target only during fixture setup, before a test installs its routes.
+async function openMobilePage(browser: Browser, url: string): Promise<Page> {
+  let page: Page | undefined;
+  for (let attempt = 0; ; attempt++) {
     try {
+      if (!browser.isConnected()) browser = await chromium.connectOverCDP(CDP_ENDPOINT);
+      if (!page || page.isClosed()) {
+        const context = browser.contexts()[0];
+        if (!context) throw new Error("Android Chrome has no default browser context");
+        page =
+          context.pages().find((candidate) => !candidate.isClosed()) ?? (await context.newPage());
+        installNavigationTransportRecovery(page);
+        await page.waitForLoadState("domcontentloaded", { timeout: 10_000 }).catch(() => {});
+      }
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20_000 });
       await page.waitForFunction(
         () => {
@@ -133,9 +141,10 @@ async function safeGoto(page: Page, url: string): Promise<void> {
         undefined,
         { timeout: 10_000 },
       );
-      return;
+      return page;
     } catch (err) {
       if (attempt === 2) throw err;
+      if (!browser.isConnected() || page?.isClosed()) page = undefined;
       await new Promise((r) => setTimeout(r, 800));
     }
   }
@@ -151,7 +160,7 @@ export const test = base.extend<Record<never, never>, MobileWorkerFixtures>({
       // CDP-connected Browser from Playwright can hang or tear down the device-side
       // DevTools socket after a timed-out test, which makes retries connect to a
       // dead endpoint. Let the worker process drop the websocket; the script
-      // force-stops Chrome before each spec file.
+      // replaces the page target before each spec file.
     },
     { scope: "worker" },
   ],
@@ -164,20 +173,12 @@ export const test = base.extend<Record<never, never>, MobileWorkerFixtures>({
   // 3. addInitScript 没有 unregister API, 跨 spec 共用 page 时多次 install 会让
   //    fake relay 的 init script 重复叠加.
   //
-  // 跨 spec file 隔离: scripts/test/mobile.sh 每个 spec file 调用前 force-stop
-  // chrome, 让该 spec file 拿到全新 chrome process. 同 spec file 内多个 test 共享
-  // 这一个 page, 通过 spec 内的 setupPtyChat / installFakeRelay+reload 各自 reset.
+  // 跨 spec file 隔离: scripts/test/mobile.sh 在每个 spec file 前创建新标签页并关闭旧标签页。
+  // 同一 spec 内共用该页，各用例通过 setupPtyChat 或 installFakeRelay 初始化。
   emuPage: [
     async ({ emuBrowser }, use) => {
-      const contexts = emuBrowser.contexts();
-      const context = contexts[0] ?? (await emuBrowser.newContext());
-      const pages = context.pages();
-      const page = pages[0] ?? (await context.newPage());
-      installNavigationTransportRecovery(page);
-      await safeGoto(page, VITE_BASE_URL);
-      // force-stop restarts Chrome but preserves this origin's storage. Clear it before
-      // each spec installs its init scripts so a previous fake proxy/session selection
-      // cannot redirect the next spec to stale offline state.
+      const page = await openMobilePage(emuBrowser, VITE_BASE_URL);
+      // A new Chrome tab preserves origin storage from the previous spec.
       await page.evaluate(() => {
         localStorage.clear();
         sessionStorage.clear();
