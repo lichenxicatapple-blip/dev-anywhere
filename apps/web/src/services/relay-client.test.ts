@@ -734,7 +734,7 @@ describe("RelayClient request handling", () => {
   });
 
   it.each([3_999_999, 4_000_000, 4_000_001])(
-    "chooses upload routes by file size in bytes (%i)",
+    "uses the byte threshold without negotiating a cold LAN peer for the upload (%i)",
     async (size) => {
       const { relay, ws } = createClient();
       relay.fileTunnel.readyOrigin = "https://test-files.trycloudflare.com";
@@ -759,7 +759,12 @@ describe("RelayClient request handling", () => {
           uploadUrl: "/api/remote-uploads/file",
         });
         await expect(saved).resolves.toMatchObject({ success: true });
-        expect(peer).toHaveBeenCalledTimes(size > 4_000_000 ? 1 : 0);
+        expect(peer).not.toHaveBeenCalled();
+        if (size > 4_000_000) {
+          expect(fetchMock.mock.calls[0]?.[1].body).toBe(
+            JSON.stringify({ transport: "cloudflare" }),
+          );
+        }
         expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(
           size > 4_000_000 ? ["POST", "PUT"] : ["PUT"],
         );
