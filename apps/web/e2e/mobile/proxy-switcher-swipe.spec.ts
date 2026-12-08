@@ -46,6 +46,14 @@ test.describe("L4 mobile / offline proxy swipe action", () => {
 
     await expect(row).toHaveAttribute("data-revealed", "true");
     await expect(remove).not.toHaveAttribute("aria-hidden");
+    await expect
+      .poll(() =>
+        foreground.evaluate(
+          (node, closedRight) => closedRight - node.getBoundingClientRect().right,
+          closed.foregroundRight,
+        ),
+      )
+      .toBeCloseTo(80, 0);
     const revealed = await row.evaluate((node) => {
       const rowRect = node.getBoundingClientRect();
       const foregroundRect = node
@@ -60,7 +68,7 @@ test.describe("L4 mobile / offline proxy swipe action", () => {
         joinGap: actionRect.left - foregroundRect.right,
         topDelta: actionRect.top - foregroundRect.top,
         bottomDelta: actionRect.bottom - foregroundRect.bottom,
-        hitRemove: hit?.closest('[data-slot="proxy-mobile-remove"]') !== null,
+        hitRemove: Boolean(hit?.closest('[data-slot="proxy-mobile-remove"]')),
       };
     });
     expect(closed.foregroundRight - revealed.foregroundRight).toBeCloseTo(80, 0);
