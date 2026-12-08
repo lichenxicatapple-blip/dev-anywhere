@@ -504,24 +504,28 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                 menuClosedByEscapeRef.current = false;
                 const entry = previousInput?.closest('[data-slot="pty-keepalive-entry"]');
                 const focused = document.activeElement;
-                // Only an Escape dismissal resumes the PTY that owned focus before a pointer
-                // opened this menu. Other menu actions and keyboard navigation retain Radix's
-                // focus behavior, including handing focus to search, dialogs, or outside controls.
+                // Search, a dialog, or an outside control can claim focus before Radix runs
+                // its deferred close handler. Preserve that destination in either event order.
+                if (
+                  focused &&
+                  focused !== document.body &&
+                  focused !== document.documentElement &&
+                  focused !== menuTriggerRef.current &&
+                  focused !== previousInput &&
+                  !focused.closest('[data-slot="chat-overflow-menu"]')
+                ) {
+                  event.preventDefault();
+                  return;
+                }
                 if (
                   event.defaultPrevented ||
                   !closedByEscape ||
                   !isPty ||
                   !previousInput?.isConnected ||
                   entry?.getAttribute("data-session-id") !== sessionId ||
-                  entry.getAttribute("data-active") !== "true" ||
-                  (focused !== document.body &&
-                    focused !== document.documentElement &&
-                    focused !== menuTriggerRef.current &&
-                    focused !== previousInput &&
-                    !focused?.closest('[data-slot="chat-overflow-menu"]'))
-                ) {
+                  entry.getAttribute("data-active") !== "true"
+                )
                   return;
-                }
                 event.preventDefault();
                 previousInput.focus({ preventScroll: true });
               }}
