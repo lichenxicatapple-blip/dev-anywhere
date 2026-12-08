@@ -44,6 +44,7 @@ import {
   type SessionProvider,
 } from "@/lib/session-provider";
 import { useMediaQuery } from "@/hooks/use-media-query";
+import { SessionSectionHeading } from "./session-section-heading";
 import { HistoryRow } from "./history-row";
 import { BypassPermissionWarning } from "./bypass-permission-warning";
 import { loadSessionHistory } from "@/services/session-history-loader";
@@ -205,59 +206,34 @@ export function HistoryList({ now }: HistoryListProps) {
 
   return (
     <div data-slot="history-list" className="flex flex-col">
-      {/* section header 只负责展开/折叠; 刷新按钮独立，避免嵌套交互控件。 */}
-      {/* 历史为空时 header 的 toggle/chevron 都禁用, 只保留刷新 (可能扫完 claude 目录后就出来了) */}
-      <div className="flex min-h-11 w-full items-center gap-1.5 px-4 py-1.5 md:min-h-[36px]">
-        <button
-          type="button"
-          onClick={() => hasHistory && setSectionExpanded((v) => !v)}
-          disabled={!hasHistory}
-          aria-expanded={hasHistory ? sectionExpanded : undefined}
-          data-slot="history-section-header"
-          data-expanded={sectionExpanded}
-          className={cn(
-            "flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-0.5 text-left",
-            "transition-colors outline-none",
-            "hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
-            "disabled:cursor-default disabled:hover:text-inherit",
-          )}
-        >
-          <h3 className="min-w-0 text-sm font-semibold text-foreground">
-            全部会话
-            {hasHistory ? (
-              <span className="ml-1 text-muted-foreground/70 font-normal">
-                · {historySessions.length}
-              </span>
-            ) : null}
-          </h3>
-          {hasHistory ? (
-            <ChevronRight
+      <SessionSectionHeading
+        section="history"
+        count={historySessions.length}
+        expanded={sectionExpanded}
+        onToggle={() => setSectionExpanded((expanded) => !expanded)}
+        action={
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label="刷新全部会话"
+            aria-busy={historyLoading}
+            title={historyLoading ? "正在加载" : "刷新"}
+            onClick={handleRefresh}
+            disabled={historyLoading}
+            data-slot="history-refresh"
+            className="size-11 md:size-8"
+          >
+            <RefreshCw
               className={cn(
-                "size-3.5 shrink-0 text-muted-foreground/80 transition-transform",
-                sectionExpanded && "rotate-90",
+                "size-3.5",
+                historyLoading && "animate-spin motion-reduce:animate-none",
               )}
               aria-hidden="true"
             />
-          ) : null}
-        </button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label="刷新全部会话"
-          aria-busy={historyLoading}
-          title={historyLoading ? "正在加载" : "刷新"}
-          onClick={handleRefresh}
-          disabled={historyLoading}
-          data-slot="history-refresh"
-          className="size-11 md:size-8"
-        >
-          <RefreshCw
-            className={cn("size-3.5", historyLoading && "animate-spin motion-reduce:animate-none")}
-            aria-hidden="true"
-          />
-        </Button>
-      </div>
+          </Button>
+        }
+      />
       {!hasHistory && historyLoading && (
         <div
           className="flex items-center gap-2 px-4 py-3 text-sm text-muted-foreground/80"

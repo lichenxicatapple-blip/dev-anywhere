@@ -216,6 +216,38 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(row).not.toContainText(/运行中|工作中|空闲|已断开|已终止/);
     await expect(row).toContainText("刚刚");
     await expect(row.locator('span[aria-hidden="true"]').filter({ hasText: /^·$/ })).toHaveCount(1);
+
+    const terminalHeading = terminalSection.getByRole("button", { name: /终端\s*· 1/ });
+    await expect(terminalHeading).toHaveAttribute("aria-expanded", "true");
+    await terminalHeading.click();
+    await expect(row).toBeHidden();
+    await expect(page.locator('[data-slot="pty-terminal"]')).toBeVisible();
+    await terminalHeading.click();
+    await expect(row).toBeVisible();
+  });
+
+  test("桌面会话分区可独立折叠，刷新全部会话时保留展开状态", async ({ page }) => {
+    const sidebar = page.locator('[data-slot="sidebar-session-list"]');
+    const active = sidebar.locator('[data-slot="active-section-header"]');
+    const history = sidebar.locator('[data-slot="history-section-header"]');
+    const activeRow = sidebar.locator('[data-slot="session-row"]').first();
+    const refresh = sidebar.getByRole("button", { name: "刷新全部会话" });
+
+    await expect(active).toHaveAttribute("aria-expanded", "true");
+    await expect(history).toHaveAttribute("aria-expanded", "false");
+    expect((await active.boundingBox())?.height).toEqual((await history.boundingBox())?.height);
+
+    await active.press("Enter");
+    await expect(active).toHaveAttribute("aria-expanded", "false");
+    await expect(activeRow).toBeHidden();
+    await history.click();
+    await expect(history).toHaveAttribute("aria-expanded", "true");
+    await refresh.click();
+    await expect(refresh).toBeEnabled();
+    await expect(history).toHaveAttribute("aria-expanded", "true");
+    await expect(activeRow).toBeHidden();
+    await active.click();
+    await expect(activeRow).toBeVisible();
   });
 
   test("桌面侧边栏可以显式收起和展开", async ({ page }) => {

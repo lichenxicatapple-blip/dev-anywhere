@@ -92,6 +92,7 @@ export function PreviewList() {
     deviceScope && deviceAuthoritative ? deviceAuthoritative.previews : NO_DEVICE_PREVIEWS;
   const deviceMatch = useMatch("/preview/device/:id");
   const navigate = useNavigate();
+  const [expanded, setExpanded] = useState(true);
   const [pendingClose, setPendingClose] = useState<PreviewDialogTarget | null>(null);
   const [pendingRename, setPendingRename] = useState<PreviewDialogTarget | null>(null);
 
@@ -239,8 +240,10 @@ export function PreviewList() {
         section="preview"
         count={previews.length + devicePreviews.length}
         id={headingId}
+        expanded={expanded}
+        onToggle={() => setExpanded((current) => !current)}
       />
-      <ul role="list" className="flex w-full min-w-0 flex-col">
+      <ul role="list" className="flex w-full min-w-0 flex-col" hidden={!expanded}>
         {previews.map((preview) => (
           <PreviewRow
             key={preview.previewId}

@@ -49,6 +49,15 @@ for (const viewport of [
       previews,
     });
 
+    const heading = page.locator('[data-slot="preview-section-header"]:visible');
+    const rows = page.locator('[data-slot="preview-row"]:visible');
+    await expect(heading).toHaveAttribute("aria-expanded", "true");
+    await expect(rows).toHaveCount(previews.length);
+    await heading.click();
+    await expect(heading).toHaveAttribute("aria-expanded", "false");
+    await expect(rows).toHaveCount(0);
+    await heading.click();
+
     for (const { previewId, url } of sources) {
       const row = page.locator(`[data-preview-id="${previewId}"]:visible`);
       await expect(row).toBeVisible();

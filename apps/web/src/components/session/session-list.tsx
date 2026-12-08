@@ -81,6 +81,8 @@ export function SessionList({ layout }: SessionListProps) {
   const [pendingRename, setPendingRename] = useState<SessionInfo | null>(null);
   const [pendingTermination, setPendingTermination] = useState<SessionInfo | null>(null);
   const { creatingTerminal, creatingShell, createTerminal } = useTerminalCreator();
+  const [activeExpanded, setActiveExpanded] = useState(true);
+  const [terminalExpanded, setTerminalExpanded] = useState(true);
   const [collapsedActiveProviders, setCollapsedActiveProviders] = useState<Set<SessionProvider>>(
     new Set(),
   );
@@ -287,14 +289,26 @@ export function SessionList({ layout }: SessionListProps) {
 
   const sections = (
     <>
-      <SessionSectionHeading section="active" count={agents.length} />
-      {activeListElement}
+      <SessionSectionHeading
+        section="active"
+        count={agents.length}
+        expanded={activeExpanded}
+        onToggle={() => setActiveExpanded((expanded) => !expanded)}
+      />
+      {(activeExpanded || agents.length === 0) && activeListElement}
       {terminals.length > 0 && (
         <section aria-label="终端">
-          <SessionSectionHeading section="terminal" count={terminals.length} />
-          <ul role="list" className="flex w-full min-w-0 flex-col">
-            {terminals.map(renderSessionRow)}
-          </ul>
+          <SessionSectionHeading
+            section="terminal"
+            count={terminals.length}
+            expanded={terminalExpanded}
+            onToggle={() => setTerminalExpanded((expanded) => !expanded)}
+          />
+          {terminalExpanded && (
+            <ul role="list" className="flex w-full min-w-0 flex-col">
+              {terminals.map(renderSessionRow)}
+            </ul>
+          )}
         </section>
       )}
       <PreviewList />
