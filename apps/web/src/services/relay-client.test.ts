@@ -702,7 +702,10 @@ describe("RelayClient request handling", () => {
     });
     expect(fetchMock).toHaveBeenCalledWith("/api/remote-uploads/token-1", {
       method: "PUT",
-      headers: { "Content-Type": "image/png" },
+      headers: {
+        "Content-Type": "image/png",
+        "x-dev-anywhere-relay-upload-reason": "cloudflare-disabled",
+      },
       body: file,
     });
   });
@@ -727,7 +730,10 @@ describe("RelayClient request handling", () => {
       });
       expect(await saved).toMatchObject({ success: true, path: "/tmp/ok" });
       expect(fetchMock.mock.calls.map((call) => call[1].method)).toEqual(["PUT"]);
-      expect(onTransport.mock.calls).toEqual([["relay"]]);
+      expect(onTransport.mock.calls).toEqual([["relay", "cloudflare-no-endpoint"]]);
+      expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
+        "x-dev-anywhere-relay-upload-reason": "cloudflare-no-endpoint",
+      });
     } finally {
       useAppStore.getState().setCloudflareFileTransferEnabled(false);
     }
@@ -768,6 +774,10 @@ describe("RelayClient request handling", () => {
         expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(
           size > 4_000_000 ? ["POST", "PUT"] : ["PUT"],
         );
+        expect(fetchMock.mock.lastCall?.[1].headers).toMatchObject({
+          "x-dev-anywhere-relay-upload-reason":
+            size > 4_000_000 ? "cloudflare-grant-unavailable" : "cloudflare-below-threshold",
+        });
       } finally {
         useAppStore.getState().setCloudflareFileTransferEnabled(false);
       }

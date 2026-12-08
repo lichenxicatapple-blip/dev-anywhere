@@ -5,6 +5,7 @@ import { createLogger } from "@dev-anywhere/shared/logger";
 import {
   decodeFileStreamFrame,
   encodeFileStreamFrame,
+  RELAY_UPLOAD_REASON_HEADER,
   RELAY_CONTROL_PROTOCOL_VERSION,
   serializeControl,
 } from "@dev-anywhere/shared";
@@ -19,7 +20,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-const logger = createLogger({ name: "test", silent: true });
 const MIN_REMOTE_FILE_TOKEN_TTL_MS = 23 * 60 * 60 * 1000;
 
 async function waitForCondition(
@@ -38,9 +38,11 @@ describe("Relay Server Integration", () => {
   let relay: RelayServer;
   let port: number;
   let tempRoot: string;
+  let logger: ReturnType<typeof createLogger>;
   const connections: WebSocket[] = [];
 
   beforeEach(async () => {
+    logger = createLogger({ name: "test", silent: true });
     tempRoot = mkdtempSync(join(tmpdir(), "dev-anywhere-relay-"));
     const packagedFontDir = join(tempRoot, "packaged-fonts");
     mkdirSync(join(packagedFontDir, "sarasa-fixed-sc"), { recursive: true });
@@ -760,6 +762,8 @@ describe("Relay Server Integration", () => {
     { lane: "control", rate: undefined, size: 128 * 1024 },
     { lane: "file", rate: undefined, size: 1024 * 1024 },
     { lane: "file", rate: "800000", size: 128 * 1024 },
+    { lane: "file-closed", rate: undefined, size: 1024 * 1024 },
+    { lane: "file-backpressure", rate: undefined, size: 4 * 1024 * 1024 },
   ])("streams an HTTP upload on the $lane socket with rate $rate", async ({ lane, rate, size }) => {
     if (rate !== undefined) {
       await relay.close();
@@ -768,7 +772,13 @@ describe("Relay Server Integration", () => {
     }
     const proxy = connectProxy();
     await waitForOpen(proxy);
-    proxy.send(JSON.stringify(proxyRegister("p1")));
+    const flowControl = lane === "file-backpressure";
+    proxy.send(
+      JSON.stringify({
+        ...proxyRegister("p1"),
+        ...(flowControl ? { fileChannel: true, fileUploadFlowControl: true } : {}),
+      }),
+    );
     await waitForMessage(proxy);
     proxy.send(
       JSON.stringify({
@@ -791,13 +801,19 @@ describe("Relay Server Integration", () => {
       "session not indexed",
     );
     let uploadSocket = proxy;
-    if (lane === "file") {
+    if (lane !== "control") {
       const reply = waitForMessageType(proxy, "remote_file_channel_response");
       proxy.send(serializeControl({ type: "remote_file_channel_request" }));
       const { ticket } = JSON.parse(await reply) as { ticket: string };
       uploadSocket = new WebSocket(`ws://127.0.0.1:${port}/proxy-files?ticket=${ticket}`);
       connections.push(uploadSocket);
       await waitForOpen(uploadSocket);
+      if (lane === "file-closed") {
+        await new Promise<void>((resolve) => {
+          uploadSocket.once("close", () => resolve());
+          uploadSocket.close();
+        });
+      }
     }
     const payload = Buffer.alloc(size, 120);
 
@@ -843,8 +859,80 @@ describe("Relay Server Integration", () => {
       MIN_REMOTE_FILE_TOKEN_TTL_MS,
     );
 
+    if (lane === "file-closed") {
+      const controlFrames: Array<{ binary: boolean; type?: string }> = [];
+      proxy.on("message", (data, binary) => {
+        const msg = binary ? undefined : JSON.parse(data.toString());
+        controlFrames.push({ binary, type: msg?.type });
+        if (msg?.type === "remote_file_upload_stream_request") {
+          proxy.send(
+            serializeControl({
+              type: "remote_file_upload_stream_response",
+              uploadId: msg.uploadId,
+              sessionId: msg.sessionId,
+              success: false,
+              error: "unexpected upload on the terminal connection",
+              errorCode: "UNKNOWN",
+            }),
+          );
+        }
+      });
+      const ticket = waitForMessageType(proxy, "remote_file_channel_response");
+      const response = fetch(`http://127.0.0.1:${port}${urlResponse.uploadUrl}`, {
+        method: "PUT",
+        body: Uint8Array.from(payload),
+        signal: AbortSignal.timeout(3_000),
+      });
+      void response.catch(() => undefined);
+      const next = await Promise.race([
+        ticket.then((raw) => ({ ticket: (JSON.parse(raw) as { ticket: string }).ticket })),
+        response.then((res) => ({ prematureStatus: res.status })),
+      ]);
+      expect(next).toHaveProperty("ticket");
+      if (!("ticket" in next)) return;
+      uploadSocket = new WebSocket(`ws://127.0.0.1:${port}/proxy-files?ticket=${next.ticket}`);
+      connections.push(uploadSocket);
+      const complete = waitForMessageType(uploadSocket, "remote_file_upload_stream_complete");
+      const chunks: Buffer[] = [];
+      uploadSocket.on("message", (data, binary) => {
+        if (binary && Buffer.isBuffer(data)) {
+          const frame = decodeFileStreamFrame(data);
+          if (frame) chunks.push(Buffer.from(frame.data));
+        }
+      });
+      const { uploadId } = JSON.parse(await complete) as { uploadId: string };
+      uploadSocket.send(
+        serializeControl({
+          type: "remote_file_upload_stream_response",
+          uploadId,
+          sessionId: "s1",
+          success: true,
+          path: "/tmp/dev-anywhere/reconnected.txt",
+        }),
+      );
+      expect((await response).status).toBe(200);
+      expect(Buffer.concat(chunks).equals(payload)).toBe(true);
+      expect(
+        controlFrames.some(
+          (frame) => frame.binary || frame.type?.startsWith("remote_file_upload_stream_"),
+        ),
+      ).toBe(false);
+      expect(proxy.readyState).toBe(WebSocket.OPEN);
+      return;
+    }
+
     const receivedChunks: Buffer[] = [];
     let uploadId = "";
+    let receivedBytes = 0;
+    let acknowledge = false;
+    const acknowledgeWrite = () =>
+      uploadSocket.send(
+        serializeControl({
+          type: "remote_file_upload_stream_ack",
+          uploadId,
+          bytes: receivedBytes,
+        }),
+      );
     const uploadCompletePromise = new Promise<void>((resolve, reject) => {
       const onMessage = (data: RawData, isBinary: boolean) => {
         try {
@@ -858,6 +946,8 @@ describe("Relay Server Integration", () => {
             if (frame) {
               uploadId = frame.streamId;
               receivedChunks.push(Buffer.from(frame.data));
+              receivedBytes += frame.data.length;
+              if (acknowledge) acknowledgeWrite();
             }
             return;
           }
@@ -888,13 +978,28 @@ describe("Relay Server Integration", () => {
       uploadSocket,
       "remote_file_upload_stream_request",
     );
+    const uploadLog = vi.fn<typeof logger.info>();
+    logger.info = uploadLog;
+    const relayReason = lane === "control" ? "not-an-upload-reason" : "cloudflare-probe-failed";
     const startedAt = performance.now();
     const fetchPromise = fetch(`http://127.0.0.1:${port}${urlResponse.uploadUrl}`, {
       method: "PUT",
-      headers: { "Content-Type": "text/plain" },
+      headers: { "Content-Type": "text/plain", [RELAY_UPLOAD_REASON_HEADER]: relayReason },
       body: Uint8Array.from(payload),
       signal: AbortSignal.timeout(4000),
     });
+    if (flowControl) {
+      void fetchPromise.catch(() => undefined);
+      await waitForCondition(() => receivedBytes >= 1024 * 1024, "upload window did not fill");
+      const pong = new Promise<void>((resolve) => proxy.once("pong", () => resolve()));
+      proxy.ping();
+      await pong;
+      // Leave the disk acknowledgement outstanding after the WebSocket writes have returned.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(receivedBytes).toBeLessThanOrEqual(1024 * 1024 + 256 * 1024);
+      acknowledge = true;
+      acknowledgeWrite();
+    }
     const [request, res] = await Promise.all([
       streamRequestPromise,
       fetchPromise,
@@ -914,9 +1019,17 @@ describe("Relay Server Integration", () => {
       fileName: "notes.txt",
       mimeType: "text/plain",
       size: payload.byteLength,
+      ...(flowControl ? { flowControl: true } : {}),
     });
 
     expect(Buffer.concat(receivedChunks).equals(payload)).toBe(true);
+    expect(uploadLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        relayReason: lane === "control" ? undefined : relayReason,
+        dedicated: lane !== "control",
+      }),
+      "Remote file HTTP upload requested",
+    );
     if (rate !== undefined) expect(performance.now() - startedAt).toBeGreaterThan(250);
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({
@@ -1035,7 +1148,7 @@ describe("Relay Server Heartbeat", () => {
     const relay = createRelayServer({
       port: 0,
       heartbeatInterval: 100,
-      logger,
+      logger: createLogger({ name: "test", silent: true }),
     });
     await new Promise<void>((resolve) => {
       relay.httpServer.listen(0, "127.0.0.1", resolve);

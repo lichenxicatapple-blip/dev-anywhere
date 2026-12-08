@@ -14,13 +14,26 @@ const FETCH_OPTIONS = {
 } as const;
 // Each HTTP request fits through the tunnel's ingress while the file can span any number of requests.
 const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const UPLOAD_CHUNK_TIMEOUT_MS = 120_000;
+const UPLOAD_FINISH_TIMEOUT_MS = 30_000;
+
+function withDeadline(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 /** One browser binding owns its DNS/HTTPS check. No file grant is needed to warm the route. */
 export class CloudflareFileRoute {
   private origin: string | null = null;
   private lifetime?: AbortController;
   private timer?: ReturnType<typeof setTimeout>;
+  private probeFailed = false;
   readyOrigin: string | null = null;
+
+  get unavailableReason() {
+    if (!this.origin) return "cloudflare-no-endpoint";
+    return this.probeFailed ? "cloudflare-probe-failed" : "cloudflare-probe-pending";
+  }
 
   setEndpoint(origin: string | null): void {
     if (this.origin === origin) return;
@@ -32,6 +45,7 @@ export class CloudflareFileRoute {
     clearTimeout(this.timer);
     this.origin = origin;
     this.readyOrigin = null;
+    this.probeFailed = false;
     if (!origin) return;
     const lifetime = new AbortController();
     this.lifetime = lifetime;
@@ -47,6 +61,7 @@ export class CloudflareFileRoute {
       if (lifetime.signal.aborted) return;
       const ready =
         response?.status === 204 && response.headers.get(FILE_TUNNEL_HEALTH_HEADER) === "1";
+      this.probeFailed = !ready;
       this.readyOrigin = ready ? origin : null;
       this.timer = setTimeout(() => void probe(), ready ? 60_000 : retryMs);
       retryMs = ready ? 1_000 : Math.min(15_000, retryMs * 2);
@@ -66,20 +81,17 @@ async function tunnelUrl(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ transport: "cloudflare" }),
-      signal: signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(60_000)])
-        : AbortSignal.timeout(60_000),
+      signal: withDeadline(60_000, signal),
       cache: "no-store",
     });
     if (!response.ok) return;
     const parsed = CloudflareFileUrlSchema.safeParse((await response.json()).url);
     if (!parsed.success || (expectedOrigin && new URL(parsed.data).origin !== expectedOrigin))
       return;
-    const timeout = AbortSignal.timeout(8_000);
     const probe = await fetch(parsed.data, {
       ...FETCH_OPTIONS,
       method: "HEAD",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: withDeadline(8_000, signal),
     });
     if (
       probe.ok &&
@@ -118,7 +130,7 @@ export async function uploadFileViaCloudflare(
         ...FETCH_OPTIONS,
         method: "POST",
         body: file.slice(offset, end),
-        signal,
+        signal: withDeadline(UPLOAD_CHUNK_TIMEOUT_MS, signal),
       });
       if (!response.ok) {
         if (response.status === 422) {
@@ -137,7 +149,11 @@ export async function uploadFileViaCloudflare(
     // Repeating finish returns the same receipt. Never replay the file after a possibly successful commit.
     for (let attempt = 0; attempt < 2; attempt++) {
       signal?.throwIfAborted();
-      const result = await fetch(tunnel + "?finish", { ...FETCH_OPTIONS, method: "POST", signal })
+      const result = await fetch(tunnel + "?finish", {
+        ...FETCH_OPTIONS,
+        method: "POST",
+        signal: withDeadline(UPLOAD_FINISH_TIMEOUT_MS, signal),
+      })
         .then(async (response) => (response.ok ? response.json() : undefined))
         .catch(() => undefined);
       if (typeof result?.path === "string" && result.path) {

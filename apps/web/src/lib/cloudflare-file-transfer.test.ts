@@ -68,6 +68,55 @@ it("cancels a partial upload without committing or starting another transfer", a
   ]);
 });
 
+it("abandons a stalled chunk and waits for cleanup before allowing fallback", async () => {
+  const deadline = new AbortController();
+  const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const timeout = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockImplementation((ms) => (ms === 120_000 ? deadline.signal : originalTimeout(ms)));
+  let chunkStarted!: (signal: AbortSignal | undefined) => void;
+  const chunk = new Promise<AbortSignal | undefined>((resolve) => {
+    chunkStarted = resolve;
+  });
+  let completeCleanup!: (response: Response) => void;
+  const cleanup = new Promise<Response>((resolve) => {
+    completeCleanup = resolve;
+  });
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ url: grant }))
+    .mockResolvedValueOnce(
+      new Response(null, { status: 204, headers: { "x-file-upload": "ready" } }),
+    )
+    .mockImplementationOnce((_url, options: RequestInit) => {
+      const signal = options.signal ?? undefined;
+      chunkStarted(signal);
+      return new Promise((_, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    })
+    .mockReturnValueOnce(cleanup);
+  vi.stubGlobal("fetch", request);
+  const fallback = vi.fn();
+  try {
+    const transfer = uploadFileViaCloudflare("/file", new File(["bytes"], "f")).then(fallback);
+    expect(await chunk).toBe(deadline.signal);
+    deadline.abort(new DOMException("Timed out", "TimeoutError"));
+    await vi.waitFor(() =>
+      expect(request.mock.lastCall?.[1]).toMatchObject({
+        method: "DELETE",
+        body: JSON.stringify({ url: grant }),
+      }),
+    );
+    expect(fallback).not.toHaveBeenCalled();
+    completeCleanup(new Response(null, { status: 204 }));
+    await transfer;
+    expect(fallback).toHaveBeenCalledWith(undefined);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 it("only marks the current endpoint ready after the browser reaches the file health marker", async () => {
   vi.useFakeTimers();
   const healthy = () =>
@@ -86,11 +135,14 @@ it("only marks the current endpoint ready after the browser reaches the file hea
   vi.stubGlobal("fetch", fetchMock);
   const route = new CloudflareFileRoute();
   try {
+    expect(route.unavailableReason).toBe("cloudflare-no-endpoint");
     route.setEndpoint("https://old.trycloudflare.com");
+    expect(route.unavailableReason).toBe("cloudflare-probe-pending");
     route.setEndpoint("https://new.trycloudflare.com");
     finish(healthy());
     await vi.advanceTimersByTimeAsync(0);
     expect(route.readyOrigin).toBeNull();
+    expect(route.unavailableReason).toBe("cloudflare-probe-failed");
     await vi.advanceTimersByTimeAsync(1000);
     expect(route.readyOrigin).toBe("https://new.trycloudflare.com");
     route.setEndpoint("https://new.trycloudflare.com");

@@ -227,6 +227,8 @@ export class RelayConnection extends EventEmitter {
             ...(this.name ? { name: this.name } : {}),
             ...(osName ? { osName } : {}),
             proxyVersion: this.version,
+            fileChannel: true,
+            fileUploadFlowControl: true,
           }),
         );
       });

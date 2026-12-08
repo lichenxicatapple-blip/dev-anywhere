@@ -371,6 +371,9 @@ export function handleProxyConnection(
         webPreviewRoutes.clearProxy(proxyId);
         remoteFileBridge?.disconnectProxy(proxyId);
       }
+      if (result.message.fileChannel) {
+        remoteFileBridge?.enableFileChannel(proxyId, proxyWs, result.message.fileUploadFlowControl);
+      }
       logger.info({ proxyId, proxyVersion, status }, "Proxy registered");
 
       proxyWs.send(

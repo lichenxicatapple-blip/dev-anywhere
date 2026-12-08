@@ -265,6 +265,17 @@ function controlSchema<T extends string, S extends z.ZodType>(
 
 export const FILE_TUNNEL_HEALTH_PATH = "/.well-known/dev-anywhere-file-tunnel";
 export const FILE_TUNNEL_HEALTH_HEADER = "x-dev-anywhere-file-tunnel";
+export const RELAY_UPLOAD_REASON_HEADER = "x-dev-anywhere-relay-upload-reason";
+export const RelayUploadReasonSchema = z.enum([
+  "cloudflare-disabled",
+  "cloudflare-below-threshold",
+  "cloudflare-no-endpoint",
+  "cloudflare-probe-pending",
+  "cloudflare-probe-failed",
+  "cloudflare-grant-unavailable",
+  "cloudflare-upload-failed",
+]);
+export type RelayUploadReason = z.infer<typeof RelayUploadReasonSchema>;
 
 const CloudflareFileOriginSchema = z.string().regex(/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/);
 export const CloudflareFileUrlSchema = z
@@ -849,6 +860,8 @@ const relayControlDefinitions = [
     name: z.string().optional(),
     osName: z.string().min(1).max(64).optional(),
     proxyVersion: z.string().min(1).max(64),
+    fileChannel: z.boolean().optional(),
+    fileUploadFlowControl: z.boolean().optional(),
   }),
   control("proxy_register_response", {
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
@@ -981,6 +994,11 @@ const relayControlDefinitions = [
     fileName: z.string().optional(),
     mimeType: z.string().min(1),
     size: z.number().int().nonnegative().optional(),
+    flowControl: z.boolean().optional(),
+  }),
+  control("remote_file_upload_stream_ack", {
+    uploadId: IdSchema,
+    bytes: z.number().int().nonnegative().safe(),
   }),
   control("remote_file_upload_stream_complete", {
     uploadId: IdSchema,

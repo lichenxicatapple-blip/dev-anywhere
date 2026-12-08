@@ -5,6 +5,7 @@ import {
   RELAY_CONTROL_PROTOCOL_VERSION,
   RelayControlSchema,
   RelayProtocolRejectReason,
+  RELAY_UPLOAD_REASON_HEADER,
 } from "@dev-anywhere/shared";
 import type {
   AgentStatusPayload,
@@ -26,6 +27,7 @@ import type {
   PreviewScope,
   RelayClientInfo,
   RelayControlMessage,
+  RelayUploadReason,
   TerminalShellOption,
   TunnelProvider,
   VoiceConfigUpdate,
@@ -703,23 +705,42 @@ export class RelayClient {
       };
     }
 
-    if (!shouldUseRelayForSmallFile(file.size)) {
+    const belowThreshold = shouldUseRelayForSmallFile(file.size);
+    let relayReason: RelayUploadReason = belowThreshold
+      ? "cloudflare-below-threshold"
+      : "cloudflare-disabled";
+    if (!belowThreshold) {
       const path = await uploadFileDirect(this.fileDirect, urlResp.uploadUrl, file, options);
       if (path) return { sessionId, success: true, path };
       options?.signal?.throwIfAborted();
       const origin = this.fileTunnel.readyOrigin;
-      if (useAppStore.getState().cloudflareFileTransferEnabled && origin) {
-        const tunnelPath = await uploadFileViaCloudflare(urlResp.uploadUrl, file, options, origin);
-        if (tunnelPath) return { sessionId, success: true, path: tunnelPath };
-        options?.signal?.throwIfAborted();
+      if (useAppStore.getState().cloudflareFileTransferEnabled) {
+        relayReason = origin ? "cloudflare-grant-unavailable" : this.fileTunnel.unavailableReason;
+        if (origin) {
+          const tunnelPath = await uploadFileViaCloudflare(
+            urlResp.uploadUrl,
+            file,
+            {
+              ...options,
+              onTransport: (transport) => {
+                relayReason = "cloudflare-upload-failed";
+                options?.onTransport?.(transport);
+              },
+            },
+            origin,
+          );
+          if (tunnelPath) return { sessionId, success: true, path: tunnelPath };
+          options?.signal?.throwIfAborted();
+        }
       }
     }
-    options?.onTransport?.("relay");
+    options?.onTransport?.("relay", relayReason);
 
     const resp = await fetch(urlResp.uploadUrl, {
       method: "PUT",
       headers: {
         "Content-Type": file.type || "application/octet-stream",
+        [RELAY_UPLOAD_REASON_HEADER]: relayReason,
       },
       body: file,
       ...(options?.signal ? { signal: options.signal } : {}),

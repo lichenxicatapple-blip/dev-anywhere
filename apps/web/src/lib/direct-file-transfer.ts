@@ -7,11 +7,15 @@ import {
   expectFileControl,
   receiveDirectFile,
   sendDirectFile,
+  type RelayUploadReason,
 } from "@dev-anywhere/shared";
 
 export type FileTransferOptions = {
   signal?: AbortSignal;
-  onTransport?: (transport: "direct" | "cloudflare" | "relay") => void;
+  onTransport?: (
+    transport: "direct" | "cloudflare" | "relay",
+    relayReason?: RelayUploadReason,
+  ) => void;
   onProgress?: (bytes: number, size: number) => void;
 };
 

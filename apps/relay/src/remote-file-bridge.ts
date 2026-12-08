@@ -8,7 +8,9 @@ import {
   decodeFileStreamFrame,
   encodeFileStreamFrame,
   encodeContentDisposition,
+  RELAY_UPLOAD_REASON_HEADER,
   RelayControlSchema,
+  RelayUploadReasonSchema,
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
@@ -21,7 +23,12 @@ const REMOTE_FILE_METADATA_TIMEOUT_MS = 30 * 1000;
 const REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS = 60 * 1000;
 const DIRECT_OFFER_TIMEOUT_MS = 10 * 1000;
 const FILE_SOCKET_TICKET_MS = 15_000;
+const FILE_SOCKET_HANDSHAKE_MS = 5_000;
+const FILE_SOCKET_RECONNECT_MS = 1_000;
+const FILE_SOCKET_WAIT_MS = 8_000;
 const MAX_RELAY_TRANSFERS = 16;
+const UPLOAD_CHUNK_BYTES = 256 * 1024;
+const UPLOAD_WINDOW_BYTES = 1024 * 1024;
 
 type RemoteFileDisposition = "inline" | "download";
 type RemoteFileUploadKind = "clipboard_image" | "file";
@@ -86,12 +93,24 @@ interface PendingHttpUpload {
   responseTimer: NodeJS.Timeout | null;
   socket: WebSocket;
   receivedBytes: number;
+  sentBytes: number;
+  flowControl: boolean;
+  acknowledgedBytes: number;
+  releaseWindow?: () => void;
   write: Promise<void>;
 }
 
 interface RemoteFileBridgeDeps {
   registry: RelayRegistry;
   logger: Logger;
+}
+
+interface FileChannel {
+  control: WebSocket;
+  uploadFlowControl: boolean;
+  file?: WebSocket;
+  retry?: NodeJS.Timeout;
+  waiters: Set<() => void>;
 }
 
 function statusForErrorCode(errorCode?: string): number {
@@ -119,7 +138,7 @@ export class RemoteFileBridge {
     string,
     { proxyId: string; socket: WebSocket; response: Response }
   >();
-  private readonly fileSockets = new Map<string, { control: WebSocket; file: WebSocket }>();
+  private readonly fileChannels = new Map<string, FileChannel>();
   private readonly fileTickets = new Map<
     string,
     { proxyId: string; socket: WebSocket; expiresAt: number }
@@ -132,7 +151,19 @@ export class RemoteFileBridge {
 
   constructor(private readonly deps: RemoteFileBridgeDeps) {}
 
+  enableFileChannel(proxyId: string, control: WebSocket, uploadFlowControl = false): FileChannel {
+    const existing = this.fileChannels.get(proxyId);
+    if (existing?.control === control) return existing;
+    const channel: FileChannel = { control, uploadFlowControl, waiters: new Set() };
+    this.fileChannels.set(proxyId, channel);
+    return channel;
+  }
+
   issueFileChannel(proxyId: string, control: WebSocket): void {
+    if (this.deps.registry.getProxy(proxyId) !== control || control.readyState !== WebSocket.OPEN)
+      return;
+    const channel = this.enableFileChannel(proxyId, control);
+    if (channel.file?.readyState === WebSocket.OPEN || channel.retry) return;
     const now = Date.now();
     for (const [ticket, pending] of this.fileTickets) {
       if (pending.expiresAt <= now || pending.proxyId === proxyId) this.fileTickets.delete(ticket);
@@ -144,6 +175,17 @@ export class RemoteFileBridge {
       expiresAt: now + FILE_SOCKET_TICKET_MS,
     });
     control.send(serializeControl({ type: "remote_file_channel_response", ticket }));
+    this.scheduleFileChannel(proxyId, channel, FILE_SOCKET_HANDSHAKE_MS);
+  }
+
+  private scheduleFileChannel(proxyId: string, channel: FileChannel, delayMs: number): void {
+    clearTimeout(channel.retry);
+    channel.retry = setTimeout(() => {
+      channel.retry = undefined;
+      if (this.fileChannels.get(proxyId) === channel) {
+        this.issueFileChannel(proxyId, channel.control);
+      }
+    }, delayMs).unref();
   }
 
   takeFileChannelTicket(ticket: string): { proxyId: string; socket: WebSocket } | undefined {
@@ -160,11 +202,31 @@ export class RemoteFileBridge {
   }
 
   openFileChannel(proxyId: string, control: WebSocket, file: WebSocket): void {
-    this.fileSockets.get(proxyId)?.file.close();
-    this.fileSockets.set(proxyId, { control, file });
-    file.on("error", () => file.terminate());
-    file.on("close", () => {
-      if (this.fileSockets.get(proxyId)?.file === file) this.fileSockets.delete(proxyId);
+    const channel = this.fileChannels.get(proxyId);
+    if (channel?.control !== control) {
+      file.terminate();
+      return;
+    }
+    clearTimeout(channel.retry);
+    channel.retry = undefined;
+    const previous = channel.file;
+    channel.file = file;
+    previous?.close();
+    for (const wake of channel.waiters) wake();
+    this.deps.logger.info({ proxyId }, "Relay file connection opened");
+    file.on("error", (err) => {
+      this.deps.logger.warn(
+        { proxyId, code: (err as NodeJS.ErrnoException).code },
+        "Relay file connection error",
+      );
+      file.terminate();
+    });
+    file.on("close", (code) => {
+      if (this.fileChannels.get(proxyId) === channel && channel.file === file) {
+        channel.file = undefined;
+        this.deps.logger.info({ proxyId, code }, "Relay file connection closed");
+        this.scheduleFileChannel(proxyId, channel, FILE_SOCKET_RECONNECT_MS);
+      }
       this.failSocketTransfers(file);
     });
     file.on("message", (data: RawData, binary: boolean) => {
@@ -189,6 +251,9 @@ export class RemoteFileBridge {
           case "remote_file_upload_stream_response":
             this.handleProxyControl(proxyId, message.data);
             break;
+          case "remote_file_upload_stream_ack":
+            this.acknowledgeUpload(file, message.data.uploadId, message.data.bytes);
+            break;
         }
       } catch {
         file.close();
@@ -205,12 +270,36 @@ export class RemoteFileBridge {
     }
   }
 
-  private fileSocket(proxyId: string): WebSocket | undefined {
+  private async fileSocket(proxyId: string, res: Response): Promise<WebSocket | undefined> {
     const control = this.deps.registry.getProxy(proxyId);
-    const channel = this.fileSockets.get(proxyId);
-    return channel?.control === control && channel?.file.readyState === WebSocket.OPEN
-      ? channel.file
-      : control;
+    if (control?.readyState !== WebSocket.OPEN) {
+      res.status(502).json({ error: "proxy_offline" });
+      return;
+    }
+    const channel = this.fileChannels.get(proxyId);
+    if (channel?.control !== control) return control;
+    if (channel.file?.readyState === WebSocket.OPEN) return channel.file;
+
+    // Keep the HTTP body unread while the file socket recovers. Never enqueue it on the terminal socket.
+    await new Promise<void>((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        channel.waiters.delete(wake);
+        res.off("close", wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, FILE_SOCKET_WAIT_MS);
+      channel.waiters.add(wake);
+      res.once("close", wake);
+    });
+    if (res.destroyed) return;
+    const current = this.fileChannels.get(proxyId);
+    if (current !== channel || control.readyState !== WebSocket.OPEN) {
+      res.status(502).json({ error: "开发机连接已断开" });
+      return;
+    }
+    if (current.file?.readyState === WebSocket.OPEN) return current.file;
+    res.status(503).json({ error: "文件中转连接尚未恢复，请稍后重试" });
   }
 
   private async paceRelayFile(bytes: number): Promise<void> {
@@ -219,6 +308,54 @@ export class RemoteFileBridge {
     const start = Math.max(this.nextRelayFileSlot, now);
     this.nextRelayFileSlot = start + (bytes * 8000) / this.bitsPerSecond;
     if (start > now) await delay(start - now);
+  }
+
+  private acknowledgeUpload(socket: WebSocket, uploadId: string, bytes: number): void {
+    const pending = this.pendingUploads.get(uploadId);
+    if (
+      !pending?.flowControl ||
+      pending.socket !== socket ||
+      bytes <= pending.acknowledgedBytes ||
+      bytes > pending.sentBytes
+    )
+      return;
+    pending.acknowledgedBytes = bytes;
+    if (pending.sentBytes - bytes < UPLOAD_WINDOW_BYTES) pending.releaseWindow?.();
+  }
+
+  private async forwardUpload(pending: PendingHttpUpload, data: Buffer): Promise<void> {
+    const { uploadId, socket } = pending;
+    for (let offset = 0; offset < data.length && !pending.finished; offset += UPLOAD_CHUNK_BYTES) {
+      const chunk = data.subarray(offset, offset + UPLOAD_CHUNK_BYTES);
+      await this.paceRelayFile(chunk.length);
+      if (pending.finished) return;
+      const frame = encodeFileStreamFrame(uploadId, pending.chunkSeq++, chunk);
+      pending.sentBytes += chunk.length;
+      await new Promise<void>((resolve) => {
+        socket.send(frame, { binary: true, compress: false }, (err) => {
+          if (err) this.failUpload(uploadId, 502, "文件中转连接已断开");
+          resolve();
+        });
+      });
+      if (
+        pending.finished ||
+        !pending.flowControl ||
+        pending.sentBytes - pending.acknowledgedBytes < UPLOAD_WINDOW_BYTES
+      )
+        continue;
+      // TCP write callbacks only report local buffering. Wait for the developer machine to
+      // acknowledge disk writes before queuing more file bytes ahead of WebSocket heartbeats.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          this.failUpload(uploadId, 504, "等待开发机接收文件超时");
+        }, REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS);
+        pending.releaseWindow = () => {
+          clearTimeout(timer);
+          pending.releaseWindow = undefined;
+          resolve();
+        };
+      });
+    }
   }
 
   handleFileNegotiation(req: Request, res: Response, direction: "upload" | "download"): void {
@@ -348,7 +485,16 @@ export class RemoteFileBridge {
   }
 
   disconnectProxy(proxyId: string): void {
-    this.fileSockets.get(proxyId)?.file.terminate();
+    const channel = this.fileChannels.get(proxyId);
+    if (channel) {
+      this.fileChannels.delete(proxyId);
+      clearTimeout(channel.retry);
+      for (const wake of channel.waiters) wake();
+      channel.file?.terminate();
+    }
+    for (const [ticket, pending] of this.fileTickets) {
+      if (pending.proxyId === proxyId) this.fileTickets.delete(ticket);
+    }
     for (const pending of this.fileNegotiations.values()) {
       if (
         pending.proxyId === proxyId &&
@@ -493,7 +639,7 @@ export class RemoteFileBridge {
     return { uploadUrl: `/api/remote-uploads/${token}`, expiresAt };
   }
 
-  handleHttpRequest(req: Request, res: Response): void {
+  async handleHttpRequest(req: Request, res: Response): Promise<void> {
     const tokenValue = req.params.token;
     const token = typeof tokenValue === "string" ? this.tokens.get(tokenValue) : undefined;
     if (!token || token.expiresAt <= Date.now()) {
@@ -502,11 +648,8 @@ export class RemoteFileBridge {
       return;
     }
 
-    const proxyWs = this.fileSocket(token.proxyId);
-    if (!proxyWs || proxyWs.readyState !== WebSocket.OPEN) {
-      res.status(502).json({ error: "proxy_offline" });
-      return;
-    }
+    const proxyWs = await this.fileSocket(token.proxyId, res);
+    if (!proxyWs || res.destroyed) return;
 
     if (this.pendingStreams.size + this.pendingUploads.size >= MAX_RELAY_TRANSFERS) {
       res.status(503).json({ error: "当前中转文件过多，请稍后重试" });
@@ -557,7 +700,7 @@ export class RemoteFileBridge {
     );
   }
 
-  handleUploadHttpRequest(req: Request, res: Response): void {
+  async handleUploadHttpRequest(req: Request, res: Response): Promise<void> {
     const tokenValue = req.params.token;
     const token = typeof tokenValue === "string" ? this.uploadTokens.get(tokenValue) : undefined;
     if (!token || token.expiresAt <= Date.now()) {
@@ -566,9 +709,19 @@ export class RemoteFileBridge {
       return;
     }
 
-    const proxyWs = this.fileSocket(token.proxyId);
-    if (!proxyWs || proxyWs.readyState !== WebSocket.OPEN) {
-      res.status(502).json({ error: "proxy_offline" });
+    const relayReason = RelayUploadReasonSchema.safeParse(req.get(RELAY_UPLOAD_REASON_HEADER)).data;
+    const proxyWs = await this.fileSocket(token.proxyId, res);
+    if (!proxyWs || res.destroyed) {
+      this.deps.logger.info(
+        {
+          proxyId: token.proxyId,
+          sessionId: token.sessionId,
+          bytes: token.size,
+          relayReason,
+          status: res.headersSent ? res.statusCode : undefined,
+        },
+        "Remote file HTTP upload rejected before streaming",
+      );
       return;
     }
 
@@ -586,6 +739,8 @@ export class RemoteFileBridge {
       return;
     }
     const uploadId = nanoid(21);
+    const fileChannel = this.fileChannels.get(token.proxyId);
+    const flowControl = fileChannel?.file === proxyWs && fileChannel.uploadFlowControl;
     const pending: PendingHttpUpload = {
       uploadId,
       token,
@@ -596,6 +751,9 @@ export class RemoteFileBridge {
       responseTimer: null,
       socket: proxyWs,
       receivedBytes: 0,
+      sentBytes: 0,
+      flowControl,
+      acknowledgedBytes: 0,
       write: Promise.resolve(),
     };
     this.pendingUploads.set(uploadId, pending);
@@ -609,6 +767,7 @@ export class RemoteFileBridge {
         mimeType: token.mimeType,
         ...(token.fileName ? { fileName: token.fileName } : {}),
         ...(token.size !== undefined ? { size: token.size } : {}),
+        ...(flowControl ? { flowControl: true } : {}),
       }),
     );
 
@@ -620,16 +779,7 @@ export class RemoteFileBridge {
         return;
       }
       req.pause();
-      const frame = encodeFileStreamFrame(uploadId, pending.chunkSeq, Buffer.from(chunk));
-      pending.chunkSeq += 1;
-      pending.write = this.paceRelayFile(chunk.length).then(async () => {
-        if (pending.finished) return;
-        await new Promise<void>((resolve) => {
-          proxyWs.send(frame, { binary: true, compress: false }, (err) => {
-            if (err) this.failUpload(uploadId, 502, err.message);
-            resolve();
-          });
-        });
+      pending.write = this.forwardUpload(pending, chunk).then(() => {
         if (!pending.finished) req.resume();
       });
     });
@@ -663,7 +813,15 @@ export class RemoteFileBridge {
     });
 
     this.deps.logger.info(
-      { uploadId, proxyId: token.proxyId, sessionId: token.sessionId, kind: token.kind },
+      {
+        uploadId,
+        proxyId: token.proxyId,
+        sessionId: token.sessionId,
+        kind: token.kind,
+        bytes: token.size,
+        relayReason,
+        dedicated: fileChannel?.file === proxyWs,
+      },
       "Remote file HTTP upload requested",
     );
   }
@@ -922,6 +1080,7 @@ export class RemoteFileBridge {
     pending.finished = true;
     this.pendingUploads.delete(msg.uploadId);
     if (pending.responseTimer) clearTimeout(pending.responseTimer);
+    pending.releaseWindow?.();
     if (!msg.success) {
       this.writeJsonError(
         pending.res,
@@ -959,7 +1118,12 @@ export class RemoteFileBridge {
     pending.finished = true;
     this.pendingUploads.delete(uploadId);
     if (pending.responseTimer) clearTimeout(pending.responseTimer);
+    pending.releaseWindow?.();
     this.sendUploadCancel(pending.socket, uploadId);
+    this.deps.logger.info(
+      { uploadId, proxyId: pending.token.proxyId, status, receivedBytes: pending.receivedBytes },
+      "Remote file HTTP upload interrupted",
+    );
     if (pending.res.destroyed) return;
     if (!pending.res.headersSent) {
       this.writeJsonError(pending.res, status, error, errorCode);

@@ -72,6 +72,79 @@ async function bindBrowser(page: Page, relayUrl: string, proxyId: string, cloudf
   );
 }
 
+test("keeps terminal input and echo live while a large Relay upload is active", async ({
+  localRuntime,
+  page,
+}) => {
+  test.setTimeout(100_000);
+  const session = await spawnSessionViaRelay(localRuntime, {
+    kind: "terminal",
+    mode: "pty",
+    cols: 80,
+    rows: 24,
+  });
+  const fileName = "large-relay-upload.bin";
+  const payload = Buffer.alloc(24 * 1024 * 1024, 137);
+  let resumeUpload!: () => void;
+  const allowUpload = new Promise<void>((resolve) => {
+    resumeUpload = resolve;
+  });
+  let uploadedPath: string | undefined;
+  try {
+    await page.routeWebSocket("**/client", (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((raw) => {
+        if (typeof raw === "string" && JSON.parse(raw).type === "remote_file_peer_offer") return;
+        server.send(raw);
+      });
+    });
+    await page.route("**/api/remote-uploads/*", async (route) => {
+      await allowUpload;
+      await route.continue();
+    });
+    await page.goto(localRuntime.relayHttpUrl + "/#/");
+    await page.locator('[data-slot="proxy-switcher-trigger"]').first().click();
+    await page
+      .locator(`[data-slot="proxy-item"][data-proxy-id="${session.proxyId}"]:visible`)
+      .last()
+      .click();
+    await expect(
+      page.locator(`[data-slot="session-row"][data-session-id="${session.sessionId}"]:visible`),
+    ).toBeVisible();
+    await page.goto(localRuntime.relayHttpUrl + `/#/chat/${session.sessionId}?mode=pty`);
+    await expect(page.locator('[data-slot="chat-pty-view"]')).toHaveAttribute(
+      "data-connection-ready",
+      "true",
+    );
+
+    await page.locator('[data-slot="pty-terminal"]:visible').click();
+    await page.locator('input[data-slot="chat-menu-upload-file-input"]').setInputFiles({
+      name: fileName,
+      mimeType: "application/octet-stream",
+      buffer: payload,
+    });
+    await expect(page.getByText(`正在通过 Relay 上传 ${fileName} (1/1)`)).toBeVisible();
+    await page.keyboard.type("upload_echo_marker");
+    await expect(page.locator('[data-slot="pty-host"] .xterm-screen > .xterm-rows')).toContainText(
+      "upload_echo_marker",
+    );
+    await expect(page.locator('[data-slot="connection-lost-panel"]')).toHaveCount(0);
+    resumeUpload();
+    await page.keyboard.type(" upload_echo_in_flight");
+    await expect(page.locator('[data-slot="pty-host"] .xterm-screen > .xterm-rows')).toContainText(
+      "upload_echo_in_flight",
+    );
+    const success = page.getByText(/^已上传 .+\/up-[\w-]+\.bin$/);
+    await expect(success).toBeVisible({ timeout: 90_000 });
+    uploadedPath = (await success.textContent())!.replace(/^已上传 /, "");
+    expect(await readFile(uploadedPath!)).toEqual(payload);
+  } finally {
+    resumeUpload();
+    if (uploadedPath) await unlink(uploadedPath).catch(() => undefined);
+    await session.terminate();
+  }
+});
+
 test("reuses a warm LAN peer and starts files immediately while a replacement is unreachable", async ({
   localRuntime,
   page,

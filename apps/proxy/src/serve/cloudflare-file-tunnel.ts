@@ -284,7 +284,10 @@ class FileTunnelOrigin {
     if (grant.transfer.direction !== "upload") throw new Error("Invalid upload grant");
     grant.timer.refresh();
     try {
-      grant.upload ??= await this.uploads.open(grant.transfer);
+      if (!grant.upload) {
+        grant.upload = await this.uploads.open(grant.transfer);
+        serviceLogger.info({ bytes: grant.transfer.size }, "Cloudflare file upload started");
+      }
       for await (const chunk of req) {
         if (finish || grant.cancelled || this.lifetime.signal.aborted)
           throw new Error("上传已中断");
@@ -294,6 +297,7 @@ class FileTunnelOrigin {
       if (grant.cancelled || this.lifetime.signal.aborted) throw new Error("上传已取消");
       if (finish) {
         grant.savedPath = await grant.upload.finish();
+        serviceLogger.info({ bytes: grant.upload.bytes }, "Cloudflare file upload completed");
         res.end(JSON.stringify({ path: grant.savedPath }));
       } else {
         res.end(JSON.stringify({ bytes: grant.upload.bytes }));

@@ -192,12 +192,10 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       getClientToken: () => clientToken ?? null,
     }),
   );
-  app.get("/api/remote-files/:token", (req, res) => {
-    remoteFileBridge.handleHttpRequest(req, res);
-  });
-  app.put("/api/remote-uploads/:token", (req, res) => {
-    remoteFileBridge.handleUploadHttpRequest(req, res);
-  });
+  app.get("/api/remote-files/:token", (req, res) => remoteFileBridge.handleHttpRequest(req, res));
+  app.put("/api/remote-uploads/:token", (req, res) =>
+    remoteFileBridge.handleUploadHttpRequest(req, res),
+  );
   app.post("/api/remote-uploads/:token", express.json({ limit: "72kb" }), (req, res) => {
     remoteFileBridge.handleFileNegotiation(req, res, "upload");
   });

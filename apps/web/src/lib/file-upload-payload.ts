@@ -1,4 +1,6 @@
 import type { RelayClient } from "@/services/relay-client";
+import type { RelayUploadReason } from "@dev-anywhere/shared";
+import type { FileTransferOptions } from "./direct-file-transfer";
 import { toast } from "@/components/toast";
 import {
   compressLargeImageForUpload,
@@ -6,6 +8,13 @@ import {
 } from "./image-upload-compression";
 
 const CLIPBOARD_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const RELAY_UPLOAD_DESCRIPTIONS: Partial<Record<RelayUploadReason, string>> = {
+  "cloudflare-no-endpoint": "Cloudflare 隧道尚未就绪",
+  "cloudflare-probe-pending": "浏览器正在检测 Cloudflare 隧道",
+  "cloudflare-probe-failed": "浏览器未能访问 Cloudflare 隧道",
+  "cloudflare-grant-unavailable": "Cloudflare 文件连接未建立",
+  "cloudflare-upload-failed": "Cloudflare 传输未完成",
+};
 
 interface UploadFilesWithToastOptions {
   relay: RelayClient;
@@ -36,13 +45,19 @@ export async function uploadFilesAndShowToast(
     try {
       const prepared = await compressLargeImageForUpload(file);
       controller.signal.throwIfAborted();
-      const options = {
+      const options: FileTransferOptions = {
         signal: controller.signal,
-        onTransport: (transport: "direct" | "cloudflare" | "relay") => {
-          const via = { direct: "直连", cloudflare: "通过 Cloudflare", relay: "通过 Relay" }[
-            transport
-          ];
-          toast.loading(`正在${via}上传 ${file.name} ${progress}`, { id: toastId, action: cancel });
+        onTransport: (transport, relayReason) => {
+          const action = {
+            direct: "直连上传",
+            cloudflare: "通过 Cloudflare 上传",
+            relay: "通过 Relay 上传",
+          }[transport];
+          toast.loading(`正在${action} ${file.name} ${progress}`, {
+            id: toastId,
+            action: cancel,
+            description: relayReason ? RELAY_UPLOAD_DESCRIPTIONS[relayReason] : undefined,
+          });
         },
       };
       const result =

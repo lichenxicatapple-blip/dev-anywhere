@@ -11,6 +11,8 @@ import { REMOTE_UPLOAD_DIR, stageUpload } from "./upload-storage.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 
+const UPLOAD_ACK_INTERVAL_BYTES = 256 * 1024;
+
 interface RemoteFileUploadManagerDeps {
   relayConnection: Pick<RelayConnection, "sendRaw">;
   sessionManager: SessionManager;
@@ -24,6 +26,8 @@ interface ActiveUpload {
   stream: WriteStream;
   bytes: number;
   expectedBytes?: number;
+  flowControl: boolean;
+  acknowledgedBytes: number;
   completed: boolean;
 }
 
@@ -77,6 +81,8 @@ export class RemoteFileUploadManager {
         stream,
         bytes: 0,
         expectedBytes: msg.size,
+        flowControl: msg.flowControl === true,
+        acknowledgedBytes: 0,
         completed: false,
       };
       this.activeUploads.set(uploadId, active);
@@ -137,7 +143,23 @@ export class RemoteFileUploadManager {
       this.fail(frame.streamId, "接收到的文件超出声明大小");
       return true;
     }
-    active.stream.write(chunk);
+    if (!active.flowControl) {
+      active.stream.write(chunk);
+      return true;
+    }
+    const bytes = active.bytes;
+    active.stream.write(chunk, (error) => {
+      if (error || this.activeUploads.get(frame.streamId) !== active) return;
+      if (bytes - active.acknowledgedBytes < UPLOAD_ACK_INTERVAL_BYTES) return;
+      active.acknowledgedBytes = bytes;
+      this.deps.relayConnection.sendRaw(
+        serializeControl({
+          type: "remote_file_upload_stream_ack",
+          uploadId: frame.streamId,
+          bytes,
+        }),
+      );
+    });
     return true;
   }
 
