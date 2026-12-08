@@ -17,6 +17,7 @@ interface UploadFixture {
 async function useDistinctUploadPaths(page: Page, files: UploadFixture[]): Promise<string[]> {
   const uploadedNames: string[] = [];
   await page.route("**/api/remote-uploads/*", async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
     const body = route.request().postDataBuffer();
     const file = files.find((candidate) => body?.equals(candidate.buffer));
     expect(file, "上传请求应包含所选文件的完整内容").toBeDefined();

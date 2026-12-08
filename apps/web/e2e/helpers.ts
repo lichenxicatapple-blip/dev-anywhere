@@ -114,6 +114,10 @@ export async function installFakeRelay(
   });
 
   await page.route("**/api/remote-uploads/*", async (route) => {
+    if (route.request().method() !== "PUT") {
+      await route.fulfill({ status: 405, headers: { Allow: "PUT" } });
+      return;
+    }
     const url = new URL(route.request().url());
     const sessionId = url.searchParams.get("sessionId") ?? "unknown-session";
     const kind = url.searchParams.get("kind") ?? "file";
