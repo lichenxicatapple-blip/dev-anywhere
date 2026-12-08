@@ -988,15 +988,28 @@ const relayControlDefinitions = [
   control("remote_file_upload_stream_cancel", {
     uploadId: IdSchema,
   }),
+  control("remote_file_peer_offer", {
+    ...RequiredRequestIdShape,
+    scope: PreviewScopeSchema,
+    clientId: IdSchema.optional(),
+    offer: z.string().min(1).max(65536),
+  }),
+  control("remote_file_peer_answer", {
+    ...RequiredRequestIdShape,
+    scope: PreviewScopeSchema,
+    clientId: IdSchema,
+    answer: z.string().min(1).max(65536).optional(),
+  }),
   control("remote_file_direct_request", {
     ...RequiredRequestIdShape,
     sessionId: IdSchema,
-    offer: z.string().min(1).max(65536),
+    clientId: IdSchema,
+    peerId: IdSchema,
     transfer: RemoteFileTransferSchema,
   }),
   control("remote_file_direct_response", {
     ...RequiredRequestIdShape,
-    answer: z.string().min(1).max(65536).optional(),
+    channelId: IdSchema.optional(),
     error: z.string().optional(),
   }),
   control("remote_file_tunnel_preference", { scope: PreviewScopeSchema, enabled: z.boolean() }),

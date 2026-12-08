@@ -204,7 +204,7 @@ export function useRelaySetup(): void {
       }
     });
     const unsubStatus = ws.onStatusChange((connected, status) => {
-      if (!connected) relay.fileTunnel.setEndpoint(null);
+      if (!connected) relay.resetFileRoutes();
       handleWsStatusChange(connected, timersRef.current!, relayRef.current!, status);
     });
 
@@ -245,7 +245,7 @@ export function useRelaySetup(): void {
         activeRelayReconnectController = null;
       }
       unsubscribeFilePreference();
-      relay.fileTunnel.setEndpoint(null);
+      relay.resetFileRoutes();
       unsubStatus();
       unsubRelay();
       unregisterChat();

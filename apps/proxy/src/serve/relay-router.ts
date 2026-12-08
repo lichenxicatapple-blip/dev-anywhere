@@ -233,8 +233,11 @@ export class RelayRouter {
       case "remote_file_tunnel_cancel_upload":
         void this.deps.cloudflareFileTunnel?.cancelUpload(msg);
         return;
-      case "remote_file_direct_request":
+      case "remote_file_peer_offer":
         void this.deps.directFileTransfers?.accept(msg);
+        return;
+      case "remote_file_direct_request":
+        this.deps.directFileTransfers?.authorize(msg);
         return;
       case "remote_file_channel_response":
         this.deps.relayFileChannel?.open(msg.ticket);

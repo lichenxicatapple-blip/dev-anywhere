@@ -38,7 +38,11 @@ import type {
 import { SESSION_CREATE_CLIENT_TIMEOUT_MS } from "@dev-anywhere/shared";
 import { describeCurrentClientDevice } from "@/lib/client-device";
 import { CloudflareFileRoute, uploadFileViaCloudflare } from "@/lib/cloudflare-file-transfer";
-import { uploadFileDirect, type FileTransferOptions } from "@/lib/direct-file-transfer";
+import {
+  DirectFileRoute,
+  uploadFileDirect,
+  type FileTransferOptions,
+} from "@/lib/direct-file-transfer";
 import { measureInitialPtyGeometry } from "@/lib/pty-initial-geometry";
 import { samePreviewScope } from "@/services/preview-scope";
 import { shouldUseRelayForSmallFile, useAppStore } from "@/stores/app-store";
@@ -318,6 +322,7 @@ export class RelayClient {
   private pendingMessages: InboundMessage[] = [];
   private devicePreviewInputSequence = 0;
   private registered = false;
+  readonly fileDirect = new DirectFileRoute();
   readonly fileTunnel = new CloudflareFileRoute();
 
   constructor(ws: RelayTransport, clientId: string) {
@@ -347,6 +352,7 @@ export class RelayClient {
           this.previewScope = null;
         }
         this.ws.markProtocolReady();
+        if (parsed.status === "restored") this.startDirectFileRoute();
         if (parsed.status === "restored" && useAppStore.getState().cloudflareFileTransferEnabled) {
           this.syncFileTunnelPreference(true);
         }
@@ -364,14 +370,14 @@ export class RelayClient {
           this.fileTunnel.setEndpoint(parsed.origin);
         return;
       }
-      if (parsed.type === "proxy_offline" && parsed.proxyId === this.boundProxyId)
-        this.fileTunnel.setEndpoint(null);
-      if (
-        parsed.type === "proxy_online" &&
-        parsed.proxyId === this.boundProxyId &&
-        useAppStore.getState().cloudflareFileTransferEnabled
-      )
-        this.syncFileTunnelPreference(true);
+      if (parsed.type === "proxy_offline" && parsed.proxyId === this.boundProxyId) {
+        this.resetFileRoutes();
+      }
+      if (parsed.type === "proxy_online" && parsed.proxyId === this.boundProxyId) {
+        this.startDirectFileRoute();
+        if (useAppStore.getState().cloudflareFileTransferEnabled)
+          this.syncFileTunnelPreference(true);
+      }
       if (this.messageHandlers.size === 0) {
         this.pendingMessages.push(parsed);
         return;
@@ -393,7 +399,7 @@ export class RelayClient {
   // 发送 client_register，携带 clientId 和设备描述，便于客户端管理识别设备。
   // 注册意味着新连接，旧绑定对新 relay 实例无效
   register(): void {
-    this.fileTunnel.setEndpoint(null);
+    this.resetFileRoutes();
     this.registered = false;
     this.boundProxyId = null;
     this.previewScope = null;
@@ -518,6 +524,7 @@ export class RelayClient {
           proxyId: resp.proxyId,
           bindingId: resp.bindingId,
         });
+        this.startDirectFileRoute();
         if (useAppStore.getState().cloudflareFileTransferEnabled)
           this.syncFileTunnelPreference(true);
         return {
@@ -697,7 +704,7 @@ export class RelayClient {
     }
 
     if (!shouldUseRelayForSmallFile(file.size)) {
-      const path = await uploadFileDirect(urlResp.uploadUrl, file, options);
+      const path = await uploadFileDirect(this.fileDirect, urlResp.uploadUrl, file, options);
       if (path) return { sessionId, success: true, path };
       options?.signal?.throwIfAborted();
       const origin = this.fileTunnel.readyOrigin;
@@ -1856,6 +1863,31 @@ export class RelayClient {
     });
   }
 
+  resetFileRoutes(): void {
+    this.fileDirect.reset();
+    this.fileTunnel.setEndpoint(null);
+  }
+
+  private startDirectFileRoute(): void {
+    const scope = this.previewScope;
+    if (!scope) return;
+    this.fileDirect.start(async (requestId, offer, signal) => {
+      const response = await this.waitForMessage(
+        (msg): msg is Extract<RelayControlMessage, { type: "remote_file_peer_answer" }> =>
+          msg.type === "remote_file_peer_answer" &&
+          msg.requestId === requestId &&
+          samePreviewScope(scope, msg.scope),
+        () =>
+          this.ws.send(JSON.stringify({ type: "remote_file_peer_offer", scope, requestId, offer })),
+        "局域网直连探测超时",
+        DEFAULT_REQUEST_TIMEOUT_MS,
+        requestId,
+        signal,
+      );
+      return response.answer;
+    });
+  }
+
   syncFileTunnelPreference(enabled: boolean): void {
     if (!enabled) this.fileTunnel.setEndpoint(null);
     if (this.registered && this.previewScope) {
@@ -1877,7 +1909,7 @@ export class RelayClient {
 
   clearBoundProxy(proxyId?: string): void {
     if (!proxyId || this.boundProxyId === proxyId) {
-      this.fileTunnel.setEndpoint(null);
+      this.resetFileRoutes();
       this.boundProxyId = null;
       this.previewScope = null;
     }

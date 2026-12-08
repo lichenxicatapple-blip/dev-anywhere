@@ -1,3 +1,4 @@
+import { onFileNetworkChange } from "./file-network";
 import {
   CloudflareFileUrlSchema,
   FILE_TUNNEL_HEALTH_PATH,
@@ -23,6 +24,10 @@ export class CloudflareFileRoute {
 
   setEndpoint(origin: string | null): void {
     if (this.origin === origin) return;
+    this.watch(origin);
+  }
+
+  private watch(origin: string | null): void {
     this.lifetime?.abort();
     clearTimeout(this.timer);
     this.origin = origin;
@@ -30,6 +35,8 @@ export class CloudflareFileRoute {
     if (!origin) return;
     const lifetime = new AbortController();
     this.lifetime = lifetime;
+    onFileNetworkChange(() => this.watch(origin), lifetime.signal);
+    if (navigator.onLine === false) return;
     let retryMs = 1_000;
     const probe = async () => {
       const response = await fetch(origin + FILE_TUNNEL_HEALTH_PATH, {

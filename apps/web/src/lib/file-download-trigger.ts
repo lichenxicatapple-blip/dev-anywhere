@@ -49,7 +49,7 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
   const fileName = path.split(/[\\/]/).pop() || "download";
   const worker = navigator.serviceWorker?.controller;
   const allowCloudflare = useAppStore.getState().cloudflareFileTransferEnabled;
-  const canTryDirect = worker && typeof RTCPeerConnection !== "undefined";
+  const canTryDirect = worker && opts.relay.fileDirect.ready;
   if (
     !shouldUseRelayForSmallFile(resp.size) &&
     (canTryDirect || (allowCloudflare && opts.relay.fileTunnel.readyOrigin))
@@ -62,6 +62,7 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
       if (
         canTryDirect &&
         (await downloadFileDirect(
+          opts.relay.fileDirect,
           resp.url,
           async (size) => {
             const destination = await openDirectDownloadDestination(

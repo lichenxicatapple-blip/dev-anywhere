@@ -105,6 +105,36 @@ it("only marks the current endpoint ready after the browser reaches the file hea
   }
 });
 
+it("clears readiness on network change and verifies the same tunnel on the new network", async () => {
+  const origin = "https://file-test.trycloudflare.com";
+  const healthy = () =>
+    new Response(null, { status: 204, headers: { [FILE_TUNNEL_HEALTH_HEADER]: "1" } });
+  let complete!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(healthy())
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            complete = resolve;
+          }),
+      ),
+  );
+  const route = new CloudflareFileRoute();
+  try {
+    route.setEndpoint(origin);
+    await vi.waitFor(() => expect(route.readyOrigin).toBe(origin));
+    window.dispatchEvent(new Event("online"));
+    expect(route.readyOrigin).toBeNull();
+    complete(healthy());
+    await vi.waitFor(() => expect(route.readyOrigin).toBe(origin));
+  } finally {
+    route.setEndpoint(null);
+  }
+});
+
 it("rejects a file grant for a different tunnel before contacting its origin", async () => {
   const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ url: grant }));
   vi.stubGlobal("fetch", fetchMock);

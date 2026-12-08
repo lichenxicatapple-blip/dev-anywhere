@@ -515,6 +515,19 @@ export function handleProxyConnection(
         devicePreviewBridge.handleProxyControl(proxyWs.proxyId, proxyWs, result.message, raw);
         return;
       }
+      if (result.message.type === "remote_file_peer_answer") {
+        const msg = result.message;
+        const client = registry.getClientBinding(msg.clientId)?.ws;
+        if (
+          msg.scope.proxyId === proxyWs.proxyId &&
+          registry.getProxy(msg.scope.proxyId) === proxyWs &&
+          client?.readyState === WebSocket.OPEN &&
+          registry.isCurrentClientBinding(msg.clientId, client, msg.scope)
+        ) {
+          client.send(serializeControl(msg));
+        }
+        return;
+      }
       if (proxyWs.proxyId && result.message.type === "remote_file_stream_response") {
         remoteFileBridge?.handleProxyControl(proxyWs.proxyId, result.message);
         return;

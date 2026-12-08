@@ -16,6 +16,7 @@ function makeRelayWithResponse(
   }>,
 ): RelayClient {
   return {
+    fileDirect: { ready: false },
     fileTunnel: { readyOrigin: "https://test-files.trycloudflare.com" },
     requestRemoteFileUrl: vi.fn().mockResolvedValue({
       sessionId: "s1",

@@ -754,6 +754,16 @@ export function handleClientConnection(
         return;
       }
 
+      if (msg.type === "remote_file_peer_offer") {
+        if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
+          const proxy = registry.getProxy(msg.scope.proxyId);
+          if (proxy?.readyState === WebSocket.OPEN) {
+            proxy.send(serializeControl({ ...msg, clientId: clientWs.clientId }));
+          }
+        }
+        return;
+      }
+
       if (msg.type === "remote_file_tunnel_preference") {
         if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
           registry.setFileTunnelPreference(clientWs, msg.scope.proxyId, msg.enabled);

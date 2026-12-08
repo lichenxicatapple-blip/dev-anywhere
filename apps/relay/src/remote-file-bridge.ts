@@ -255,9 +255,14 @@ export class RemoteFileBridge {
       });
       return;
     }
-    const offer: unknown = req.body?.offer;
+    const peerId: unknown = req.body?.peerId;
     const tunnel = req.body?.transport === "cloudflare";
-    if (!tunnel && (typeof offer !== "string" || offer.length === 0 || offer.length > 65536)) {
+    if (
+      !tunnel &&
+      (req.body?.transport !== "direct" ||
+        typeof peerId !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,64}$/.test(peerId))
+    ) {
       res.status(400).json({ error: "文件直连请求无效" });
       return;
     }
@@ -286,7 +291,8 @@ export class RemoteFileBridge {
             type: "remote_file_direct_request",
             requestId,
             sessionId: token.sessionId,
-            offer: offer as string,
+            clientId: token.clientId,
+            peerId: peerId as string,
             transfer,
           },
     );
@@ -334,8 +340,8 @@ export class RemoteFileBridge {
       pending.response.status(204).end();
     } else if (message.type === "remote_file_tunnel_response" && message.url) {
       pending.response.set("Cache-Control", "no-store").json({ url: message.url });
-    } else if (message.type === "remote_file_direct_response" && message.answer) {
-      pending.response.json({ answer: message.answer });
+    } else if (message.type === "remote_file_direct_response" && message.channelId) {
+      pending.response.set("Cache-Control", "no-store").json({ channelId: message.channelId });
     } else {
       pending.response.status(503).json({ error: message.error ?? "文件传输连接不可用" });
     }

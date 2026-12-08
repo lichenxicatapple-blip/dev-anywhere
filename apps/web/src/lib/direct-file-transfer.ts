@@ -1,3 +1,4 @@
+import { onFileNetworkChange } from "./file-network";
 import {
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_CHUNK_BYTES,
@@ -46,106 +47,224 @@ function eventOrTimeout(
   });
 }
 
+type Negotiate = (id: string, offer: string, signal: AbortSignal) => Promise<string | undefined>;
+type WarmPeer = {
+  id: string;
+  pc: RTCPeerConnection;
+  control: RTCDataChannel;
+  active: number;
+  close(): void;
+};
 type PeerFileConnection = { channel: DirectFileChannel; close(): void };
 
-async function openFileConnection(
-  url: string,
-  signal: AbortSignal | undefined,
-): Promise<PeerFileConnection | undefined> {
-  signal?.throwIfAborted();
-  if (typeof RTCPeerConnection === "undefined") return;
-  let connection: RTCPeerConnection;
-  try {
-    connection = new RTCPeerConnection({ iceServers: [] });
-  } catch {
-    return;
+export class DirectFileRoute {
+  private peer?: WarmPeer;
+  private binding?: AbortController;
+  private probe?: AbortController;
+  private retry?: ReturnType<typeof setTimeout>;
+
+  get ready(): boolean {
+    return this.peer?.control.readyState === "open" && this.peer.pc.connectionState === "connected";
   }
-  const setup = new AbortController();
-  let dataChannel: RTCDataChannel | undefined;
-  let idle: ReturnType<typeof setTimeout> | undefined;
-  const resetIdle = () => {
-    clearTimeout(idle);
-    idle = setTimeout(() => close(), TRANSFER_IDLE_TIMEOUT_MS);
-  };
-  const close = (cause?: Error) => {
-    clearTimeout(idle);
-    setup.abort(cause);
-    channel.close(cause);
-    signal?.removeEventListener("abort", cancel);
-    dataChannel?.close();
-    connection.close();
-  };
-  const cancel = () => close(new DOMException("文件传输已取消", "AbortError"));
-  const channel = new DirectFileChannel((value) => {
-    if (dataChannel?.readyState !== "open") throw new DirectFileConnectionError("文件直连已断开");
-    resetIdle();
-    if (typeof value === "string") dataChannel.send(value);
-    else dataChannel.send(Uint8Array.from(value));
-  });
-  signal?.addEventListener("abort", cancel, { once: true });
-  const deadline = setTimeout(() => close(new Error("文件直连超时")), CONNECT_TIMEOUT_MS);
-  try {
-    dataChannel = connection.createDataChannel(DIRECT_FILE_CHANNEL, { ordered: true });
-    dataChannel.binaryType = "arraybuffer";
-    dataChannel.addEventListener("message", ({ data }) => {
-      resetIdle();
-      channel.receive(typeof data === "string" ? data : new Uint8Array(data as ArrayBuffer));
-    });
-    dataChannel.addEventListener("close", () => close(), { once: true });
-    dataChannel.addEventListener("error", () => close(), { once: true });
-    await connection.setLocalDescription(await connection.createOffer());
-    while (connection.iceGatheringState !== "complete") {
-      if (
-        !(await eventOrTimeout(connection, "icegatheringstatechange", setup.signal, ICE_GATHER_MS))
-      ) {
-        break;
+
+  reset(): void {
+    this.binding?.abort();
+    this.probe?.abort();
+    this.peer = undefined;
+    clearTimeout(this.retry);
+  }
+
+  start(negotiate: Negotiate): void {
+    this.reset();
+    if (typeof RTCPeerConnection === "undefined") return;
+    const binding = new AbortController();
+    this.binding = binding;
+    let retryMs = 15_000;
+    const schedule = () => {
+      clearTimeout(this.retry);
+      if (binding.signal.aborted || navigator.onLine === false || document.hidden) return;
+      this.retry = setTimeout(refresh, retryMs);
+      retryMs = Math.min(300_000, retryMs * 2);
+    };
+    const refresh = () => {
+      clearTimeout(this.retry);
+      this.probe?.abort();
+      this.probe = undefined;
+      const previous = this.peer;
+      this.peer = undefined;
+      if (previous && previous.active === 0) previous.close();
+      if (binding.signal.aborted || navigator.onLine === false) return;
+      const probe = new AbortController();
+      this.probe = probe;
+      const signal = AbortSignal.any([
+        probe.signal,
+        binding.signal,
+        AbortSignal.timeout(CONNECT_TIMEOUT_MS),
+      ]);
+      void this.connect(negotiate, signal, binding.signal, (peer) => {
+        if (this.peer !== peer) return;
+        this.peer = undefined;
+        schedule();
+      }).then((peer) => {
+        if (binding.signal.aborted || probe.signal.aborted) {
+          peer?.close();
+          return;
+        }
+        this.probe = undefined;
+        if (peer) {
+          this.peer = peer;
+          retryMs = 15_000;
+        } else schedule();
+      });
+    };
+    onFileNetworkChange(refresh, binding.signal);
+    document.addEventListener(
+      "visibilitychange",
+      () => {
+        if (!document.hidden && !this.ready && !this.probe) refresh();
+      },
+      { signal: binding.signal },
+    );
+    refresh();
+  }
+
+  private async connect(
+    negotiate: Negotiate,
+    signal: AbortSignal,
+    binding: AbortSignal,
+    lost: (peer: WarmPeer) => void,
+  ): Promise<WarmPeer | undefined> {
+    let pc: RTCPeerConnection | undefined;
+    let established = false;
+    try {
+      pc = new RTCPeerConnection({ iceServers: [] });
+      const connection = pc;
+      const control = pc.createDataChannel(DIRECT_FILE_CHANNEL);
+      const close = () => {
+        binding.removeEventListener("abort", close);
+        if (connection.signalingState !== "closed") connection.close();
+      };
+      const peer: WarmPeer = { id: crypto.randomUUID(), pc, control, active: 0, close };
+      const disconnected = () => {
+        if (
+          ["closed", "failed", "disconnected"].includes(connection.connectionState) ||
+          ["closed", "failed", "disconnected"].includes(connection.iceConnectionState) ||
+          control.readyState === "closed"
+        ) {
+          lost(peer);
+          close();
+        }
+      };
+      pc.addEventListener("connectionstatechange", disconnected);
+      pc.addEventListener("iceconnectionstatechange", disconnected);
+      control.addEventListener("close", disconnected);
+      await pc.setLocalDescription(await pc.createOffer());
+      const gatherUntil = performance.now() + ICE_GATHER_MS;
+      while (pc.iceGatheringState !== "complete") {
+        const remaining = gatherUntil - performance.now();
+        if (
+          remaining <= 0 ||
+          !(await eventOrTimeout(pc, "icegatheringstatechange", signal, remaining))
+        )
+          break;
       }
-    }
-    const offer = connection.localDescription?.sdp;
-    if (!offer?.includes("a=candidate:")) {
-      close();
+      const offer = pc.localDescription?.sdp;
+      if (!offer?.includes("a=candidate:")) return;
+      signal.throwIfAborted();
+      const answer = await negotiate(peer.id, offer, signal);
+      if (!answer) return;
+      await pc.setRemoteDescription({ type: "answer", sdp: answer });
+      if (
+        control.readyState !== "open" &&
+        !(await eventOrTimeout(control, "open", signal, CONNECT_TIMEOUT_MS))
+      )
+        return;
+      signal.throwIfAborted();
+      binding.addEventListener("abort", close, { once: true });
+      established = true;
+      return peer;
+    } catch {
       return;
+    } finally {
+      if (!established) pc?.close();
     }
-    const response = await fetch(url, {
-      method: "POST",
-      signal: setup.signal,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ offer }),
-    });
-    if (!response.ok) {
-      close();
-      return;
-    }
-    const { answer } = (await response.json()) as { answer?: unknown };
-    if (typeof answer !== "string") {
-      close();
-      return;
-    }
-    await connection.setRemoteDescription({ type: "answer", sdp: answer });
-    if (
-      dataChannel.readyState !== "open" &&
-      !(await eventOrTimeout(dataChannel, "open", setup.signal, CONNECT_TIMEOUT_MS))
-    ) {
-      close();
-      return;
-    }
-    resetIdle();
-    return { channel, close };
-  } catch {
-    close();
+  }
+
+  async open(url: string, signal?: AbortSignal): Promise<PeerFileConnection | undefined> {
     signal?.throwIfAborted();
-    return;
-  } finally {
-    clearTimeout(deadline);
+    const peer = this.peer;
+    if (!peer || !this.ready) return;
+    peer.active++;
+    let data: RTCDataChannel | undefined;
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(idle);
+      signal?.removeEventListener("abort", close);
+      channel.close();
+      data?.close();
+      if (--peer.active === 0 && this.peer !== peer) peer.close();
+    };
+    const resetIdle = () => {
+      clearTimeout(idle);
+      idle = setTimeout(close, TRANSFER_IDLE_TIMEOUT_MS);
+    };
+    const channel = new DirectFileChannel((value) => {
+      if (data?.readyState !== "open") throw new DirectFileConnectionError("文件直连已断开");
+      resetIdle();
+      if (typeof value === "string") data.send(value);
+      else data.send(Uint8Array.from(value));
+    });
+    signal?.addEventListener("abort", close, { once: true });
+    let opened = false;
+    try {
+      const deadline = AbortSignal.timeout(CONNECT_TIMEOUT_MS);
+      const setup = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const response = await fetch(url, {
+        method: "POST",
+        signal: setup,
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transport: "direct", peerId: peer.id }),
+      });
+      if (!response.ok || this.peer !== peer) return;
+      const { channelId } = (await response.json()) as { channelId?: string };
+      if (!channelId) return;
+      data = peer.pc.createDataChannel(channelId);
+      data.binaryType = "arraybuffer";
+      data.addEventListener("message", ({ data: frame }) => {
+        resetIdle();
+        channel.receive(typeof frame === "string" ? frame : new Uint8Array(frame as ArrayBuffer));
+      });
+      data.addEventListener("close", close, { once: true });
+      data.addEventListener("error", close, { once: true });
+      if (
+        data.readyState !== "open" &&
+        !(await eventOrTimeout(data, "open", setup, CONNECT_TIMEOUT_MS))
+      )
+        return;
+      if (closed) return;
+      opened = true;
+      resetIdle();
+      return { channel, close };
+    } catch {
+      signal?.throwIfAborted();
+      return;
+    } finally {
+      if (!opened) close();
+    }
   }
 }
 
 export async function uploadFileDirect(
+  route: DirectFileRoute,
   url: string,
   file: File,
   options: FileTransferOptions | undefined,
 ): Promise<string | undefined> {
-  const peer = await openFileConnection(url, options?.signal);
+  const peer = await route.open(url, options?.signal);
   if (!peer) return;
   let committing = false;
   try {
@@ -177,11 +296,12 @@ export async function uploadFileDirect(
 }
 
 export async function downloadFileDirect(
+  route: DirectFileRoute,
   url: string,
   openDestination: (size: number) => Promise<WritableStreamDefaultWriter<Uint8Array>>,
   options: FileTransferOptions,
 ): Promise<boolean> {
-  const peer = await openFileConnection(url, options.signal);
+  const peer = await route.open(url, options.signal);
   if (!peer) return false;
   let destination: WritableStreamDefaultWriter<Uint8Array> | undefined;
   try {
