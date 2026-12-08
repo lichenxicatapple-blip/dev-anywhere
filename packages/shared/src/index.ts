@@ -203,6 +203,9 @@ export {
   HistorySessionSchema,
   SessionHistoryMessageSchema,
   RelayControlSchema,
+  CloudflareFileUrlSchema,
+  FILE_TUNNEL_HEALTH_PATH,
+  FILE_TUNNEL_HEALTH_HEADER,
   ProxyToClientRelayControlTypes,
   isProxyToClientRelayControlType,
   ClientToProxyRelayControlTypes,
@@ -319,3 +322,14 @@ export { decodeMuLawToPcm16, encodePcm16ToMuLaw } from "./voice-audio-codec.js";
 
 // FSM helper (createFSM / defineFSM)
 export { createFSM, defineFSM } from "./state-machine.js";
+export {
+  DIRECT_FILE_CHANNEL,
+  DIRECT_FILE_CHUNK_BYTES,
+  DirectFileChannel,
+  DirectFileConnectionError,
+  expectFileControl,
+  receiveDirectFile,
+  sendDirectFile,
+  type DirectFileFrame,
+} from "./direct-file-transfer.js";
+export { encodeContentDisposition } from "./file-content-disposition.js";

@@ -143,14 +143,14 @@ export function changeSessionState(
   return changed;
 }
 
-export function changeTerminalCwd(
+export function changeSessionCwd(
   sessionManager: SessionManager,
   relay: RelayConnection,
   sessionId: string,
   cwd: string,
 ): boolean {
-  const changed = sessionManager.updateTerminalCwd(sessionId, cwd);
-  if (changed) broadcastSessionList(relay, sessionManager);
+  const changed = sessionManager.updateSessionCwd(sessionId, cwd);
+  if (changed && sessionManager.getSession(sessionId)) broadcastSessionList(relay, sessionManager);
   return changed;
 }
 

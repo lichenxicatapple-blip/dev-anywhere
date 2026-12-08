@@ -58,7 +58,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["apps/web/public/notification-sw.js"],
+    files: ["apps/web/public/notification-sw.js", "apps/web/public/direct-download-sw.js"],
     languageOptions: {
       globals: { ...globals.serviceworker },
     },

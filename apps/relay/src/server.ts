@@ -198,6 +198,15 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   app.put("/api/remote-uploads/:token", (req, res) => {
     remoteFileBridge.handleUploadHttpRequest(req, res);
   });
+  app.post("/api/remote-uploads/:token", express.json({ limit: "72kb" }), (req, res) => {
+    remoteFileBridge.handleFileNegotiation(req, res, "upload");
+  });
+  app.delete("/api/remote-uploads/:token", express.json({ limit: "1kb" }), (req, res) => {
+    remoteFileBridge.handleFileNegotiation(req, res, "upload");
+  });
+  app.post("/api/remote-files/:token", express.json({ limit: "72kb" }), (req, res) => {
+    remoteFileBridge.handleFileNegotiation(req, res, "download");
+  });
   app.get("/api/device-preview-streams/:token", (req, res) => {
     devicePreviewBridge.handleHttpRequest(req, res);
   });
@@ -227,6 +236,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     maxPayload: DEVICE_PREVIEW_FRAME_MAX_BYTES + 512,
     perMessageDeflate: false,
   });
+  const fileStreamWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: DATA_CHANNEL_MAX_PAYLOAD_BYTES,
+    perMessageDeflate: false,
+  });
   // Voice sockets intentionally do not negotiate permessage-deflate: audio is already compressed
   // or latency-sensitive, so deflating it only adds CPU and head-of-line delay.
   const voiceAsrWss = new WebSocketServer({ noServer: true });
@@ -244,6 +258,22 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       );
       socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
       socket.destroy();
+      return;
+    }
+
+    if (pathname === "/proxy-files") {
+      const admission = remoteFileBridge.takeFileChannelTicket(
+        url.searchParams.get("ticket") ?? "",
+      );
+      if (!admission) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      fileStreamWss.handleUpgrade(request, socket, head, (ws) => {
+        remoteFileBridge.openFileChannel(admission.proxyId, admission.socket, ws);
+        fileStreamWss.emit("connection", ws, request);
+      });
       return;
     }
 
@@ -367,6 +397,10 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       proxyId: (ws as { devicePreviewProxyId?: string }).devicePreviewProxyId,
     }),
   });
+  const fileStreamHeartbeat = setupHeartbeat(fileStreamWss, heartbeatInterval, {
+    logger,
+    peerType: "file-stream",
+  });
   const voiceAsrHeartbeat = setupHeartbeat(voiceAsrWss, heartbeatInterval, {
     logger,
     peerType: "voice-asr",
@@ -380,6 +414,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     clearInterval(proxyHeartbeat);
     clearInterval(clientHeartbeat);
     clearInterval(devicePreviewStreamHeartbeat);
+    clearInterval(fileStreamHeartbeat);
     clearInterval(voiceAsrHeartbeat);
     clearInterval(voiceTtsHeartbeat);
     webPreviewRoutes.dispose();
@@ -392,6 +427,9 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       ws.terminate();
     }
     for (const ws of devicePreviewStreamWss.clients) {
+      ws.terminate();
+    }
+    for (const ws of fileStreamWss.clients) {
       ws.terminate();
     }
     for (const ws of voiceAsrWss.clients) {
@@ -416,6 +454,12 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       }),
       new Promise<void>((resolve, reject) => {
         devicePreviewStreamWss.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      }),
+      new Promise<void>((resolve, reject) => {
+        fileStreamWss.close((err) => {
           if (err) reject(err);
           else resolve();
         });

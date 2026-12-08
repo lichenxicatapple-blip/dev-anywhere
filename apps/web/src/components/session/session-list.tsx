@@ -36,6 +36,7 @@ import { cn } from "@/lib/utils";
 import type { SessionInfo, TerminalShell, TerminalShellOption } from "@dev-anywhere/shared";
 import { compareProvider, providerLabel, type SessionProvider } from "@/lib/session-provider";
 import { SessionRow } from "./session-row";
+import { SessionSectionHeading } from "./session-section-heading";
 import { TerminalShellIcon } from "./terminal-shell-icon";
 import { HistoryList } from "./history-list";
 import { CreateSessionDialog } from "./create-session-dialog";
@@ -52,8 +53,6 @@ import { samePreviewScope } from "@/services/preview-scope";
 interface SessionListProps {
   layout: "page" | "sidebar";
 }
-
-type ActiveSessionGroupKey = SessionProvider | "terminal";
 
 export function SessionList({ layout }: SessionListProps) {
   const sessions = useSessionStore((s) => s.sessions);
@@ -82,9 +81,9 @@ export function SessionList({ layout }: SessionListProps) {
   const [pendingRename, setPendingRename] = useState<SessionInfo | null>(null);
   const [pendingTermination, setPendingTermination] = useState<SessionInfo | null>(null);
   const { creatingTerminal, creatingShell, createTerminal } = useTerminalCreator();
-  const [collapsedActiveProviders, setCollapsedActiveProviders] = useState<
-    Set<ActiveSessionGroupKey>
-  >(new Set());
+  const [collapsedActiveProviders, setCollapsedActiveProviders] = useState<Set<SessionProvider>>(
+    new Set(),
+  );
   // 每分钟推一次 now，让活跃/历史会话里的相对时间跟着走；store 不动也能滚
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -135,7 +134,7 @@ export function SessionList({ layout }: SessionListProps) {
     toast.success("已重命名会话");
   }
 
-  function toggleActiveProvider(provider: ActiveSessionGroupKey) {
+  function toggleActiveProvider(provider: SessionProvider) {
     setCollapsedActiveProviders((prev) => {
       const next = new Set(prev);
       if (next.has(provider)) next.delete(provider);
@@ -158,10 +157,19 @@ export function SessionList({ layout }: SessionListProps) {
     return displayState === session.state ? session : { ...session, state: displayState };
   }
 
-  const hasActive = sessions.length > 0;
-
-  // 加载中 / 无 proxy: 两个 layout 分别走各自的空态; 其他情况统一渲染 active + history 两个 section,
-  // 各自内部做 "暂无..." 提示, 而不是 short-circuit 出一个大 EmptyState
+  function renderSessionRow(session: SessionInfo) {
+    return (
+      <SessionRow
+        key={session.sessionId}
+        session={withDisplayState(session)}
+        selected={session.sessionId === activeSessionId}
+        now={now}
+        onClick={() => handleRowClick(session.sessionId, session.mode)}
+        onRename={() => setPendingRename(session)}
+        onTerminate={() => setPendingTermination(session)}
+      />
+    );
+  }
   if (layout === "sidebar" && (isLoading || !hasProxy)) {
     return (
       <>
@@ -235,81 +243,71 @@ export function SessionList({ layout }: SessionListProps) {
     );
   }
 
-  const activeHeader = (
-    <h3
-      className="px-4 pt-3 pb-2 text-sm font-semibold text-foreground"
-      data-slot="active-section-header"
-    >
-      活跃会话
-      {hasActive ? (
-        <span className="ml-1 text-muted-foreground/70 font-normal">· {sessions.length}</span>
-      ) : null}
-    </h3>
-  );
-
-  const activeListElement = hasActive ? (
-    <ul role="list" className="flex flex-col w-full min-w-0">
-      {groupActiveSessionsByProvider(sessions).map((group) => (
-        <li key={group.provider}>
-          <button
-            type="button"
-            onClick={() => toggleActiveProvider(group.provider)}
-            aria-expanded={!collapsedActiveProviders.has(group.provider)}
-            className={cn(
-              "flex w-full items-center gap-2 px-4 pt-2 pb-1 min-h-[32px]",
-              "text-xs text-muted-foreground",
-              "text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
-            )}
-          >
-            <span className="font-mono">{sessionGroupLabel(group.provider)}</span>
-            <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
-            <span className="tabular-nums">{group.sessions.length}</span>
-            <ChevronRight
+  const agents = sessions.filter((session) => session.kind === "agent");
+  const terminals = sessions.filter((session) => session.kind === "terminal");
+  const activeListElement =
+    agents.length > 0 ? (
+      <ul role="list" className="flex flex-col w-full min-w-0">
+        {groupActiveSessionsByProvider(agents).map((group) => (
+          <li key={group.provider}>
+            <button
+              type="button"
+              onClick={() => toggleActiveProvider(group.provider)}
+              aria-expanded={!collapsedActiveProviders.has(group.provider)}
               className={cn(
-                "size-3.5 shrink-0 text-muted-foreground/80 transition-transform",
-                !collapsedActiveProviders.has(group.provider) && "rotate-90",
+                "flex w-full items-center gap-2 px-4 pt-2 pb-1 min-h-[32px]",
+                "text-xs text-muted-foreground",
+                "text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
               )}
-              aria-hidden="true"
-            />
-          </button>
-          {!collapsedActiveProviders.has(group.provider) ? (
-            <ul role="list" className="flex flex-col">
-              {group.sessions.map((s) => (
-                <SessionRow
-                  key={s.sessionId}
-                  session={withDisplayState(s)}
-                  selected={s.sessionId === activeSessionId}
-                  now={now}
-                  onClick={() => handleRowClick(s.sessionId, s.mode)}
-                  onRename={() => setPendingRename(s)}
-                  onTerminate={() => setPendingTermination(s)}
-                />
-              ))}
-            </ul>
-          ) : null}
-        </li>
-      ))}
-    </ul>
-  ) : (
-    <div className="px-4 py-3 text-sm text-muted-foreground/70" data-slot="active-empty">
-      暂无活跃会话
-    </div>
-  );
+            >
+              <span className="font-mono">{providerLabel(group.provider)}</span>
+              <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
+              <span className="tabular-nums">{group.sessions.length}</span>
+              <ChevronRight
+                className={cn(
+                  "size-3.5 shrink-0 text-muted-foreground/80 transition-transform",
+                  !collapsedActiveProviders.has(group.provider) && "rotate-90",
+                )}
+                aria-hidden="true"
+              />
+            </button>
+            {!collapsedActiveProviders.has(group.provider) ? (
+              <ul role="list" className="flex flex-col">
+                {group.sessions.map(renderSessionRow)}
+              </ul>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    ) : (
+      <div className="px-4 py-3 text-sm text-muted-foreground/70" data-slot="active-empty">
+        暂无活跃会话
+      </div>
+    );
 
-  // HistoryList 自己处理空态 (header + "暂无全部会话" 提示), 这里无条件渲染
-  const historyElement = <HistoryList now={now} />;
+  const sections = (
+    <>
+      <SessionSectionHeading section="active" count={agents.length} />
+      {activeListElement}
+      {terminals.length > 0 && (
+        <section aria-label="终端">
+          <SessionSectionHeading section="terminal" count={terminals.length} />
+          <ul role="list" className="flex w-full min-w-0 flex-col">
+            {terminals.map(renderSessionRow)}
+          </ul>
+        </section>
+      )}
+      <PreviewList />
+      <HistoryList now={now} />
+    </>
+  );
 
   if (layout === "page") {
     return (
       <div className="flex flex-col h-full">
         {/* 用原生 overflow-y-auto 而不是 radix ScrollArea: 后者内部 `display:table` wrapper */}
         {/* 会把 history 行按内容宽度撑到 800+px, 使 `truncate` 完全失效 */}
-        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-          {activeHeader}
-          {activeListElement}
-          <PreviewList />
-          {historyElement}
-        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">{sections}</div>
         <div className="px-4 pt-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] border-t border-border">
           <Button
             className="min-h-11 w-full md:min-h-0"
@@ -381,12 +379,7 @@ export function SessionList({ layout }: SessionListProps) {
   // 直接用 overflow-y-auto 而非 ScrollArea，避免 radix ScrollArea 内部 table-wrapper 打破 truncate 链路
   return (
     <>
-      <div className="dev-sidebar-scroll h-full overflow-y-auto overscroll-contain">
-        {activeHeader}
-        {activeListElement}
-        <PreviewList />
-        {historyElement}
-      </div>
+      <div className="dev-sidebar-scroll h-full overflow-y-auto overscroll-contain">{sections}</div>
       <CreateSessionDialog open={createOpen} onOpenChange={setCreateOpen} />
       <SessionTerminationDialog
         open={pendingTermination !== null}
@@ -409,28 +402,16 @@ export function SessionList({ layout }: SessionListProps) {
   );
 }
 
-function groupActiveSessionsByProvider(sessions: SessionInfo[]) {
-  const map = new Map<ActiveSessionGroupKey, SessionInfo[]>();
+function groupActiveSessionsByProvider(sessions: Extract<SessionInfo, { kind: "agent" }>[]) {
+  const map = new Map<SessionProvider, SessionInfo[]>();
   for (const session of sessions) {
-    const key: ActiveSessionGroupKey = session.kind === "terminal" ? "terminal" : session.provider;
-    const list = map.get(key);
+    const list = map.get(session.provider);
     if (list) list.push(session);
-    else map.set(key, [session]);
+    else map.set(session.provider, [session]);
   }
   return Array.from(map.entries())
-    .sort(([a], [b]) => compareSessionGroup(a, b))
+    .sort(([a], [b]) => compareProvider(a, b))
     .map(([provider, groupedSessions]) => ({ provider, sessions: groupedSessions }));
-}
-
-function sessionGroupLabel(provider: ActiveSessionGroupKey): string {
-  return provider === "terminal" ? "终端" : providerLabel(provider);
-}
-
-function compareSessionGroup(a: ActiveSessionGroupKey, b: ActiveSessionGroupKey) {
-  if (a === b) return 0;
-  if (a === "terminal") return -1;
-  if (b === "terminal") return 1;
-  return compareProvider(a, b);
 }
 
 function useTerminalCreator() {

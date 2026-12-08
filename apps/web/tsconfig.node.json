@@ -15,6 +15,7 @@
     "vitest.config.ts",
     "playwright.config.ts",
     "public/notification-sw.js",
+    "public/direct-download-sw.js",
     "e2e/**/*.ts",
     "e2e/**/*.mjs"
   ]

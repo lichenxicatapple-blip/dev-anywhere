@@ -17,6 +17,7 @@ interface CloudflaredQuickTunnelOptions {
   cloudflaredBin: string;
   originUrl: string;
   configPath: string;
+  protocol?: "auto" | "http2";
   pidFilePath?: string;
   env?: NodeJS.ProcessEnv;
   urlTimeoutMs?: number;
@@ -126,7 +127,7 @@ export function startCloudflaredQuickTunnel(
     "--grace-period",
     "2s",
     "--protocol",
-    "auto",
+    options.protocol ?? "auto",
     "--url",
     options.originUrl,
     "--loglevel",

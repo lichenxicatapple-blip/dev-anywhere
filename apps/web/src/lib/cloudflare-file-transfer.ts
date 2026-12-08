@@ -1,0 +1,158 @@
+import {
+  CloudflareFileUrlSchema,
+  FILE_TUNNEL_HEALTH_PATH,
+  FILE_TUNNEL_HEALTH_HEADER,
+} from "@dev-anywhere/shared";
+import type { FileTransferOptions } from "./direct-file-transfer";
+
+const FETCH_OPTIONS = {
+  cache: "no-store",
+  credentials: "omit",
+  referrerPolicy: "no-referrer",
+  redirect: "error",
+} as const;
+// Each HTTP request fits through the tunnel's ingress while the file can span any number of requests.
+const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/** One browser binding owns its DNS/HTTPS check. No file grant is needed to warm the route. */
+export class CloudflareFileRoute {
+  private origin: string | null = null;
+  private lifetime?: AbortController;
+  private timer?: ReturnType<typeof setTimeout>;
+  readyOrigin: string | null = null;
+
+  setEndpoint(origin: string | null): void {
+    if (this.origin === origin) return;
+    this.lifetime?.abort();
+    clearTimeout(this.timer);
+    this.origin = origin;
+    this.readyOrigin = null;
+    if (!origin) return;
+    const lifetime = new AbortController();
+    this.lifetime = lifetime;
+    let retryMs = 1_000;
+    const probe = async () => {
+      const response = await fetch(origin + FILE_TUNNEL_HEALTH_PATH, {
+        ...FETCH_OPTIONS,
+        method: "HEAD",
+        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(8_000)]),
+      }).catch(() => undefined);
+      if (lifetime.signal.aborted) return;
+      const ready =
+        response?.status === 204 && response.headers.get(FILE_TUNNEL_HEALTH_HEADER) === "1";
+      this.readyOrigin = ready ? origin : null;
+      this.timer = setTimeout(() => void probe(), ready ? 60_000 : retryMs);
+      retryMs = ready ? 1_000 : Math.min(15_000, retryMs * 2);
+    };
+    void probe();
+  }
+}
+
+async function tunnelUrl(
+  url: string,
+  direction: "upload" | "download",
+  signal?: AbortSignal,
+  expectedOrigin?: string,
+): Promise<string | undefined> {
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ transport: "cloudflare" }),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+        : AbortSignal.timeout(60_000),
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    const parsed = CloudflareFileUrlSchema.safeParse((await response.json()).url);
+    if (!parsed.success || (expectedOrigin && new URL(parsed.data).origin !== expectedOrigin))
+      return;
+    const timeout = AbortSignal.timeout(8_000);
+    const probe = await fetch(parsed.data, {
+      ...FETCH_OPTIONS,
+      method: "HEAD",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (
+      probe.ok &&
+      (direction === "download"
+        ? probe.headers.get("Content-Disposition")?.startsWith("attachment;")
+        : probe.headers.get("X-File-Upload") === "ready")
+    )
+      return parsed.data;
+  } catch {
+    signal?.throwIfAborted();
+  }
+  signal?.throwIfAborted();
+}
+
+export function cloudflareDownloadUrl(url: string, signal: AbortSignal, expectedOrigin?: string) {
+  return tunnelUrl(url, "download", signal, expectedOrigin);
+}
+
+class UploadRejected extends Error {}
+
+export async function uploadFileViaCloudflare(
+  url: string,
+  file: File,
+  options?: FileTransferOptions,
+  expectedOrigin?: string,
+) {
+  const signal = options?.signal;
+  const tunnel = await tunnelUrl(url, "upload", signal, expectedOrigin);
+  if (!tunnel) return;
+  let committing = false;
+  try {
+    options?.onTransport?.("cloudflare");
+    for (let offset = 0; offset < file.size; offset += UPLOAD_CHUNK_BYTES) {
+      const end = Math.min(file.size, offset + UPLOAD_CHUNK_BYTES);
+      const response = await fetch(tunnel + "?offset=" + offset, {
+        ...FETCH_OPTIONS,
+        method: "POST",
+        body: file.slice(offset, end),
+        signal,
+      });
+      if (!response.ok) {
+        if (response.status === 422) {
+          const detail = await response.json().catch(() => ({}));
+          throw new UploadRejected(
+            typeof detail.error === "string" ? detail.error : "开发机无法接收文件",
+          );
+        }
+        return;
+      }
+      if ((await response.json()).bytes !== end) return;
+      options?.onProgress?.(end, file.size);
+    }
+    signal?.throwIfAborted();
+    committing = true;
+    // Repeating finish returns the same receipt. Never replay the file after a possibly successful commit.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      signal?.throwIfAborted();
+      const result = await fetch(tunnel + "?finish", { ...FETCH_OPTIONS, method: "POST", signal })
+        .then(async (response) => (response.ok ? response.json() : undefined))
+        .catch(() => undefined);
+      if (typeof result?.path === "string" && result.path) {
+        return result.path as string;
+      }
+    }
+    throw new Error("无法确认开发机是否已保存文件");
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (committing || error instanceof UploadRejected) throw error;
+    return;
+  } finally {
+    if (!committing) {
+      // A broken public tunnel cannot reliably carry its own cancellation. Wait for the
+      // developer machine to release the partial before retrying the file through Relay.
+      await fetch(url, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: tunnel }),
+        keepalive: true,
+        signal: AbortSignal.timeout(8_000),
+      }).catch(() => undefined);
+    }
+  }
+}

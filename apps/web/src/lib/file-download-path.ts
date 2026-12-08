@@ -3,6 +3,7 @@
 import { isScpLikeRemotePath } from "./scp-like-remote";
 import { isRecognizedBareDomain } from "./bare-domain";
 import { getMediaPreviewKind } from "./media-preview-path";
+import { pathTokenFromMatch, trimPathToken } from "./path-token";
 
 // 负 lookbehind 防止匹配 URL (https://... 里的 //example...) 或路径中段 (a/b/c.txt 不该从 b 切)。
 // 路径主干用 greedy `*` 而非 lazy `*?`: 双扩展 (.tar.gz / .min.js / .d.ts) 在 lazy 下只会匹配
@@ -41,13 +42,6 @@ const KNOWN_TOP_LEVEL_FILE_NAMES = new Set([
   "vitest.config.ts",
   "yarn.lock",
 ]);
-
-function trimPathToken(value: string): string {
-  return value
-    .replace(/^@/, "")
-    .replace(/^[([{]+/, "")
-    .replace(/[)\].,;:!?，。；：！？、]+$/u, "");
-}
 
 // 排除 5.0 / 1.2.3 / Mozilla/5.0 后段这种版本号噪音: 最末路径段去掉扩展后,
 // 长度需 >= 2 且至少含一个字母/下划线/横线 (含 `-` 让 2026-05-10-spec.md 这种日期命名通过)。
@@ -100,12 +94,9 @@ export function findFileDownloadPathMatches(text: string): FileDownloadPathMatch
   const matches: FileDownloadPathMatch[] = [];
   for (const pattern of [EXPLICIT_FILE_PATH_RE, FILE_PATH_RE]) {
     for (const match of text.matchAll(pattern)) {
-      const raw = match[0] ?? "";
-      const start = match.index ?? -1;
-      if (start < 0) continue;
-      const path = trimPathToken(raw);
-      if (!isFileDownloadPath(path, { allowBare: raw.startsWith("@") })) continue;
-      matches.push({ path, start, end: start + raw.length });
+      const token = pathTokenFromMatch(text, match);
+      if (!isFileDownloadPath(token.path, { allowBare: text[token.start] === "@" })) continue;
+      matches.push(token);
     }
   }
   return matches.sort((a, b) => a.start - b.start);

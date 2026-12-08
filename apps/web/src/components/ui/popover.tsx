@@ -70,8 +70,11 @@ function PopoverDescription({ className, ...props }: React.ComponentProps<"p">) 
   );
 }
 
+const PopoverArrow = PopoverPrimitive.Arrow;
+
 export {
   Popover,
+  PopoverArrow,
   PopoverTrigger,
   PopoverContent,
   PopoverAnchor,

@@ -189,6 +189,12 @@ test.describe("CreateSessionDialog — 字段校验", () => {
   });
 
   test("桌面底部终端按钮可以创建纯终端", async ({ page }) => {
+    const sidebar = page.locator('[data-slot="sidebar-session-list"]');
+    const activeHeading = sidebar.locator('[data-slot="active-section-header"]');
+    const terminalSection = sidebar.getByRole("region", { name: "终端", exact: true });
+    await expect(sidebar.getByRole("button", { name: "Codex 1", exact: true })).toBeVisible();
+    const activeLabel = await activeHeading.innerText();
+    await expect(terminalSection).toHaveCount(0);
     await expect(page.locator('[data-slot="create-session-split-trigger"]')).toHaveCount(0);
     await expect(page.locator('[data-slot="create-session-type-menu"]')).toHaveCount(0);
     await page.locator('[data-slot="create-session-trigger"]:visible').click();
@@ -200,7 +206,11 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(page.locator('[data-slot="status-line"]')).toHaveCount(0);
     await expect(page.locator('[data-slot="create-session-trigger"]:visible')).not.toBeFocused();
 
-    const row = page.locator('[data-slot="session-row"]').filter({ hasText: "~/workspace" });
+    await expect(activeHeading).toHaveText(activeLabel, { useInnerText: true });
+    await expect(terminalSection.getByRole("heading", { level: 3 })).toHaveText(/终端\s*· 1/);
+    const row = terminalSection
+      .locator('[data-slot="session-row"]')
+      .filter({ hasText: "~/workspace" });
     await expect(row.locator('[data-slot="session-mode-icon"][data-mode="pty"]')).toBeVisible();
     await expect(row.getByRole("status")).toHaveCount(0);
     await expect(row).not.toContainText(/运行中|工作中|空闲|已断开|已终止/);

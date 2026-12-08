@@ -10,6 +10,7 @@ import {
   type PtyRuntimeOptions,
 } from "#src/common/pty-runtime.js";
 import type { PtySnapshot } from "#src/common/pty-render-sequencer.js";
+import { CodexTerminalDirectory } from "#src/common/codex-terminal-directory.js";
 
 const fixture = vi.hoisted(() => ({ root: "" }));
 vi.mock("#src/common/paths.js", async (importOriginal) => {
@@ -514,6 +515,39 @@ describe("PTY runtime", () => {
     expect(events.semantic).not.toHaveBeenCalled();
   });
 
+  it.each(["claude", "codex", "kimi", "cursor", "antigravity"] as const)(
+    "forwards a session-level directory report from %s",
+    (provider) => {
+      const { data, events } = createRuntime({
+        kind: "agent",
+        provider,
+        args: [],
+        env: {
+          ...process.env,
+          CLAUDE_BIN: process.execPath,
+          CODEX_BIN: process.execPath,
+          KIMI_BIN: process.execPath,
+          CURSOR_BIN: process.execPath,
+          AGY_BIN: process.execPath,
+        },
+      });
+      data("cd /tmp && ls\r\nWorking directory changed to: /tmp/wrong\r\n");
+      expect(events.cwd).not.toHaveBeenCalled();
+      data("\x1b]7;file:///C:/repos/new%20");
+      data("project\x07");
+      expect(events.cwd.mock.calls).toEqual([
+        [process.platform === "win32" ? "C:\\repos\\new project" : "/C:/repos/new project"],
+      ]);
+    },
+  );
+
+  it("does not use Codex command input or rendered history to resolve file paths", () => {
+    const { runtime, data, events } = createRuntime({ kind: "agent", provider: "codex", args: [] });
+    runtime.write("/cd /tmp/project\r");
+    data("\x1b[K\x1b[2m• \x1b[22mWorking directory changed to: /tmp/project\x1b[0m\x1b[r");
+    expect(events.cwd).not.toHaveBeenCalled();
+  });
+
   it("keeps semantic sequence monotonic including state replay", () => {
     const { runtime, data, events } = createRuntime({ kind: "agent", provider: "codex", args: [] });
     data("\x1b]9;needs your permission: Bash\x07");
@@ -561,6 +595,23 @@ describe("PTY runtime", () => {
     data("\x1b]0;[ . ] Action Required | sample-app\x07");
     expect(events.semantic.mock.calls.map(([state]) => state)).toEqual(["working"]);
     expect(events.title).toHaveBeenCalledWith("[ . ] Action Required | sample-app");
+  });
+
+  it("resolves a split Codex title through its thread without exposing the identifier as the session name", async () => {
+    const read = vi.fn().mockResolvedValue(fixture.root);
+    const { data, events } = createRuntime({
+      kind: "agent",
+      provider: "codex",
+      args: [],
+      codexDirectory: new CodexTerminalDirectory(read),
+    });
+    data("\x1b]0;project\x07");
+    data("\x1b]2;project | 01a254a5-0180-");
+    data("7652-8489-873e2...\x1b");
+    data("\\");
+    await vi.waitFor(() => expect(events.cwd).toHaveBeenCalledWith(fixture.root));
+    expect(read).toHaveBeenCalledWith("01a254a5-0180-7652-8489-873e2", expect.any(AbortSignal));
+    expect(events.title).not.toHaveBeenCalled();
   });
 
   it("recognizes chunked text approval and releases it only on an answer", () => {

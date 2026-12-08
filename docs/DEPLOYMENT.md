@@ -279,6 +279,16 @@ Remove-Item Env:IMAGE_TAG
 
 若需固定开发机版本，在 `~/.dev-anywhere/config.json` 顶层设置 `"autoUpdate": false`，然后停止 Proxy，运行 `npm install -g @dev-anywhere/proxy@x.y.z` 并重新启动。Proxy 自动更新只会升级，不会随 Relay 自动降级；回退版本时需要手动安装匹配的 Proxy。
 
+## 文件传输
+
+上传和下载会先尝试局域网直连，无法直连时默认使用 Relay。在浏览器的「设置」中打开「基于 Cloudflare 的大文件传输优化」后，绑定开发机时会在后台启动该机已安装的 `cloudflared`。文件隧道仅通过 HTTP/2 连接 Cloudflare，浏览器会提前检查临时隧道地址能否访问。开启优化后，上传和下载共用可调的「传输优化阈值」，默认 4 MB（4,000,000 字节）。小于或等于阈值的文件直接使用 Relay。超过阈值时先尝试局域网直连，无法直连时复用已验证的隧道。隧道仍在准备或暂时不可用时自动使用 Relay。只要还有开启此选项的浏览器连接着开发机，空闲期间也会保留隧道。该设置保存在当前浏览器，实际传输速度取决于两端网络和 Cloudflare 节点。
+
+Cloudflare 上传在提交文件前中断时，浏览器通过 Relay 通知开发机清理该次上传的临时文件，再从头回退上传。若清理通知无法送达，开发机会在上传连续五分钟没有进展后清理。如果文件已提交而回执丢失，浏览器只重试确认。开发机服务重启时也会回收当前配置上次运行遗留的上传临时文件。
+
+经 Relay 中转的文件使用独立连接，默认按可用带宽传输。部署者可在 Relay 容器环境中将 `DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND` 设为正整数，为所有中转文件启用共享的总速率上限，单位为 bit/s。
+
+上传按开发机的可用磁盘空间接收。使用自行维护的 Nginx 配置时，将 `/api/remote-uploads/` 的 `client_max_body_size` 设为 `0` 并关闭请求缓冲，同时允许 `/proxy-files` 的 WebSocket 升级。
+
 ## 排障
 
 查看 Relay 日志：

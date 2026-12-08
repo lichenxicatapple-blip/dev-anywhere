@@ -63,12 +63,13 @@ describe("shared cloudflared Quick Tunnel child management", () => {
     expect(stubborn.kill).toHaveBeenCalledTimes(2);
   });
 
-  it("finds split URL and connection signals, bounds and redacts output, then stops the child", async () => {
+  it.each([undefined, "http2"] as const)("starts and stops a %s tunnel", async (protocol) => {
     const { child, stdout, stderr, kill } = fakeChild();
     const spawn = vi.fn(() => child);
     const waitForReachability = vi.fn(async () => undefined);
     const tunnel = startCloudflaredQuickTunnel({
       cloudflaredBin: "/opt/bin/cloudflared",
+      protocol,
       originUrl: "http://127.0.0.1:45678",
       configPath: "/private/run/cloudflared.yml",
       pidFilePath: "/private/run/cloudflared.pid",
@@ -80,7 +81,7 @@ describe("shared cloudflared Quick Tunnel child management", () => {
     stdout.write("雪".repeat(CLOUDFLARED_OUTPUT_LIMIT_BYTES));
     stderr.write("https://quiet-river-");
     stderr.write("42.trycloudflare.com ready\nRegistered tunnel connec");
-    stderr.write("tion connIndex=0 protocol=quic");
+    stderr.write("tion connIndex=0 protocol=" + (protocol ?? "quic"));
     await expect(tunnel.publicReady).resolves.toBe("https://quiet-river-42.trycloudflare.com");
     expect(waitForReachability).toHaveBeenCalledWith({
       publicUrl: "https://quiet-river-42.trycloudflare.com",
@@ -103,7 +104,7 @@ describe("shared cloudflared Quick Tunnel child management", () => {
         "--grace-period",
         "2s",
         "--protocol",
-        "auto",
+        protocol ?? "auto",
         "--url",
         "http://127.0.0.1:45678",
         "--loglevel",

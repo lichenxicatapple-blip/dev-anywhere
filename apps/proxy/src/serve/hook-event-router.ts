@@ -20,6 +20,7 @@ interface HookEventRouterDeps {
   changeSessionState: (sessionId: string, next: SessionState) => boolean;
   // Retained for callers that also use the router for PTY hook providers.
   getSessionMode?: (sessionId: string) => "json" | "pty" | undefined;
+  updateSessionCwd?: (sessionId: string, cwd: string) => boolean;
   nextSeq?: (sessionId: string) => number;
 }
 
@@ -32,6 +33,11 @@ export class HookEventRouter {
 
   handle(event: AuthenticatedHookEvent): void {
     switch (event.event) {
+      case "CwdChanged":
+        if (event.provider === "claude" && typeof event.payload.new_cwd === "string") {
+          this.deps.updateSessionCwd?.(event.sessionId, event.payload.new_cwd);
+        }
+        break;
       case "SessionStart":
         this.deps.changeSessionState(event.sessionId, SessionState.IDLE);
         this.forwardAgentStatus(event, "idle");

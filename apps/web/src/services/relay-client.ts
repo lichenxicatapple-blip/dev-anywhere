@@ -37,9 +37,11 @@ import type {
 } from "@dev-anywhere/shared";
 import { SESSION_CREATE_CLIENT_TIMEOUT_MS } from "@dev-anywhere/shared";
 import { describeCurrentClientDevice } from "@/lib/client-device";
+import { CloudflareFileRoute, uploadFileViaCloudflare } from "@/lib/cloudflare-file-transfer";
+import { uploadFileDirect, type FileTransferOptions } from "@/lib/direct-file-transfer";
 import { measureInitialPtyGeometry } from "@/lib/pty-initial-geometry";
 import { samePreviewScope } from "@/services/preview-scope";
-import { useAppStore } from "@/stores/app-store";
+import { shouldUseRelayForSmallFile, useAppStore } from "@/stores/app-store";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const VOICE_SUMMARY_REQUEST_TIMEOUT_MS = 20_000;
@@ -97,6 +99,7 @@ type RemoteFileUrlResult = {
   success: boolean;
   path?: string;
   url?: string;
+  size?: number;
   expiresAt?: number;
 } & RequestError;
 type FileUploadResult = {
@@ -315,6 +318,7 @@ export class RelayClient {
   private pendingMessages: InboundMessage[] = [];
   private devicePreviewInputSequence = 0;
   private registered = false;
+  readonly fileTunnel = new CloudflareFileRoute();
 
   constructor(ws: RelayTransport, clientId: string) {
     this.ws = ws;
@@ -343,10 +347,31 @@ export class RelayClient {
           this.previewScope = null;
         }
         this.ws.markProtocolReady();
+        if (parsed.status === "restored" && useAppStore.getState().cloudflareFileTransferEnabled) {
+          this.syncFileTunnelPreference(true);
+        }
       } else if (!this.registered) {
         this.ws.failPermanently(RelayProtocolRejectReason.PROTOCOL_MISMATCH);
         return;
       }
+      if (parsed.type === "remote_file_tunnel_endpoint") {
+        if (
+          this.previewScope &&
+          parsed.scope &&
+          samePreviewScope(this.previewScope, parsed.scope) &&
+          useAppStore.getState().cloudflareFileTransferEnabled
+        )
+          this.fileTunnel.setEndpoint(parsed.origin);
+        return;
+      }
+      if (parsed.type === "proxy_offline" && parsed.proxyId === this.boundProxyId)
+        this.fileTunnel.setEndpoint(null);
+      if (
+        parsed.type === "proxy_online" &&
+        parsed.proxyId === this.boundProxyId &&
+        useAppStore.getState().cloudflareFileTransferEnabled
+      )
+        this.syncFileTunnelPreference(true);
       if (this.messageHandlers.size === 0) {
         this.pendingMessages.push(parsed);
         return;
@@ -368,6 +393,7 @@ export class RelayClient {
   // 发送 client_register，携带 clientId 和设备描述，便于客户端管理识别设备。
   // 注册意味着新连接，旧绑定对新 relay 实例无效
   register(): void {
+    this.fileTunnel.setEndpoint(null);
     this.registered = false;
     this.boundProxyId = null;
     this.previewScope = null;
@@ -486,11 +512,14 @@ export class RelayClient {
       requestId,
     ).then((resp) => {
       if (resp.success) {
+        this.fileTunnel.setEndpoint(null);
         this.boundProxyId = resp.proxyId;
         this.previewScope = Object.freeze({
           proxyId: resp.proxyId,
           bindingId: resp.bindingId,
         });
+        if (useAppStore.getState().cloudflareFileTransferEnabled)
+          this.syncFileTunnelPreference(true);
         return {
           success: true as const,
           proxyId: resp.proxyId,
@@ -566,8 +595,12 @@ export class RelayClient {
     }));
   }
 
-  uploadClipboardImage(sessionId: string, file: File): Promise<FileUploadResult> {
-    return this.uploadRemoteFile(sessionId, file, "clipboard_image");
+  uploadClipboardImage(
+    sessionId: string,
+    file: File,
+    options?: FileTransferOptions,
+  ): Promise<FileUploadResult> {
+    return this.uploadRemoteFile(sessionId, file, "clipboard_image", options);
   }
 
   requestRemoteFileUrl(
@@ -600,21 +633,26 @@ export class RelayClient {
       success: resp.success,
       path: resp.path,
       url: resp.url,
+      size: resp.size,
       expiresAt: resp.expiresAt,
       error: resp.error,
       errorCode: resp.errorCode,
     }));
   }
 
-  uploadFile(sessionId: string, file: File): Promise<FileUploadResult> {
-    return this.uploadRemoteFile(sessionId, file, "file");
+  uploadFile(
+    sessionId: string,
+    file: File,
+    options?: FileTransferOptions,
+  ): Promise<FileUploadResult> {
+    return this.uploadRemoteFile(sessionId, file, "file", options);
   }
 
   private requestRemoteFileUploadUrl(
     sessionId: string,
     file: File,
     kind: RemoteFileUploadKind,
-    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal,
   ): Promise<RemoteFileUploadUrlResponse> {
     const requestId = nextRequestId("remote-file-upload-url");
     return this.waitForMessage(
@@ -635,8 +673,9 @@ export class RelayClient {
           }),
         ),
       "创建上传地址超时",
-      timeoutMs,
+      DEFAULT_REQUEST_TIMEOUT_MS,
       requestId,
+      signal,
     );
   }
 
@@ -644,8 +683,10 @@ export class RelayClient {
     sessionId: string,
     file: File,
     kind: RemoteFileUploadKind,
+    options?: FileTransferOptions,
   ): Promise<FileUploadResult> {
-    const urlResp = await this.requestRemoteFileUploadUrl(sessionId, file, kind);
+    options?.signal?.throwIfAborted();
+    const urlResp = await this.requestRemoteFileUploadUrl(sessionId, file, kind, options?.signal);
     if (!urlResp.success || !urlResp.uploadUrl) {
       return {
         sessionId: urlResp.sessionId,
@@ -655,12 +696,26 @@ export class RelayClient {
       };
     }
 
+    if (!shouldUseRelayForSmallFile(file.size)) {
+      const path = await uploadFileDirect(urlResp.uploadUrl, file, options);
+      if (path) return { sessionId, success: true, path };
+      options?.signal?.throwIfAborted();
+      const origin = this.fileTunnel.readyOrigin;
+      if (useAppStore.getState().cloudflareFileTransferEnabled && origin) {
+        const tunnelPath = await uploadFileViaCloudflare(urlResp.uploadUrl, file, options, origin);
+        if (tunnelPath) return { sessionId, success: true, path: tunnelPath };
+        options?.signal?.throwIfAborted();
+      }
+    }
+    options?.onTransport?.("relay");
+
     const resp = await fetch(urlResp.uploadUrl, {
       method: "PUT",
       headers: {
         "Content-Type": file.type || "application/octet-stream",
       },
       body: file,
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
     const body = (await resp.json().catch(() => ({}))) as FileUploadResult;
     if (!resp.ok) {
@@ -1801,6 +1856,17 @@ export class RelayClient {
     });
   }
 
+  syncFileTunnelPreference(enabled: boolean): void {
+    if (!enabled) this.fileTunnel.setEndpoint(null);
+    if (this.registered && this.previewScope) {
+      this.sendControl({
+        type: "remote_file_tunnel_preference",
+        enabled,
+        scope: this.previewScope,
+      });
+    }
+  }
+
   getBoundProxyId(): string | null {
     return this.boundProxyId;
   }
@@ -1811,6 +1877,7 @@ export class RelayClient {
 
   clearBoundProxy(proxyId?: string): void {
     if (!proxyId || this.boundProxyId === proxyId) {
+      this.fileTunnel.setEndpoint(null);
       this.boundProxyId = null;
       this.previewScope = null;
     }

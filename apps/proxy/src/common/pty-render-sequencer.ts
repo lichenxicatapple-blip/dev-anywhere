@@ -17,6 +17,7 @@ interface PtyRenderSequencerOptions {
   rows: number;
   scrollback?: number;
   onDefaultColorResponse?: (data: string) => void;
+  onTitleChange?: (title: string) => void;
 }
 
 /**
@@ -42,6 +43,7 @@ export class PtyRenderSequencer {
     });
     this.terminal.loadAddon(this.serializeAddon);
     this.terminal.loadAddon(new UnicodeGraphemesAddon());
+    if (options.onTitleChange) this.terminal.onTitleChange(options.onTitleChange);
     if (options.onDefaultColorResponse) {
       attachPtyDefaultColorResponder(this.terminal, options.onDefaultColorResponse);
     }

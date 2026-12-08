@@ -1,3 +1,5 @@
+import { changeSessionCwd } from "./session-broadcast.js";
+import { asRecord } from "./hook-payload-helpers.js";
 import { connect, type Socket } from "node:net";
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { localIpcEndpointMayExist, removeLocalIpcEndpoint } from "../common/local-ipc-endpoint.js";
@@ -1113,6 +1115,20 @@ export class WorkerRegistry {
   ): void {
     const relay = this.deps.relayConnection;
     let forwardedActivity = false;
+    if (event.method === "thread/settings/updated") {
+      const params = asRecord(event.params);
+      const { cwd } = asRecord(params.threadSettings);
+      const session = this.deps.sessionManager.getSession(sessionId);
+      if (
+        typeof cwd === "string" &&
+        typeof params.threadId === "string" &&
+        session?.provider === "codex" &&
+        params.threadId === session.historySessionId
+      ) {
+        changeSessionCwd(this.deps.sessionManager, relay, sessionId, cwd);
+      }
+      return;
+    }
     for (const mapped of mapCodexAppServerEvent(sessionId, seq, event)) {
       if (mapped.kind === "assistant_text") {
         this.appendAssistantSnapshot(sessionId, seq, mapped.text, mapped.turnId);

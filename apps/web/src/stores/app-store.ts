@@ -67,6 +67,10 @@ interface AppStoreState {
   chatContentFontSize: number;
   sidebarCollapsed: boolean;
   themePreference: ThemePreference;
+  cloudflareFileTransferEnabled: boolean;
+  setCloudflareFileTransferEnabled: (enabled: boolean) => void;
+  fileTransferThresholdBytes: number;
+  setFileTransferThresholdBytes: (bytes: number) => void;
   latencyMonitorEnabled: boolean;
   sessionIdleNotificationsEnabled: boolean;
   inputModePreference: InputModePreference;
@@ -143,6 +147,19 @@ function loadSidebarCollapsed(): boolean {
   return readStorageValue("local", STORAGE_KEYS.sidebarCollapsed) === "1";
 }
 
+export const BYTES_PER_MB = 1_000_000;
+
+function loadFileTransferThresholdBytes(): number {
+  const raw = readStorageValue("local", STORAGE_KEYS.fileTransferThresholdBytes);
+  const bytes = raw?.trim() ? Number(raw) : NaN;
+  return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 4 * BYTES_PER_MB;
+}
+
+export function shouldUseRelayForSmallFile(size: number | undefined): boolean {
+  const { cloudflareFileTransferEnabled, fileTransferThresholdBytes } = useAppStore.getState();
+  return cloudflareFileTransferEnabled && (size ?? 0) <= fileTransferThresholdBytes;
+}
+
 function loadLatencyMonitorEnabled(): boolean {
   return readStorageValue("local", STORAGE_KEYS.latencyMonitorEnabled) === "1";
 }
@@ -191,6 +208,9 @@ export const useAppStore = create<AppStoreState>()(
       chatContentFontSize: loadChatContentFontSize(),
       sidebarCollapsed: loadSidebarCollapsed(),
       themePreference: readThemePreference(),
+      cloudflareFileTransferEnabled:
+        readStorageValue("local", STORAGE_KEYS.cloudflareFileTransferEnabled) === "1",
+      fileTransferThresholdBytes: loadFileTransferThresholdBytes(),
       latencyMonitorEnabled: loadLatencyMonitorEnabled(),
       sessionIdleNotificationsEnabled: loadSessionIdleNotificationsEnabled(),
       inputModePreference: loadInputModePreference(),
@@ -268,6 +288,15 @@ export const useAppStore = create<AppStoreState>()(
         writeThemePreference(theme);
         applyThemePreference(theme);
         set({ themePreference: theme });
+      },
+      setCloudflareFileTransferEnabled: (enabled) => {
+        writeStorageValue("local", STORAGE_KEYS.cloudflareFileTransferEnabled, enabled ? "1" : "0");
+        set({ cloudflareFileTransferEnabled: enabled });
+      },
+      setFileTransferThresholdBytes: (bytes) => {
+        if (!Number.isSafeInteger(bytes) || bytes < 0) return;
+        writeStorageValue("local", STORAGE_KEYS.fileTransferThresholdBytes, String(bytes));
+        set({ fileTransferThresholdBytes: bytes });
       },
       setLatencyMonitorEnabled: (enabled) => {
         writeStorageValue("local", STORAGE_KEYS.latencyMonitorEnabled, enabled ? "1" : "0");

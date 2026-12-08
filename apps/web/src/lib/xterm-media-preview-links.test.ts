@@ -144,6 +144,17 @@ describe("xterm media preview links", () => {
     return captured;
   }
 
+  it("underlines and opens just the image path inside a tool call", () => {
+    const path = "~/shots/batch_(3).jpg";
+    const line = `Read(${path})`;
+    expect(findMediaPreviewPathMatches(line)).toEqual([
+      { path, startColumn: 6, endColumn: 5 + path.length },
+    ]);
+    const onPreview = vi.fn();
+    provideAndActivate(onPreview, { metaKey: true }, line);
+    expect(onPreview).toHaveBeenCalledWith(path);
+  });
+
   // 单击太容易误触, cmd/ctrl+click 才触发预览。
   it("only triggers image preview when the user holds cmd or ctrl on click", () => {
     const onPreview = vi.fn();

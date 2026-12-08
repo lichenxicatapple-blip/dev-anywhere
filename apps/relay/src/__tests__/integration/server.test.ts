@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { createRelayServer, type RelayServer } from "#src/server.js";
 import { WebSocket, type RawData } from "ws";
 import { createLogger } from "@dev-anywhere/shared/logger";
@@ -52,21 +52,27 @@ describe("Relay Server Integration", () => {
     writeFileSync(join(webAssetDir, "index.html"), "<!doctype html><main>DEV Anywhere</main>");
     writeFileSync(join(webAssetDir, "assets", "app-abc123.js"), "console.log('app');");
     writeFileSync(join(webAssetDir, "sw.js"), "self.addEventListener('fetch', () => {});");
+    vi.stubEnv("DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND", undefined);
+    await startRelay();
+  });
+
+  async function startRelay(heartbeatInterval = 60_000): Promise<void> {
     relay = createRelayServer({
       port: 0,
-      heartbeatInterval: 60000,
+      heartbeatInterval,
       logger,
       dataDir: join(tempRoot, "data"),
-      fontAssetDir: packagedFontDir,
-      webAssetDir,
+      fontAssetDir: join(tempRoot, "packaged-fonts"),
+      webAssetDir: join(tempRoot, "app", "assets", "web"),
     });
     await new Promise<void>((resolve) => {
       relay.httpServer.listen(0, "127.0.0.1", resolve);
     });
     port = getPort(relay);
-  });
+  }
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     for (const ws of connections) {
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
@@ -602,6 +608,7 @@ describe("Relay Server Integration", () => {
     };
     expect(urlResponse).toMatchObject({
       success: true,
+      size: 11,
       url: expect.stringMatching(/^\/api\/remote-files\//),
     });
     expect(urlResponse.expiresAt - urlRequestedAt).toBeGreaterThanOrEqual(
@@ -749,7 +756,16 @@ describe("Relay Server Integration", () => {
     expect(urlResponse.url).toBeUndefined();
   });
 
-  it("streams HTTP uploads to proxy binary frames", async () => {
+  it.each([
+    { lane: "control", rate: undefined, size: 128 * 1024 },
+    { lane: "file", rate: undefined, size: 1024 * 1024 },
+    { lane: "file", rate: "800000", size: 128 * 1024 },
+  ])("streams an HTTP upload on the $lane socket with rate $rate", async ({ lane, rate, size }) => {
+    if (rate !== undefined) {
+      await relay.close();
+      vi.stubEnv("DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND", rate);
+      await startRelay(200);
+    }
     const proxy = connectProxy();
     await waitForOpen(proxy);
     proxy.send(JSON.stringify(proxyRegister("p1")));
@@ -774,6 +790,16 @@ describe("Relay Server Integration", () => {
       () => relay.registry.getProxyForSession("s1") === "p1",
       "session not indexed",
     );
+    let uploadSocket = proxy;
+    if (lane === "file") {
+      const reply = waitForMessageType(proxy, "remote_file_channel_response");
+      proxy.send(serializeControl({ type: "remote_file_channel_request" }));
+      const { ticket } = JSON.parse(await reply) as { ticket: string };
+      uploadSocket = new WebSocket(`ws://127.0.0.1:${port}/proxy-files?ticket=${ticket}`);
+      connections.push(uploadSocket);
+      await waitForOpen(uploadSocket);
+    }
+    const payload = Buffer.alloc(size, 120);
 
     const client = connectClient();
     await waitForOpen(client);
@@ -800,7 +826,7 @@ describe("Relay Server Integration", () => {
         kind: "file",
         fileName: "notes.txt",
         mimeType: "text/plain",
-        size: 12,
+        size: payload.byteLength,
       }),
     );
     const urlRequestedAt = Date.now();
@@ -839,8 +865,8 @@ describe("Relay Server Integration", () => {
           const msg = JSON.parse(data.toString()) as { type?: string; uploadId?: string };
           if (msg.type !== "remote_file_upload_stream_complete") return;
           uploadId = msg.uploadId ?? uploadId;
-          proxy.off("message", onMessage);
-          proxy.send(
+          uploadSocket.off("message", onMessage);
+          uploadSocket.send(
             serializeControl({
               type: "remote_file_upload_stream_response",
               uploadId,
@@ -851,20 +877,30 @@ describe("Relay Server Integration", () => {
           );
           resolve();
         } catch (err) {
-          proxy.off("message", onMessage);
+          uploadSocket.off("message", onMessage);
           reject(err);
         }
       };
-      proxy.on("message", onMessage);
+      uploadSocket.on("message", onMessage);
     });
 
-    const streamRequestPromise = waitForMessageType(proxy, "remote_file_upload_stream_request");
+    const streamRequestPromise = waitForMessageType(
+      uploadSocket,
+      "remote_file_upload_stream_request",
+    );
+    const startedAt = performance.now();
     const fetchPromise = fetch(`http://127.0.0.1:${port}${urlResponse.uploadUrl}`, {
       method: "PUT",
       headers: { "Content-Type": "text/plain" },
-      body: "hello upload",
+      body: Uint8Array.from(payload),
+      signal: AbortSignal.timeout(4000),
     });
-    const streamRequest = JSON.parse(await streamRequestPromise) as {
+    const [request, res] = await Promise.all([
+      streamRequestPromise,
+      fetchPromise,
+      uploadCompletePromise,
+    ]);
+    const streamRequest = JSON.parse(request) as {
       uploadId: string;
       sessionId: string;
       kind: string;
@@ -872,18 +908,16 @@ describe("Relay Server Integration", () => {
       mimeType: string;
       size: number;
     };
-    uploadId = streamRequest.uploadId;
     expect(streamRequest).toMatchObject({
       sessionId: "s1",
       kind: "file",
       fileName: "notes.txt",
       mimeType: "text/plain",
-      size: 12,
+      size: payload.byteLength,
     });
 
-    await uploadCompletePromise;
-    expect(Buffer.concat(receivedChunks).toString("utf8")).toBe("hello upload");
-    const res = await fetchPromise;
+    expect(Buffer.concat(receivedChunks).equals(payload)).toBe(true);
+    if (rate !== undefined) expect(performance.now() - startedAt).toBeGreaterThan(250);
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({
       sessionId: "s1",

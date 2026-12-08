@@ -321,6 +321,34 @@ describe("RelayRegistry", () => {
       );
     });
 
+    it("warms a tunnel once for all interested bindings and replays its endpoint to later clients", () => {
+      const proxy = createMockWs();
+      registerProxy(registry, "p1", proxy);
+      const first = createMockWs(),
+        second = createMockWs();
+      registry.bindClientById("c1", "p1", first);
+      const bindingId = registry.bindClientById("c2", "p1", second);
+      registry.setFileTunnelPreference(first, "p1", true);
+      const origin = "https://files.trycloudflare.com";
+      registry.publishFileTunnelEndpoint("p1", origin);
+      expect(second.send).not.toHaveBeenCalled();
+      registry.setFileTunnelPreference(second, "p1", true);
+      expect(JSON.parse(vi.mocked(second.send).mock.calls[0]![0] as string)).toMatchObject({
+        type: "remote_file_tunnel_endpoint",
+        origin,
+        scope: { proxyId: "p1", bindingId },
+      });
+      registry.unbindClientSocket("c1", first);
+      expect(proxy.send).toHaveBeenCalledTimes(1);
+      const replacement = createMockWs();
+      registerProxy(registry, "p1", replacement);
+      registry.syncFileTunnelDemand("p1");
+      registry.setFileTunnelPreference(second, "p1", false);
+      expect(
+        vi.mocked(replacement.send).mock.calls.map(([raw]) => JSON.parse(raw as string).enabled),
+      ).toEqual([true, false]);
+    });
+
     it("getClientsForProxy includes clientId-bound clients", () => {
       const proxyWs = createMockWs();
       const clientWs = createMockWs();

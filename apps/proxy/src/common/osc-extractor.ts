@@ -198,12 +198,15 @@ export function extractTextSignals(
 export function extractOscSignals(
   rawData: string,
   _provider?: PtySignalProvider,
+  omitWindowTitle = false,
 ): PtyStateEvent | null {
   const matches = extractOscSequences(rawData);
 
   if (matches.length === 0) return null;
 
-  const osc0 = lastSequence(matches, 0);
+  // A managed Codex title carries the foreground thread identifier. The
+  // session's directory supplies its display name, including during startup.
+  const osc0 = omitWindowTitle ? undefined : lastSequence(matches, 0);
 
   // OSC 9 优先级更高，包含具体的语义信号；同帧 OSC 0 仍保留 title 给 UI。
   const osc9 = lastSequence(matches, 9);

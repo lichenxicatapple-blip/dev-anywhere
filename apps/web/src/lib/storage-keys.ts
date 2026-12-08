@@ -8,6 +8,8 @@ export const STORAGE_KEYS = {
   sidebarCollapsed: "dev_anywhere_sidebarCollapsed",
   relayClientToken: "dev_anywhere_relayClientToken",
   themePreference: "dev_anywhere_theme",
+  cloudflareFileTransferEnabled: "dev_anywhere_cloudflareFileTransferEnabled",
+  fileTransferThresholdBytes: "dev_anywhere_fileTransferThresholdBytes",
   latencyMonitorEnabled: "dev_anywhere_latencyMonitorEnabled",
   latencyMonitorPosition: "dev_anywhere_latencyMonitorPosition",
   sessionIdleNotificationsEnabled: "dev_anywhere_sessionIdleNotificationsEnabled",

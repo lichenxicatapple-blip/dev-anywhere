@@ -1,6 +1,4 @@
-import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
-import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { createWriteStream, mkdirSync, openSync, statfsSync, type WriteStream } from "node:fs";
 import { nanoid } from "nanoid";
 import {
   ControlErrorCode,
@@ -9,21 +7,12 @@ import {
   type ControlMessage,
 } from "@dev-anywhere/shared";
 import { serviceLogger } from "../common/logger.js";
-import { unlinkIfPresent } from "../common/safe-unlink.js";
+import { REMOTE_UPLOAD_DIR, stageUpload } from "./upload-storage.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 
-const DEFAULT_DATA_DIR = join(tmpdir(), "dev-anywhere");
-const SAFE_EXT_RE = /^[A-Za-z0-9]{1,6}$/;
-const IMAGE_EXTENSIONS: ReadonlyMap<string, string> = new Map([
-  ["image/png", "png"],
-  ["image/jpeg", "jpg"],
-  ["image/webp", "webp"],
-  ["image/gif", "gif"],
-] as const);
-
 interface RemoteFileUploadManagerDeps {
-  relayConnection: RelayConnection;
+  relayConnection: Pick<RelayConnection, "sendRaw">;
   sessionManager: SessionManager;
   dataDir?: string;
   randomSuffix?: () => string;
@@ -31,30 +20,11 @@ interface RemoteFileUploadManagerDeps {
 
 interface ActiveUpload {
   sessionId: string;
-  path: string;
+  file: ReturnType<typeof stageUpload>;
   stream: WriteStream;
   bytes: number;
+  expectedBytes?: number;
   completed: boolean;
-}
-
-function safeExtension(fileName?: string): string {
-  const raw = extname(fileName ?? "")
-    .slice(1)
-    .toLowerCase();
-  return SAFE_EXT_RE.test(raw) ? `.${raw}` : "";
-}
-
-function uploadPathFor(
-  msg: ControlMessage<"remote_file_upload_stream_request">,
-  dataDir: string,
-  suffix: string,
-): string {
-  if (msg.kind === "clipboard_image") {
-    const extension = IMAGE_EXTENSIONS.get(msg.mimeType);
-    if (!extension) throw new Error("不支持这种图片格式");
-    return join(dataDir, `paste-${suffix}.${extension}`);
-  }
-  return join(dataDir, `up-${suffix}${safeExtension(msg.fileName)}`);
 }
 
 export class RemoteFileUploadManager {
@@ -88,25 +58,46 @@ export class RemoteFileUploadManager {
     }
 
     try {
-      const dataDir = this.deps.dataDir ?? DEFAULT_DATA_DIR;
+      const dataDir = this.deps.dataDir ?? REMOTE_UPLOAD_DIR;
       mkdirSync(dataDir, { recursive: true });
-      const path = uploadPathFor(msg, dataDir, this.deps.randomSuffix?.() ?? nanoid(6));
-      const stream = createWriteStream(path, { mode: 0o600 });
+      if (msg.size !== undefined) {
+        const disk = statfsSync(dataDir, { bigint: true });
+        let reserved = BigInt(msg.size);
+        for (const upload of this.activeUploads.values()) {
+          reserved += BigInt(Math.max(0, (upload.expectedBytes ?? 0) - upload.bytes));
+        }
+        if (reserved > disk.bavail * disk.bsize) throw new Error("开发机磁盘空间不足");
+      }
+      const file = stageUpload(msg, dataDir, this.deps.randomSuffix?.() ?? nanoid(6));
+      const path = file.path;
+      const stream = createWriteStream(file.partial, { fd: openSync(file.partial, "wx", 0o600) });
       const active: ActiveUpload = {
         sessionId,
-        path,
+        file,
         stream,
         bytes: 0,
+        expectedBytes: msg.size,
         completed: false,
       };
       this.activeUploads.set(uploadId, active);
 
       stream.on("error", (err) => {
-        this.fail(uploadId, err instanceof Error ? err.message : String(err));
+        if (this.activeUploads.get(uploadId) === active) this.fail(uploadId, err.message);
       });
 
-      stream.on("finish", () => {
-        if (!active.completed) return;
+      stream.on("close", () => {
+        if (
+          !active.completed ||
+          !stream.writableFinished ||
+          this.activeUploads.get(uploadId) !== active
+        )
+          return;
+        try {
+          file.publish();
+        } catch (err) {
+          this.fail(uploadId, err instanceof Error ? err.message : String(err));
+          return;
+        }
         this.activeUploads.delete(uploadId);
         this.sendResponse({
           uploadId,
@@ -142,6 +133,10 @@ export class RemoteFileUploadManager {
     if (!active || active.completed) return true;
     const chunk = Buffer.from(frame.data);
     active.bytes += chunk.length;
+    if (active.expectedBytes !== undefined && active.bytes > active.expectedBytes) {
+      this.fail(frame.streamId, "接收到的文件超出声明大小");
+      return true;
+    }
     active.stream.write(chunk);
     return true;
   }
@@ -149,6 +144,10 @@ export class RemoteFileUploadManager {
   complete(msg: ControlMessage<"remote_file_upload_stream_complete">): void {
     const active = this.activeUploads.get(msg.uploadId);
     if (!active || active.completed) return;
+    if (active.expectedBytes !== undefined && active.bytes !== active.expectedBytes) {
+      this.fail(msg.uploadId, "接收到的文件大小不一致");
+      return;
+    }
     active.completed = true;
     active.stream.end();
   }
@@ -158,6 +157,10 @@ export class RemoteFileUploadManager {
     if (!active) return;
     this.discard(msg.uploadId, active);
     serviceLogger.info({ uploadId: msg.uploadId }, "Remote file upload canceled");
+  }
+
+  cancelAll(): void {
+    for (const [uploadId, active] of this.activeUploads) this.discard(uploadId, active);
   }
 
   private fail(uploadId: string, error: string): void {
@@ -174,14 +177,13 @@ export class RemoteFileUploadManager {
   }
 
   private discard(uploadId: string, active: ActiveUpload): void {
-    active.completed = true;
     this.activeUploads.delete(uploadId);
     const removePartialFile = () => {
       try {
-        unlinkIfPresent(active.path);
+        active.file.discard();
       } catch (err) {
         serviceLogger.warn(
-          { uploadId, path: active.path, error: String(err) },
+          { uploadId, path: active.file.partial, error: String(err) },
           "Failed to remove partial upload",
         );
       }

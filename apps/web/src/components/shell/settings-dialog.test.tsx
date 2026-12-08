@@ -353,6 +353,43 @@ describe("SettingsDialog", () => {
     ]);
   });
 
+  it("remembers permission to relay files through Cloudflare on this browser", () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    render(<SettingsDialog open onOpenChange={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "基于 Cloudflare 的大文件传输优化" });
+    const info = screen.getByRole("button", { name: "了解 Cloudflare 文件传输优化" });
+    fireEvent.click(info);
+    expect(info.getAttribute("aria-expanded")).toBe("true");
+    const help = screen.getByRole("dialog", { name: "Cloudflare 文件传输说明" });
+    expect(document.querySelector('[data-slot="settings-dialog-body"]')?.contains(help)).toBe(
+      false,
+    );
+    expect(help.textContent).toContain("在上传或下载文件时优先使用 Cloudflare Quick Tunnel");
+    expect(help.textContent).toContain("已预装 cloudflared 并能通过 HTTP/2 连接 Cloudflare");
+    fireEvent.click(info);
+    expect(screen.queryByRole("dialog", { name: "Cloudflare 文件传输说明" })).toBeNull();
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    expect(useAppStore.getState().cloudflareFileTransferEnabled).toBe(true);
+    expect(localStorage.getItem("dev_anywhere_cloudflareFileTransferEnabled")).toBe("1");
+    const threshold = screen.getByRole<HTMLInputElement>("spinbutton", {
+      name: "传输优化阈值（MB）",
+    });
+    expect(threshold.value).toBe("4");
+    fireEvent.change(threshold, { target: { value: "0.5" } });
+    expect(localStorage.getItem("dev_anywhere_fileTransferThresholdBytes")).toBe("500000");
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("spinbutton", { name: "传输优化阈值（MB）" })).toBeNull();
+    expect(localStorage.getItem("dev_anywhere_cloudflareFileTransferEnabled")).toBe("0");
+  });
+
   it("focuses the settings surface instead of highlighting the first action", async () => {
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
 

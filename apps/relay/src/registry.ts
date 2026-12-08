@@ -1,5 +1,5 @@
 import { WebSocket } from "ws";
-import { defineFSM } from "@dev-anywhere/shared";
+import { defineFSM, serializeControl } from "@dev-anywhere/shared";
 import { nanoid } from "nanoid";
 
 // 显式代理连接状态，取代 ws null 检查
@@ -58,6 +58,9 @@ interface ClientConnectionMetadata {
 export class RelayRegistry {
   private proxyStates = new Map<string, ProxyState>();
   private clientBindings = new Map<string, ClientBinding>();
+  private readonly fileTunnelClients = new WeakSet<WebSocket>();
+  // A present entry means this Proxy socket has been asked to keep a tunnel warm.
+  private readonly fileTunnelOrigins = new WeakMap<WebSocket, string | null>();
   private connectedClients = new Map<WebSocket, ClientConnectionMetadata>();
 
   registerProxy(
@@ -262,6 +265,7 @@ export class RelayRegistry {
     if (binding) {
       if (binding.ws) this.clearSocketBinding(binding.ws);
       binding.ws = null;
+      this.syncFileTunnelDemand(binding.proxyId);
     }
   }
 
@@ -272,6 +276,7 @@ export class RelayRegistry {
     if (!binding || binding.ws !== ws) return false;
     this.clearSocketBinding(ws);
     binding.ws = null;
+    this.syncFileTunnelDemand(binding.proxyId);
     return true;
   }
 
@@ -310,11 +315,13 @@ export class RelayRegistry {
     const socket = ws as BoundClientSocket;
     socket.boundProxyId = proxyId;
     socket.bindingId = binding.bindingId;
+    if (previous) this.syncFileTunnelDemand(previous.proxyId);
     return binding;
   }
 
   private clearSocketBinding(ws: WebSocket): void {
     const socket = ws as BoundClientSocket;
+    this.fileTunnelClients.delete(ws);
     delete socket.boundProxyId;
     delete socket.bindingId;
   }
@@ -328,6 +335,49 @@ export class RelayRegistry {
       }
     }
     return clients;
+  }
+
+  setFileTunnelPreference(ws: WebSocket, proxyId: string, enabled: boolean): void {
+    if (enabled) this.fileTunnelClients.add(ws);
+    else this.fileTunnelClients.delete(ws);
+    this.syncFileTunnelDemand(proxyId);
+    const proxy = this.getProxy(proxyId);
+    const origin = proxy && this.fileTunnelOrigins.get(proxy);
+    if (enabled && origin) this.sendFileTunnelEndpoint(ws, proxyId, origin);
+  }
+
+  syncFileTunnelDemand(proxyId: string): void {
+    const proxy = this.getProxy(proxyId);
+    if (!proxy || proxy.readyState !== WebSocket.OPEN) return;
+    const enabled = this.getClientsForProxy(proxyId).some((ws) => this.fileTunnelClients.has(ws));
+    if (enabled === this.fileTunnelOrigins.has(proxy)) return;
+    if (enabled) this.fileTunnelOrigins.set(proxy, null);
+    else this.fileTunnelOrigins.delete(proxy);
+    proxy.send(serializeControl({ type: "remote_file_tunnel_warm", enabled }));
+  }
+
+  publishFileTunnelEndpoint(proxyId: string, origin: string | null): void {
+    const proxy = this.getProxy(proxyId);
+    if (!proxy || !this.fileTunnelOrigins.has(proxy)) return;
+    this.fileTunnelOrigins.set(proxy, origin);
+    for (const ws of this.getClientsForProxy(proxyId)) {
+      if (this.fileTunnelClients.has(ws)) this.sendFileTunnelEndpoint(ws, proxyId, origin);
+    }
+  }
+
+  private sendFileTunnelEndpoint(
+    ws: BoundClientSocket,
+    proxyId: string,
+    origin: string | null,
+  ): void {
+    if (ws.bindingId)
+      ws.send(
+        serializeControl({
+          type: "remote_file_tunnel_endpoint",
+          scope: { proxyId, bindingId: ws.bindingId },
+          origin,
+        }),
+      );
   }
 
   countClients(): number {

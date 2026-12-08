@@ -238,7 +238,7 @@ server {
 
     client_max_body_size 20m;
 
-    location ~ ^/(proxy|proxy-stream|client|voice/asr|voice/tts)$ {
+    location ~ ^/(proxy|proxy-stream|proxy-files|client|voice/asr|voice/tts)$ {
         proxy_pass http://127.0.0.1:$relay_port;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
@@ -253,6 +253,7 @@ server {
     }
 
     location ^~ /api/remote-uploads/ {
+        client_max_body_size 0;
         proxy_pass http://127.0.0.1:$relay_port;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;

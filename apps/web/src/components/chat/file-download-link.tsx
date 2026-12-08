@@ -29,8 +29,9 @@ export function FileDownloadProvider({
       }
       const displayLabel = options?.label ?? path;
       const toastId = toast.loading(`下载 ${displayLabel} ...`);
-      void triggerFileDownload({ relay, sessionId, path }).then((result) => {
+      void triggerFileDownload({ relay, sessionId, path, toastId }).then((result) => {
         if (result.ok) toast.success(`已开始下载 ${displayLabel}`, { id: toastId });
+        else if ("cancelled" in result) toast.dismiss(toastId);
         else if (options?.label) toast.error(`${displayLabel}下载失败`, { id: toastId });
         else toast.error(result.error, { id: toastId });
       });

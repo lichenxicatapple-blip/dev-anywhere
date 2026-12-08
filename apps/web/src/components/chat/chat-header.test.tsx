@@ -323,7 +323,11 @@ describe("ChatHeader PTY upload menu", () => {
     fireEvent.change(input);
 
     await waitFor(() => expect(uploadFile).toHaveBeenCalledTimes(1));
-    expect(uploadFile).toHaveBeenCalledWith("s1", file);
+    expect(uploadFile).toHaveBeenCalledWith(
+      "s1",
+      file,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     await waitFor(() =>
       expect(sendRawSpy).toHaveBeenCalledWith("s1", "@.dev-anywhere/uploads/s1/notes.txt "),
     );

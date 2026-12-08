@@ -15,7 +15,7 @@ import {
   isManagedSessionProcess,
   type ManagedSessionProcessIdentity,
 } from "../common/managed-session-process.js";
-import { sessionPaths } from "../common/paths.js";
+import { sessionPaths, tildify } from "../common/paths.js";
 import {
   PersistedSessionRecordSchema,
   type PersistedSessionRecord,
@@ -315,7 +315,8 @@ export class SessionManager {
       throw new TypeError("PTY reconnect identity does not match persisted session");
     }
     const resolvedName =
-      pendingPtyMetadata?.nameLocked && pendingPtyMetadata.name !== undefined
+      (pendingPtyMetadata?.nameLocked || pendingPtyMetadata?.kind === "agent") &&
+      pendingPtyMetadata.name !== undefined
         ? pendingPtyMetadata.name
         : (name ?? pendingPtyMetadata?.name);
     const resolvedNameLocked = pendingPtyMetadata?.nameLocked ?? (nameLocked ? true : undefined);
@@ -324,7 +325,7 @@ export class SessionManager {
       state: SessionState.IDLE,
       createdAt: pendingPtyMetadata?.createdAt ?? now,
       updatedAt: pendingPtyMetadata?.updatedAt ?? now,
-      cwd,
+      cwd: pendingPtyMetadata?.kind === "agent" ? pendingPtyMetadata.cwd : cwd,
       pid,
       ...(resolvedName !== undefined ? { name: resolvedName } : {}),
       ...(resolvedNameLocked !== undefined ? { nameLocked: resolvedNameLocked } : {}),
@@ -387,7 +388,7 @@ export class SessionManager {
     const active = this.sessions.get(sessionId);
     if (active !== undefined) {
       this.assertPtyClaimIdentity(active, claim);
-      if (active.cwd !== claim.cwd) {
+      if (active.kind === "terminal" && active.cwd !== claim.cwd) {
         active.cwd = claim.cwd;
         this.save();
       }
@@ -626,20 +627,27 @@ export class SessionManager {
     this.save();
   }
 
-  updateTerminalCwd(id: string, cwd: string): boolean {
-    const session = this.sessions.get(id);
-    if (!session || session.mode !== "pty" || session.kind !== "terminal") return false;
+  updateSessionCwd(id: string, cwd: string): boolean {
+    const session = this.getRuntimeSession(id);
+    if (!session || !isAbsolute(cwd) || /[\0\r\n]/.test(cwd)) return false;
 
     const nextCwd = normalize(cwd);
-    if (!isAbsolute(nextCwd) || nextCwd === session.cwd) return false;
+    if (nextCwd === session.cwd) return false;
 
     const previousCwd = session.cwd;
+    if (
+      session.kind === "agent" &&
+      !session.nameLocked &&
+      (!session.name || session.name === previousCwd || session.name === tildify(previousCwd))
+    ) {
+      session.name = tildify(nextCwd);
+    }
     session.cwd = nextCwd;
     session.updatedAt = Date.now();
     this.save();
     serviceLogger.info(
       { sessionId: id, previousCwd, cwd: nextCwd },
-      "Terminal working directory changed",
+      "Session working directory changed",
     );
     return true;
   }

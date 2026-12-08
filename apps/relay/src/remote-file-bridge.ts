@@ -1,10 +1,14 @@
 import type { Request, Response } from "express";
 import { nanoid } from "nanoid";
-import { WebSocket } from "ws";
+import { WebSocket, type RawData } from "ws";
+import { setTimeout as delay } from "node:timers/promises";
 import {
+  CloudflareFileUrlSchema,
   ControlErrorCode,
   decodeFileStreamFrame,
   encodeFileStreamFrame,
+  encodeContentDisposition,
+  RelayControlSchema,
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
@@ -15,6 +19,9 @@ import type { RelayRegistry } from "./registry.js";
 const REMOTE_FILE_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const REMOTE_FILE_METADATA_TIMEOUT_MS = 30 * 1000;
 const REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS = 60 * 1000;
+const DIRECT_OFFER_TIMEOUT_MS = 10 * 1000;
+const FILE_SOCKET_TICKET_MS = 15_000;
+const MAX_RELAY_TRANSFERS = 16;
 
 type RemoteFileDisposition = "inline" | "download";
 type RemoteFileUploadKind = "clipboard_image" | "file";
@@ -30,7 +37,7 @@ interface RemoteFileToken {
 }
 
 type RemoteFileUrlResult =
-  | { success: true; path: string; url: string; expiresAt: number }
+  | { success: true; path: string; url: string; size?: number; expiresAt: number }
   | { success: false; path: string; error: string; errorCode?: ControlErrorCodeType };
 
 interface PendingUrlMetadata {
@@ -53,6 +60,8 @@ interface PendingHttpStream {
   finished: boolean;
   head: boolean;
   flowControl: boolean;
+  socket: WebSocket;
+  writes: Promise<void>;
 }
 
 interface RemoteFileUploadToken {
@@ -75,26 +84,14 @@ interface PendingHttpUpload {
   requestEnded: boolean;
   finished: boolean;
   responseTimer: NodeJS.Timeout | null;
+  socket: WebSocket;
+  receivedBytes: number;
+  write: Promise<void>;
 }
 
 interface RemoteFileBridgeDeps {
   registry: RelayRegistry;
   logger: Logger;
-}
-
-function encodeContentDisposition(disposition: RemoteFileDisposition, fileName: string): string {
-  const type = disposition === "download" ? "attachment" : "inline";
-  const fallback =
-    fileName
-      .replace(/[^\x20-\x7e]/g, "_")
-      .replace(/["\\/\r\n]/g, "_")
-      .replace(/_+/g, "_")
-      .trim() || "download";
-  const encodedFileName = encodeURIComponent(fileName).replace(
-    /['()*]/g,
-    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  return `${type}; filename="${fallback}"; filename*=UTF-8''${encodedFileName}`;
 }
 
 function statusForErrorCode(errorCode?: string): number {
@@ -118,12 +115,248 @@ export class RemoteFileBridge {
   private readonly pendingUrlMetadata = new Map<string, PendingUrlMetadata>();
   private readonly pendingStreams = new Map<string, PendingHttpStream>();
   private readonly pendingUploads = new Map<string, PendingHttpUpload>();
+  private readonly fileNegotiations = new Map<
+    string,
+    { proxyId: string; socket: WebSocket; response: Response }
+  >();
+  private readonly fileSockets = new Map<string, { control: WebSocket; file: WebSocket }>();
+  private readonly fileTickets = new Map<
+    string,
+    { proxyId: string; socket: WebSocket; expiresAt: number }
+  >();
+  private nextRelayFileSlot = 0;
+  private readonly bitsPerSecond = (() => {
+    const value = Number(process.env.DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND);
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  })();
 
   constructor(private readonly deps: RemoteFileBridgeDeps) {}
 
+  issueFileChannel(proxyId: string, control: WebSocket): void {
+    const now = Date.now();
+    for (const [ticket, pending] of this.fileTickets) {
+      if (pending.expiresAt <= now || pending.proxyId === proxyId) this.fileTickets.delete(ticket);
+    }
+    const ticket = nanoid(32);
+    this.fileTickets.set(ticket, {
+      proxyId,
+      socket: control,
+      expiresAt: now + FILE_SOCKET_TICKET_MS,
+    });
+    control.send(serializeControl({ type: "remote_file_channel_response", ticket }));
+  }
+
+  takeFileChannelTicket(ticket: string): { proxyId: string; socket: WebSocket } | undefined {
+    const pending = this.fileTickets.get(ticket);
+    this.fileTickets.delete(ticket);
+    if (
+      !pending ||
+      pending.expiresAt <= Date.now() ||
+      this.deps.registry.getProxy(pending.proxyId) !== pending.socket ||
+      pending.socket.readyState !== WebSocket.OPEN
+    )
+      return;
+    return pending;
+  }
+
+  openFileChannel(proxyId: string, control: WebSocket, file: WebSocket): void {
+    this.fileSockets.get(proxyId)?.file.close();
+    this.fileSockets.set(proxyId, { control, file });
+    file.on("error", () => file.terminate());
+    file.on("close", () => {
+      if (this.fileSockets.get(proxyId)?.file === file) this.fileSockets.delete(proxyId);
+      this.failSocketTransfers(file);
+    });
+    file.on("message", (data: RawData, binary: boolean) => {
+      if (this.deps.registry.getProxy(proxyId) !== control) {
+        file.close();
+        return;
+      }
+      if (binary) {
+        if (Buffer.isBuffer(data)) this.handleProxyBinary(proxyId, data);
+        return;
+      }
+      try {
+        const message = RelayControlSchema.safeParse(JSON.parse(data.toString()));
+        if (!message.success) return;
+        switch (message.data.type) {
+          case "remote_file_stream_response":
+            this.handleProxyControl(proxyId, message.data);
+            break;
+          case "remote_file_stream_complete":
+            this.handleProxyControl(proxyId, message.data);
+            break;
+          case "remote_file_upload_stream_response":
+            this.handleProxyControl(proxyId, message.data);
+            break;
+        }
+      } catch {
+        file.close();
+      }
+    });
+  }
+
+  private failSocketTransfers(socket: WebSocket): void {
+    for (const [id, pending] of this.pendingStreams) {
+      if (pending.socket === socket) this.failStream(id, 502, "文件中转连接已断开");
+    }
+    for (const [id, pending] of this.pendingUploads) {
+      if (pending.socket === socket) this.failUpload(id, 502, "文件中转连接已断开");
+    }
+  }
+
+  private fileSocket(proxyId: string): WebSocket | undefined {
+    const control = this.deps.registry.getProxy(proxyId);
+    const channel = this.fileSockets.get(proxyId);
+    return channel?.control === control && channel?.file.readyState === WebSocket.OPEN
+      ? channel.file
+      : control;
+  }
+
+  private async paceRelayFile(bytes: number): Promise<void> {
+    if (this.bitsPerSecond === undefined) return;
+    const now = performance.now();
+    const start = Math.max(this.nextRelayFileSlot, now);
+    this.nextRelayFileSlot = start + (bytes * 8000) / this.bitsPerSecond;
+    if (start > now) await delay(start - now);
+  }
+
+  handleFileNegotiation(req: Request, res: Response, direction: "upload" | "download"): void {
+    const tokenKey = req.params.token;
+    const token =
+      typeof tokenKey === "string"
+        ? (direction === "upload" ? this.uploadTokens : this.tokens).get(tokenKey)
+        : undefined;
+    if (!token || token.expiresAt <= Date.now()) {
+      res.status(404).json({ error: "文件传输地址已失效" });
+      return;
+    }
+    const socket = this.deps.registry.getProxy(token.proxyId);
+    if (socket?.readyState !== WebSocket.OPEN) {
+      res.status(502).json({ error: "当前未连接开发机" });
+      return;
+    }
+    if (this.fileNegotiations.size >= 64) {
+      res.status(503).json({ error: "当前文件传输连接过多" });
+      return;
+    }
+    const requestId = nanoid(21);
+    if (req.method === "DELETE") {
+      const url = CloudflareFileUrlSchema.safeParse(req.body?.url);
+      if (direction !== "upload" || !url.success) {
+        res.status(400).json({ error: "文件上传地址无效" });
+        return;
+      }
+      this.sendFileNegotiation(token.proxyId, socket, res, {
+        type: "remote_file_tunnel_cancel_upload",
+        requestId,
+        sessionId: token.sessionId,
+        grantId: new URL(url.data).pathname.slice("/files/".length),
+      });
+      return;
+    }
+    const offer: unknown = req.body?.offer;
+    const tunnel = req.body?.transport === "cloudflare";
+    if (!tunnel && (typeof offer !== "string" || offer.length === 0 || offer.length > 65536)) {
+      res.status(400).json({ error: "文件直连请求无效" });
+      return;
+    }
+    let transfer: ControlMessage<"remote_file_direct_request">["transfer"];
+    if ("path" in token && token.disposition === "download") {
+      transfer = { direction: "download", path: token.path };
+    } else if ("kind" in token && token.size !== undefined) {
+      transfer = {
+        direction: "upload",
+        kind: token.kind,
+        fileName: token.fileName,
+        mimeType: token.mimeType,
+        size: token.size,
+      };
+    } else {
+      res.status(400).json({ error: "文件传输信息不完整" });
+      return;
+    }
+    this.sendFileNegotiation(
+      token.proxyId,
+      socket,
+      res,
+      tunnel
+        ? { type: "remote_file_tunnel_request", requestId, sessionId: token.sessionId, transfer }
+        : {
+            type: "remote_file_direct_request",
+            requestId,
+            sessionId: token.sessionId,
+            offer: offer as string,
+            transfer,
+          },
+    );
+  }
+
+  private sendFileNegotiation(
+    proxyId: string,
+    socket: WebSocket,
+    res: Response,
+    message: ControlMessage<
+      | "remote_file_tunnel_request"
+      | "remote_file_direct_request"
+      | "remote_file_tunnel_cancel_upload"
+    >,
+  ): void {
+    const { requestId } = message;
+    const timeout = setTimeout(
+      () => {
+        res.status(504).json({ error: "文件传输连接超时" });
+      },
+      message.type === "remote_file_tunnel_request" ? 60_000 : DIRECT_OFFER_TIMEOUT_MS,
+    );
+    this.fileNegotiations.set(requestId, { proxyId, socket, response: res });
+    res.once("close", () => {
+      this.fileNegotiations.delete(requestId);
+      clearTimeout(timeout);
+    });
+    socket.send(serializeControl(message), (error) => {
+      if (error && !res.headersSent && !res.destroyed) {
+        res.status(502).json({ error: "无法联系开发机" });
+      }
+    });
+  }
+
+  handleFileNegotiationResult(
+    proxyId: string,
+    socket: WebSocket,
+    message: ControlMessage<"remote_file_direct_response" | "remote_file_tunnel_response">,
+  ): void {
+    const pending = this.fileNegotiations.get(message.requestId);
+    if (pending?.proxyId !== proxyId || pending.socket !== socket) return;
+    this.fileNegotiations.delete(message.requestId);
+    if (pending.response.headersSent || pending.response.destroyed) return;
+    if (message.type === "remote_file_tunnel_response" && message.cancelled) {
+      pending.response.status(204).end();
+    } else if (message.type === "remote_file_tunnel_response" && message.url) {
+      pending.response.set("Cache-Control", "no-store").json({ url: message.url });
+    } else if (message.type === "remote_file_direct_response" && message.answer) {
+      pending.response.json({ answer: message.answer });
+    } else {
+      pending.response.status(503).json({ error: message.error ?? "文件传输连接不可用" });
+    }
+  }
+
   disconnectProxy(proxyId: string): void {
+    this.fileSockets.get(proxyId)?.file.terminate();
+    for (const pending of this.fileNegotiations.values()) {
+      if (
+        pending.proxyId === proxyId &&
+        !pending.response.headersSent &&
+        !pending.response.destroyed
+      ) {
+        pending.response.status(502).json({ error: "开发机连接已断开" });
+      }
+    }
     for (const [streamId, pending] of this.pendingStreams) {
       if (pending.token.proxyId === proxyId) this.failStream(streamId, 502, "开发机连接已断开");
+    }
+    for (const [uploadId, pending] of this.pendingUploads) {
+      if (pending.token.proxyId === proxyId) this.failUpload(uploadId, 502, "开发机连接已断开");
     }
   }
 
@@ -263,12 +496,16 @@ export class RemoteFileBridge {
       return;
     }
 
-    const proxyWs = this.deps.registry.getProxy(token.proxyId);
+    const proxyWs = this.fileSocket(token.proxyId);
     if (!proxyWs || proxyWs.readyState !== WebSocket.OPEN) {
       res.status(502).json({ error: "proxy_offline" });
       return;
     }
 
+    if (this.pendingStreams.size + this.pendingUploads.size >= MAX_RELAY_TRANSFERS) {
+      res.status(503).json({ error: "当前中转文件过多，请稍后重试" });
+      return;
+    }
     const streamId = nanoid(21);
     const metadataTimer = setTimeout(() => {
       this.failStream(streamId, 504, "读取文件元数据超时");
@@ -282,6 +519,8 @@ export class RemoteFileBridge {
       finished: false,
       head: req.method === "HEAD",
       flowControl: false,
+      socket: proxyWs,
+      writes: Promise.resolve(),
     };
     this.pendingStreams.set(streamId, pending);
 
@@ -290,7 +529,7 @@ export class RemoteFileBridge {
       pending.finished = true;
       this.pendingStreams.delete(streamId);
       clearTimeout(metadataTimer);
-      this.sendCancel(token.proxyId, streamId);
+      this.sendCancel(proxyWs, streamId);
       this.deps.logger.info({ streamId, proxyId: token.proxyId }, "Remote file HTTP stream closed");
     });
 
@@ -321,12 +560,25 @@ export class RemoteFileBridge {
       return;
     }
 
-    const proxyWs = this.deps.registry.getProxy(token.proxyId);
+    const proxyWs = this.fileSocket(token.proxyId);
     if (!proxyWs || proxyWs.readyState !== WebSocket.OPEN) {
       res.status(502).json({ error: "proxy_offline" });
       return;
     }
 
+    if (this.pendingStreams.size + this.pendingUploads.size >= MAX_RELAY_TRANSFERS) {
+      res.status(503).json({ error: "当前中转文件过多，请稍后重试" });
+      return;
+    }
+    const contentLength = req.headers["content-length"];
+    if (
+      token.size !== undefined &&
+      contentLength !== undefined &&
+      Number(contentLength) !== token.size
+    ) {
+      res.status(400).json({ error: "上传文件大小与声明不一致" });
+      return;
+    }
     const uploadId = nanoid(21);
     const pending: PendingHttpUpload = {
       uploadId,
@@ -336,6 +588,9 @@ export class RemoteFileBridge {
       requestEnded: false,
       finished: false,
       responseTimer: null,
+      socket: proxyWs,
+      receivedBytes: 0,
+      write: Promise.resolve(),
     };
     this.pendingUploads.set(uploadId, pending);
 
@@ -353,25 +608,40 @@ export class RemoteFileBridge {
 
     req.on("data", (chunk: Buffer) => {
       if (pending.finished) return;
+      pending.receivedBytes += chunk.length;
+      if (token.size !== undefined && pending.receivedBytes > token.size) {
+        this.failUpload(uploadId, 400, "上传文件大小与声明不一致");
+        return;
+      }
       req.pause();
       const frame = encodeFileStreamFrame(uploadId, pending.chunkSeq, Buffer.from(chunk));
       pending.chunkSeq += 1;
-      proxyWs.send(frame, { binary: true, compress: false }, (err) => {
-        if (err) {
-          this.failUpload(uploadId, 502, err.message);
-          return;
-        }
-        req.resume();
+      pending.write = this.paceRelayFile(chunk.length).then(async () => {
+        if (pending.finished) return;
+        await new Promise<void>((resolve) => {
+          proxyWs.send(frame, { binary: true, compress: false }, (err) => {
+            if (err) this.failUpload(uploadId, 502, err.message);
+            resolve();
+          });
+        });
+        if (!pending.finished) req.resume();
       });
     });
 
     req.on("end", () => {
       if (pending.finished) return;
+      if (token.size !== undefined && pending.receivedBytes !== token.size) {
+        this.failUpload(uploadId, 400, "上传文件大小与声明不一致");
+        return;
+      }
       pending.requestEnded = true;
-      pending.responseTimer = setTimeout(() => {
-        this.failUpload(uploadId, 504, "等待上传写入结果超时");
-      }, REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS);
-      proxyWs.send(serializeControl({ type: "remote_file_upload_stream_complete", uploadId }));
+      void pending.write.then(() => {
+        if (pending.finished) return;
+        pending.responseTimer = setTimeout(() => {
+          this.failUpload(uploadId, 504, "等待上传写入结果超时");
+        }, REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS);
+        proxyWs.send(serializeControl({ type: "remote_file_upload_stream_complete", uploadId }));
+      });
     });
 
     req.on("error", (err) => {
@@ -381,6 +651,9 @@ export class RemoteFileBridge {
     req.on("close", () => {
       if (pending.finished || pending.requestEnded) return;
       this.failUpload(uploadId, 499, "上传请求已断开");
+    });
+    res.once("close", () => {
+      if (!pending.finished) this.failUpload(uploadId, 499, "上传已取消");
     });
 
     this.deps.logger.info(
@@ -430,7 +703,9 @@ export class RemoteFileBridge {
       return true;
     }
 
-    this.handleStreamComplete(pending, msg);
+    void pending.writes.then(() => {
+      if (!pending.finished) this.handleStreamComplete(pending, msg);
+    });
     return true;
   }
 
@@ -490,6 +765,7 @@ export class RemoteFileBridge {
       success: true,
       path,
       url,
+      size: msg.size,
       expiresAt,
     });
     return true;
@@ -510,24 +786,29 @@ export class RemoteFileBridge {
     }
     if (!pending.headersSent || pending.finished) return true;
 
-    pending.res.write(Buffer.from(decoded.data), (error?: Error | null) => {
-      if (pending.finished) return;
-      if (error) {
-        this.failStream(pending.streamId, 502, "文件流传输失败");
-        return;
-      }
-      // Acknowledging only after the HTTP write completes bounds queued data
-      // across both WebSocket and HTTP, including a paused video consumer.
-      const proxyWs = this.deps.registry.getProxy(proxyId);
-      if (pending.flowControl && proxyWs?.readyState === WebSocket.OPEN) {
-        proxyWs.send(
-          serializeControl({
-            type: "remote_file_stream_ack",
-            streamId: pending.streamId,
-            chunkSeq: decoded.chunkSeq,
-          }),
-        );
-      }
+    pending.writes = pending.writes.then(async () => {
+      if (pending.finished || pending.res.destroyed) return;
+      await this.paceRelayFile(decoded.data.byteLength);
+      if (pending.finished || pending.res.destroyed) return;
+      await new Promise<void>((resolve) => {
+        pending.res.write(Buffer.from(decoded.data), (error?: Error | null) => {
+          if (error) this.failStream(pending.streamId, 502, "文件流传输失败");
+          if (
+            !pending.finished &&
+            pending.flowControl &&
+            pending.socket.readyState === WebSocket.OPEN
+          ) {
+            pending.socket.send(
+              serializeControl({
+                type: "remote_file_stream_ack",
+                streamId: pending.streamId,
+                chunkSeq: decoded.chunkSeq,
+              }),
+            );
+          }
+          resolve();
+        });
+      });
     });
     return true;
   }
@@ -584,7 +865,7 @@ export class RemoteFileBridge {
         this.pendingStreams.delete(pending.streamId);
         pending.res.end();
         // Legacy proxies do not understand head and would otherwise stream the file.
-        this.sendCancel(pending.token.proxyId, pending.streamId);
+        this.sendCancel(pending.socket, pending.streamId);
       }
     } catch (error) {
       pending.headersSent = pending.res.headersSent;
@@ -658,7 +939,7 @@ export class RemoteFileBridge {
     pending.finished = true;
     this.pendingStreams.delete(streamId);
     clearTimeout(pending.metadataTimer);
-    this.sendCancel(pending.token.proxyId, streamId);
+    this.sendCancel(pending.socket, streamId);
     if (!pending.headersSent) {
       this.writeJsonError(pending.res, status, error, errorCode);
     } else {
@@ -672,7 +953,8 @@ export class RemoteFileBridge {
     pending.finished = true;
     this.pendingUploads.delete(uploadId);
     if (pending.responseTimer) clearTimeout(pending.responseTimer);
-    this.sendUploadCancel(pending.token.proxyId, uploadId);
+    this.sendUploadCancel(pending.socket, uploadId);
+    if (pending.res.destroyed) return;
     if (!pending.res.headersSent) {
       this.writeJsonError(pending.res, status, error, errorCode);
     } else {
@@ -687,15 +969,13 @@ export class RemoteFileBridge {
     });
   }
 
-  private sendCancel(proxyId: string, streamId: string): void {
-    const proxyWs = this.deps.registry.getProxy(proxyId);
-    if (!proxyWs || proxyWs.readyState !== WebSocket.OPEN) return;
+  private sendCancel(proxyWs: WebSocket, streamId: string): void {
+    if (proxyWs.readyState !== WebSocket.OPEN) return;
     proxyWs.send(serializeControl({ type: "remote_file_stream_cancel", streamId }));
   }
 
-  private sendUploadCancel(proxyId: string, uploadId: string): void {
-    const proxyWs = this.deps.registry.getProxy(proxyId);
-    if (!proxyWs || proxyWs.readyState !== WebSocket.OPEN) return;
+  private sendUploadCancel(proxyWs: WebSocket, uploadId: string): void {
+    if (proxyWs.readyState !== WebSocket.OPEN) return;
     proxyWs.send(serializeControl({ type: "remote_file_upload_stream_cancel", uploadId }));
   }
 

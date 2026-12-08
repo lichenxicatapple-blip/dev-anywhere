@@ -3,6 +3,7 @@ import type { IPty } from "node-pty";
 import { ControlErrorCode, type PtySemanticState } from "@dev-anywhere/shared";
 import { defaultShell, normalizeProcessEnvironment } from "./executable.js";
 import { prepareCommandLaunch } from "./command-launch.js";
+import type { CodexTerminalDirectory } from "./codex-terminal-directory.js";
 import { buildTerminalShellCommand } from "./terminal-shell-integration.js";
 import { terminalLogger as log } from "./logger.js";
 import {
@@ -70,6 +71,7 @@ export type PtyRuntimeOptions = PtyRuntimeBaseOptions &
         args: string[];
         permissionMode?: string;
         nativeSessionId?: string;
+        codexDirectory?: CodexTerminalDirectory;
         hook?: ProviderHookContext;
       }
   );
@@ -139,8 +141,12 @@ export class PtyRuntime {
     this.inputCompat = createPtyInputCompat(
       options.kind === "agent" ? options.provider : undefined,
     );
+    const directory = options.kind === "agent" ? options.codexDirectory : undefined;
     this.renderSequencer = new PtyRenderSequencer({
       ...options,
+      onTitleChange: directory
+        ? (title) => directory.observeTitle(title, this.events.cwd)
+        : undefined,
       onDefaultColorResponse: (data) => {
         if (!this.closed) this.child?.write(data);
       },
@@ -187,7 +193,7 @@ export class PtyRuntime {
         ? buildTerminalShellCommand(options.shell ?? defaultShell(options.env), options.env)
         : PROVIDERS[options.provider].buildTerminalCommand(
             {
-              args: options.args,
+              args: options.codexDirectory?.launchArgs(options.args) ?? options.args,
               cwd: options.cwd,
               permissionMode: options.permissionMode,
               hook: options.hook,
@@ -341,13 +347,15 @@ export class PtyRuntime {
       this.compatReported = true;
     }
     const provider = this.options.kind === "agent" ? this.options.provider : undefined;
-    const oscSignal = extractOscSignals(data, provider);
+    const oscSignal = extractOscSignals(
+      data,
+      provider,
+      this.options.kind === "agent" && !!this.options.codexDirectory,
+    );
     if (oscSignal?.title) this.events.title(oscSignal.title);
-    if (this.options.kind === "terminal") {
-      const cwd = this.workingDirectoryTracker.push(data);
-      if (cwd) this.events.cwd(cwd);
-      return;
-    }
+    const cwd = this.workingDirectoryTracker.push(data);
+    if (cwd) this.events.cwd(cwd);
+    if (this.options.kind === "terminal") return;
     this.semanticTextTail = appendPtySemanticTextTail(this.semanticTextTail, data);
     const textSignal = oscSignal ? null : extractTextSignals(this.semanticTextTail, provider);
     if (textSignal?.state === "approval_wait") {
@@ -378,6 +386,7 @@ export class PtyRuntime {
   private dispose(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.options.kind === "agent") this.options.codexDirectory?.dispose();
     this.idleChecker.stop();
     this.synchronizedOutput.push(this.xtermHistoryCompat?.flush() ?? "");
     this.synchronizedOutput.dispose();

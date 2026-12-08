@@ -31,6 +31,9 @@ import type { TerminalWorkerSpawner } from "./terminal-worker-spawner.js";
 import { VoiceSummaryHandler, type VoiceSummaryRunner } from "./voice-summary-handler.js";
 import type { RemoteFileUploadManager } from "./remote-file-upload.js";
 import type { RemoteFileStreamManager } from "./remote-file-stream.js";
+import type { CloudflareFileTunnel } from "./cloudflare-file-tunnel.js";
+import type { DirectFileTransfers } from "./direct-file-transfer.js";
+import type { RelayFileChannel } from "./relay-file-channel.js";
 import type { TerminalSubscriptionBacklog } from "./terminal-subscription-backlog.js";
 import type { CodexActiveWriter } from "../common/codex-active-writer.js";
 import {
@@ -63,6 +66,9 @@ interface RelayRouterDeps {
   setAgentCliPath: (provider: ProviderId, path: string) => void;
   remoteFileStreamManager: RemoteFileStreamManager;
   remoteFileUploadManager: RemoteFileUploadManager;
+  cloudflareFileTunnel?: CloudflareFileTunnel;
+  directFileTransfers?: DirectFileTransfers;
+  relayFileChannel?: RelayFileChannel;
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
   voiceSummaryRunner?: VoiceSummaryRunner;
   findCodexActiveWriter?: (threadId: string, env?: NodeJS.ProcessEnv) => CodexActiveWriter | null;
@@ -217,6 +223,21 @@ export class RelayRouter {
         return;
       case "remote_file_upload_stream_cancel":
         this.inputHandlers.onRemoteFileUploadStreamCancel(msg);
+        return;
+      case "remote_file_tunnel_warm":
+        this.deps.cloudflareFileTunnel?.setWarm(msg.enabled);
+        return;
+      case "remote_file_tunnel_request":
+        void this.deps.cloudflareFileTunnel?.issue(msg);
+        return;
+      case "remote_file_tunnel_cancel_upload":
+        void this.deps.cloudflareFileTunnel?.cancelUpload(msg);
+        return;
+      case "remote_file_direct_request":
+        void this.deps.directFileTransfers?.accept(msg);
+        return;
+      case "remote_file_channel_response":
+        this.deps.relayFileChannel?.open(msg.ticket);
         return;
       case "tool_approve":
         this.permissionHandlers.onToolApprove(msg);

@@ -196,10 +196,21 @@ test.describe("functional browser walkthrough", () => {
 
   test("creating a session can create a child directory before launch", async ({ page }) => {
     await selectFakeProxy(page);
-    await openCreateAgentSessionDialog(page);
+    const dialog = await openCreateAgentSessionDialog(page);
     await page.getByLabel("工作目录", { exact: true }).fill("/home/dev");
-    await page.locator('[data-slot="file-path-picker"] button:has-text("新建目录")').click();
-    await page.getByPlaceholder("目录名称").fill("new-project-e2e");
+    const createDirectory = dialog.getByRole("button", { name: "新建目录" });
+    const name = dialog.getByRole("textbox", { name: "目录名称" });
+    await createDirectory.click();
+    await expect(name).toBeFocused();
+    await name.fill("discarded");
+    await name.press("Escape");
+    await expect(createDirectory).toHaveAttribute("aria-expanded", "false");
+    await expect(createDirectory).toBeFocused();
+    await createDirectory.press("Enter");
+    await expect(createDirectory).toHaveAttribute("aria-expanded", "true");
+    await expect(name).toBeFocused();
+    await expect(name).toHaveValue("");
+    await name.fill("new-project-e2e");
     await page.getByRole("button", { name: "创建目录" }).click();
     await expect(page.getByLabel("工作目录", { exact: true })).toHaveValue(
       "/home/dev/new-project-e2e/",

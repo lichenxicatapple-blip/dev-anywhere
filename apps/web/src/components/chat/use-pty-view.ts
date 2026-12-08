@@ -711,9 +711,10 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         return;
       }
       const toastId = toast.loading(`下载 ${path} ...`);
-      void triggerFileDownload({ relay, sessionId, path, fallbackPath })
+      void triggerFileDownload({ relay, sessionId, path, fallbackPath, toastId })
         .then((result) => {
           if (result.ok) toast.success(`已开始下载 ${result.path}`, { id: toastId });
+          else if ("cancelled" in result) toast.dismiss(toastId);
           else toast.error(result.error, { id: toastId });
         })
         .catch((err: unknown) => {

@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { get } from "node:http";
+import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +10,8 @@ import { createRelayServer, type RelayServer } from "@dev-anywhere/relay/server"
 import { createLogger } from "@dev-anywhere/shared/logger";
 import {
   decodeFileStreamFrame,
+  FILE_TUNNEL_HEALTH_PATH,
+  FILE_TUNNEL_HEALTH_HEADER,
   RELAY_CONTROL_PROTOCOL_VERSION,
   RelayControlSchema,
   serializeControl,
@@ -17,7 +20,10 @@ import {
 import { RemoteFileStreamManager } from "#src/serve/remote-file-stream.js";
 import type { RelayConnection } from "#src/serve/relay-connection.js";
 import type { SessionManager } from "#src/serve/session-manager.js";
-import { createSessionManagerFake } from "../unit/test-fakes.js";
+import { CloudflareFileTunnel } from "#src/serve/cloudflare-file-tunnel.js";
+import { FileUploadReceiver } from "#src/serve/file-upload-receiver.js";
+import { CloudflaredLocator } from "#src/serve/preview/cloudflared-locator.js";
+import { createChildProcessFake, createSessionManagerFake } from "../unit/test-fakes.js";
 
 function waitForControl(ws: WebSocket, type: RelayControlMessage["type"]) {
   return new Promise<RelayControlMessage>((resolve, reject) => {
@@ -58,6 +64,7 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
     holdStreams = false;
     bytesRead = 0;
     proxyControls = [];
+    vi.stubEnv("DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND", undefined);
     relay = createRelayServer({
       port: 0,
       heartbeatInterval: 60_000,
@@ -160,6 +167,7 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     manager?.cancelAll();
     client?.terminate();
     proxy?.terminate();
@@ -184,6 +192,149 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
     }
     return `${origin}${msg.url}`;
   }
+
+  it("reports an unavailable file tunnel when the development machine lacks cloudflared", async () => {
+    const locator = new CloudflaredLocator({ findCandidates: () => [] });
+    const sendRaw = vi.fn();
+    const startTunnel = vi.fn();
+    const tunnel = new CloudflareFileTunnel(
+      sessionManager,
+      { sendRaw },
+      new FileUploadReceiver(),
+      locator,
+      startTunnel,
+    );
+    try {
+      await tunnel.issue({
+        type: "remote_file_tunnel_request",
+        requestId: "missing-bin",
+        sessionId: "s1",
+        transfer: { direction: "download", path: "video.mp4" },
+      });
+      expect(startTunnel).not.toHaveBeenCalled();
+      expect(JSON.parse(sendRaw.mock.calls[0]![0])).toMatchObject({
+        type: "remote_file_tunnel_response",
+        error: expect.any(String),
+      });
+    } finally {
+      await tunnel.close();
+    }
+  });
+
+  it("negotiates file-scoped tunnel grants and transfers bytes without the Relay file socket", async () => {
+    let localOrigin = "";
+    let starts = 0;
+    const publicUrl = "https://test-files.trycloudflare.com";
+    const locator = new CloudflaredLocator();
+    vi.spyOn(locator, "inspect").mockResolvedValue({
+      capability: { available: true, command: "cloudflared" },
+      command: "cloudflared",
+      env: {},
+    });
+    const tunnel = new CloudflareFileTunnel(
+      sessionManager,
+      { sendRaw: (raw) => proxy.send(raw) },
+      new FileUploadReceiver(),
+      locator,
+      (options) => {
+        starts++;
+        localOrigin = options.originUrl;
+        return {
+          child: createChildProcessFake(),
+          stop: async () => {},
+          getOutput: () => "",
+          publicUrl: Promise.resolve(publicUrl),
+          publicReady: Promise.resolve(publicUrl),
+          connectionReady: Promise.resolve(),
+        };
+      },
+    );
+    proxy.on("message", (data) => {
+      const message = RelayControlSchema.parse(JSON.parse(data.toString()));
+      if (message.type === "remote_file_tunnel_warm") tunnel.setWarm(message.enabled);
+      if (message.type === "remote_file_tunnel_request") void tunnel.issue(message);
+    });
+    const negotiate = (url: string) =>
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transport: "cloudflare" }),
+      });
+    let path: string | undefined;
+    try {
+      const scope = {
+        proxyId: "video-proxy",
+        bindingId: relay.registry.getClientBinding("video-client")!.bindingId,
+      };
+      const advertised = waitForControl(client, "remote_file_tunnel_endpoint");
+      client.send(
+        serializeControl({ type: "remote_file_tunnel_preference", scope, enabled: true }),
+      );
+      expect(await advertised).toMatchObject({ origin: publicUrl, scope });
+      expect(starts).toBe(1);
+      const health = await fetch(localOrigin + FILE_TUNNEL_HEALTH_PATH, { method: "HEAD" });
+      expect(health.status).toBe(204);
+      expect(health.headers.get(FILE_TUNNEL_HEALTH_HEADER)).toBe("1");
+      expect((await negotiate(await issueUrl())).status).toBe(400);
+      expect((await negotiate(origin + "/api/remote-files/unknown")).status).toBe(404);
+      const download = await negotiate(await issueUrl("video.mp4", "download"));
+      expect(download.status).toBe(200);
+      const downloadUrl = (await download.json()).url.replace(publicUrl, localOrigin);
+      expect((await fetch(localOrigin + "/files/invalid")).status).toBe(404);
+      expect(
+        (await fetch(downloadUrl, { method: "HEAD" })).headers.get("content-disposition"),
+      ).toMatch(/^attachment;/);
+      expect(Buffer.from(await (await fetch(downloadUrl)).arrayBuffer())).toEqual(contents);
+      const range = await fetch(downloadUrl, { headers: { range: "bytes=2-5" } });
+      expect(range.status).toBe(206);
+      expect(await range.text()).toBe(contents.subarray(2, 6).toString());
+      const issued = waitForControl(client, "remote_file_upload_url_response");
+      client.send(
+        serializeControl({
+          type: "remote_file_upload_url_request",
+          requestId: "upload-url",
+          sessionId: "s1",
+          kind: "file",
+          fileName: "data.bin",
+          mimeType: "application/octet-stream",
+          size: contents.length,
+        }),
+      );
+      const msg = await issued;
+      if (msg.type !== "remote_file_upload_url_response" || !msg.uploadUrl)
+        throw new Error("Missing upload URL");
+      const upload = await negotiate(origin + msg.uploadUrl);
+      expect(upload.status).toBe(200);
+      const uploadUrl = (await upload.json()).url.replace(publicUrl, localOrigin);
+      expect((await fetch(uploadUrl)).status).toBe(405);
+      expect((await fetch(uploadUrl, { method: "HEAD" })).headers.get("x-file-upload")).toBe(
+        "ready",
+      );
+      const write = (offset: number, body: Buffer) =>
+        fetch(uploadUrl + "?offset=" + offset, { method: "POST", body: Uint8Array.from(body) });
+      expect((await write(1, contents)).status).toBe(409);
+      expect((await (await write(0, contents.subarray(0, 3))).json()).bytes).toBe(3);
+      expect((await (await write(3, contents.subarray(3))).json()).bytes).toBe(contents.length);
+      const finish = () => fetch(uploadUrl + "?finish", { method: "POST" }).then((r) => r.json());
+      const receipt = await finish();
+      path = receipt.path;
+      expect(await finish()).toEqual(receipt);
+      expect(await readFile(path!)).toEqual(contents);
+      const cancelled = await negotiate(origin + msg.uploadUrl);
+      const cancelUrl = (await cancelled.json()).url.replace(publicUrl, localOrigin);
+      await fetch(cancelUrl + "?offset=0", { method: "POST", body: "abc" });
+      expect((await fetch(cancelUrl, { method: "DELETE" })).status).toBe(204);
+      expect((await fetch(cancelUrl + "?finish", { method: "POST" })).status).toBe(404);
+      expect(starts).toBe(1);
+      expect(bytesRead).toBe(0);
+      expect(proxyControls.some((msg) => msg.type === "remote_file_upload_stream_request")).toBe(
+        false,
+      );
+    } finally {
+      await tunnel.close();
+      if (path) await unlink(path);
+    }
+  });
 
   it("reuses one inline URL for initial playback, forward and backward seeks", async () => {
     const url = await issueUrl();

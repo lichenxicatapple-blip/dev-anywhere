@@ -383,6 +383,7 @@ export function handleProxyConnection(
         }),
       );
 
+      registry.syncFileTunnelDemand(proxyId);
       if (status === "reconnected") {
         notifyClientsProxyOnline(proxyId, registry, logger, chaos);
       }
@@ -403,6 +404,11 @@ export function handleProxyConnection(
         { proxyId: proxyWs.proxyId, kind: result.kind },
         "Message from superseded Proxy socket dropped",
       );
+      return;
+    }
+
+    if (result.kind === "control" && result.message.type === "remote_file_tunnel_endpoint") {
+      registry.publishFileTunnelEndpoint(proxyWs.proxyId, result.message.origin);
       return;
     }
 
@@ -523,6 +529,18 @@ export function handleProxyConnection(
       }
       if (proxyWs.proxyId && result.message.type === "remote_file_upload_stream_response") {
         remoteFileBridge?.handleProxyControl(proxyWs.proxyId, result.message);
+        return;
+      }
+      if (
+        proxyWs.proxyId &&
+        (result.message.type === "remote_file_direct_response" ||
+          result.message.type === "remote_file_tunnel_response")
+      ) {
+        remoteFileBridge?.handleFileNegotiationResult(proxyWs.proxyId, proxyWs, result.message);
+        return;
+      }
+      if (proxyWs.proxyId && result.message.type === "remote_file_channel_request") {
+        remoteFileBridge?.issueFileChannel(proxyWs.proxyId, proxyWs);
         return;
       }
       if (proxyWs.proxyId && result.message.type === "session_snapshot") {

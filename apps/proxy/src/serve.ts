@@ -46,8 +46,13 @@ import { handleTerminalConnection } from "./serve/terminal-ipc.js";
 import { createTerminalIpcAdmissionController } from "./serve/terminal-ipc-admission.js";
 import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
 import { createServeShutdown } from "./serve/shutdown.js";
+import { recoverInterruptedUploads } from "./serve/upload-storage.js";
 import { RemoteFileUploadManager } from "./serve/remote-file-upload.js";
 import { RemoteFileStreamManager } from "./serve/remote-file-stream.js";
+import { FileUploadReceiver } from "./serve/file-upload-receiver.js";
+import { CloudflareFileTunnel } from "./serve/cloudflare-file-tunnel.js";
+import { DirectFileTransfers } from "./serve/direct-file-transfer.js";
+import { RelayFileChannel } from "./serve/relay-file-channel.js";
 import { TerminalSubscriptionBacklog } from "./serve/terminal-subscription-backlog.js";
 import type { ProviderId } from "./providers/types.js";
 import { createRelayAutoUpdater } from "./auto-update.js";
@@ -139,6 +144,7 @@ function parseServiceOptions(argv: readonly string[]): ServiceOptions {
 export async function startService(options?: ServiceOptions): Promise<void> {
   ensureProfileWorkspace();
   await claimServiceRuntime();
+  await recoverInterruptedUploads();
   const instanceId = randomUUID();
 
   const permissionBroker = new PermissionBroker((sessionId) => {
@@ -340,6 +346,14 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relayConnection,
     sessionManager,
   });
+  const fileUploads = new FileUploadReceiver();
+  const directFileTransfers = new DirectFileTransfers(sessionManager, relayConnection, fileUploads);
+  const cloudflareFileTunnel = new CloudflareFileTunnel(
+    sessionManager,
+    relayConnection,
+    fileUploads,
+  );
+  const relayFileChannel = new RelayFileChannel(relayUrl, relayConnection, sessionManager);
 
   relayConnection.on("stream_connection", (connectionId: string) => {
     previewRuntime.register(connectionId);
@@ -379,6 +393,9 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     setAgentCliPath,
     remoteFileStreamManager,
     remoteFileUploadManager,
+    directFileTransfers,
+    cloudflareFileTunnel,
+    relayFileChannel,
     terminalSubscriptionBacklog,
     previewRuntime,
   });
@@ -390,6 +407,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     }
   });
   relayConnection.on("connected", () => {
+    relayFileChannel.request();
     // fire-and-forget 但显式吞掉 rejection，否则 reinitializeOnReconnect 内部任意 IO 异常
     // 或 schema 校验错误会变 unhandledRejection，Node 默认终止整个 serve 进程。
     // 失败影响面: agent-cli-status / proxy_register_response 后的状态推送丢失, client 在
@@ -408,6 +426,10 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   relayConnection.on("disconnected", () => {
     previewRuntime.disconnectRelay();
     remoteFileStreamManager.cancelAll();
+    remoteFileUploadManager.cancelAll();
+    directFileTransfers.closeAll();
+    void cloudflareFileTunnel.close();
+    relayFileChannel.close();
     broadcastBridgeStatus(false);
   });
 
@@ -485,7 +507,9 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     sessionManagerStopReaper: () => sessionManager.stopReaper(),
     relayRouterDestroy: () => relayRouter.destroy(),
     previewRuntimeDetach: () => previewRuntime.close(),
-    hookServerClose: () => hookRuntime.hookServer.close(),
+    hookServerClose: async () => {
+      await Promise.all([hookRuntime.hookServer.close(), cloudflareFileTunnel.close()]);
+    },
     relayConnectionClose: () => relayConnection.close(),
     workerRegistryDestroyAll: () => workerRegistry.destroyAll(),
     terminalAdmissionDestroyAll: () => terminalAdmission.destroyAll(),

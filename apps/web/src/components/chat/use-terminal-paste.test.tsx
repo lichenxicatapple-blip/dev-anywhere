@@ -135,7 +135,11 @@ describe("useTerminalPaste", () => {
 
     expect(event.preventDefault).toHaveBeenCalledOnce();
     expect(event.stopPropagation).toHaveBeenCalledOnce();
-    expect(relayUploadClipboardImage).toHaveBeenCalledExactlyOnceWith("s1", file);
+    expect(relayUploadClipboardImage).toHaveBeenCalledExactlyOnceWith(
+      "s1",
+      file,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(relayUploadFile).not.toHaveBeenCalled();
     expect(sendRemoteInputRaw).toHaveBeenCalledExactlyOnceWith(
       "s1",

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { SessionManager } from "#src/serve/session-manager.js";
 import * as historyMetadata from "#src/serve/session-history-metadata.js";
@@ -9,7 +9,9 @@ import {
   TERMINAL_IPC_PROTOCOL_VERSION,
   WORKER_IPC_PROTOCOL_VERSION,
 } from "#src/ipc/ipc-protocol.js";
-import { SessionState } from "@dev-anywhere/shared";
+import { resolveRemoteFilePath } from "#src/serve/remote-file-path.js";
+import { tildify } from "#src/common/paths.js";
+import { providerValues, SessionState } from "@dev-anywhere/shared";
 
 function makeTmpDir(): string {
   return mkdtempSync(join(tmpdir(), "session-mgr-test-"));
@@ -864,7 +866,7 @@ describe("SessionManager", () => {
     });
   });
 
-  describe("updateTerminalCwd", () => {
+  describe("updateSessionCwd", () => {
     it("updates and persists an absolute working directory for a pure terminal", () => {
       const session = manager.createSession(
         "terminal",
@@ -877,14 +879,62 @@ describe("SessionManager", () => {
         "proxy-hosted",
       );
 
-      expect(manager.updateTerminalCwd(session.id, "/Users/dev/My Project/../repo")).toBe(true);
+      expect(manager.updateSessionCwd(session.id, "/Users/dev/My Project/../repo")).toBe(true);
       expect(manager.getSession(session.id)?.cwd).toBe("/Users/dev/repo");
 
       const persisted = JSON.parse(readFileSync(persistPath, "utf-8"));
       expect(persisted).toContainEqual(expect.objectContaining({ cwd: "/Users/dev/repo" }));
     });
 
-    it("ignores relative paths, unchanged paths, and agent sessions", () => {
+    it.each(providerValues)(
+      "uses the confirmed %s directory for the path title and the next file click",
+      (provider) => {
+        const before = makeTmpDir();
+        const after = join(before, "new project");
+        mkdirSync(after);
+        writeFileSync(join(before, "README.md"), "old");
+        writeFileSync(join(after, "README.md"), "new");
+        const session = manager.createSession(
+          "agent",
+          "pty",
+          provider,
+          before,
+          ALIVE_PID,
+          tildify(before),
+          undefined,
+          "proxy-hosted",
+        );
+        expect(manager.updateSessionCwd(session.id, after)).toBe(true);
+        expect(session.name).toBe(tildify(after));
+        expect(readFileSync(resolveRemoteFilePath("./README.md", session.cwd), "utf8")).toBe("new");
+        manager.renameSession(session.id, "Pinned");
+        manager.updateSessionCwd(session.id, before);
+        expect(session.name).toBe("Pinned");
+      },
+    );
+
+    it("retains a Claude hook update when a PTY reconnects with its launch directory", () => {
+      const claim = {
+        kind: "agent",
+        provider: "claude",
+        ptyOwner: "proxy-hosted",
+        cwd: "/before",
+        name: "/before",
+        pid: ALIVE_PID,
+      } as const;
+      const { session } = manager.claimPtySession(claim);
+      const reconnect = { ...claim, sessionId: session.id };
+      manager.updateSessionCwd(session.id, "/after");
+      expect(manager.claimPtySession(reconnect).session.cwd).toBe("/after");
+      manager.releasePtyBinding(session.id, ALIVE_PID);
+      expect(manager.updateSessionCwd(session.id, "/elsewhere")).toBe(true);
+      expect(manager.claimPtySession(reconnect).session).toMatchObject({
+        cwd: "/elsewhere",
+        name: "/elsewhere",
+      });
+    });
+
+    it("ignores relative and unchanged paths", () => {
       const terminal = manager.createSession(
         "terminal",
         "pty",
@@ -895,22 +945,9 @@ describe("SessionManager", () => {
         undefined,
         "proxy-hosted",
       );
-      const agent = manager.createSession(
-        "agent",
-        "pty",
-        "claude",
-        "/Users/dev",
-        ALIVE_PID,
-        undefined,
-        undefined,
-        "local-terminal",
-      );
-
-      expect(manager.updateTerminalCwd(terminal.id, "relative/path")).toBe(false);
-      expect(manager.updateTerminalCwd(terminal.id, "/Users/dev")).toBe(false);
-      expect(manager.updateTerminalCwd(agent.id, "/tmp")).toBe(false);
+      expect(manager.updateSessionCwd(terminal.id, "relative/path")).toBe(false);
+      expect(manager.updateSessionCwd(terminal.id, "/Users/dev")).toBe(false);
       expect(manager.getSession(terminal.id)?.cwd).toBe("/Users/dev");
-      expect(manager.getSession(agent.id)?.cwd).toBe("/Users/dev");
     });
   });
 

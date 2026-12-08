@@ -8,6 +8,8 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,6 +20,7 @@ import type { FileSystemRoot } from "@dev-anywhere/shared";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import type { RelayClient } from "@/services/relay-client";
 import { cn } from "@/lib/utils";
+import { ExpandablePanel } from "@/components/ui/expandable-panel";
 import { resolvePickerTarget } from "@/lib/file-path-picker-target";
 import { formatRemotePath } from "@/lib/format-remote-path";
 import {
@@ -103,6 +106,9 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
     new Map<string, ReturnType<RelayClient["requestDirectoryList"]>>(),
   );
   const [createOpen, setCreateOpen] = useState(false);
+  const createPanelId = useId();
+  const createButtonRef = useRef<HTMLButtonElement>(null);
+  const createNameRef = useRef<HTMLInputElement>(null);
   const [newDirName, setNewDirName] = useState("");
   const [creatingDir, setCreatingDir] = useState(false);
   const [loadFailure, setLoadFailure] = useState<{ path: string; message: string } | null>(null);
@@ -110,6 +116,18 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
   const [locationsOpen, setLocationsOpen] = useState(false);
   const [roots, setRoots] = useState<FileSystemRoot[] | null>(null);
   const [locationsError, setLocationsError] = useState<string | null>(null);
+  const showCreateForm = mode === "select" && !!onCreateDirectory && createOpen && !locationsOpen;
+
+  useLayoutEffect(() => {
+    if (showCreateForm) createNameRef.current?.focus({ preventScroll: true });
+  }, [showCreateForm]);
+
+  const cancelCreate = useCallback(() => {
+    if (creatingDir) return;
+    createButtonRef.current?.focus({ preventScroll: true });
+    setCreateOpen(false);
+    setNewDirName("");
+  }, [creatingDir]);
 
   useEffect(() => {
     if (!locationsOpen) return;
@@ -308,7 +326,7 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
 
   async function handleCreateDirectory() {
     const targetPath = joinRemoteChildDirectory(absolutePath, newDirName);
-    if (!targetPath || !onCreateDirectory) return;
+    if (!targetPath || !onCreateDirectory || creatingDir) return;
     setCreatingDir(true);
     try {
       const createdPath = await onCreateDirectory(targetPath);
@@ -430,8 +448,11 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
               <span className="flex shrink-0 items-center gap-4">
                 {onCreateDirectory ? (
                   <button
+                    ref={createButtonRef}
                     type="button"
                     data-slot="file-path-picker-create-directory-toggle"
+                    aria-controls={createPanelId}
+                    aria-expanded={showCreateForm}
                     className="inline-flex min-h-11 min-w-11 items-center justify-end px-0 text-right text-xs font-medium text-primary hover:underline focus-visible:underline focus-visible:outline-none disabled:cursor-not-allowed disabled:text-muted-foreground disabled:no-underline md:min-h-8 md:min-w-0"
                     disabled={!absolutePath || creatingDir}
                     onClick={() => setCreateOpen((value) => !value)}
@@ -453,10 +474,18 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
               </span>
             ) : null}
           </div>
-          {createOpen && !locationsOpen ? (
-            <div className="mt-2 flex items-center gap-2">
+          {onCreateDirectory && (
+            <ExpandablePanel
+              id={createPanelId}
+              open={showCreateForm}
+              onEscape={cancelCreate}
+              className="flex items-center gap-2 pt-2"
+            >
               <input
+                ref={createNameRef}
                 type="text"
+                aria-label="目录名称"
+                readOnly={creatingDir}
                 data-slot="file-path-picker-create-directory-name"
                 value={newDirName}
                 onChange={(e) => setNewDirName(e.target.value)}
@@ -464,10 +493,6 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleCreateDirectory();
-                  }
-                  if (e.key === "Escape") {
-                    setCreateOpen(false);
-                    setNewDirName("");
                   }
                 }}
                 placeholder="目录名称"
@@ -485,8 +510,8 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
               >
                 {creatingDir ? "创建中..." : "创建目录"}
               </button>
-            </div>
-          ) : null}
+            </ExpandablePanel>
+          )}
         </div>
       ) : (
         <div className="flex items-center gap-3 border-b border-border/70 px-3">

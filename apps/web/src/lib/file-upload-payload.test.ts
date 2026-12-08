@@ -12,7 +12,7 @@ const {
   uploadFile: vi.fn(),
   uploadClipboardImage: vi.fn(),
   compressLargeImageForUpload: vi.fn(async (file: File) => file),
-  toastLoading: vi.fn(() => "loading-id"),
+  toastLoading: vi.fn<(message: string, options?: { action?: { onClick(): void } }) => string>(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   toastDismiss: vi.fn(),
@@ -84,11 +84,37 @@ describe("uploadFilesAndShowToast", () => {
     expect(events).toEqual(["prepare first", "publish first", "prepare second", "publish second"]);
     expect(onUploaded).toHaveBeenNthCalledWith(1, first, "uploads/first.txt");
     expect(onUploaded).toHaveBeenNthCalledWith(2, second, "uploads/second.txt");
-    expect(toastLoading.mock.calls).toEqual([
-      ["正在上传 same.txt (1/2)"],
-      ["正在上传 same.txt (2/2)", { id: "loading-id" }],
-    ]);
+    expect(toastLoading).toHaveBeenNthCalledWith(
+      1,
+      "正在上传 same.txt (1/2)",
+      expect.objectContaining({ action: expect.objectContaining({ label: "取消" }) }),
+    );
+    expect(toastLoading).toHaveBeenNthCalledWith(
+      2,
+      "正在上传 same.txt (2/2)",
+      expect.objectContaining({ id: "loading-id" }),
+    );
     expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("已上传 2 个文件", { id: "loading-id" });
+  });
+
+  it("aborts the active transfer and skips the rest of the batch on cancellation", async () => {
+    uploadFile.mockImplementation(
+      (_sessionId, _file, { signal }: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+    );
+    const pending = uploadFilesAndShowToast({
+      relay,
+      sessionId: "s1",
+      files: [makeFile("first.bin"), makeFile("second.bin")],
+    });
+    await vi.waitFor(() => expect(uploadFile).toHaveBeenCalledTimes(1));
+    toastLoading.mock.calls[0]![1]!.action!.onClick();
+    await expect(pending).resolves.toEqual([]);
+    expect(uploadFile).toHaveBeenCalledTimes(1);
+    expect(toastDismiss).toHaveBeenCalledExactlyOnceWith("loading-id");
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it("continues after rejected uploads, server errors and preparation errors, reporting filenames together", async () => {
@@ -147,8 +173,12 @@ describe("uploadFilesAndShowToast", () => {
       clipboard: true,
     });
 
-    expect(uploadClipboardImage.mock.calls).toEqual(files.slice(0, 4).map((file) => ["s1", file]));
-    expect(uploadFile.mock.calls).toEqual(files.slice(4).map((file) => ["s1", file]));
+    expect(uploadClipboardImage.mock.calls.map((call) => call.slice(0, 2))).toEqual(
+      files.slice(0, 4).map((file) => ["s1", file]),
+    );
+    expect(uploadFile.mock.calls.map((call) => call.slice(0, 2))).toEqual(
+      files.slice(4).map((file) => ["s1", file]),
+    );
     expect(result.map(({ file }) => file)).toEqual(files);
     expect(result.map(({ path }) => path)).toEqual(
       types.map((_, index) => `${index < 4 ? "clipboard" : "uploads"}/file-${index}`),
@@ -177,9 +207,16 @@ describe("uploadFilesAndShowToast", () => {
         }),
       ).resolves.toEqual([{ file: original, path: "uploaded/large.webp" }]);
 
-      expect(endpoint).toHaveBeenCalledExactlyOnceWith("s1", compressed);
+      expect(endpoint).toHaveBeenCalledExactlyOnceWith(
+        "s1",
+        compressed,
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
       expect(onUploaded).toHaveBeenCalledExactlyOnceWith(original, "uploaded/large.webp");
-      expect(toastLoading).toHaveBeenCalledWith("正在压缩并上传 large.png (1/1)");
+      expect(toastLoading).toHaveBeenCalledWith(
+        "正在压缩并上传 large.png (1/1)",
+        expect.objectContaining({ action: expect.objectContaining({ label: "取消" }) }),
+      );
     },
   );
 

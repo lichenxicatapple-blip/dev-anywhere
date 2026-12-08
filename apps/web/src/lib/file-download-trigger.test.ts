@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ControlErrorCode } from "@dev-anywhere/shared";
 import type { ControlErrorCode as ControlErrorCodeType } from "@dev-anywhere/shared";
+import { useAppStore } from "@/stores/app-store";
 import { triggerFileDownload } from "./file-download-trigger";
 import type { RelayClient } from "@/services/relay-client";
 
@@ -9,16 +10,19 @@ function makeRelayWithResponse(
     success: boolean;
     path: string;
     url: string;
+    size: number;
     error: string;
     errorCode: ControlErrorCodeType;
   }>,
 ): RelayClient {
   return {
+    fileTunnel: { readyOrigin: "https://test-files.trycloudflare.com" },
     requestRemoteFileUrl: vi.fn().mockResolvedValue({
       sessionId: "s1",
       success: resp.success ?? true,
       path: resp.path ?? "/tmp/x.log",
       url: resp.url,
+      size: resp.size,
       error: resp.error,
       errorCode: resp.errorCode,
     }),
@@ -50,6 +54,72 @@ describe("triggerFileDownload", () => {
     expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(relay.requestRemoteFileUrl).toHaveBeenCalledWith("s1", "/tmp/build.log", "download");
   });
+
+  it.each([true, false])(
+    "checks the Cloudflare route before handing off a browser download (reachable %s)",
+    async (reachable) => {
+      const relayUrl = "/api/remote-files/token";
+      const url = "https://test-files.trycloudflare.com/files/" + "a".repeat(32);
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ url }))
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: reachable ? 200 : 404,
+            headers: { "content-disposition": "attachment; filename=build.log" },
+          }),
+        );
+      vi.stubGlobal("fetch", fetchMock);
+      useAppStore.getState().setCloudflareFileTransferEnabled(true);
+      let target = "";
+      clickSpy.mockImplementation(function (this: HTMLAnchorElement) {
+        target = this.getAttribute("href")!;
+      });
+      try {
+        const result = await triggerFileDownload({
+          relay: makeRelayWithResponse({ url: relayUrl, size: 4_000_001 }),
+          sessionId: "s1",
+          path: "build.log",
+        });
+        expect(result.ok).toBe(true);
+        expect(fetchMock.mock.calls[0]![1].body).toBe(JSON.stringify({ transport: "cloudflare" }));
+        expect(fetchMock.mock.calls[1]![1].method).toBe("HEAD");
+        expect(target).toBe(reachable ? url : relayUrl);
+      } finally {
+        useAppStore.getState().setCloudflareFileTransferEnabled(false);
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([0, 3_999_999, 4_000_000, undefined])(
+    "downloads through Relay without probing either route when size is %s",
+    async (size) => {
+      const fetchMock = vi.fn();
+      const peer = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("RTCPeerConnection", peer);
+      vi.stubGlobal(
+        "navigator",
+        Object.create(navigator, { serviceWorker: { value: { controller: {} } } }),
+      );
+      useAppStore.getState().setCloudflareFileTransferEnabled(true);
+      try {
+        const url = "/api/remote-files/small";
+        await triggerFileDownload({
+          relay: makeRelayWithResponse({ url, size }),
+          sessionId: "s1",
+          path: "x",
+        });
+        expect(clickSpy).toHaveBeenCalledOnce();
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(peer).not.toHaveBeenCalled();
+      } finally {
+        useAppStore.getState().setCloudflareFileTransferEnabled(false);
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("returns an error with the requested path when proxy reports failure", async () => {
     const relay = makeRelayWithResponse({

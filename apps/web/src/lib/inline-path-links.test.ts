@@ -2,6 +2,29 @@ import { describe, expect, it } from "vitest";
 import { findInlinePathLinks } from "./inline-path-links";
 
 describe("inline path link detection", () => {
+  it.each([
+    [
+      "Read",
+      "~/.gemini/antigravity-cli/brain/dbe011c9-d069-49cf-85f3-5467442ea58d/scratch/kf_vlm_audit/batch_3.jpg",
+      "image",
+    ],
+    ["查看", "~/shots/batch_(3).jpg", "image"],
+    ["Open", "docs/(draft)/report(2).txt", "file"],
+    ["", "(first).png", "image"],
+    ["", "~/draft(report.txt", "file"],
+  ])("links only the path in %s(%s)", (label, path, kind) => {
+    const prefix = label ? label + "(" : "";
+    const text = prefix + path + (label ? ")" : "");
+    expect(findInlinePathLinks(text)).toEqual([
+      { kind, path, start: prefix.length, end: prefix.length + path.length },
+    ]);
+  });
+
+  it("keeps remote URLs out of local file actions when parentheses are present", () => {
+    expect(findInlinePathLinks("Open(https://example.com/a.jpg)")).toEqual([]);
+    expect(findInlinePathLinks("https://example.com/album(first.jpg)")).toEqual([]);
+  });
+
   it("classifies a video as a single preview action alongside images and files", () => {
     const text = "demo.mp4 ./shot.png README.md";
     expect(findInlinePathLinks(text)).toEqual([

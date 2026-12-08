@@ -754,6 +754,13 @@ export function handleClientConnection(
         return;
       }
 
+      if (msg.type === "remote_file_tunnel_preference") {
+        if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
+          registry.setFileTunnelPreference(clientWs, msg.scope.proxyId, msg.enabled);
+        }
+        return;
+      }
+
       if (msg.type === "relay_client_list_request") {
         handleRelayClientListRequest(clientWs, registry, msg.requestId);
         return;
@@ -870,6 +877,7 @@ export function handleClientConnection(
                 path: result.path,
                 success: true,
                 url: result.url,
+                size: result.size,
                 expiresAt: result.expiresAt,
               }),
             );

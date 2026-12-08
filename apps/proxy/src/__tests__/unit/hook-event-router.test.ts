@@ -1,10 +1,33 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MessageEnvelopeSchema, RelayControlSchema, SessionState } from "@dev-anywhere/shared";
 import { HookEventRouter } from "#src/serve/hook-event-router.js";
 import { AgentStatusRegistry } from "#src/serve/agent-status-registry.js";
 import { createRelayConnectionFake } from "./test-fakes.js";
 
 describe("HookEventRouter", () => {
+  it("uses the new main-session directory from Claude's CwdChanged hook", () => {
+    const updateSessionCwd = vi.fn(() => true);
+    const router = new HookEventRouter({
+      relayConnection: createRelayConnectionFake().relayConnection,
+      agentStatusRegistry: new AgentStatusRegistry(),
+      changeSessionState: () => false,
+      updateSessionCwd,
+    });
+    router.handle({
+      sessionId: "s1",
+      provider: "claude",
+      event: "PostToolUse",
+      payload: { tool_input: { cwd: "/only-this-tool" } },
+    });
+    router.handle({
+      sessionId: "s1",
+      provider: "claude",
+      event: "CwdChanged",
+      payload: { old_cwd: "/before", new_cwd: "/after" },
+    });
+    expect(updateSessionCwd.mock.calls).toEqual([["s1", "/after"]]);
+  });
+
   it("maps lifecycle hook events to session state", () => {
     const states: Array<[string, SessionState]> = [];
     const relay = createRelayConnectionFake();

@@ -2,6 +2,8 @@ import { isProviderId } from "@dev-anywhere/shared";
 import type { Socket } from "node:net";
 import { readTtySize, notifyUser } from "./terminal/tty.js";
 import { PtyManager } from "./terminal/pty-manager.js";
+import { CodexTerminalDirectory } from "./common/codex-terminal-directory.js";
+import { withSystemHttpProxy } from "./common/system-http-proxy.js";
 import { resolveTerminalCwd } from "./terminal/cwd.js";
 import {
   ensureService,
@@ -19,6 +21,7 @@ import { swapServeSocket } from "./terminal/serve-socket-swap.js";
 import {
   appendPtySemanticTextTail,
   extractOscSequences,
+  OscWorkingDirectoryTracker,
   extractOscSignals,
   extractTextSignals,
 } from "./common/osc-extractor.js";
@@ -83,6 +86,10 @@ class TerminalSession {
     onTransition: (from, to) => log.info({ from, to }, "Terminal state transition"),
   });
   private readonly sessionCwd = resolveTerminalCwd();
+  private readonly cwdTracker = new OscWorkingDirectoryTracker();
+  private codexDirectory?: CodexTerminalDirectory;
+  private pendingCwd?: string;
+  private registeredSocket?: Socket;
   // socket 在 run() 中连上 serve 后首次赋值；reconnect 会重新赋值为新实例
   private socket!: Socket;
   private sessionId: string | null = null;
@@ -134,6 +141,13 @@ class TerminalSession {
       terminalProtocolVersion: TERMINAL_IPC_PROTOCOL_VERSION,
     });
 
+    if (this.provider.id === "codex") {
+      this.codexDirectory = await CodexTerminalDirectory.prepare(
+        this.providerArgs,
+        this.sessionCwd,
+        withSystemHttpProxy(process.env),
+      );
+    }
     await this.createSession();
     const initialSize = this.initRenderSequencer();
     this.cleanupAndExit = createExitHandler({
@@ -142,6 +156,7 @@ class TerminalSession {
       getSessionId: () => this.sessionId,
       stopIdleChecker: () => this.idleChecker?.stop(),
       disposeRenderResources: () => {
+        this.codexDirectory?.dispose();
         this.disposePendingRenderData();
         this.renderSequencer?.dispose();
         this.renderSequencer = null;
@@ -155,6 +170,8 @@ class TerminalSession {
     this.socket.write(
       serializeIpc({ type: "pty_register", sessionId: this.sessionId!, pid: process.pid }),
     );
+    this.registeredSocket = this.socket;
+    this.flushCwd();
     this.replayCurrentPtyState();
     this.fsm.transitionTo(TerminalState.RUNNING);
     this.setupIdleCheck();
@@ -195,7 +212,12 @@ class TerminalSession {
       { sessionId: this.sessionId, cols, rows },
       "Session created, initializing PTY render sequencer",
     );
-    this.renderSequencer = new PtyRenderSequencer({ cols, rows });
+    this.renderSequencer = new PtyRenderSequencer({
+      cols,
+      rows,
+      onTitleChange: (title) =>
+        this.codexDirectory?.observeTitle(title, (cwd) => this.reportCwd(cwd)),
+    });
     this.xtermHistoryCompat = createCodexXtermHistoryCompat(this.provider.id, rows, process.env);
     return { cols, rows };
   }
@@ -203,7 +225,7 @@ class TerminalSession {
   private startPtyManager(initialSize: { cols: number; rows: number }): void {
     this.ptyManager = new PtyManager({
       provider: this.provider,
-      providerArgs: this.providerArgs,
+      providerArgs: this.codexDirectory?.launchArgs(this.providerArgs) ?? this.providerArgs,
       cwd: this.sessionCwd,
       initialSize,
       hook: this.hookContext ?? undefined,
@@ -251,8 +273,10 @@ class TerminalSession {
     this.synchronizedOutput.push(renderData);
     this.reportXtermHistoryCompatRewrite(previousRewriteCount);
 
+    const cwd = this.cwdTracker.push(data);
+    if (cwd) this.reportCwd(cwd);
     const oscSequences = extractOscSequences(data);
-    const oscSignal = extractOscSignals(data, this.provider.id);
+    const oscSignal = extractOscSignals(data, this.provider.id, !!this.codexDirectory);
     this.semanticTextTail = appendPtySemanticTextTail(this.semanticTextTail, data);
     const textSignal = oscSignal
       ? null
@@ -333,6 +357,26 @@ class TerminalSession {
     } else {
       log.debug(payload, "Codex xterm history transaction rewritten");
     }
+  }
+
+  private reportCwd(cwd: string): void {
+    this.pendingCwd = cwd;
+    this.flushCwd();
+  }
+
+  private flushCwd(): void {
+    if (
+      !this.pendingCwd ||
+      !this.sessionId ||
+      this.remoteDetached ||
+      this.registeredSocket !== this.socket ||
+      !this.socket.writable
+    )
+      return;
+    this.socket.write(
+      serializeIpc({ type: "pty_cwd_change", sessionId: this.sessionId, cwd: this.pendingCwd }),
+    );
+    this.pendingCwd = undefined;
   }
 
   private sendTerminalTitle(title: string): void {
@@ -542,6 +586,8 @@ class TerminalSession {
               this.socket.write(
                 serializeIpc({ type: "pty_register", sessionId: this.sessionId, pid: process.pid }),
               );
+              this.registeredSocket = this.socket;
+              this.flushCwd();
               this.replayCurrentPtyState();
               this.fsm.transitionTo(TerminalState.RUNNING);
               log.info({ sessionId: this.sessionId }, "Session re-registered after reconnect");

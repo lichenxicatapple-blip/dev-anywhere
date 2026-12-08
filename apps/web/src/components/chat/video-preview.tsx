@@ -30,8 +30,9 @@ export function VideoPreviewDialog({
     if (!relay) return;
     const toastId = toast.loading(`下载 ${state.path} ...`);
     try {
-      const result = await triggerFileDownload({ relay, sessionId, path: state.path });
+      const result = await triggerFileDownload({ relay, sessionId, path: state.path, toastId });
       if (result.ok) toast.success(`已开始下载 ${state.path}`, { id: toastId });
+      else if ("cancelled" in result) toast.dismiss(toastId);
       else toast.error(result.error, { id: toastId });
     } catch {
       toast.error("下载失败，请稍后重试", { id: toastId });

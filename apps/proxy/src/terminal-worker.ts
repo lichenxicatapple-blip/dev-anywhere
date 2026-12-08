@@ -1,4 +1,5 @@
 import type { Socket } from "node:net";
+import { CodexTerminalDirectory } from "./common/codex-terminal-directory.js";
 import { existsSync } from "node:fs";
 import { flushLogger } from "@dev-anywhere/shared/logger";
 import { ControlErrorCode } from "@dev-anywhere/shared";
@@ -39,7 +40,9 @@ class TerminalWorker {
   private runtime: PtyRuntime | null = null;
   private exiting = false;
   private approvalWaiting = false;
-  private currentCwd: string;
+  private currentCwd?: string;
+  private cwdNeedsSync = false;
+  private registeredSocket?: Socket;
   private readonly reconnectSupervisor = new ReconnectSupervisor({
     initialDelayMs: 1_000,
     maxDelayMs: 5_000,
@@ -48,9 +51,7 @@ class TerminalWorker {
   constructor(
     private readonly identity: TerminalWorkerCliArgs,
     private readonly bootstrap: TerminalWorkerBootstrap,
-  ) {
-    this.currentCwd = bootstrap.cwd;
-  }
+  ) {}
 
   async run(): Promise<void> {
     process.on("SIGTERM", () => this.shutdown(143));
@@ -58,10 +59,16 @@ class TerminalWorker {
     // This worker belongs to an existing daemon; bootstrap must not revive a stopped service.
     this.socket = await ensureService("connect-only");
     await this.admit(this.socket);
+    const bootstrap = this.bootstrap;
+    const codexDirectory =
+      bootstrap.kind === "agent" && bootstrap.provider === "codex"
+        ? await CodexTerminalDirectory.prepare(bootstrap.args, bootstrap.cwd, process.env)
+        : undefined;
+    if (this.exiting) return;
     this.setupSocketHandlers(this.socket);
     await this.registerWithServe();
     try {
-      this.startPty();
+      this.startPty(codexDirectory);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log.error(
@@ -91,7 +98,7 @@ class TerminalWorker {
       type: "session_create_request" as const,
       protocolVersion: TERMINAL_IPC_PROTOCOL_VERSION,
       mode: "pty" as const,
-      cwd: this.currentCwd,
+      cwd: this.currentCwd ?? this.bootstrap.cwd,
       pid: process.pid,
       sessionId: this.identity.sessionId,
       name: this.bootstrap.name,
@@ -118,11 +125,13 @@ class TerminalWorker {
     this.socket.write(
       serializeIpc({ type: "pty_register", sessionId: this.identity.sessionId, pid: process.pid }),
     );
+    this.registeredSocket = this.socket;
+    this.flushCwd();
     this.runtime?.replaySemanticState();
     log.info({ sessionId: this.identity.sessionId }, "Terminal worker registered with serve");
   }
 
-  private startPty(): void {
+  private startPty(codexDirectory?: CodexTerminalDirectory): void {
     if (this.runtime) return;
     const { sessionId } = this.identity;
     const bootstrap = this.bootstrap;
@@ -143,6 +152,7 @@ class TerminalWorker {
             args: bootstrap.args,
             permissionMode: bootstrap.permissionMode,
             nativeSessionId: bootstrap.nativeSessionId,
+            codexDirectory,
             hook: bootstrap.hook,
           },
       {
@@ -156,9 +166,10 @@ class TerminalWorker {
           this.send({ type: "pty_resize", sessionId, cols, rows, outputSeq }),
         title: (title) => this.send({ type: "pty_title_change", sessionId, title }),
         cwd: (cwd) => {
-          if (cwd === this.currentCwd) return;
+          if (this.identity.kind === "terminal" && cwd === this.currentCwd) return;
           this.currentCwd = cwd;
-          this.send({ type: "pty_cwd_change", sessionId, cwd });
+          this.cwdNeedsSync = true;
+          this.flushCwd();
         },
         semantic: (state, seq, meta) =>
           this.send({ type: "pty_semantic_event", sessionId, state, seq, ...meta }),
@@ -167,6 +178,18 @@ class TerminalWorker {
     );
     this.runtime.setApprovalWaiting(this.approvalWaiting);
     this.runtime.start();
+  }
+
+  private flushCwd(): void {
+    if (
+      !this.cwdNeedsSync ||
+      !this.currentCwd ||
+      this.registeredSocket !== this.socket ||
+      !this.socket?.writable
+    )
+      return;
+    this.send({ type: "pty_cwd_change", sessionId: this.identity.sessionId, cwd: this.currentCwd });
+    this.cwdNeedsSync = false;
   }
 
   private send(message: IpcMessage): void {

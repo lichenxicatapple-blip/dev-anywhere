@@ -198,7 +198,13 @@ export function useRelaySetup(): void {
     const timers = createPhaseMachineTimers();
     timersRef.current = timers;
 
+    const unsubscribeFilePreference = useAppStore.subscribe((state, previous) => {
+      if (state.cloudflareFileTransferEnabled !== previous.cloudflareFileTransferEnabled) {
+        relay.syncFileTunnelPreference(state.cloudflareFileTransferEnabled);
+      }
+    });
     const unsubStatus = ws.onStatusChange((connected, status) => {
+      if (!connected) relay.fileTunnel.setEndpoint(null);
       handleWsStatusChange(connected, timersRef.current!, relayRef.current!, status);
     });
 
@@ -238,6 +244,8 @@ export function useRelaySetup(): void {
         );
         activeRelayReconnectController = null;
       }
+      unsubscribeFilePreference();
+      relay.fileTunnel.setEndpoint(null);
       unsubStatus();
       unsubRelay();
       unregisterChat();

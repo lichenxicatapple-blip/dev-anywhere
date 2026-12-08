@@ -101,7 +101,11 @@ describe("InputBar clipboard image paste", () => {
 
     expect(event.defaultPrevented).toBe(true);
     await waitFor(() => {
-      expect(uploadClipboardImage).toHaveBeenCalledWith("s1", file);
+      expect(uploadClipboardImage).toHaveBeenCalledWith(
+        "s1",
+        file,
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
     });
     await waitFor(() => {
       expect(getByRole("img", { name: "shot.png" })).toBeTruthy();
@@ -295,7 +299,11 @@ describe("InputBar attach file picker", () => {
     fireEvent.change(input);
 
     await waitFor(() => expect(uploadFile).toHaveBeenCalledTimes(1));
-    expect(uploadFile).toHaveBeenCalledWith("s1", file);
+    expect(uploadFile).toHaveBeenCalledWith(
+      "s1",
+      file,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     await waitFor(() => expect(getByText("notes.txt")).toBeTruthy());
     expect(useChatStore.getState().bySessionId.s1?.inputDraft).toBe("see ");
     expect(textarea.value).toBe("see ");
@@ -455,7 +463,11 @@ describe("InputBar attach file picker", () => {
     fireEvent(textarea, event);
 
     await waitFor(() => expect(uploadFile).toHaveBeenCalledTimes(1));
-    expect(uploadFile).toHaveBeenCalledWith("s1", file);
+    expect(uploadFile).toHaveBeenCalledWith(
+      "s1",
+      file,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     await waitFor(() =>
       expect(useChatStore.getState().bySessionId.s1?.draftAttachments).toEqual([
         expect.objectContaining({

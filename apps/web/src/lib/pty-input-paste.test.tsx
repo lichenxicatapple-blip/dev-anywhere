@@ -192,7 +192,11 @@ describe("PTY browser clipboard and xterm keyboard routing", () => {
     await vi.waitFor(() => {
       expect(sendRawInput).toHaveBeenCalledExactlyOnceWith("s1", "@uploads/browser.png ");
     });
-    expect(uploadImage).toHaveBeenCalledExactlyOnceWith("s1", image);
+    expect(uploadImage).toHaveBeenCalledExactlyOnceWith(
+      "s1",
+      image,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(uploadFile).not.toHaveBeenCalled();
   });
 
@@ -214,10 +218,15 @@ describe("PTY browser clipboard and xterm keyboard routing", () => {
         "@uploads/notes.txt @clipboard/browser.png @uploads/source.zip ",
       );
     });
-    expect(uploadImage).toHaveBeenCalledExactlyOnceWith("s1", image);
+    expect(uploadImage).toHaveBeenCalledExactlyOnceWith(
+      "s1",
+      image,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(uploadFile).toHaveBeenCalledTimes(2);
-    expect(uploadFile).toHaveBeenNthCalledWith(1, "s1", document);
-    expect(uploadFile).toHaveBeenNthCalledWith(2, "s1", archive);
+    const transfer = expect.objectContaining({ signal: expect.any(AbortSignal) });
+    expect(uploadFile).toHaveBeenNthCalledWith(1, "s1", document, transfer);
+    expect(uploadFile).toHaveBeenNthCalledWith(2, "s1", archive, transfer);
   });
 
   it.each(["android", "ipad"] as const)(

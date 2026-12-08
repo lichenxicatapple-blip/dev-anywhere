@@ -73,6 +73,30 @@ describe("WorkerRegistry Codex app-server events", () => {
     return { relay, onTurnResult, sessionManager, touchSessionActivity };
   }
 
+  it("only updates cwd from settings of the active Codex thread", async () => {
+    const { sessionManager } = await createConnectedRegistry();
+    sessionManager.getSession("s1")!.historySessionId = "main";
+    const update = vi.fn(() => false);
+    sessionManager.updateSessionCwd = update;
+    for (const [threadId, cwd] of [
+      ["other", "/foreign"],
+      ["main", "/after"],
+    ]) {
+      acceptedSocket?.write(
+        serializeWorkerMsg({
+          type: "worker_event",
+          seq: 1,
+          event: {
+            type: "codex_app_server",
+            method: "thread/settings/updated",
+            params: { threadId, threadSettings: { cwd } },
+          },
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(update.mock.calls).toEqual([["s1", "/after"]]));
+  });
+
   it("forwards Codex agent message deltas as assistant messages", async () => {
     const { relay, touchSessionActivity } = await createConnectedRegistry();
 

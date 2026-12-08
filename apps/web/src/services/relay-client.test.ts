@@ -4,6 +4,7 @@ import {
   type PreviewScope,
   type RelayProtocolRejectReasonType,
 } from "@dev-anywhere/shared";
+import { useAppStore } from "@/stores/app-store";
 import { RelayClient } from "./relay-client";
 
 class FakeWebSocketManager {
@@ -706,6 +707,68 @@ describe("RelayClient request handling", () => {
     });
   });
 
+  it("falls back to Relay if the enabled Cloudflare route is unavailable", async () => {
+    const { relay, ws } = createClient();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ success: true, path: "/tmp/ok" }));
+    vi.stubGlobal("fetch", fetchMock);
+    useAppStore.getState().setCloudflareFileTransferEnabled(true);
+    try {
+      const onTransport = vi.fn();
+      const file = new File([new Uint8Array(4_000_001)], "a.txt");
+      const saved = relay.uploadFile("s1", file, { onTransport });
+      ws.emit({
+        type: "remote_file_upload_url_response",
+        requestId: sentRequestId(ws),
+        sessionId: "s1",
+        success: true,
+        uploadUrl: "/api/remote-uploads/token",
+      });
+      expect(await saved).toMatchObject({ success: true, path: "/tmp/ok" });
+      expect(fetchMock.mock.calls.map((call) => call[1].method)).toEqual(["PUT"]);
+      expect(onTransport.mock.calls).toEqual([["relay"]]);
+    } finally {
+      useAppStore.getState().setCloudflareFileTransferEnabled(false);
+    }
+  });
+
+  it.each([3_999_999, 4_000_000, 4_000_001])(
+    "chooses upload routes by file size in bytes (%i)",
+    async (size) => {
+      const { relay, ws } = createClient();
+      relay.fileTunnel.readyOrigin = "https://test-files.trycloudflare.com";
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit) =>
+        init.method === "POST"
+          ? new Response(null, { status: 503 })
+          : Response.json({ success: true, path: "/tmp/saved" }),
+      );
+      const peer = vi.fn(function () {
+        throw new Error("No local peer");
+      });
+      vi.stubGlobal("RTCPeerConnection", peer);
+      vi.stubGlobal("fetch", fetchMock);
+      useAppStore.getState().setCloudflareFileTransferEnabled(true);
+      try {
+        const saved = relay.uploadFile("s1", new File([new Uint8Array(size)], "file.bin"));
+        ws.emit({
+          type: "remote_file_upload_url_response",
+          requestId: sentRequestId(ws),
+          sessionId: "s1",
+          success: true,
+          uploadUrl: "/api/remote-uploads/file",
+        });
+        await expect(saved).resolves.toMatchObject({ success: true });
+        expect(peer).toHaveBeenCalledTimes(size > 4_000_000 ? 1 : 0);
+        expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(
+          size > 4_000_000 ? ["POST", "PUT"] : ["PUT"],
+        );
+      } finally {
+        useAppStore.getState().setCloudflareFileTransferEnabled(false);
+      }
+    },
+  );
+
   it("returns upload URL failures without issuing an HTTP upload", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -799,6 +862,7 @@ describe("RelayClient request handling", () => {
       path: "build/out.tar.gz",
       success: true,
       url: "/api/remote-files/token-1",
+      size: 12345,
       expiresAt: 123,
     });
 
@@ -814,6 +878,7 @@ describe("RelayClient request handling", () => {
       success: true,
       path: "build/out.tar.gz",
       url: "/api/remote-files/token-1",
+      size: 12345,
       expiresAt: 123,
       error: undefined,
       errorCode: undefined,

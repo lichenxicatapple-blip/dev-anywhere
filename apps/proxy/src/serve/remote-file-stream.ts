@@ -18,8 +18,9 @@ const FILE_STREAM_CHUNK_BYTES = 256 * 1024;
 const FILE_STREAM_WINDOW_CHUNKS = 4;
 
 interface RemoteFileStreamManagerDeps {
-  relayConnection: RelayConnection;
+  relayConnection: Pick<RelayConnection, "sendRaw" | "sendBinary">;
   sessionManager: SessionManager;
+  chunkBytes?: number;
 }
 
 interface ActiveFileStream {
@@ -185,7 +186,7 @@ export class RemoteFileStreamManager {
         return;
       }
       const stream = createReadStream(resolvedPath, {
-        highWaterMark: FILE_STREAM_CHUNK_BYTES,
+        highWaterMark: this.deps.chunkBytes ?? FILE_STREAM_CHUNK_BYTES,
         ...(range ?? {}),
       });
       const active: ActiveFileStream = {

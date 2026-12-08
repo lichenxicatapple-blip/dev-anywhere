@@ -71,6 +71,7 @@ const CLAUDE_HOOK_EVENTS = [
   "PermissionRequest",
   "UserPromptSubmit",
   "SessionStart",
+  "CwdChanged",
 ] as const;
 
 // Claude Code hook schema uses a finite command timeout. Permission hooks must behave like
@@ -130,7 +131,7 @@ export function buildClaudeHookSettings(options?: {
     if (event === "PermissionRequest" && !includePermissionRequest) continue;
     hooks[event] = [
       {
-        matcher: "",
+        ...(event === "CwdChanged" ? {} : { matcher: "" }),
         hooks: [
           {
             type: "command",

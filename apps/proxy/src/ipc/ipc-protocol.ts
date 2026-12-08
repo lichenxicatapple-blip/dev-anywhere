@@ -165,7 +165,7 @@ export const IpcMessageSchema = z.discriminatedUnion("type", [
     title: z.string(),
   }),
 
-  // terminal → serve：shell 通过 OSC 7 报告的当前工作目录
+  // terminal → serve：PTY 报告的当前会话工作目录
   z.object({
     type: z.literal("pty_cwd_change"),
     sessionId: z.string(),

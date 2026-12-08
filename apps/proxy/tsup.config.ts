@@ -17,6 +17,7 @@ export default defineConfig({
   clean: true,
   sourcemap: true,
   target: "node20",
+  external: ["node-datachannel"],
   // Bundle the patched terminal addons so npm installations receive the fixes too.
   noExternal: ["@dev-anywhere/shared", "@xterm/addon-serialize", "@xterm/addon-unicode-graphemes"],
   // 构建期将 process.env.NODE_ENV 替换为 "production"，

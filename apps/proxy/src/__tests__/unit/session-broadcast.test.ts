@@ -8,7 +8,7 @@ import {
   broadcastSessionList,
   broadcastSessionSync,
   changeSessionState,
-  changeTerminalCwd,
+  changeSessionCwd,
   touchSessionActivity,
 } from "#src/serve/session-broadcast.js";
 import type { RelayConnection } from "#src/serve/relay-connection.js";
@@ -214,7 +214,7 @@ describe("session broadcast state source", () => {
       sendEnvelope: (envelope: (typeof envelopes)[number]) => envelopes.push(envelope),
     } as unknown as RelayConnection;
 
-    expect(changeTerminalCwd(manager, relay, session.id, "/Users/dev/repo")).toBe(true);
+    expect(changeSessionCwd(manager, relay, session.id, "/Users/dev/repo")).toBe(true);
     expect(envelopes).toHaveLength(1);
     expect(envelopes[0].payload.sessions).toContainEqual(
       expect.objectContaining({

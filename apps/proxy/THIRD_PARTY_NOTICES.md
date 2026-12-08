@@ -34,5 +34,9 @@ The server binary also contains the following components or derived code:
   Ford and Hubert Holin 2001, under the Boost Software License 1.0; see
   [`licenses/Boost-1.0.txt`](./licenses/Boost-1.0.txt).
 
+Direct file transfers use the optional [node-datachannel](https://github.com/murat-dogan/node-datachannel)
+dependency and its platform-specific binaries, distributed under the Mozilla
+Public License 2.0. The source and license are available from that project.
+
 The third-party licenses apply only to their respective components. They do not
 change the MIT license for DEV Anywhere's own source code.

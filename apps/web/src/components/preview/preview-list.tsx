@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { DevicePreviewSummary, PreviewSummary } from "@dev-anywhere/shared";
 import { useMatch, useNavigate } from "react-router";
 import { toast } from "@/components/toast";
+import { SessionSectionHeading } from "@/components/session/session-section-heading";
 import { listPreviewPendingOperationsForPreview } from "@/services/preview-pending-operations";
 import { previewController } from "@/services/preview-controller";
 import { samePreviewScope, type PreviewScope } from "@/services/preview-scope";
@@ -73,6 +74,7 @@ function scopeIsStillActive(scope: PreviewScope): boolean {
 }
 
 export function PreviewList() {
+  const headingId = useId();
   const webAuthoritative = usePreviewStore((state) => state.authoritative);
   const deviceAuthoritative = useDevicePreviewStore((state) => state.authoritative);
   const operationRegistry = usePreviewOperationStore((state) => state.registry);
@@ -232,16 +234,12 @@ export function PreviewList() {
   const closeTarget = pendingClose;
 
   return (
-    <section data-slot="preview-section" aria-labelledby="preview-section-title">
-      <h3
-        id="preview-section-title"
-        className="px-4 pb-2 pt-3 text-sm font-semibold text-foreground"
-      >
-        预览
-        <span className="ml-1 font-normal text-muted-foreground/70">
-          · {previews.length + devicePreviews.length}
-        </span>
-      </h3>
+    <section data-slot="preview-section" aria-labelledby={headingId}>
+      <SessionSectionHeading
+        section="preview"
+        count={previews.length + devicePreviews.length}
+        id={headingId}
+      />
       <ul role="list" className="flex w-full min-w-0 flex-col">
         {previews.map((preview) => (
           <PreviewRow

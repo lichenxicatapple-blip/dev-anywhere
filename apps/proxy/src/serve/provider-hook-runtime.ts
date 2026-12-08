@@ -3,6 +3,7 @@ import { serviceLogger } from "../common/logger.js";
 import { HOOK_REGISTRY_PATH } from "../common/paths.js";
 import type { ProviderHookContext } from "../providers/index.js";
 import type { AgentStatusRegistry } from "./agent-status-registry.js";
+import { changeSessionCwd } from "./session-broadcast.js";
 import { HookEventRouter } from "./hook-event-router.js";
 import { HookRegistry } from "./hook-registry.js";
 import { HookServer } from "./hook-server.js";
@@ -42,6 +43,8 @@ export async function createProviderHookRuntime(
     relayConnection: options.relayConnection,
     agentStatusRegistry: options.agentStatusRegistry,
     changeSessionState: options.changeSessionState,
+    updateSessionCwd: (id, cwd) =>
+      changeSessionCwd(options.sessionManager, options.relayConnection, id, cwd),
     getSessionMode: (sessionId) => options.sessionManager.getSession(sessionId)?.mode,
   });
   const port = options.hookPort ?? 17654;

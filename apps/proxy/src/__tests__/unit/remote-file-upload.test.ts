@@ -1,9 +1,18 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeFileStreamFrame, SessionState } from "@dev-anywhere/shared";
 import { RemoteFileUploadManager } from "#src/serve/remote-file-upload.js";
+import { recoverInterruptedUploads, stageUpload } from "#src/serve/upload-storage.js";
 import type { RelayConnection } from "#src/serve/relay-connection.js";
 import type { SessionManager } from "#src/serve/session-manager.js";
 
@@ -140,12 +149,34 @@ describe("RemoteFileUploadManager", () => {
     manager.handleBinary(
       Buffer.from(encodeFileStreamFrame("upload-canceled", 0, Buffer.from("partial"))),
     );
+    expect(existsSync(path)).toBe(false);
+    expect(readdirSync(dataDir)).toEqual([expect.stringMatching(/\.part$/u)]);
     manager.cancel({
       type: "remote_file_upload_stream_cancel",
       uploadId: "upload-canceled",
     });
 
-    await waitFor(() => expect(existsSync(path)).toBe(false));
+    await waitFor(() => expect(readdirSync(dataDir)).toEqual([]));
     expect(relayConnection.sendRaw).not.toHaveBeenCalled();
+  });
+
+  it("reclaims only this profile's abandoned staging files after restart", async () => {
+    const transfer = {
+      kind: "file",
+      fileName: "document.part",
+      mimeType: "application/octet-stream",
+    } as const;
+    const interrupted = stageUpload(transfer, dataDir, "interrupted");
+    writeFileSync(interrupted.partial, "incomplete");
+    const committed = stageUpload(transfer, dataDir, "committed");
+    writeFileSync(committed.partial, "complete");
+    // Process exit after publishing, before dropping the extra hard link.
+    linkSync(committed.partial, committed.path);
+    const foreign = ".partial-" + "0".repeat(64) + "-up-foreign.part";
+    writeFileSync(join(dataDir, foreign), "active in another profile");
+    await recoverInterruptedUploads(dataDir);
+    await recoverInterruptedUploads(dataDir);
+    expect(readdirSync(dataDir).sort()).toEqual([foreign, "up-committed.part"].sort());
+    expect(readFileSync(committed.path, "utf8")).toBe("complete");
   });
 });
