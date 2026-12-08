@@ -40,6 +40,7 @@ import type {
 import { SESSION_CREATE_CLIENT_TIMEOUT_MS } from "@dev-anywhere/shared";
 import { describeCurrentClientDevice } from "@/lib/client-device";
 import { CloudflareFileRoute, uploadFileViaCloudflare } from "@/lib/cloudflare-file-transfer";
+import { uploadRelayFile } from "@/lib/relay-file-upload";
 import {
   DirectFileRoute,
   uploadFileDirect,
@@ -344,6 +345,12 @@ export class RelayClient {
       if (parsed.type === "client_register_response") {
         this.registered = true;
         if (parsed.status === "restored" || parsed.status === "proxy_offline") {
+          if (parsed.clientId && parsed.clientId !== this.clientId) {
+            if (useAppStore.getState().clientId === this.clientId) {
+              useAppStore.getState().setClientId(parsed.clientId);
+            }
+            this.clientId = parsed.clientId;
+          }
           this.boundProxyId = parsed.proxyId;
           this.previewScope = Object.freeze({
             proxyId: parsed.proxyId,
@@ -411,6 +418,7 @@ export class RelayClient {
         type: "client_register",
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         clientId: this.clientId,
+        allowDistinctClientId: true,
         ...clientDevice,
       }),
     );
@@ -736,17 +744,17 @@ export class RelayClient {
     }
     options?.onTransport?.("relay", relayReason);
 
-    const resp = await fetch(urlResp.uploadUrl, {
-      method: "PUT",
-      headers: {
+    const response = await uploadRelayFile(
+      urlResp.uploadUrl,
+      file,
+      {
         "Content-Type": file.type || "application/octet-stream",
         [RELAY_UPLOAD_REASON_HEADER]: relayReason,
       },
-      body: file,
-      ...(options?.signal ? { signal: options.signal } : {}),
-    });
-    const body = (await resp.json().catch(() => ({}))) as FileUploadResult;
-    if (!resp.ok) {
+      options,
+    );
+    const body = (response.body ?? {}) as FileUploadResult;
+    if (!response.ok) {
       return {
         sessionId,
         success: false,

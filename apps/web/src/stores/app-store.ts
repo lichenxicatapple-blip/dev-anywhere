@@ -80,6 +80,7 @@ interface AppStoreState {
   pendingToast: PendingToast | null;
 
   setConnected: (connected: boolean) => void;
+  setClientId: (clientId: string) => void;
   setProxy: (proxyId: string | null, proxyName: string | null) => void;
   setTerminalShells: (shells: TerminalShellOption[] | undefined) => void;
   setProxySwitchTarget: (target: ProxySwitchTarget | null) => void;
@@ -223,6 +224,10 @@ export const useAppStore = create<AppStoreState>()(
           connected,
           ...(!connected ? { terminalShells: null, terminalShellsLoaded: false } : {}),
         }),
+      setClientId: (clientId) => {
+        writeStorageValue("session", STORAGE_KEYS.clientId, clientId);
+        set({ clientId });
+      },
       setPendingToast: (toast) => set({ pendingToast: toast }),
       setProxy: (proxyId, proxyName) =>
         set((state) => ({

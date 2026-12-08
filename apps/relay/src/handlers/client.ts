@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import { nanoid } from "nanoid";
 import {
   ControlErrorCode,
   isClientToProxyRelayControlType,
@@ -54,6 +55,7 @@ interface ClientConnectionInfo {
 interface ClientRegisterInfo {
   protocolVersion: number;
   clientId: string;
+  allowDistinctClientId?: boolean;
   userAgent?: string;
   platform?: string;
   maxTouchPoints?: number;
@@ -77,7 +79,13 @@ function handleClientRegister(
   webPreviewRoutes: WebPreviewRouteRegistry,
   devicePreviewBridge: DevicePreviewBridge,
 ): void {
-  const { clientId } = registration;
+  const binding = registry.getClientBinding(registration.clientId);
+  const liveOwner = binding?.ws;
+  const needsDistinctId =
+    registration.allowDistinctClientId &&
+    liveOwner !== clientWs &&
+    liveOwner?.readyState === WebSocket.OPEN;
+  const clientId = needsDistinctId ? nanoid() : registration.clientId;
   if (clientWs.clientId && clientWs.clientId !== clientId) {
     webPreviewRoutes.abandonSocket(clientWs);
     devicePreviewBridge.abandonClientSocket(clientWs);
@@ -96,8 +104,6 @@ function handleClientRegister(
     deviceKind: registration.deviceKind,
   });
 
-  const binding = registry.getClientBinding(clientId);
-
   if (!binding) {
     clientWs.send(
       serializeControl({
@@ -110,7 +116,7 @@ function handleClientRegister(
     return;
   }
 
-  const previousWs = binding.ws;
+  const previousWs = needsDistinctId ? null : binding.ws;
   if (previousWs) {
     // Registering an existing clientId always creates a new binding generation. Pending Preview
     // responses and private streams belong to the superseded generation, even when the same
@@ -118,11 +124,16 @@ function handleClientRegister(
     webPreviewRoutes.abandonSocket(previousWs);
     devicePreviewBridge.abandonClientSocket(previousWs);
   }
-  const restored = registry.restoreClientBinding(clientId, clientWs);
-  if (!restored) {
+  const { proxyId } = binding;
+  // A copied tab keeps the selected developer machine with its own binding. The live tab
+  // retains its WebSocket and any work scoped to its current binding.
+  const bindingId = needsDistinctId
+    ? registry.bindClientById(clientId, proxyId, clientWs)
+    : registry.restoreClientBinding(clientId, clientWs)?.bindingId;
+  if (!bindingId) {
     throw new Error(`Client binding disappeared while restoring ${clientId}`);
   }
-  const { proxyId, bindingId } = restored;
+  const assignedId = needsDistinctId ? { clientId } : {};
 
   if (!registry.isProxyOnline(proxyId)) {
     clientWs.send(
@@ -130,6 +141,7 @@ function handleClientRegister(
         type: "client_register_response",
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "proxy_offline",
+        ...assignedId,
         proxyId,
         bindingId,
       }),
@@ -144,6 +156,7 @@ function handleClientRegister(
       type: "client_register_response",
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "restored",
+      ...assignedId,
       proxyId,
       bindingId,
     }),

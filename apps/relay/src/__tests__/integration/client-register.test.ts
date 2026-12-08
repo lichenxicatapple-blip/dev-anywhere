@@ -552,6 +552,53 @@ describe("client_register protocol", () => {
     expect(response.bindingId).not.toBe(selected.bindingId);
   });
 
+  it("keeps both tabs bound when the new tab registers with a copied client ID", async () => {
+    const proxy = connectProxy();
+    await waitForOpen(proxy);
+    const proxyReady = waitForMessageType(proxy, "proxy_register_response");
+    proxy.send(JSON.stringify(proxyRegister()));
+    await proxyReady;
+
+    const original = connectClient();
+    await waitForOpen(original);
+    const originalReady = waitForMessageType(original, "client_register_response");
+    original.send(JSON.stringify({ ...clientRegister("shared-id"), allowDistinctClientId: true }));
+    await originalReady;
+    const selected = waitForMessageType(original, "proxy_select_response");
+    original.send(JSON.stringify({ type: "proxy_select", proxyId: "p1" }));
+    expect(JSON.parse(await selected).success).toBe(true);
+
+    const copy = connectClient();
+    await waitForOpen(copy);
+    const copiedReady = waitForMessageType(copy, "client_register_response");
+    copy.send(JSON.stringify({ ...clientRegister("shared-id"), allowDistinctClientId: true }));
+    const assigned = JSON.parse(await copiedReady);
+    expect(assigned).toMatchObject({
+      status: "restored",
+      clientId: expect.any(String),
+      proxyId: "p1",
+      bindingId: expect.any(String),
+    });
+    expect(assigned.clientId).not.toBe("shared-id");
+
+    for (const [client, requestId] of [
+      [original, "original"],
+      [copy, "copy"],
+    ] as const) {
+      const upload = waitForMessageType(client, "remote_file_upload_url_response");
+      client.send(
+        JSON.stringify({
+          type: "remote_file_upload_url_request",
+          requestId,
+          sessionId: "s1",
+          kind: "file",
+          mimeType: "application/octet-stream",
+        }),
+      );
+      expect(JSON.parse(await upload)).toMatchObject({ requestId, success: true });
+    }
+  });
+
   it("returns restored without relay-side message replay", async () => {
     // 注册 proxy
     const proxy = connectProxy();

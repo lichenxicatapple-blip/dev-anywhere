@@ -320,6 +320,7 @@ const ClientRegisterResponseSchema = z.discriminatedUnion("status", [
     type: z.literal("client_register_response"),
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
     status: z.literal("restored"),
+    clientId: IdSchema.optional(),
     proxyId: IdSchema,
     bindingId: IdSchema,
   }),
@@ -327,6 +328,7 @@ const ClientRegisterResponseSchema = z.discriminatedUnion("status", [
     type: z.literal("client_register_response"),
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
     status: z.literal("proxy_offline"),
+    clientId: IdSchema.optional(),
     proxyId: IdSchema,
     bindingId: IdSchema,
   }),
@@ -1446,6 +1448,7 @@ const relayControlDefinitions = [
   control("client_register", {
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
     clientId: IdSchema,
+    allowDistinctClientId: z.boolean().optional(),
     userAgent: z.string().optional(),
     platform: z.string().optional(),
     maxTouchPoints: z.number().int().nonnegative().optional(),

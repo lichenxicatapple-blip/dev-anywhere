@@ -5,6 +5,7 @@ import {
   type RelayProtocolRejectReasonType,
 } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
 import { RelayClient } from "./relay-client";
 
 class FakeWebSocketManager {
@@ -122,6 +123,7 @@ describe("RelayClient request handling", () => {
       type: "client_register",
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       clientId: "client-1",
+      allowDistinctClientId: true,
       platform: "MacIntel",
       maxTouchPoints: 5,
       browserName: "Safari",
@@ -164,6 +166,37 @@ describe("RelayClient request handling", () => {
 
     expect(ws.protocolReadyCount).toBe(1);
     expect(ws.permanentFailure).toBeNull();
+  });
+
+  it("keeps the Relay-assigned tab ID for reloads and reconnects", () => {
+    const { relay, ws } = createClient(false);
+    const previousId = useAppStore.getState().clientId;
+    const previousStored = sessionStorage.getItem(STORAGE_KEYS.clientId);
+    useAppStore.getState().setClientId("client-1");
+    try {
+      relay.register();
+      ws.emit({
+        type: "client_register_response",
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+        status: "restored",
+        clientId: "separate-tab",
+        proxyId: "proxy-a",
+        bindingId: "binding-a",
+      });
+      expect(useAppStore.getState().clientId).toBe("separate-tab");
+      expect(sessionStorage.getItem(STORAGE_KEYS.clientId)).toBe("separate-tab");
+      expect(relay.getPreviewScope()).toEqual({ proxyId: "proxy-a", bindingId: "binding-a" });
+
+      relay.register();
+      expect(JSON.parse(ws.admissionSent.at(-1) ?? "{}")).toMatchObject({
+        type: "client_register",
+        clientId: "separate-tab",
+      });
+    } finally {
+      useAppStore.setState({ clientId: previousId });
+      if (previousStored === null) sessionStorage.removeItem(STORAGE_KEYS.clientId);
+      else sessionStorage.setItem(STORAGE_KEYS.clientId, previousStored);
+    }
   });
 
   it.each(["new", "restored", "proxy_offline"] as const)(
@@ -709,6 +742,63 @@ describe("RelayClient request handling", () => {
       body: file,
     });
   });
+
+  it.each([false, true])(
+    "reports Relay upload progress and observes cancellation (abort=%s)",
+    async (abort) => {
+      const xhr = {
+        upload: new EventTarget(),
+        open: vi.fn(),
+        send: vi.fn(),
+        setRequestHeader: vi.fn(),
+        status: 200,
+        response: { success: true, path: "/tmp/progress.bin" },
+        onload: undefined as (() => void) | undefined,
+        onloadend: undefined as (() => void) | undefined,
+        onabort: undefined as (() => void) | undefined,
+        abort: vi.fn(() => {
+          xhr.onabort?.();
+          xhr.onloadend?.();
+        }),
+      };
+      vi.stubGlobal(
+        "XMLHttpRequest",
+        vi.fn(function RelayUploadRequest() {
+          return xhr;
+        }),
+      );
+      const { relay, ws } = createClient();
+      const file = new File(["abcdefghij"], "progress.bin");
+      const controller = new AbortController();
+      const onProgress = vi.fn();
+      const pending = relay.uploadFile("s1", file, { signal: controller.signal, onProgress });
+      ws.emit({
+        type: "remote_file_upload_url_response",
+        requestId: sentRequestId(ws),
+        sessionId: "s1",
+        success: true,
+        uploadUrl: "/api/remote-uploads/progress",
+      });
+      await vi.waitFor(() => expect(xhr.send).toHaveBeenCalledExactlyOnceWith(file));
+      expect(xhr.open).toHaveBeenCalledExactlyOnceWith("PUT", "/api/remote-uploads/progress");
+      expect(xhr.setRequestHeader).toHaveBeenCalledWith(
+        "x-dev-anywhere-relay-upload-reason",
+        "cloudflare-disabled",
+      );
+      xhr.upload.dispatchEvent(new ProgressEvent("progress", { loaded: 4 }));
+      expect(onProgress).toHaveBeenCalledExactlyOnceWith(4, file.size);
+      if (abort) {
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      } else {
+        xhr.onload?.();
+        xhr.onloadend?.();
+        await expect(pending).resolves.toMatchObject({ success: true, path: "/tmp/progress.bin" });
+        controller.abort();
+        expect(xhr.abort).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("falls back to Relay if the enabled Cloudflare route is unavailable", async () => {
     const { relay, ws } = createClient();
