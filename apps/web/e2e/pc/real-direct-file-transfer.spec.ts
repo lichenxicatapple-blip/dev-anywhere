@@ -94,7 +94,18 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
     await page.routeWebSocket("**/client", (ws) => {
       const server = ws.connectToServer();
       ws.onMessage((raw) => {
-        if (typeof raw === "string" && JSON.parse(raw).type === "remote_file_peer_offer") return;
+        if (typeof raw === "string") {
+          const message = JSON.parse(raw);
+          if (message.type === "remote_file_peer_offer") return;
+          if (
+            message.type === "remote_input_raw" &&
+            message.sessionId === session.sessionId &&
+            typeof message.data === "string" &&
+            message.data.startsWith("@")
+          ) {
+            uploadedPath = message.data.slice(1).trimEnd();
+          }
+        }
         server.send(raw);
       });
     });
@@ -123,7 +134,7 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
       mimeType: "application/octet-stream",
       buffer: payload,
     });
-    await expect(page.getByText(`正在通过 Relay 上传 ${fileName} (1/1)`)).toBeVisible();
+    await expect(page.getByText(`正在上传 ${fileName} (1/1)`)).toBeVisible();
     await page.keyboard.type("upload_echo_marker");
     await expect(page.locator('[data-slot="pty-host"] .xterm-screen > .xterm-rows')).toContainText(
       "upload_echo_marker",
@@ -134,9 +145,9 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
     await expect(page.locator('[data-slot="pty-host"] .xterm-screen > .xterm-rows')).toContainText(
       "upload_echo_in_flight",
     );
-    const success = page.getByText(/^已上传 .+\/up-[\w-]+\.bin$/);
+    const success = page.getByText(`已上传 ${fileName}`, { exact: true });
     await expect(success).toBeVisible({ timeout: 90_000 });
-    uploadedPath = (await success.textContent())!.replace(/^已上传 /, "");
+    await expect.poll(() => uploadedPath).toMatch(/\/up-[\w-]+\.bin$/);
     expect(await readFile(uploadedPath!)).toEqual(payload);
   } finally {
     resumeUpload();

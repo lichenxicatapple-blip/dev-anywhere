@@ -12,7 +12,10 @@ const {
   uploadFile: vi.fn(),
   uploadClipboardImage: vi.fn(),
   compressLargeImageForUpload: vi.fn(async (file: File) => file),
-  toastLoading: vi.fn<(message: string, options?: { action?: { onClick(): void } }) => string>(),
+  toastLoading:
+    vi.fn<
+      (message: string, options?: { action?: { onClick(): void }; description?: string }) => string
+    >(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   toastDismiss: vi.fn(),
@@ -34,6 +37,7 @@ vi.mock("./image-upload-compression", async (importOriginal) => ({
 
 import { uploadFilesAndShowToast } from "./file-upload-payload";
 import type { RelayClient } from "@/services/relay-client";
+import type { FileTransferOptions } from "./direct-file-transfer";
 
 describe("uploadFilesAndShowToast", () => {
   const relay = { uploadFile, uploadClipboardImage } as unknown as RelayClient;
@@ -94,7 +98,11 @@ describe("uploadFilesAndShowToast", () => {
       "正在上传 same.txt (2/2)",
       expect.objectContaining({ id: "loading-id" }),
     );
-    expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("已上传 2 个文件", { id: "loading-id" });
+    expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("已上传 2 个文件", {
+      id: "loading-id",
+      action: undefined,
+      description: undefined,
+    });
   });
 
   it("aborts the active transfer and skips the rest of the batch on cancellation", async () => {
@@ -115,6 +123,44 @@ describe("uploadFilesAndShowToast", () => {
     expect(uploadFile).toHaveBeenCalledTimes(1);
     expect(toastDismiss).toHaveBeenCalledExactlyOnceWith("loading-id");
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("updates the same toast with progress and waits for the final write receipt", async () => {
+    let finish!: (value: { success: boolean; path: string }) => void;
+    uploadFile.mockImplementation((_sessionId, _file, options: FileTransferOptions) => {
+      options.onTransport?.("cloudflare");
+      options.onProgress?.(25, 100);
+      options.onTransport?.("relay", "cloudflare-upload-failed");
+      options.onProgress?.(100, 100);
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+    const pending = uploadFilesAndShowToast({
+      relay,
+      sessionId: "s1",
+      files: [makeFile("progress.bin")],
+    });
+    await vi.waitFor(() => expect(uploadFile).toHaveBeenCalledOnce());
+
+    expect(toastLoading.mock.calls.map(([title]) => title)).toEqual(
+      Array(4).fill("正在上传 progress.bin (1/1)"),
+    );
+    expect(toastLoading.mock.calls.map(([, options]) => options?.description)).toEqual([
+      undefined,
+      "25%",
+      undefined,
+      "100%",
+    ]);
+    expect(toastSuccess).not.toHaveBeenCalled();
+
+    finish({ success: true, path: "uploads/progress.bin" });
+    await pending;
+    expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("已上传 progress.bin", {
+      id: "loading-id",
+      action: undefined,
+      description: undefined,
+    });
   });
 
   it("continues after rejected uploads, server errors and preparation errors, reporting filenames together", async () => {
@@ -139,6 +185,7 @@ describe("uploadFilesAndShowToast", () => {
     expect(onUploaded).toHaveBeenCalledExactlyOnceWith(files[3], "uploads/ok.txt");
     expect(toastError).toHaveBeenCalledExactlyOnceWith("已上传 1/4 个文件", {
       id: "loading-id",
+      action: undefined,
       description: "denied.txt：磁盘满\noffline.txt：连接已断开\nprepare.png：cannot prepare",
     });
     expect(toastSuccess).not.toHaveBeenCalled();
@@ -213,8 +260,13 @@ describe("uploadFilesAndShowToast", () => {
         expect.objectContaining({ signal: expect.any(AbortSignal) }),
       );
       expect(onUploaded).toHaveBeenCalledExactlyOnceWith(original, "uploaded/large.webp");
+      expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("已上传 large.png", {
+        id: "loading-id",
+        action: undefined,
+        description: undefined,
+      });
       expect(toastLoading).toHaveBeenCalledWith(
-        "正在压缩并上传 large.png (1/1)",
+        "正在上传 large.png (1/1)",
         expect.objectContaining({ action: expect.objectContaining({ label: "取消" }) }),
       );
     },
@@ -241,7 +293,11 @@ describe("uploadFilesAndShowToast", () => {
       files: [makeFile("a")],
       successLabel: "附件已添加",
     });
-    expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("附件已添加", { id: "loading-id" });
+    expect(toastSuccess).toHaveBeenCalledExactlyOnceWith("附件已添加", {
+      id: "loading-id",
+      action: undefined,
+      description: undefined,
+    });
   });
 
   it("reports a missing path as a failed upload with its filename", async () => {
@@ -251,6 +307,7 @@ describe("uploadFilesAndShowToast", () => {
     ).resolves.toEqual([]);
     expect(toastError).toHaveBeenCalledExactlyOnceWith("已上传 0/1 个文件", {
       id: "loading-id",
+      action: undefined,
       description: "empty.txt：上传失败",
     });
   });
@@ -269,6 +326,7 @@ describe("uploadFilesAndShowToast", () => {
     expect(onUploaded).toHaveBeenCalledTimes(2);
     expect(toastError).toHaveBeenCalledWith("已上传 2/2 个文件", {
       id: "loading-id",
+      action: undefined,
       description: "first.txt：已上传，但无法添加附件（cannot attach）",
     });
   });

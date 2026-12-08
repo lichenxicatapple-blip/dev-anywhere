@@ -1,20 +1,9 @@
 import type { RelayClient } from "@/services/relay-client";
-import type { RelayUploadReason } from "@dev-anywhere/shared";
 import type { FileTransferOptions } from "./direct-file-transfer";
 import { toast } from "@/components/toast";
-import {
-  compressLargeImageForUpload,
-  shouldCompressImageForUpload,
-} from "./image-upload-compression";
+import { compressLargeImageForUpload } from "./image-upload-compression";
 
 const CLIPBOARD_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const RELAY_UPLOAD_DESCRIPTIONS: Partial<Record<RelayUploadReason, string>> = {
-  "cloudflare-no-endpoint": "Cloudflare 隧道尚未就绪",
-  "cloudflare-probe-pending": "浏览器正在检测 Cloudflare 隧道",
-  "cloudflare-probe-failed": "浏览器未能访问 Cloudflare 隧道",
-  "cloudflare-grant-unavailable": "Cloudflare 文件连接未建立",
-  "cloudflare-upload-failed": "Cloudflare 传输未完成",
-};
 
 interface UploadFilesWithToastOptions {
   relay: RelayClient;
@@ -39,25 +28,28 @@ export async function uploadFilesAndShowToast(
   let toastId: string | number | undefined;
   for (const [index, file] of files.entries()) {
     const progress = `(${index + 1}/${files.length})`;
-    const action = shouldCompressImageForUpload(file) ? "正在压缩并上传" : "正在上传";
-    const label = `${action} ${file.name} ${progress}`;
-    toastId = toast.loading(label, { id: toastId, action: cancel });
+    const label = `正在上传 ${file.name} ${progress}`;
+    toastId = toast.loading(label, { id: toastId, action: cancel, description: undefined });
     try {
       const prepared = await compressLargeImageForUpload(file);
       controller.signal.throwIfAborted();
+      let lastPercent = -1;
+      const updateToast = (description?: string) => {
+        toast.loading(label, { id: toastId, action: cancel, description });
+      };
       const options: FileTransferOptions = {
         signal: controller.signal,
-        onTransport: (transport, relayReason) => {
-          const action = {
-            direct: "直连上传",
-            cloudflare: "通过 Cloudflare 上传",
-            relay: "通过 Relay 上传",
-          }[transport];
-          toast.loading(`正在${action} ${file.name} ${progress}`, {
-            id: toastId,
-            action: cancel,
-            description: relayReason ? RELAY_UPLOAD_DESCRIPTIONS[relayReason] : undefined,
-          });
+        onTransport: () => {
+          if (lastPercent < 0) return;
+          lastPercent = -1;
+          updateToast();
+        },
+        onProgress: (written, size) => {
+          if (size <= 0) return;
+          const percent = Math.min(100, Math.floor((written / size) * 100));
+          if (percent <= lastPercent) return;
+          lastPercent = percent;
+          updateToast(`${percent}%`);
         },
       };
       const result =
@@ -88,6 +80,7 @@ export async function uploadFilesAndShowToast(
   if (failures.length > 0) {
     toast.error(`已上传 ${uploaded.length}/${files.length} 个文件`, {
       id: toastId,
+      action: undefined,
       description: failures.join("\n"),
     });
   } else if (opts.successLabel === null) {
@@ -95,8 +88,10 @@ export async function uploadFilesAndShowToast(
   } else {
     toast.success(
       opts.successLabel ??
-        (files.length === 1 ? `已上传 ${uploaded[0]!.path}` : `已上传 ${uploaded.length} 个文件`),
-      { id: toastId },
+        (files.length === 1
+          ? `已上传 ${uploaded[0]!.file.name}`
+          : `已上传 ${uploaded.length} 个文件`),
+      { id: toastId, action: undefined, description: undefined },
     );
   }
   return uploaded;
