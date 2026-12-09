@@ -1,7 +1,19 @@
+import { z } from "zod";
+
 export interface RemoteFileByteRange {
   start: number;
   end: number;
 }
+
+export const RemoteFileDirectRangeSchema = z
+  .object({
+    start: z.number().int().nonnegative().safe(),
+    end: z.number().int().nonnegative().safe(),
+    size: z.number().int().positive().safe(),
+  })
+  .refine(({ start, end, size }) => start <= end && end < size);
+
+export type RemoteFileDirectRange = z.infer<typeof RemoteFileDirectRangeSchema>;
 
 /** A single HTTP byte range; multipart ranges are deliberately unsupported. */
 export function parseRemoteFileRange(

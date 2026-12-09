@@ -9,6 +9,7 @@ import {
   receiveDirectFile,
   sendDirectFile,
   type RelayUploadReason,
+  type RemoteFileDirectRange,
 } from "@dev-anywhere/shared";
 
 export type FileTransferOptions = {
@@ -228,7 +229,11 @@ export class DirectFileRoute {
     }
   }
 
-  async open(url: string, signal?: AbortSignal): Promise<PeerFileConnection | undefined> {
+  async open(
+    url: string,
+    signal?: AbortSignal,
+    range?: RemoteFileDirectRange,
+  ): Promise<PeerFileConnection | undefined> {
     signal?.throwIfAborted();
     const peer = this.peer;
     if (!peer || !this.ready) return;
@@ -265,7 +270,7 @@ export class DirectFileRoute {
         signal: setup,
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ transport: "direct", peerId: peer.id }),
+        body: JSON.stringify({ transport: "direct", peerId: peer.id, range }),
       });
       if (!response.ok || this.peer !== peer) return;
       const { channelId } = (await response.json()) as { channelId?: string };
@@ -337,9 +342,9 @@ export async function downloadFileDirect(
   route: DirectFileRoute,
   url: string,
   openDestination: (size: number) => Promise<WritableStreamDefaultWriter<Uint8Array>>,
-  options: FileTransferOptions,
+  options: FileTransferOptions & { range?: RemoteFileDirectRange },
 ): Promise<boolean> {
-  const peer = await route.open(url, options.signal);
+  const peer = await route.open(url, options.signal, options.range);
   if (!peer) return false;
   let destination: WritableStreamDefaultWriter<Uint8Array> | undefined;
   try {

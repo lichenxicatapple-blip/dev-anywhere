@@ -11,7 +11,10 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "@/components/toast";
 import { relayClientRef } from "@/hooks/use-relay-setup";
+import { cloudflarePreviewUrl } from "@/lib/cloudflare-file-transfer";
+import { openDirectVideoPreview } from "@/lib/direct-video-preview";
 import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
+import { transferFile, type RemotePreviewFile } from "@/lib/file-transfer-routes";
 import type { MediaPreviewState } from "./media-preview";
 
 export function VideoPreviewDialog({
@@ -87,7 +90,12 @@ export function VideoPreviewDialog({
             <VideoError message={state.error ?? "视频预览失败"} onRetry={onRetry} />
           )}
           {state.status === "ready" && state.url && (
-            <VideoPlayer key={state.url} src={state.url} onRetry={onRetry} />
+            <RemoteVideoPlayer
+              key={state.url}
+              url={state.url}
+              file={state.file}
+              onRetry={onRetry}
+            />
           )}
         </div>
         <div className="flex min-w-0 justify-end gap-2" data-slot="video-preview-footer">
@@ -115,7 +123,67 @@ export function VideoPreviewDialog({
   );
 }
 
-function VideoPlayer({ src, onRetry }: { src: string; onRetry: () => void }) {
+function RemoteVideoPlayer({
+  url,
+  file,
+  onRetry,
+}: {
+  url: string;
+  file?: RemotePreviewFile;
+  onRetry: () => void;
+}) {
+  const [source, setSource] = useState(file ? "" : url);
+  const [resume, setResume] = useState<{ time: number; playing: boolean }>();
+
+  useEffect(() => {
+    if (!file) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void transferFile(file.routes, file.size, {
+      signal,
+      direct: () => openDirectVideoPreview(url, file, signal),
+      cloudflare: (origin) => cloudflarePreviewUrl(url, signal, origin),
+      relay: () => url,
+    })
+      .then((selected) => {
+        if (!signal.aborted) setSource(selected);
+      })
+      .catch(() => {
+        if (!signal.aborted) setSource(url);
+      });
+    return () => controller.abort();
+  }, [url, file]);
+
+  if (!source) return <VideoLoading label="正在加载视频..." />;
+  return (
+    <VideoPlayer
+      key={source}
+      src={source}
+      resume={resume}
+      onFallback={
+        source !== url
+          ? (playback) => {
+              setResume(playback);
+              setSource(url);
+            }
+          : undefined
+      }
+      onRetry={onRetry}
+    />
+  );
+}
+
+function VideoPlayer({
+  src,
+  resume,
+  onFallback,
+  onRetry,
+}: {
+  src: string;
+  resume?: { time: number; playing: boolean };
+  onFallback?: (playback: { time: number; playing: boolean }) => void;
+  onRetry: () => void;
+}) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
@@ -140,13 +208,24 @@ function VideoPlayer({ src, onRetry }: { src: string; onRetry: () => void }) {
         ref={videoRef}
         src={src}
         controls
+        crossOrigin="anonymous"
         playsInline
         preload="metadata"
         aria-label="视频播放器"
         data-slot="video-preview-player"
         className={error ? "hidden" : "h-full w-full min-w-0 object-contain"}
-        onLoadedMetadata={() => setReady(true)}
+        onLoadedMetadata={(event) => {
+          const video = event.currentTarget;
+          if (resume?.time) video.currentTime = resume.time;
+          if (resume?.playing) void video.play().catch(() => {});
+          setReady(true);
+        }}
         onError={(event) => {
+          if (onFallback) {
+            const video = event.currentTarget;
+            onFallback({ time: video.currentTime, playing: !video.paused && !video.ended });
+            return;
+          }
           const code = event.currentTarget.error?.code;
           if (code === 3 || code === 4) {
             setError("浏览器无法播放这个视频格式或编码，可以下载后用本地播放器打开。");

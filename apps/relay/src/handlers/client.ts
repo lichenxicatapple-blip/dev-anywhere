@@ -901,6 +901,7 @@ export function handleClientConnection(
                 success: true,
                 url: result.url,
                 size: result.size,
+                mimeType: result.mimeType,
                 expiresAt: result.expiresAt,
               }),
             );

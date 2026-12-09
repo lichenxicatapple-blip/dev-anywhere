@@ -11,6 +11,7 @@ import {
   RELAY_UPLOAD_REASON_HEADER,
   RelayControlSchema,
   RelayUploadReasonSchema,
+  RemoteFileDirectRangeSchema,
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
@@ -44,7 +45,14 @@ interface RemoteFileToken {
 }
 
 type RemoteFileUrlResult =
-  | { success: true; path: string; url: string; size?: number; expiresAt: number }
+  | {
+      success: true;
+      path: string;
+      url: string;
+      size?: number;
+      mimeType?: string;
+      expiresAt: number;
+    }
   | { success: false; path: string; error: string; errorCode?: ControlErrorCodeType };
 
 interface PendingUrlMetadata {
@@ -404,8 +412,18 @@ export class RemoteFileBridge {
       return;
     }
     let transfer: ControlMessage<"remote_file_direct_request">["transfer"];
-    if ("path" in token && token.disposition === "download") {
-      transfer = { direction: "download", path: token.path };
+    if ("path" in token) {
+      const range = RemoteFileDirectRangeSchema.optional().safeParse(req.body?.range);
+      if (!range.success || (range.data && (tunnel || token.disposition !== "inline"))) {
+        res.status(400).json({ error: "文件片段无效" });
+        return;
+      }
+      transfer = {
+        direction: "download",
+        path: token.path,
+        ...(tunnel && token.disposition === "inline" ? { disposition: token.disposition } : {}),
+        ...(range.data ? { range: range.data } : {}),
+      };
     } else if ("kind" in token && token.size !== undefined) {
       transfer = {
         direction: "upload",
@@ -930,6 +948,7 @@ export class RemoteFileBridge {
       path,
       url,
       size: msg.size,
+      mimeType: msg.mimeType,
       expiresAt,
     });
     return true;

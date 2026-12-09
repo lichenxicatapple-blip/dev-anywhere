@@ -11,6 +11,7 @@ import {
   sendDirectFile,
   serializeControl,
   type ControlMessage,
+  type RemoteFileDirectRange,
 } from "@dev-anywhere/shared";
 import type { RelayConnection } from "./relay-connection.js";
 import { resolveRemoteFilePath } from "./remote-file-path.js";
@@ -214,7 +215,7 @@ export class DirectFileTransfers {
       const operation =
         transfer.direction === "upload"
           ? this.uploads.receive(channel, transfer)
-          : this.sendDownload(channel, session.cwd, transfer.path);
+          : this.sendDownload(channel, session.cwd, transfer.path, transfer.range);
       void operation.catch((error: unknown) => {
         try {
           channel.send({
@@ -235,17 +236,28 @@ export class DirectFileTransfers {
     for (const peer of this.peers.values()) peer.close();
   }
 
-  private async sendDownload(channel: DirectFileChannel, cwd: string, path: string): Promise<void> {
+  private async sendDownload(
+    channel: DirectFileChannel,
+    cwd: string,
+    path: string,
+    range?: RemoteFileDirectRange,
+  ): Promise<void> {
     const file = resolveRemoteFilePath(path, cwd);
     const metadata = await stat(file);
     if (!metadata.isFile()) throw new Error("路径不是普通文件");
-    channel.send({ type: "ready", size: metadata.size });
+    if (range && range.size !== metadata.size) throw new Error("预览文件大小已改变");
+    const size = range ? range.end - range.start + 1 : metadata.size;
+    channel.send({ type: "ready", size });
     const ready = expectFileControl(await channel.read(), "ready");
-    if (ready.size !== metadata.size) throw new Error("接收端的文件大小不一致");
+    if (ready.size !== size) throw new Error("接收端的文件大小不一致");
     await sendDirectFile(
       channel,
-      createReadStream(file, { highWaterMark: DIRECT_FILE_CHUNK_BYTES }),
-      metadata.size,
+      createReadStream(file, {
+        start: range?.start,
+        end: range?.end,
+        highWaterMark: DIRECT_FILE_CHUNK_BYTES,
+      }),
+      size,
     );
   }
 }

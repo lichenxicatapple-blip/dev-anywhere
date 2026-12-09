@@ -16,6 +16,7 @@ const FETCH_OPTIONS = {
 const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 const UPLOAD_CHUNK_TIMEOUT_MS = 120_000;
 const UPLOAD_FINISH_TIMEOUT_MS = 30_000;
+const PREVIEW_READ_IDLE_TIMEOUT_MS = 8_000;
 
 function withDeadline(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(timeoutMs);
@@ -75,6 +76,7 @@ async function tunnelUrl(
   direction: "upload" | "download",
   signal?: AbortSignal,
   expectedOrigin?: string,
+  disposition: "attachment" | "inline" = "attachment",
 ): Promise<string | undefined> {
   try {
     const response = await fetch(url, {
@@ -96,7 +98,7 @@ async function tunnelUrl(
     if (
       probe.ok &&
       (direction === "download"
-        ? probe.headers.get("Content-Disposition")?.startsWith("attachment;")
+        ? probe.headers.get("Content-Disposition")?.startsWith(`${disposition};`)
         : probe.headers.get("X-File-Upload") === "ready")
     )
       return parsed.data;
@@ -108,6 +110,43 @@ async function tunnelUrl(
 
 export function cloudflareDownloadUrl(url: string, signal: AbortSignal, expectedOrigin?: string) {
   return tunnelUrl(url, "download", signal, expectedOrigin);
+}
+
+export function cloudflarePreviewUrl(url: string, signal: AbortSignal, expectedOrigin: string) {
+  return tunnelUrl(url, "download", signal, expectedOrigin, "inline");
+}
+
+export async function fetchCloudflareFile(url: string, signal: AbortSignal, headers?: HeadersInit) {
+  const idle = new AbortController();
+  const readSignal = AbortSignal.any([signal, idle.signal]);
+  const duringRead = async <Result>(read: () => Promise<Result>) => {
+    const timer = setTimeout(
+      () => idle.abort(new Error("预览文件读取超时")),
+      PREVIEW_READ_IDLE_TIMEOUT_MS,
+    );
+    try {
+      return await read();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const response = await duringRead(() =>
+    fetch(url, { ...FETCH_OPTIONS, signal: readSignal, headers }),
+  );
+  if (!response.body) return response;
+  const reader = response.body.getReader();
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        const chunk = await duringRead(() => reader.read());
+        if (chunk.done) controller.close();
+        else controller.enqueue(chunk.value);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    },
+    { highWaterMark: 0 },
+  );
+  return new Response(body, { status: response.status, headers: response.headers });
 }
 
 class UploadRejected extends Error {}

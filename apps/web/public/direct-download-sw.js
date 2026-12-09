@@ -1,6 +1,7 @@
 // The page supplies WebRTC bytes. The browser owns the download and asks for each chunk.
 const directDownloads = new Map();
 const directDownloadPrefix = "/api/direct-downloads/";
+const directVideoPrefix = "/api/direct-video/";
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
@@ -9,6 +10,11 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("message", (event) => {
   const data = event.data;
   const port = event.ports[0];
+  if (data?.type === "direct-video-support" && port && data.stream instanceof ReadableStream) {
+    port.postMessage("ready");
+    port.close();
+    return;
+  }
   if (
     data?.type !== "direct-download" ||
     !port ||
@@ -36,7 +42,12 @@ self.addEventListener("message", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin || !url.pathname.startsWith(directDownloadPrefix)) return;
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith(directVideoPrefix)) {
+    event.respondWith(readVideoRange(event, url.pathname.slice(directVideoPrefix.length)));
+    return;
+  }
+  if (!url.pathname.startsWith(directDownloadPrefix)) return;
   const id = url.pathname.slice(directDownloadPrefix.length);
   const download = directDownloads.get(id);
   if (!download || event.request.method !== "GET") {
@@ -101,3 +112,28 @@ self.addEventListener("fetch", (event) => {
     }),
   );
 });
+
+async function readVideoRange(event, id) {
+  const { method, headers } = event.request;
+  if ((method !== "GET" && method !== "HEAD") || !/^[0-9a-f-]{36}$/u.test(id)) {
+    return new Response(null, { status: 404 });
+  }
+  const client = await self.clients.get(event.clientId);
+  if (!client) return new Response(null, { status: 404 });
+  const { port1, port2 } = new MessageChannel();
+  return new Promise((resolve) => {
+    const finish = (response) => {
+      clearTimeout(timer);
+      port1.close();
+      resolve(response);
+    };
+    const timer = setTimeout(() => finish(new Response(null, { status: 504 })), 2_000);
+    port1.onmessage = ({ data }) => {
+      finish(new Response(data.body ?? null, { status: data.status, headers: data.headers }));
+    };
+    client.postMessage(
+      { type: "direct-video-range", id, method, range: headers.get("Range") ?? undefined },
+      [port2],
+    );
+  });
+}

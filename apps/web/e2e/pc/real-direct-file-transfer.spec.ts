@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readdir, unlink, readFile } from "node:fs/promises";
+import { copyFile, readdir, unlink, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page, Response } from "@playwright/test";
-import { expect, test } from "../fixtures/local-runtime";
+import { expect, test, type LocalRuntime } from "../fixtures/local-runtime";
 import { spawnSessionViaRelay, type SessionViaRelay } from "../fixtures/relay-control";
 
 // On macOS the standalone headless shell can still use the system proxy with this flag.
@@ -71,6 +71,319 @@ async function bindBrowser(page: Page, relayUrl: string, proxyId: string, cloudf
     ] as const,
   );
 }
+
+async function openTerminal(page: Page, runtime: LocalRuntime, session: SessionViaRelay) {
+  await page.goto(runtime.relayHttpUrl + "/#/");
+  await page.locator('[data-slot="proxy-switcher-trigger"]').first().click();
+  await page
+    .locator(`[data-slot="proxy-item"][data-proxy-id="${session.proxyId}"]:visible`)
+    .last()
+    .click();
+  await expect(
+    page.locator(`[data-slot="session-row"][data-session-id="${session.sessionId}"]:visible`),
+  ).toBeVisible();
+  await page.goto(runtime.relayHttpUrl + `/#/chat/${session.sessionId}?mode=pty`);
+  await expect(page.locator('[data-slot="chat-pty-view"]')).toHaveAttribute(
+    "data-connection-ready",
+    "true",
+  );
+}
+
+async function waitForDirectRoute(page: Page) {
+  await page.waitForFunction(() => {
+    const runtime = (
+      window as typeof window & {
+        __devAnywhereRelayRuntime?: { relayClientRef?: { fileDirect: { ready: boolean } } };
+      }
+    ).__devAnywhereRelayRuntime;
+    return runtime?.relayClientRef?.fileDirect.ready === true;
+  });
+}
+
+async function openTerminalPreview(page: Page, session: SessionViaRelay, path: string) {
+  session.send({
+    type: "remote_input_raw",
+    sessionId: session.sessionId,
+    data: `printf '\\033[2J\\033[H%s\\n' '${path}'\r`,
+  });
+  const row = page
+    .locator('[data-slot="pty-host"] .xterm-rows > div')
+    .filter({ hasText: new RegExp(`^${path.replaceAll(".", "\\.")}$`) });
+  await expect(row).toBeVisible();
+  await row.click({ position: { x: 30, y: 5 }, modifiers: ["Meta"], force: true });
+}
+
+async function writePreviewJpeg(page: Page, path: string, size: number) {
+  const jpeg = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 24;
+    canvas.height = 16;
+    return canvas.toDataURL("image/jpeg").split(",")[1]!;
+  });
+  const bytes = Buffer.alloc(size);
+  Buffer.from(jpeg, "base64").copy(bytes);
+  await writeFile(path, bytes);
+}
+
+const previewVideoFixture = new URL(
+  "../../../../docs/assets/readme-agent-collaboration.mp4",
+  import.meta.url,
+);
+
+test("previews a terminal image over the warm LAN connection and falls back if setup fails", async ({
+  localRuntime,
+  page,
+}) => {
+  const session = await spawnSessionViaRelay(localRuntime, {
+    kind: "terminal",
+    mode: "pty",
+    cols: 80,
+    rows: 24,
+  });
+  const imagePath = join(localRuntime.profileHome, "overview.jpg");
+  const requests: string[] = [];
+  let failDirect = false;
+  try {
+    await page.route("**/api/remote-files/*", async (route) => {
+      const method = route.request().method();
+      requests.push(method);
+      if (failDirect && method === "POST") await route.fulfill({ status: 503 });
+      else await route.continue();
+    });
+    await openTerminal(page, localRuntime, session);
+    await waitForDirectRoute(page);
+    await writePreviewJpeg(page, imagePath, 4_249_049);
+    const preview = page.locator('[data-slot="image-preview-img"]');
+    const openImage = async () => {
+      await openTerminalPreview(page, session, imagePath);
+      await expect(preview).toHaveAttribute("data-loaded", "true");
+    };
+    await openImage();
+    expect(requests).toEqual(["POST"]);
+    await expect(preview).toHaveAttribute("src", /^blob:/);
+    const source = await preview.getAttribute("src");
+    expect(await preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24);
+    await page.locator('[data-slot="image-preview-dialog"] [data-slot="dialog-close"]').click();
+    await expect(preview).toHaveCount(0);
+    expect(
+      await page.evaluate(
+        (url) =>
+          fetch(url!).then(
+            () => true,
+            () => false,
+          ),
+        source,
+      ),
+    ).toBe(false);
+
+    failDirect = true;
+    requests.length = 0;
+    await openImage();
+    expect(requests).toEqual(["POST", "GET"]);
+    await expect(preview).toHaveAttribute("src", /^\/api\/remote-files\//);
+  } finally {
+    await session.terminate();
+  }
+});
+
+test("seeks a real video over LAN and resumes a partial video range over Relay", async ({
+  localRuntime,
+  page,
+}) => {
+  const session = await spawnSessionViaRelay(localRuntime, {
+    kind: "terminal",
+    mode: "pty",
+    cols: 80,
+    rows: 24,
+  });
+  const path = join(localRuntime.profileHome, "clip.mp4");
+  const requests: { method: string; start?: number; end?: number; range?: string }[] = [];
+  try {
+    await copyFile(previewVideoFixture, path);
+    await page.route("**/api/remote-files/*", async (route) => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        const body = request.postDataJSON();
+        requests.push({ method: body.transport, start: body.range?.start, end: body.range?.end });
+      } else {
+        requests.push({ method: request.method(), range: request.headers().range });
+      }
+      await route.continue();
+    });
+    await openTerminal(page, localRuntime, session);
+    await waitForDirectRoute(page);
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+    await openTerminalPreview(page, session, path);
+    const video = page.locator('[data-slot="video-preview-player"]');
+    await expect(video).toHaveAttribute("src", /^\/api\/direct-video\//);
+    await expect
+      .poll(() => video.evaluate((player: HTMLVideoElement) => player.duration))
+      .toBeGreaterThan(40);
+    await video.evaluate(async (player: HTMLVideoElement) => {
+      player.currentTime = 33;
+      await player.play();
+    });
+    await expect
+      .poll(() => video.evaluate((player: HTMLVideoElement) => player.currentTime))
+      .toBeGreaterThan(33.1);
+    await video.evaluate((player: HTMLVideoElement) => player.pause());
+    expect(requests.some((request) => request.method === "direct")).toBe(true);
+    expect(requests.every((request) => request.method === "direct")).toBe(true);
+
+    const start = 128;
+    const end = 6_000_000;
+    const body = await page.evaluate(
+      async ({ src, start, end }) => {
+        const response = await fetch(src!, { headers: { Range: `bytes=${start}-${end}` } });
+        const reader = response.body!.getReader();
+        const first = await reader.read();
+        if (first.done) throw new Error("No direct video data arrived");
+        const runtime = (
+          window as typeof window & {
+            __devAnywhereRelayRuntime: { relayClientRef: { fileDirect: { reset(): void } } };
+          }
+        ).__devAnywhereRelayRuntime;
+        runtime.relayClientRef.fileDirect.reset();
+        const result = new Uint8Array(end - start + 1);
+        result.set(first.value);
+        let length = first.value.byteLength;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          result.set(value, length);
+          length += value.byteLength;
+        }
+        const hash = await crypto.subtle.digest("SHA-256", result);
+        return { status: response.status, length, hash: Array.from(new Uint8Array(hash)) };
+      },
+      { src: await video.getAttribute("src"), start, end },
+    );
+    expect(body.status).toBe(206);
+    expect(body.length).toBe(end - start + 1);
+    expect(Buffer.from(body.hash).toString("hex")).toBe(
+      createHash("sha256")
+        .update((await readFile(path)).subarray(start, end + 1))
+        .digest("hex"),
+    );
+    expect(requests).toContainEqual({ method: "direct", start, end });
+    const fallback = requests.find(
+      (request) => request.method === "GET" && request.range?.endsWith(`-${end}`),
+    );
+    expect(Number(fallback?.range?.match(/^bytes=(\d+)-/)?.[1])).toBeGreaterThan(start);
+  } finally {
+    await session.terminate();
+  }
+});
+
+test("previews an image and seeks video over public Cloudflare when LAN is unavailable", async ({
+  localRuntime,
+  page,
+}) => {
+  test.skip(
+    process.env.TEST_PUBLIC_FILE_TUNNEL !== "1",
+    "Requires cloudflared and a public Quick Tunnel",
+  );
+  test.setTimeout(150_000);
+  const session = await spawnSessionViaRelay(localRuntime, {
+    kind: "terminal",
+    mode: "pty",
+    cols: 80,
+    rows: 24,
+  });
+  const imagePath = join(localRuntime.profileHome, "overview.jpg");
+  const smallImagePath = join(localRuntime.profileHome, "small.jpg");
+  const videoPath = join(localRuntime.profileHome, "clip.mp4");
+  const relayRequests: string[] = [];
+  const cloudflareReads: Array<{ type: string; range: string }> = [];
+  try {
+    await page.addInitScript(() =>
+      localStorage.setItem("dev_anywhere_cloudflareFileTransferEnabled", "1"),
+    );
+    await page.routeWebSocket("**/client", (client) => {
+      const server = client.connectToServer();
+      client.onMessage((raw) => {
+        if (typeof raw === "string" && JSON.parse(raw).type === "remote_file_peer_start") return;
+        server.send(raw);
+      });
+    });
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.startsWith("/api/remote-files/"))
+        relayRequests.push(request.method());
+    });
+    page.on("response", (response) => {
+      if (
+        response.ok() &&
+        new URL(response.url()).hostname.endsWith(".trycloudflare.com") &&
+        response.request().method() === "GET"
+      ) {
+        cloudflareReads.push({
+          type: response.headers()["content-type"] ?? "",
+          range: response.headers()["content-range"] ?? "",
+        });
+      }
+    });
+    await openTerminal(page, localRuntime, session);
+    await page.waitForFunction(
+      () => {
+        const runtime = (
+          window as typeof window & {
+            __devAnywhereRelayRuntime?: {
+              relayClientRef?: { fileTunnel: { readyOrigin: string | null } };
+            };
+          }
+        ).__devAnywhereRelayRuntime;
+        return !!runtime?.relayClientRef?.fileTunnel.readyOrigin;
+      },
+      undefined,
+      { timeout: 110_000 },
+    );
+
+    await writePreviewJpeg(page, smallImagePath, 4_000_000);
+    await openTerminalPreview(page, session, smallImagePath);
+    await expect(page.locator('[data-slot="image-preview-img"]')).toHaveAttribute(
+      "data-loaded",
+      "true",
+    );
+    expect(relayRequests).toEqual(["GET"]);
+    expect(cloudflareReads).toEqual([]);
+    await page.locator('[data-slot="image-preview-dialog"] [data-slot="dialog-close"]').click();
+
+    await writePreviewJpeg(page, imagePath, 4_249_049);
+    await openTerminalPreview(page, session, imagePath);
+    await expect(page.locator('[data-slot="image-preview-img"]')).toHaveAttribute(
+      "data-loaded",
+      "true",
+      { timeout: 45_000 },
+    );
+    expect(cloudflareReads.some((read) => read.type.startsWith("image/jpeg"))).toBe(true);
+    await page.locator('[data-slot="image-preview-dialog"] [data-slot="dialog-close"]').click();
+
+    await copyFile(previewVideoFixture, videoPath);
+    await openTerminalPreview(page, session, videoPath);
+    const video = page.locator('[data-slot="video-preview-player"]');
+    await expect(video).toHaveAttribute("src", /^https:\/\/[\w-]+\.trycloudflare\.com\/files\//);
+    await expect
+      .poll(() => video.evaluate((player: HTMLVideoElement) => player.duration), {
+        timeout: 20_000,
+      })
+      .toBeGreaterThan(40);
+    await video.evaluate(async (player: HTMLVideoElement) => {
+      player.currentTime = 33;
+      await player.play();
+    });
+    await expect
+      .poll(() => video.evaluate((player: HTMLVideoElement) => player.currentTime))
+      .toBeGreaterThan(33.1);
+    expect(
+      cloudflareReads.some(
+        (read) => read.type.startsWith("video/mp4") && read.range.startsWith("bytes "),
+      ),
+    ).toBe(true);
+    expect(relayRequests).toEqual(["GET", "POST", "POST"]);
+  } finally {
+    await session.terminate();
+  }
+});
 
 test("keeps terminal input and echo live while a large Relay upload is active", async ({
   localRuntime,

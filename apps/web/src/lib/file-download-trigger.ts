@@ -1,11 +1,11 @@
 import type { RelayClient } from "@/services/relay-client";
-import { shouldUseRelayForSmallFile, useAppStore } from "@/stores/app-store";
 import { cloudflareDownloadUrl } from "./cloudflare-file-transfer";
 import { toast } from "@/components/toast";
 import { describeControlError } from "./control-error-message";
 import { requestRemoteFileUrlWithFallback } from "./remote-file-url";
 import { downloadFileDirect } from "./direct-file-transfer";
 import { downloadFromUrl, openDirectDownloadDestination } from "./direct-download-destination";
+import { transferFile } from "./file-transfer-routes";
 
 type DownloadOpts = {
   relay: RelayClient;
@@ -52,80 +52,73 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
   }
   const fileName = getDownloadFileName(path);
   const worker = navigator.serviceWorker?.controller;
-  const allowCloudflare = useAppStore.getState().cloudflareFileTransferEnabled;
-  const canTryDirect = worker && opts.relay.fileDirect.ready;
-  if (
-    !shouldUseRelayForSmallFile(resp.size) &&
-    (canTryDirect || (allowCloudflare && opts.relay.fileTunnel.readyOrigin))
-  ) {
-    const controller = new AbortController();
+  const controller = new AbortController();
+  let toastId: string | number | undefined;
+  const startToast = () => {
     const action = { label: "取消", onClick: () => controller.abort() };
-    const toastId = toast.loading(`正在下载 ${fileName}`, { id: opts.toastId, action });
-    let started = false;
-    try {
-      if (
-        canTryDirect &&
-        (await downloadFileDirect(
-          opts.relay.fileDirect,
-          resp.url,
-          async (size) => {
-            const destination = await openDirectDownloadDestination(
-              worker,
-              fileName,
-              size,
-              controller.signal,
-            );
-            started = true;
-            return destination;
-          },
-          { signal: controller.signal },
-        ))
-      ) {
-        toast.dismiss(toastId);
-        return { ok: true, path };
-      }
-    } catch (error) {
-      if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
-        toast.dismiss(toastId);
-        return { ok: false, cancelled: true };
-      }
-      if (started) {
-        toast.dismiss(toastId);
-        return {
-          ok: false,
-          error: describeFileDownloadFailure(
-            path,
-            error instanceof Error ? error.message : "下载中断",
-          ),
-        };
-      }
-    }
-    const origin =
-      useAppStore.getState().cloudflareFileTransferEnabled && opts.relay.fileTunnel.readyOrigin;
-    if (origin) {
-      const url = await cloudflareDownloadUrl(resp.url, controller.signal, origin).catch(
-        () => undefined,
-      );
-      if (controller.signal.aborted) {
-        toast.dismiss(toastId);
-        return { ok: false, cancelled: true };
-      }
-      if (url) {
+    toastId ??= toast.loading(`正在下载 ${fileName}`, { id: opts.toastId, action });
+  };
+  const relayUrl = resp.url;
+  let started = false;
+  try {
+    return await transferFile<DownloadResult>(opts.relay, resp.size, {
+      signal: controller.signal,
+      direct: worker
+        ? async (route) => {
+            startToast();
+            try {
+              const received = await downloadFileDirect(
+                route,
+                relayUrl,
+                async (size) => {
+                  const destination = await openDirectDownloadDestination(
+                    worker,
+                    fileName,
+                    size,
+                    controller.signal,
+                  );
+                  started = true;
+                  return destination;
+                },
+                { signal: controller.signal },
+              );
+              if (received) return { ok: true, path };
+            } catch (error) {
+              // The browser already owns this download. A retry would start a second file.
+              if (started || (error instanceof Error && error.name === "AbortError")) throw error;
+            }
+          }
+        : undefined,
+      cloudflare: async (origin) => {
+        startToast();
+        const url = await cloudflareDownloadUrl(relayUrl, controller.signal, origin);
+        if (!url) return;
+        controller.signal.throwIfAborted();
         downloadFromUrl(url, fileName);
-        toast.dismiss(toastId);
         return { ok: true, path };
-      }
+      },
+      relay: () => {
+        downloadFromUrl(relayUrl, fileName);
+        console.debug("[file-download] ok", {
+          sessionId: opts.sessionId,
+          path,
+          fileName,
+          durationMs: Date.now() - startedAt,
+        });
+        return { ok: true, path };
+      },
+    });
+  } catch (error) {
+    if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      return { ok: false, cancelled: true };
     }
-    toast.dismiss(toastId);
+    return {
+      ok: false,
+      error: describeFileDownloadFailure(path, error instanceof Error ? error.message : "下载中断"),
+    };
+  } finally {
+    if (toastId !== undefined) toast.dismiss(toastId);
   }
-  downloadFromUrl(resp.url, fileName);
-  console.debug("[file-download] ok", {
-    sessionId: opts.sessionId,
-    path,
-    fileName,
-    durationMs: Date.now() - startedAt,
-  });
-  return { ok: true, path };
 }
 
 function describeFileDownloadFailure(path: string, reason: string): string {

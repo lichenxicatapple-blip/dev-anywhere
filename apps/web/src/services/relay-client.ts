@@ -49,6 +49,7 @@ import {
 import { measureInitialPtyGeometry } from "@/lib/pty-initial-geometry";
 import { samePreviewScope } from "@/services/preview-scope";
 import { shouldUseRelayForSmallFile, useAppStore } from "@/stores/app-store";
+import { transferFile } from "@/lib/file-transfer-routes";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const VOICE_SUMMARY_REQUEST_TIMEOUT_MS = 20_000;
@@ -106,6 +107,7 @@ type RemoteFileUrlResult = {
   success: boolean;
   path?: string;
   url?: string;
+  mimeType?: string;
   size?: number;
   expiresAt?: number;
 } & RequestError;
@@ -650,6 +652,7 @@ export class RelayClient {
       success: resp.success,
       path: resp.path,
       url: resp.url,
+      mimeType: resp.mimeType,
       size: resp.size,
       expiresAt: resp.expiresAt,
       error: resp.error,
@@ -713,35 +716,37 @@ export class RelayClient {
       };
     }
 
-    const belowThreshold = shouldUseRelayForSmallFile(file.size);
-    let relayReason: RelayUploadReason = belowThreshold
-      ? "cloudflare-below-threshold"
-      : "cloudflare-disabled";
-    if (!belowThreshold) {
-      const path = await uploadFileDirect(this.fileDirect, urlResp.uploadUrl, file, options);
-      if (path) return { sessionId, success: true, path };
-      options?.signal?.throwIfAborted();
-      const origin = this.fileTunnel.readyOrigin;
-      if (useAppStore.getState().cloudflareFileTransferEnabled) {
-        relayReason = origin ? "cloudflare-grant-unavailable" : this.fileTunnel.unavailableReason;
-        if (origin) {
-          const tunnelPath = await uploadFileViaCloudflare(
-            urlResp.uploadUrl,
-            file,
-            {
-              ...options,
-              onTransport: (transport) => {
-                relayReason = "cloudflare-upload-failed";
-                options?.onTransport?.(transport);
-              },
+    const uploadUrl = urlResp.uploadUrl;
+    let tunnelFailure: RelayUploadReason | undefined;
+    const path = await transferFile(this, file.size, {
+      signal: options?.signal,
+      direct: (route) => uploadFileDirect(route, uploadUrl, file, options),
+      cloudflare: (origin) => {
+        tunnelFailure = "cloudflare-grant-unavailable";
+        return uploadFileViaCloudflare(
+          uploadUrl,
+          file,
+          {
+            ...options,
+            onTransport: (transport) => {
+              tunnelFailure = "cloudflare-upload-failed";
+              options?.onTransport?.(transport);
             },
-            origin,
-          );
-          if (tunnelPath) return { sessionId, success: true, path: tunnelPath };
-          options?.signal?.throwIfAborted();
-        }
-      }
-    }
+          },
+          origin,
+        );
+      },
+      relay: () => undefined,
+    });
+    if (path !== undefined) return { sessionId, success: true, path };
+
+    const relayReason: RelayUploadReason =
+      tunnelFailure ??
+      (shouldUseRelayForSmallFile(file.size)
+        ? "cloudflare-below-threshold"
+        : useAppStore.getState().cloudflareFileTransferEnabled
+          ? this.fileTunnel.unavailableReason
+          : "cloudflare-disabled");
     options?.onTransport?.("relay", relayReason);
 
     const response = await uploadRelayFile(

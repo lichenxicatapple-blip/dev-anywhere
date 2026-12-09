@@ -11,6 +11,7 @@ import {
 } from "react";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { describeControlError } from "@/lib/control-error-message";
+import type { RemotePreviewFile } from "@/lib/file-transfer-routes";
 import { getMediaPreviewKind } from "@/lib/media-preview-path";
 import { requestRemoteFileUrlWithFallback } from "@/lib/remote-file-url";
 import { ImagePreviewDialog } from "./image-preview";
@@ -22,9 +23,10 @@ export type MediaPreviewState = {
   url?: string;
   size?: number;
   error?: string;
+  file?: RemotePreviewFile;
 };
 
-type PreviewUrl = { url: string; path: string };
+export type PreviewUrl = { url: string; path: string; file?: RemotePreviewFile };
 type MediaPreviewContextValue = {
   openMediaPreview: (path: string, fallbackPath?: string) => void;
   requestMediaPreviewUrl: (path: string) => Promise<PreviewUrl>;
@@ -90,7 +92,11 @@ export function MediaPreviewProvider({
             );
           }
           entry.expiresAt = result.expiresAt ?? Date.now() + 60_000;
-          return { url: result.url, path: result.path || requestedPath };
+          return {
+            url: result.url,
+            path: result.path || requestedPath,
+            file: { routes: relay, size: result.size, mimeType: result.mimeType },
+          };
         }),
       };
       entry.request = entry.request.catch((error: unknown) => {

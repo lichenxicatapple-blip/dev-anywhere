@@ -485,7 +485,7 @@ function CloudflareFileTransferSetting() {
         labelAction={
           <SettingsHelp buttonLabel="了解 Cloudflare 文件传输优化" title="Cloudflare 文件传输说明">
             <p>
-              在上传或下载文件时优先使用 Cloudflare Quick Tunnel 进行数据传输，能够节省 Relay
+              在预览、上传或下载文件时可使用 Cloudflare Quick Tunnel 进行数据传输，能够节省 Relay
               服务器带宽并在某些时候提升传输速度。
             </p>
             <p>

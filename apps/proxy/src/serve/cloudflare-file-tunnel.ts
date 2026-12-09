@@ -9,6 +9,7 @@ import {
   encodeContentDisposition,
   FILE_TUNNEL_HEALTH_HEADER,
   FILE_TUNNEL_HEALTH_PATH,
+  parseRemoteFileRange,
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
@@ -18,8 +19,7 @@ import {
 } from "../common/cloudflared-quick-tunnel.js";
 import { serviceLogger } from "../common/logger.js";
 import { CloudflaredLocator } from "./preview/cloudflared-locator.js";
-import { resolveRemoteFilePath } from "./remote-file-path.js";
-import { parseRemoteFileRange } from "./remote-file-range.js";
+import { guessMimeType, resolveRemoteFilePath } from "./remote-file-path.js";
 import type { SessionManager } from "./session-manager.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import type { RelayConnection } from "./relay-connection.js";
@@ -65,7 +65,7 @@ class FileTunnelOrigin {
       res
         .writeHead(204, {
           "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE",
-          "Access-Control-Allow-Headers": "Content-Type",
+          "Access-Control-Allow-Headers": "Content-Type, Range",
           "Access-Control-Max-Age": "600",
         })
         .end();
@@ -75,7 +75,7 @@ class FileTunnelOrigin {
     const done = this.begin();
     const operation =
       grant.transfer.direction === "download"
-        ? this.download(req, res, session.cwd, grant.transfer.path)
+        ? this.download(req, res, session.cwd, grant.transfer)
         : this.upload(req, res, path, query, grant);
     void operation
       .catch(() => {
@@ -324,13 +324,13 @@ class FileTunnelOrigin {
     req: IncomingMessage,
     res: ServerResponse,
     cwd: string,
-    requestedPath: string,
+    transfer: Extract<Request["transfer"], { direction: "download" }>,
   ) {
     if (req.method !== "HEAD" && req.method !== "GET") {
       res.writeHead(405).end();
       return;
     }
-    const path = resolveRemoteFilePath(requestedPath, cwd);
+    const path = resolveRemoteFilePath(transfer.path, cwd);
     const file = await open(path, "r");
     try {
       const stat = await file.stat();
@@ -343,10 +343,13 @@ class FileTunnelOrigin {
         res.writeHead(416, { "Content-Range": "bytes */" + stat.size }).end();
         return;
       }
+      const disposition = transfer.disposition ?? "download";
+      const mimeType = disposition === "inline" ? guessMimeType(path) : "application/octet-stream";
+      const media = /^(?:video|image)\//.test(mimeType) && mimeType !== "image/svg+xml";
       res.writeHead(range ? 206 : 200, {
-        "Access-Control-Expose-Headers": "Content-Disposition",
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": encodeContentDisposition("download", basename(path)),
+        "Access-Control-Expose-Headers": "Content-Disposition, Content-Range",
+        "Content-Type": media ? mimeType : "application/octet-stream",
+        "Content-Disposition": encodeContentDisposition(disposition, basename(path)),
         "Content-Length": range ? range.end - range.start + 1 : stat.size,
         "Accept-Ranges": "bytes",
         "X-Content-Type-Options": "nosniff",

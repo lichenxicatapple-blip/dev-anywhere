@@ -68,7 +68,7 @@ export function ImagePreviewDialog({
   const imageRef = useRef<HTMLImageElement | null>(null);
   const transformRef = useRef<ReactZoomPanPinchRef | null>(null);
   const source = open && state.status === "ready" && state.url ? state.url : "";
-  const preview = useImagePreviewSource(source, state.path);
+  const preview = useImagePreviewSource(source, state.path, state.file);
   const src = preview.src;
   const imageLoaded = src !== "" && loadedSrc === src;
   const currentNaturalSize = naturalSize?.src === src ? naturalSize : null;

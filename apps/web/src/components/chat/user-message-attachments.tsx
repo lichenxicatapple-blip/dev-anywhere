@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
 import { useImagePreviewSource } from "@/hooks/use-image-preview-source";
 import type { UserMessageAttachment } from "@/lib/user-message-attachments";
 import { useFileDownload } from "./file-download-link";
-import { useMediaPreview } from "./media-preview";
+import { useMediaPreview, type PreviewUrl } from "./media-preview";
 
 interface UserMessageAttachmentsProps {
   attachments: UserMessageAttachment[];
@@ -124,15 +124,15 @@ function RemoteImageCard({
   onSettled: () => void;
 }) {
   const { openMediaPreview, requestMediaPreviewUrl } = useMediaPreview();
-  const [state, setState] = useState<{ url?: string; error?: boolean }>({});
-  const preview = useImagePreviewSource(state.url ?? "", path);
+  const [state, setState] = useState<{ source?: PreviewUrl; error?: boolean }>({});
+  const preview = useImagePreviewSource(state.source?.url ?? "", path, state.source?.file);
 
   useEffect(() => {
     let cancelled = false;
     setState({});
     void requestMediaPreviewUrl(path)
-      .then(({ url }) => {
-        if (!cancelled) setState({ url });
+      .then((source) => {
+        if (!cancelled) setState({ source });
       })
       .catch(() => {
         if (!cancelled) setState({ error: true });

@@ -342,3 +342,8 @@ export {
   type DirectFileFrame,
 } from "./direct-file-transfer.js";
 export { encodeContentDisposition } from "./file-content-disposition.js";
+export {
+  parseRemoteFileRange,
+  RemoteFileDirectRangeSchema,
+  type RemoteFileDirectRange,
+} from "./remote-file-range.js";

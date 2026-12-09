@@ -1,9 +1,44 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { FILE_TUNNEL_HEALTH_HEADER } from "@dev-anywhere/shared";
-import { CloudflareFileRoute, uploadFileViaCloudflare } from "./cloudflare-file-transfer";
+import {
+  CloudflareFileRoute,
+  fetchCloudflareFile,
+  uploadFileViaCloudflare,
+} from "./cloudflare-file-transfer";
 
 const grant = "https://file-test.trycloudflare.com/files/" + "a".repeat(32);
 afterEach(() => vi.unstubAllGlobals());
+
+it("allows a preview to fall back when Cloudflare stops sending bytes after headers", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (_url, { signal }: RequestInit) =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                signal?.addEventListener("abort", () => controller.error(signal.reason), {
+                  once: true,
+                });
+                controller.enqueue(new Uint8Array([7]));
+              },
+            }),
+            { status: 206 },
+          ),
+      ),
+    );
+    const response = await fetchCloudflareFile(grant, new AbortController().signal);
+    const reader = response.body!.getReader();
+    expect(await reader.read()).toEqual({ done: false, value: new Uint8Array([7]) });
+    const failed = expect(reader.read()).rejects.toThrow("预览文件读取超时");
+    await vi.advanceTimersByTimeAsync(8_000);
+    await failed;
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("uploads consecutive chunks and retries only the receipt when confirmation is lost", async () => {
   const size = 8 * 1024 * 1024 + 3;

@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import {
   ControlErrorCode,
   encodeFileStreamFrame,
+  parseRemoteFileRange,
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
@@ -10,7 +11,6 @@ import type { ControlErrorCode as ControlErrorCodeType } from "@dev-anywhere/sha
 import { serviceLogger } from "../common/logger.js";
 import { classifyPathError } from "./path-errors.js";
 import { guessMimeType, resolveRemoteFilePath } from "./remote-file-path.js";
-import { parseRemoteFileRange } from "./remote-file-range.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 

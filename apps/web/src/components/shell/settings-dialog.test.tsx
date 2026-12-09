@@ -371,7 +371,7 @@ describe("SettingsDialog", () => {
     expect(document.querySelector('[data-slot="settings-dialog-body"]')?.contains(help)).toBe(
       false,
     );
-    expect(help.textContent).toContain("在上传或下载文件时优先使用 Cloudflare Quick Tunnel");
+    expect(help.textContent).toContain("在预览、上传或下载文件时可使用 Cloudflare Quick Tunnel");
     expect(help.textContent).toContain("已预装 cloudflared 并能通过 HTTP/2 连接 Cloudflare");
     fireEvent.click(info);
     expect(screen.queryByRole("dialog", { name: "Cloudflare 文件传输说明" })).toBeNull();

@@ -1,5 +1,5 @@
 import { get, request } from "node:http";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,6 +9,59 @@ import { FileUploadReceiver } from "#src/serve/file-upload-receiver.js";
 import { createChildProcessFake } from "./test-fakes.js";
 
 afterEach(() => vi.useRealTimers());
+
+it("serves inline video ranges with a readable cross-origin Content-Range header", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "file-tunnel-preview-"));
+  const sendRaw = vi.fn();
+  const locator = new CloudflaredLocator();
+  vi.spyOn(locator, "inspect").mockResolvedValue({
+    capability: { available: true, command: "cloudflared" },
+    command: "cloudflared",
+    env: {},
+  });
+  let origin = "";
+  const tunnel = new CloudflareFileTunnel(
+    { getSession: vi.fn().mockReturnValue({ cwd: directory }) },
+    { sendRaw },
+    new FileUploadReceiver(directory),
+    locator,
+    (options) => {
+      origin = options.originUrl;
+      const publicUrl = Promise.resolve("https://test.trycloudflare.com");
+      return {
+        child: createChildProcessFake(),
+        stop: vi.fn(),
+        getOutput: () => "",
+        publicUrl,
+        connectionReady: Promise.resolve(),
+        publicReady: publicUrl,
+      };
+    },
+  );
+  try {
+    const bytes = Uint8Array.from({ length: 80 }, (_, index) => index);
+    await writeFile(join(directory, "preview.mp4"), bytes);
+    await tunnel.issue({
+      type: "remote_file_tunnel_request",
+      requestId: "preview",
+      sessionId: "s1",
+      transfer: { direction: "download", disposition: "inline", path: "preview.mp4" },
+    });
+    const { pathname } = new URL(JSON.parse(sendRaw.mock.lastCall![0]).url);
+    const url = origin + pathname;
+    const meta = await fetch(url, { method: "HEAD" });
+    expect(meta.headers.get("Content-Type")).toBe("video/mp4");
+    expect(meta.headers.get("Content-Disposition")).toMatch(/^inline;/);
+    const response = await fetch(url, { headers: { Range: "bytes=12-27" } });
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Content-Range")).toBe("bytes 12-27/80");
+    expect(response.headers.get("Access-Control-Expose-Headers")).toContain("Content-Range");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes.slice(12, 28));
+  } finally {
+    await tunnel.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 it("keeps an idle, opted-in tunnel, expires individual grants, and replaces an exited child", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RemoteFileDirectRangeSchema } from "../remote-file-range.js";
 import { IdSchema } from "./id.js";
 import { DelegationStatusSchema, DelegationTextSchema } from "./delegation.js";
 import {
@@ -294,6 +295,8 @@ const RemoteFileTransferSchema = z.discriminatedUnion("direction", [
   z.object({
     direction: z.literal("download"),
     path: z.string().min(1),
+    disposition: RemoteFileDispositionSchema.optional(),
+    range: RemoteFileDirectRangeSchema.optional(),
   }),
 ]);
 
@@ -918,6 +921,7 @@ const relayControlDefinitions = [
     path: z.string().optional(),
     success: z.boolean(),
     url: z.string().optional(),
+    mimeType: z.string().optional(),
     size: z.number().int().nonnegative().optional(),
     expiresAt: z.number().int().nonnegative().optional(),
   }),
