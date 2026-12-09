@@ -70,6 +70,11 @@ export class PtyManager {
       process.platform,
       this.cwd,
     );
+    const env: Record<string, string> = {};
+    for (const [name, value] of Object.entries(withPtyLocaleFallback(launch.env))) {
+      // node-pty serializes an unset value as the literal string "undefined".
+      if (value !== undefined) env[name] = value;
+    }
     const child = pty.spawn(launch.command, launch.ptyArgs ?? launch.args, {
       // The bundled ConPTY preserves VT synchronized-output boundaries. The system
       // backend can expose intermediate redraw cursors outside those boundaries.
@@ -81,7 +86,7 @@ export class PtyManager {
       cols,
       rows,
       cwd: this.cwd,
-      env: withPtyLocaleFallback(launch.env) as Record<string, string>,
+      env,
     });
     this.child = child;
 

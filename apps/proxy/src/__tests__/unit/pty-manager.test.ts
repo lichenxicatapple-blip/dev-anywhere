@@ -137,6 +137,25 @@ describe("PtyManager", () => {
     }
   });
 
+  it("omits unset variables passed to the PTY while retaining intentional empty values", async () => {
+    const { manager, pty } = await createManager({
+      providerEnv: {
+        LANG: "en_US.UTF-8",
+        DEV_ANYWHERE_DELEGATE_CONTEXT: undefined,
+        KEEP_EMPTY: "",
+      },
+    });
+    manager.start();
+    try {
+      expect(vi.mocked(pty.spawn).mock.lastCall?.[2]?.env).toStrictEqual({
+        LANG: "en_US.UTF-8",
+        KEEP_EMPTY: "",
+      });
+    } finally {
+      manager.cleanup(0);
+    }
+  });
+
   it.each([
     ["win32", "x64", true],
     ["win32", "arm64", true],

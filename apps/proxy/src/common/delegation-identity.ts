@@ -79,7 +79,11 @@ export function codexDelegationContextArg(env: NodeJS.ProcessEnv): string[] {
 
 export function readDelegationEnvironment(env: NodeJS.ProcessEnv) {
   const context = env.DEV_ANYWHERE_DELEGATE_CONTEXT;
-  return delegationContextSchema.parse(context ? JSON.parse(readFileSync(context, "utf8")) : env);
+  // Older local PTYs pass the string "undefined" when the context file is unset.
+  if (context && context !== "undefined") {
+    return delegationContextSchema.parse(JSON.parse(readFileSync(context, "utf8")));
+  }
+  return delegationContextSchema.parse(env);
 }
 
 export function hasDelegationProof(key: Buffer, sessionId: string, proof: string): boolean {
