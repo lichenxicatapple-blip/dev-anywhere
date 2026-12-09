@@ -43,6 +43,42 @@ dev_anywhere_public_host_kind() {
   fi
 }
 
+cleanup_dev_anywhere_relay_images() {
+  local repository="$1"
+  local container_ids container_id keep_ids candidates name tag image_id
+  local containers=()
+
+  echo "==> cleaning old DEV Anywhere images"
+  if ! container_ids="$(docker ps --all --quiet)" || [ -z "$container_ids" ]; then
+    echo "warning: skipping image cleanup because container references could not be checked" >&2
+    return 0
+  fi
+  while read -r container_id; do
+    containers+=("$container_id")
+  done <<< "$container_ids"
+  if ! keep_ids="$(docker inspect --type container --format '{{.Image}}' "${containers[@]}")"; then
+    echo "warning: skipping image cleanup because container references could not be checked" >&2
+    return 0
+  fi
+  if ! candidates="$(docker image ls --no-trunc --format '{{.Repository}} {{.Tag}} {{.ID}}' "$repository")"; then
+    echo "warning: skipping image cleanup because the Relay images could not be listed" >&2
+    return 0
+  fi
+
+  while read -r name tag image_id; do
+    if [ "$name" != "$repository" ] || [ "$tag" = "<none>" ] || [ -z "$image_id" ]; then
+      continue
+    fi
+    if grep -Fxq "$image_id" <<< "$keep_ids"; then
+      continue
+    fi
+    # Docker still checks references if a container starts after the inspection.
+    if ! docker image rm "$name:$tag"; then
+      echo "warning: could not remove old Relay image $name:$tag" >&2
+    fi
+  done <<< "$candidates"
+}
+
 dev_anywhere_certbot_supports_ip_certificates() {
   local version="${1#certbot }"
   local major minor

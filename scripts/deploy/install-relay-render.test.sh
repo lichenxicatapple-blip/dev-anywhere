@@ -191,4 +191,48 @@ renew_cron="$(
 assert_contains "$renew_cron" \
   "17 */12 * * * root /opt/dev-anywhere/certbot-venv/bin/certbot renew --quiet --no-random-sleep-on-renew --config-dir /opt/dev-anywhere/certbot-ip/config --work-dir /opt/dev-anywhere/certbot-ip/work --logs-dir /opt/dev-anywhere/certbot-ip/logs --cert-name relay"
 
+test_repository=registry.example/owner/dev-anywhere-relay
+test_inspect_status=0
+docker() {
+  case "$*" in
+    'ps --all --quiet')
+      printf '%s\n' main-container running-peer stopped-peer
+      ;;
+    'inspect --type container --format {{.Image}} main-container running-peer stopped-peer')
+      printf '%s\n' sha256:main sha256:peer sha256:stopped
+      return "$test_inspect_status"
+      ;;
+    "image ls --no-trunc --format {{.Repository}} {{.Tag}} {{.ID}} $test_repository")
+      printf '%s\n' \
+        "$test_repository current sha256:main" \
+        "$test_repository peer sha256:peer" \
+        "$test_repository stopped sha256:stopped" \
+        "$test_repository unused sha256:unused" \
+        "$test_repository acquired sha256:acquired" \
+        "registry.example/other/dev-anywhere-relay unrelated sha256:unrelated"
+      ;;
+    "image rm $test_repository:unused")
+      printf 'removed %s\n' "$3"
+      ;;
+    "image rm $test_repository:acquired")
+      return 1
+      ;;
+    *)
+      printf 'unexpected Docker call: %s\n' "$*"
+      return 99
+      ;;
+  esac
+}
+
+cleanup_output="$(cleanup_dev_anywhere_relay_images "$test_repository" 2>&1)"
+assert_contains "$cleanup_output" "removed $test_repository:unused"
+assert_contains "$cleanup_output" "warning: could not remove old Relay image $test_repository:acquired"
+assert_not_contains "$cleanup_output" "unexpected Docker call"
+
+test_inspect_status=1
+cleanup_output="$(cleanup_dev_anywhere_relay_images "$test_repository" 2>&1)"
+assert_contains "$cleanup_output" "skipping image cleanup because container references could not be checked"
+assert_not_contains "$cleanup_output" "removed"
+assert_not_contains "$cleanup_output" "unexpected Docker call"
+
 echo "install-relay render tests passed"
