@@ -275,7 +275,14 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
       const health = await fetch(localOrigin + FILE_TUNNEL_HEALTH_PATH, { method: "HEAD" });
       expect(health.status).toBe(204);
       expect(health.headers.get(FILE_TUNNEL_HEALTH_HEADER)).toBe("1");
-      expect((await negotiate(await issueUrl())).status).toBe(400);
+      const preview = await negotiate(await issueUrl());
+      expect(preview.status).toBe(200);
+      const previewUrl = (await preview.json()).url.replace(publicUrl, localOrigin);
+      const previewRange = await fetch(previewUrl, { headers: { range: "bytes=2-5" } });
+      expect(previewRange.status).toBe(206);
+      expect(previewRange.headers.get("content-type")).toBe("video/mp4");
+      expect(previewRange.headers.get("content-disposition")).toMatch(/^inline;/);
+      expect(Buffer.from(await previewRange.arrayBuffer())).toEqual(contents.subarray(2, 6));
       expect((await negotiate(origin + "/api/remote-files/unknown")).status).toBe(404);
       const download = await negotiate(await issueUrl("video.mp4", "download"));
       expect(download.status).toBe(200);
