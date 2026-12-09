@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  requestDelegation,
   requestServiceControl,
   startServiceControl,
   type ServiceStatus,
@@ -77,6 +78,25 @@ describe("service control", () => {
     await managedServer(path);
     await expect(requestServiceControl(path, "status")).resolves.toEqual(status);
     if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it("accepts a reply number without session credentials over its private socket", async () => {
+    const path = socketPath();
+    const result = [{ targetSessionId: "sender", status: "delivered" as const }];
+    const delegate = vi.fn(async () => result);
+    const server = await startServiceControl({
+      socketPath: path,
+      getStatus: () => status,
+      onStop: vi.fn(),
+      delegate,
+    });
+    cleanups.push(() => server.close());
+    const reply = {
+      text: "The result",
+      destination: { kind: "reply", reference: "ABC123" } as const,
+    };
+    await expect(requestDelegation(path, reply)).resolves.toEqual(result);
+    expect(delegate).toHaveBeenCalledExactlyOnceWith(reply);
   });
 
   it("acknowledges stop and dispatches shutdown only once", async () => {

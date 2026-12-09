@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocket } from "ws";
 import { serializeControl, type ControlMessage, type DelegationResult } from "@dev-anywhere/shared";
 import type { RelayRegistry } from "./registry.js";
@@ -17,24 +17,48 @@ interface PendingDelivery {
 export class AgentDelegation {
   private readonly pending = new Map<string, PendingDelivery>();
 
-  constructor(private readonly registry: RelayRegistry) {}
+  constructor(
+    private readonly registry: RelayRegistry,
+    private readonly key: Buffer = randomBytes(32),
+  ) {}
 
   send(proxyId: string, source: WebSocket, request: Send): void {
     if (this.registry.getProxy(proxyId) !== source) return;
+    const originalSender = this.registry.getProxyForSession(request.targetSessionId);
+    if (request.sourceSessionId === request.targetSessionId) {
+      this.result(source, request.requestId, "target_unavailable");
+      return;
+    }
     if (
-      !this.registry.getSessionsForProxy(proxyId).includes(request.sourceSessionId) ||
-      request.sourceSessionId === request.targetSessionId
+      !request.replyProof &&
+      !this.registry.getSessionsForProxy(proxyId).includes(request.sourceSessionId)
     ) {
       this.result(source, request.requestId, "target_unavailable");
       return;
     }
-
-    const destinationId = this.registry.getProxyForSession(request.targetSessionId);
-    if (!destinationId) {
+    if (!originalSender) {
       this.result(source, request.requestId, "session_missing");
       return;
     }
-    const destination = this.registry.getProxy(destinationId);
+    if (request.replyProof) {
+      const supplied = Buffer.from(request.replyProof, "utf8");
+      const expected = this.replyProof(
+        proxyId,
+        request.sourceSessionId,
+        originalSender,
+        request.targetSessionId,
+        request.replyTo ?? "",
+      );
+      if (
+        !request.replyTo ||
+        supplied.length !== expected.length ||
+        !timingSafeEqual(supplied, expected)
+      ) {
+        this.result(source, request.requestId, "target_unavailable");
+        return;
+      }
+    }
+    const destination = this.registry.getProxy(originalSender);
     if (destination?.readyState !== WebSocket.OPEN) {
       this.result(source, request.requestId, "proxy_offline");
       return;
@@ -51,10 +75,20 @@ export class AgentDelegation {
     });
     destination.send(
       serializeControl({
-        ...request,
         type: "agent_delegate_deliver",
         messageId: request.requestId,
         requestId,
+        sourceSessionId: request.sourceSessionId,
+        targetSessionId: request.targetSessionId,
+        text: request.text,
+        replyTo: request.replyTo,
+        replyProof: this.replyProof(
+          originalSender,
+          request.targetSessionId,
+          proxyId,
+          request.sourceSessionId,
+          request.requestId,
+        ).toString("utf8"),
       }),
       (error) => {
         if (error) this.finish(requestId, "delivery_unknown");
@@ -77,6 +111,29 @@ export class AgentDelegation {
         this.finish(id, "delivery_unknown");
       }
     }
+  }
+
+  private replyProof(
+    recipientProxyId: string,
+    recipientSessionId: string,
+    senderProxyId: string,
+    senderSessionId: string,
+    messageId: string,
+  ): Buffer {
+    return Buffer.from(
+      createHmac("sha256", this.key)
+        .update(
+          JSON.stringify([
+            recipientProxyId,
+            recipientSessionId,
+            senderProxyId,
+            senderSessionId,
+            messageId,
+          ]),
+        )
+        .digest("base64url"),
+      "utf8",
+    );
   }
 
   private finish(requestId: string, status: Status): void {

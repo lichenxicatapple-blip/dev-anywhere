@@ -226,9 +226,7 @@ class TerminalSession {
     this.ptyManager = new PtyManager({
       sessionId: this.sessionId ?? undefined,
       provider: this.provider,
-      providerArgs:
-        this.codexDirectory?.launchArgs(this.providerArgs, this.sessionId ?? undefined) ??
-        this.providerArgs,
+      providerArgs: this.codexDirectory?.launchArgs(this.providerArgs) ?? this.providerArgs,
       cwd: this.sessionCwd,
       initialSize,
       hook: this.hookContext ?? undefined,

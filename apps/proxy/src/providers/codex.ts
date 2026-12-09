@@ -4,6 +4,7 @@ import type {
   ProviderJsonOptions,
   ProviderTerminalOptions,
 } from "./types.js";
+import { codexDelegationContextArg } from "../common/delegation-identity.js";
 import { resolveExecutable } from "./path-resolver.js";
 
 export const CODEX_STRICT_APPROVAL_UNSUPPORTED_MESSAGE =
@@ -74,12 +75,13 @@ export const CODEX_PROVIDER: ProviderAdapter = {
   buildJsonCommand(options: ProviderJsonOptions, env: NodeJS.ProcessEnv): ProviderCommand {
     return {
       command: resolveCodexCommand(env, options.cwd),
-      args: ["app-server", "--listen", "stdio://"],
+      args: ["app-server", "--listen", "stdio://", ...codexDelegationContextArg(env)],
       env,
     };
   },
   buildTerminalCommand(options: ProviderTerminalOptions, env: NodeJS.ProcessEnv): ProviderCommand {
     const args = withCodexTerminalPermissionArgs(options.args, options.permissionMode);
+    const contextArgs = codexDelegationContextArg(env);
     // Use terminal scrollback and disable composer sparkles at every terminal entry point.
     // Keep these overrides last, but before `--` so they cannot become part of the prompt.
     const separator = args.indexOf("--");
@@ -90,6 +92,7 @@ export const CODEX_PROVIDER: ProviderAdapter = {
       "tui.whimsy=false",
       "-c",
       'tui.alternate_screen="never"',
+      ...contextArgs,
     );
     return {
       command: resolveCodexCommand(env, options.cwd),

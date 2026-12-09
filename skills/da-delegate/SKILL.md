@@ -5,7 +5,7 @@ description: Send a task to DEV Anywhere Agent sessions explicitly named by sess
 
 # DEV Anywhere delegation
 
-Use the local `dev-anywhere delegate` command from a DEV Anywhere Agent session. Pass the message body on standard input and keep session IDs and reply IDs in separate arguments.
+Use the local `dev-anywhere delegate` command. Start new tasks from a DEV Anywhere Agent session. Pass the message body on standard input.
 
 ## Send a task
 
@@ -18,6 +18,10 @@ For `session_missing`, ask the user to check the ID or choose another active ses
 
 ## Receive and reply
 
-Read the reply ID after `用 da-delegate 回复` in the incoming message header. Earlier messages label this value `回复凭据`. For a task, do what the message requests within the current session's permissions. Use `dev-anywhere delegate reply --message-id=<reply-id>` with the result on stdin. If you cannot identify the message to answer or its reply ID, ask the user which message to answer.
+For an incoming task, do what the message requests within the current session's permissions. In the task, “ask me” and “report back to me” refer to the sending session. When the sender asks you to report questions or blockers, send them with `dev-anywhere delegate reply`, then end the turn and wait for the sender's answer. This also applies during planning. Send the final result back when the task or the user's coordination instructions call for it.
 
-For incoming replies, match the `原消息` prefix to the `messageId` returned when you sent the original task. If more than one task matches, ask which task to associate with the result. Follow the user's directions about whether to summarize, wait for other replies, or continue another round. When asked to stop, stop sending follow-ups. Add a new recipient only when the user explicitly names it.
+For an incoming reply, match the `原消息` prefix to the `messageId` returned when you sent the original task. If more than one task matches, ask which task to associate with the result. Follow the user's directions about summarizing, waiting for other replies, or continuing the exchange. End the exchange when the requested work is complete or the user asks to stop. Add a new recipient only when the user explicitly names it.
+
+To send a reply, use the ID labeled `da-delegate 回复编号` in the message header. Older headers label it `用 da-delegate 回复` or `回复凭据`. Pass it to `dev-anywhere delegate reply --message-id=<reply-id>` with the reply body on stdin. If you cannot identify the message to answer or its reply ID, ask the user which message to answer.
+
+The reply ID routes to the original sending session. If a reply returns `session_missing`, tell the user the original session is unavailable. Wait for a new task from the replacement session or for the user to explicitly name a new recipient.

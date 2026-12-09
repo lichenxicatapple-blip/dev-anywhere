@@ -11,8 +11,7 @@ it("binds the reply destination to the receiving session and rejects modified cr
   };
   const reference = signDelegationReceipt(key, data);
 
-  expect(readDelegationReceipt(key, reference, "session-b")).toEqual(data);
-  expect(() => readDelegationReceipt(key, reference, "session-c")).toThrow("不属于当前会话");
+  expect(readDelegationReceipt(key, reference)).toEqual(data);
   const modified = `A${reference.slice(1)}`;
-  expect(() => readDelegationReceipt(key, modified, "session-b")).toThrow("回复 ID 无效");
+  expect(() => readDelegationReceipt(key, modified)).toThrow("回复 ID 无效");
 });

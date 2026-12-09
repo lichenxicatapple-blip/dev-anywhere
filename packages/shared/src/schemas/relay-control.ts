@@ -1844,6 +1844,7 @@ const relayControlDefinitions = [
     targetSessionId: IdSchema,
     text: DelegationTextSchema,
     replyTo: IdSchema.optional(),
+    replyProof: z.string().length(43).optional(),
   }),
   control("agent_delegate_deliver", {
     requestId: IdSchema,
@@ -1852,6 +1853,7 @@ const relayControlDefinitions = [
     targetSessionId: IdSchema,
     text: DelegationTextSchema,
     replyTo: IdSchema.optional(),
+    replyProof: z.string().length(43).optional(),
   }),
   control("agent_delegate_ack", {
     requestId: IdSchema,

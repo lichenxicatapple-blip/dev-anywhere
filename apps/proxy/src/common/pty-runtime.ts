@@ -198,8 +198,7 @@ export class PtyRuntime {
         ? buildTerminalShellCommand(options.shell ?? defaultShell(env), env)
         : PROVIDERS[options.provider].buildTerminalCommand(
             {
-              args:
-                options.codexDirectory?.launchArgs(options.args, options.sessionId) ?? options.args,
+              args: options.codexDirectory?.launchArgs(options.args) ?? options.args,
               cwd: options.cwd,
               permissionMode: options.permissionMode,
               hook: options.hook,

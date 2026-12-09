@@ -2,6 +2,7 @@ import "./node-runtime-guard.js";
 import { createServer, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import { existsSync, writeFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { serializeControl } from "@dev-anywhere/shared";
 import { flushLogger } from "@dev-anywhere/shared/logger";
 import { serviceLogger } from "./common/logger.js";
@@ -13,6 +14,7 @@ import {
   SERVICE_CONTROL_PATH,
   STOPPED_PATH,
   SESSIONS_PATH,
+  DATA_DIR,
   SESSION_RUNTIME_IPC_VERSION_PATH,
   HISTORY_METADATA_PATH,
   PROXY_ID_PATH,
@@ -48,6 +50,7 @@ import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
 import { createServeShutdown } from "./serve/shutdown.js";
 import { recoverInterruptedUploads } from "./serve/upload-storage.js";
 import { AgentDelegation } from "./serve/agent-delegation.js";
+import { DelegationReplies } from "./serve/delegation-replies.js";
 import { loadDelegationKey } from "./common/delegation-identity.js";
 import { RemoteFileUploadManager } from "./serve/remote-file-upload.js";
 import { RemoteFileStreamManager } from "./serve/remote-file-stream.js";
@@ -147,6 +150,11 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   ensureProfileWorkspace();
   await claimServiceRuntime();
   const delegationKey = loadDelegationKey();
+  const delegationReplies = new DelegationReplies(
+    delegationKey,
+    join(dirname(SESSIONS_PATH), "delegation-replies"),
+  );
+  delegationReplies.importLegacy(DATA_DIR);
   await recoverInterruptedUploads();
   const instanceId = randomUUID();
 
@@ -266,8 +274,11 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     version: PROXY_VERSION,
     proxyIdPath: PROXY_ID_PATH,
   });
-  const agentDelegation = new AgentDelegation(delegationKey, sessionManager, (message) =>
-    relayConnection.sendRawNow(message),
+  const agentDelegation = new AgentDelegation(
+    delegationKey,
+    sessionManager,
+    (message) => relayConnection.sendRawNow(message),
+    delegationReplies,
   );
   const autoUpdater = createRelayAutoUpdater({
     enabled: proxyConfig.autoUpdate,

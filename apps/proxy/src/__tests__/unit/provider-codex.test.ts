@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import * as paths from "#src/common/paths.js";
 import { CODEX_PROVIDER, resolveCodexCommand } from "#src/providers/codex.js";
 
 const terminalUiOverrides = ["-c", "tui.whimsy=false", "-c", 'tui.alternate_screen="never"'];
@@ -166,4 +167,41 @@ describe("Codex provider", () => {
       });
     });
   });
+
+  it.each(["terminal", "json"])(
+    "passes the managed session context to Codex %s without a shared app-server",
+    (mode) => {
+      withExecutable("codex", (codexBin) => {
+        const delegation = {
+          DEV_ANYWHERE_DELEGATE_SOCKET: "/tmp/dev-anywhere-test.sock",
+          DEV_ANYWHERE_DELEGATE_SESSION: "managed-session",
+          DEV_ANYWHERE_DELEGATE_PROOF: "a".repeat(43),
+        };
+        const directory = dirname(codexBin);
+        const originalPaths = paths.sessionPaths(delegation.DEV_ANYWHERE_DELEGATE_SESSION);
+        const sessionPaths = vi.spyOn(paths, "sessionPaths").mockReturnValue({
+          ...originalPaths,
+          dir: directory,
+        });
+        try {
+          const env = { CODEX_BIN: codexBin, ...delegation };
+          const command =
+            mode === "terminal"
+              ? CODEX_PROVIDER.buildTerminalCommand({ args: ["--", "Prompt"] }, env)
+              : CODEX_PROVIDER.buildJsonCommand({}, env);
+          const contextPath = join(directory, "delegation.json");
+          const contextArg = `shell_environment_policy.set.DEV_ANYWHERE_DELEGATE_CONTEXT=${JSON.stringify(contextPath)}`;
+
+          expect(command.args.slice(-4)).toEqual(
+            mode === "terminal"
+              ? ["-c", contextArg, "--", "Prompt"]
+              : ["--listen", "stdio://", "-c", contextArg],
+          );
+          expect(JSON.parse(readFileSync(contextPath, "utf8"))).toEqual(delegation);
+        } finally {
+          sessionPaths.mockRestore();
+        }
+      });
+    },
+  );
 });

@@ -64,15 +64,18 @@ export type ServiceStatus = z.infer<typeof serviceStatusSchema>;
 export type ServiceInfo = z.infer<typeof serviceInfoSchema>;
 export type ServiceControlAction = "status" | "stop";
 
-const delegationInputSchema = z.object({
-  sessionId: IdSchema,
-  proof: z.string().length(43),
-  text: DelegationTextSchema,
-  destination: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("targets"), ids: z.array(IdSchema).min(1) }),
-    z.object({ kind: z.literal("reply"), reference: z.string().min(1).max(2_048) }),
-  ]),
-});
+const delegationInputSchema = z.union([
+  z.object({
+    sessionId: IdSchema,
+    proof: z.string().length(43),
+    text: DelegationTextSchema,
+    destination: z.object({ kind: z.literal("targets"), ids: z.array(IdSchema).min(1) }),
+  }),
+  z.object({
+    text: DelegationTextSchema,
+    destination: z.object({ kind: z.literal("reply"), reference: z.string().min(1).max(2_048) }),
+  }),
+]);
 export type DelegationInput = z.infer<typeof delegationInputSchema>;
 type DelegationResult = z.infer<typeof DelegationResultSchema>;
 

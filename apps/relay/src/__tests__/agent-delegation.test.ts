@@ -81,4 +81,62 @@ describe("Agent delegation", () => {
     ]);
     expect(b.send).not.toHaveBeenCalled();
   });
+
+  it("accepts a reply from the original recipient's Proxy after that session ends", () => {
+    const registry = new RelayRegistry();
+    const a = proxySocket();
+    const b = proxySocket();
+    const c = proxySocket();
+    registry.registerProxy("proxy-a", a.socket, "0.13.0");
+    registry.registerProxy("proxy-b", b.socket, "0.13.0");
+    registry.registerProxy("proxy-c", c.socket, "0.13.0");
+    registry.setSessionsForProxy("proxy-a", ["session-a", "session-a-replacement"]);
+    registry.setSessionsForProxy("proxy-b", ["session-b"]);
+    const delegation = new AgentDelegation(registry);
+
+    delegation.send("proxy-a", a.socket, request("session-b"));
+    const delivery = JSON.parse(b.send.mock.lastCall![0]);
+    delegation.acknowledge("proxy-b", b.socket, {
+      type: "agent_delegate_ack",
+      requestId: delivery.requestId,
+      status: "delivered",
+    });
+    a.send.mockClear();
+    registry.setSessionsForProxy("proxy-b", ["session-b-replacement"]);
+
+    const reply = {
+      ...request("session-a", "reply"),
+      sourceSessionId: "session-b",
+      replyTo: delivery.messageId,
+      replyProof: delivery.replyProof,
+      text: "The result",
+    };
+    delegation.send("proxy-c", c.socket, reply);
+    delegation.send("proxy-b", b.socket, { ...reply, targetSessionId: "session-a-replacement" });
+    expect(c.send).toHaveBeenLastCalledWith(
+      expect.stringContaining('"status":"target_unavailable"'),
+    );
+    expect(b.send).toHaveBeenLastCalledWith(
+      expect.stringContaining('"status":"target_unavailable"'),
+    );
+    expect(a.send).not.toHaveBeenCalled();
+
+    delegation.send("proxy-b", b.socket, reply);
+    expect(JSON.parse(a.send.mock.lastCall![0])).toMatchObject({
+      sourceSessionId: "session-b",
+      targetSessionId: "session-a",
+      replyTo: "request-a",
+      text: "The result",
+    });
+    delegation.acknowledge("proxy-a", a.socket, {
+      type: "agent_delegate_ack",
+      requestId: JSON.parse(a.send.mock.lastCall![0]).requestId,
+      status: "delivered",
+    });
+    registry.setSessionsForProxy("proxy-a", ["session-a-replacement"]);
+    a.send.mockClear();
+    delegation.send("proxy-b", b.socket, { ...reply, requestId: "after-a-closed" });
+    expect(b.send).toHaveBeenLastCalledWith(expect.stringContaining('"status":"session_missing"'));
+    expect(a.send).not.toHaveBeenCalled();
+  });
 });

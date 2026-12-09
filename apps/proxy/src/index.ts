@@ -317,9 +317,10 @@ delegate
   .command("reply")
   .description("Send a text reply from stdin back to the sender")
   .requiredOption("--message-id <reference>", "Reply ID from the received message")
-  .action(async ({ messageId }: { messageId: string }) => {
+  .option("--profile <name>", "Use an isolated local proxy profile")
+  .action(async ({ messageId, profile }: { messageId: string; profile?: string }) => {
     const { runDelegate } = await import("./delegate.js");
-    await runDelegate({ kind: "reply", reference: messageId.trim() });
+    await runDelegate({ kind: "reply", reference: messageId.trim() }, profile);
   });
 program.addCommand(delegate);
 
