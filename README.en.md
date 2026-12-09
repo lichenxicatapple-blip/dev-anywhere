@@ -270,7 +270,7 @@ For example, to request a code review from an agent in another session, give you
 
 This gives you room to try other ways of working together. Have two agents review each other's work, or let one agent coordinate several others toward a shared goal.
 
-[![Codex sends a review request and Antigravity receives it](./docs/assets/readme-agent-collaboration.jpg)](./docs/assets/readme-agent-collaboration.mp4)
+[![Codex and Antigravity review code across sessions with da-delegate](./docs/assets/readme-agent-collaboration.webp)](./docs/assets/readme-agent-collaboration.mp4)
 
 [Watch the collaboration demo](./docs/assets/readme-agent-collaboration.mp4)
 

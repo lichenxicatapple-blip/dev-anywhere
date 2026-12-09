@@ -270,7 +270,7 @@ dev-anywhere serve status
 
 基于这套机制，也可以实现更多有趣的玩法，例如让两个 Agent 互相评审，或让一个 Agent 协调多个 Agent 分工完成同一个目标。
 
-[![Codex 向 Antigravity 发出评审请求，Antigravity 收到任务](./docs/assets/readme-agent-collaboration.jpg)](./docs/assets/readme-agent-collaboration.mp4)
+[![Codex 和 Antigravity 通过 da-delegate 完成跨会话评审](./docs/assets/readme-agent-collaboration.webp)](./docs/assets/readme-agent-collaboration.mp4)
 
 [观看协作演示](./docs/assets/readme-agent-collaboration.mp4)
 
