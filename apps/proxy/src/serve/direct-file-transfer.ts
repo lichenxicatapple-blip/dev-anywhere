@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
-import type { DataChannel } from "node-datachannel";
+import type { DataChannel, PeerConnection } from "node-datachannel";
 import {
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_CHUNK_BYTES,
+  DIRECT_FILE_PEER_READY,
   DirectFileChannel,
   expectFileControl,
   sendDirectFile,
@@ -17,9 +18,13 @@ import { FileUploadReceiver } from "./file-upload-receiver.js";
 import type { SessionManager } from "./session-manager.js";
 
 type DirectRequest = ControlMessage<"remote_file_direct_request">;
-type PeerOffer = ControlMessage<"remote_file_peer_offer">;
+type PeerStart = ControlMessage<"remote_file_peer_start">;
+type PeerAnswer = ControlMessage<"remote_file_peer_answer">;
 type FilePeer = {
   clientId: string;
+  scope: PeerStart["scope"];
+  connection: PeerConnection;
+  control?: DataChannel;
   ready: boolean;
   grants: Map<string, { request: DirectRequest; timer: NodeJS.Timeout }>;
   active: Set<() => void>;
@@ -41,20 +46,20 @@ export class DirectFileTransfers {
     private readonly uploads = new FileUploadReceiver(),
   ) {}
 
-  async accept({ requestId, offer, scope, clientId }: PeerOffer): Promise<void> {
+  async start({ requestId, scope, clientId }: PeerStart): Promise<void> {
     if (!clientId || this.peers.has(requestId) || this.pending.has(requestId)) return;
-    const answer = (sdp?: string) =>
+    const offer = (sdp?: string) =>
       this.relay.sendRaw(
         serializeControl({
-          type: "remote_file_peer_answer",
+          type: "remote_file_peer_offer",
           requestId,
           scope,
           clientId,
-          answer: sdp,
+          offer: sdp,
         }),
       );
     if (this.peers.size + this.pending.size >= MAX_PEERS) {
-      answer();
+      offer();
       return;
     }
     this.pending.add(requestId);
@@ -62,19 +67,21 @@ export class DirectFileTransfers {
       const rtc = await import("node-datachannel");
       if (!this.pending.has(requestId)) return;
       const connection = new rtc.PeerConnection(requestId, { iceServers: [] });
-      let control: DataChannel | undefined;
       const peer: FilePeer = {
         clientId,
+        scope,
+        connection,
         ready: false,
         grants: new Map(),
         active: new Set(),
         close: () => {
-          if (!this.peers.delete(requestId)) return;
+          if (this.peers.get(requestId) !== peer) return;
+          this.peers.delete(requestId);
           clearTimeout(deadline);
           for (const { timer } of peer.grants.values()) clearTimeout(timer);
           peer.grants.clear();
           for (const close of peer.active) close();
-          control?.close();
+          peer.control?.close();
           connection.close();
         },
       };
@@ -86,18 +93,6 @@ export class DirectFileTransfers {
       });
       connection.onDataChannel((data) => {
         const label = data.getLabel();
-        if (!control && label === DIRECT_FILE_CHANNEL) {
-          control = data;
-          const opened = () => {
-            clearTimeout(deadline);
-            peer.ready = true;
-          };
-          data.onClosed(peer.close);
-          data.onError(peer.close);
-          if (data.isOpen()) opened();
-          else data.onOpen(opened);
-          return;
-        }
         const grant = peer.grants.get(label);
         if (!grant || !peer.ready) {
           data.close();
@@ -108,16 +103,51 @@ export class DirectFileTransfers {
         this.openTransfer(data, peer, grant.request);
       });
       connection.onGatheringStateChange((state) => {
-        if (state !== "complete" || !this.peers.has(requestId)) return;
+        if (state !== "complete" || this.peers.get(requestId) !== peer) return;
         const description = connection.localDescription();
-        if (description?.type === "answer") answer(description.sdp);
+        if (description?.type === "offer") offer(description.sdp);
       });
-      connection.setRemoteDescription(offer, "offer");
+      // Let the Proxy nominate the route. Android's two Wi-Fi candidates can stall
+      // the same transport when the browser is the offerer.
+      const channel = connection.createDataChannel(DIRECT_FILE_CHANNEL);
+      peer.control = channel;
+      const opened = () => {
+        if (this.peers.get(requestId) !== peer) return;
+        clearTimeout(deadline);
+        peer.ready = true;
+        try {
+          channel.sendMessage(DIRECT_FILE_PEER_READY);
+        } catch {
+          peer.close();
+        }
+      };
+      channel.onClosed(peer.close);
+      channel.onError(peer.close);
+      if (channel.isOpen()) opened();
+      else channel.onOpen(opened);
     } catch {
       this.peers.get(requestId)?.close();
-      answer();
+      offer();
     } finally {
       this.pending.delete(requestId);
+    }
+  }
+
+  answer({ requestId, clientId, scope, answer }: PeerAnswer): void {
+    const peer = this.peers.get(requestId);
+    if (
+      !peer ||
+      peer.clientId !== clientId ||
+      peer.scope.proxyId !== scope.proxyId ||
+      peer.scope.bindingId !== scope.bindingId ||
+      peer.connection.signalingState() !== "have-local-offer"
+    ) {
+      return;
+    }
+    try {
+      peer.connection.setRemoteDescription(answer, "answer");
+    } catch {
+      peer.close();
     }
   }
 

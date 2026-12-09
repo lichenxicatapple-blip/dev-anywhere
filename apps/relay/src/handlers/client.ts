@@ -767,7 +767,7 @@ export function handleClientConnection(
         return;
       }
 
-      if (msg.type === "remote_file_peer_offer") {
+      if (msg.type === "remote_file_peer_start" || msg.type === "remote_file_peer_answer") {
         if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
           const proxy = registry.getProxy(msg.scope.proxyId);
           if (proxy?.readyState === WebSocket.OPEN) {

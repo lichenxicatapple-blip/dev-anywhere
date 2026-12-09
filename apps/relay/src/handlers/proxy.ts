@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import type { AgentDelegation } from "../agent-delegation.js";
 import {
   compareProxyRelayProtocolVersions,
   isProxyToClientRelayControlType,
@@ -231,6 +232,7 @@ export function handleProxyConnection(
   chaos?: RelayChaos,
   remoteFileBridge?: RemoteFileBridge,
   proxyAdmissionTimeoutMs = DEFAULT_PROXY_ADMISSION_TIMEOUT_MS,
+  agentDelegation?: AgentDelegation,
 ): void {
   const proxyWs = ws as ProxySocket;
   proxyWs.isAlive = true;
@@ -467,6 +469,14 @@ export function handleProxyConnection(
 
     // proxy 发给 client 的控制消息：直接转发给绑定的客户端，不进 session buffer
     if (result.kind === "control") {
+      if (result.message.type === "agent_delegate_send") {
+        if (proxyWs.proxyId) agentDelegation?.send(proxyWs.proxyId, proxyWs, result.message);
+        return;
+      }
+      if (result.message.type === "agent_delegate_ack") {
+        if (proxyWs.proxyId) agentDelegation?.acknowledge(proxyWs.proxyId, proxyWs, result.message);
+        return;
+      }
       if (isPreviewEventMessage(result.message) || isPreviewPushType(result.message.type)) {
         if (!proxyWs.proxyId) {
           rejectNotRegistered(proxyWs);
@@ -518,7 +528,7 @@ export function handleProxyConnection(
         devicePreviewBridge.handleProxyControl(proxyWs.proxyId, proxyWs, result.message, raw);
         return;
       }
-      if (result.message.type === "remote_file_peer_answer") {
+      if (result.message.type === "remote_file_peer_offer") {
         const msg = result.message;
         const client = registry.getClientBinding(msg.clientId)?.ws;
         if (
@@ -749,6 +759,7 @@ export function handleProxyConnection(
   });
 
   proxyWs.on("close", (code: number, reason: Buffer) => {
+    agentDelegation?.disconnect(proxyWs);
     clearAdmissionTimeout();
     if (!proxyWs.proxyId) return;
     const closeMeta = { code, reason: reason.toString() || undefined };

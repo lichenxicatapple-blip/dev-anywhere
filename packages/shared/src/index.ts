@@ -1,6 +1,11 @@
 // schemas
 export { PTY_DEFAULT_FOREGROUND, PTY_DEFAULT_BACKGROUND } from "./constants/terminal-colors.js";
 export { IdSchema } from "./schemas/id.js";
+export {
+  DelegationResultSchema,
+  DelegationTextSchema,
+  type DelegationResult,
+} from "./schemas/delegation.js";
 export { MessageEnvelopeSchema } from "./schemas/envelope.js";
 export type { MessageEnvelope, MessageType, MessageSource } from "./schemas/envelope.js";
 export { MESSAGE_ENVELOPE_VERSION } from "./constants/envelope.js";
@@ -327,6 +332,7 @@ export { decodeMuLawToPcm16, encodePcm16ToMuLaw } from "./voice-audio-codec.js";
 export { createFSM, defineFSM } from "./state-machine.js";
 export {
   DIRECT_FILE_CHANNEL,
+  DIRECT_FILE_PEER_READY,
   DIRECT_FILE_CHUNK_BYTES,
   DirectFileChannel,
   DirectFileConnectionError,

@@ -302,6 +302,27 @@ relay
 
 program.addCommand(relay);
 
+const delegate = new Command("delegate").description(
+  "Exchange messages with active Agent sessions",
+);
+delegate
+  .command("send")
+  .description("Send a text task from stdin to the specified sessions")
+  .requiredOption("--to <id...>", "Target session IDs")
+  .action(async ({ to }: { to: string[] }) => {
+    const { runDelegate } = await import("./delegate.js");
+    await runDelegate({ kind: "targets", ids: to.map((id) => id.trim()).filter(Boolean) });
+  });
+delegate
+  .command("reply")
+  .description("Send a text reply from stdin back to the sender")
+  .requiredOption("--message-id <reference>", "Reply ID from the received message")
+  .action(async ({ messageId }: { messageId: string }) => {
+    const { runDelegate } = await import("./delegate.js");
+    await runDelegate({ kind: "reply", reference: messageId.trim() });
+  });
+program.addCommand(delegate);
+
 program
   .command("tunnel")
   .description("Start a temporary account-free Cloudflare Quick Tunnel")

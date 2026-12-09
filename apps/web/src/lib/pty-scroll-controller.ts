@@ -78,6 +78,11 @@ interface PtyLiveReviewAnchor {
   scrollTopAtCapture: number;
 }
 
+interface PtySnapshotReviewAnchor {
+  rows: string[];
+  rowOffset: number;
+}
+
 interface PtyVerticalFramePlan {
   viewportY: number;
   scrollTop: number;
@@ -103,6 +108,8 @@ interface PtyScrollController {
   // Ignore browser scroll replay while hidden, then resume the terminal's current scroll intent.
   preparePageResumeRestore: () => void;
   restorePageResume: () => boolean;
+  captureReviewBeforeSnapshotReset: () => void;
+  restoreReviewAfterSnapshot: () => void;
   scrollToRatio: (ratio: number) => void;
   scrollToXRatio: (ratio: number) => void;
   resetHorizontalScroll: (reason?: string, opts?: { holdUntilCursorVisible?: boolean }) => void;
@@ -272,6 +279,7 @@ export function attachPtyScrollController(
     key: string;
   } | null = null;
   let liveReviewAnchor: PtyLiveReviewAnchor | null = null;
+  let snapshotReviewAnchor: PtySnapshotReviewAnchor | null = null;
   // `term.buffer.active.viewportY` changes synchronously, while xterm's DOM rows paint on its next
   // render frame. Keep the last host/DOM coordinate explicit so a native compositor scroll can
   // bridge that interval without moving old glyphs to new buffer coordinates.
@@ -313,6 +321,11 @@ export function attachPtyScrollController(
       details: `reason=${reason}`,
     });
     pageResumeRestorePending = false;
+  };
+
+  const cancelPendingReviewRestore = (reason: string): void => {
+    snapshotReviewAnchor = null;
+    cancelPendingPageResumeRestore(reason);
   };
 
   const traceHorizontalIntent = (event: PtyHorizontalScrollIntentTrace | null): void => {
@@ -497,6 +510,19 @@ export function attachPtyScrollController(
     return { geometryOrigin, visibleContentHeight };
   };
 
+  const setLiveReviewAnchor = (row: number, rowOffset: number): void => {
+    const buffer = term.buffer.active;
+    const marker = term.registerMarker(row - buffer.baseY - buffer.cursorY);
+    clearLiveReviewAnchor();
+    liveReviewAnchor = {
+      marker,
+      rowOffset,
+      lastLine: marker.line,
+      rowIdentityOffset: getBufferRowIdentityOffset(),
+      scrollTopAtCapture: container.scrollTop,
+    };
+  };
+
   const captureLiveReviewAnchor = (): void => {
     if (!userHasVerticalScrollIntent()) {
       clearLiveReviewAnchor();
@@ -518,16 +544,50 @@ export function attachPtyScrollController(
     // The marker must identify a real buffer row, while its signed offset also preserves
     // valid browser positions before row zero in a short, bottom-aligned terminal.
     const row = Math.max(0, Math.floor(clampedLogicalTop));
-    const cursorRow = buffer.baseY + buffer.cursorY;
-    const marker = term.registerMarker(row - cursorRow);
-    clearLiveReviewAnchor();
-    liveReviewAnchor = {
-      marker,
-      rowOffset: clampedLogicalTop - row,
-      lastLine: marker.line,
-      rowIdentityOffset: getBufferRowIdentityOffset(),
-      scrollTopAtCapture: container.scrollTop,
-    };
+    setLiveReviewAnchor(row, clampedLogicalTop - row);
+  };
+
+  const captureReviewBeforeSnapshotReset = (): void => {
+    snapshotReviewAnchor = null;
+    const anchor = liveReviewAnchor;
+    const buffer = term.buffer.active;
+    if (!anchor || anchor.marker.isDisposed || buffer.type !== "normal") return;
+    const row = anchor.marker.line;
+    const rows: string[] = [];
+    // Include adjacent rows so repeated prompts or blank lines don't identify the reading position.
+    for (let index = row; index < Math.min(row + 3, buffer.length); index++) {
+      const line = buffer.getLine(index);
+      if (!line) return;
+      rows.push(line.translateToString(true));
+    }
+    if (rows.some((line) => line.trim().length > 0)) {
+      snapshotReviewAnchor = { rows, rowOffset: anchor.rowOffset };
+    }
+  };
+
+  const restoreReviewAfterSnapshot = (): void => {
+    const saved = snapshotReviewAnchor;
+    if (!saved) return;
+    // Let xterm's buffer-change and write handlers retire the old row space first.
+    queueMicrotask(() => {
+      if (disposed || snapshotReviewAnchor !== saved) return;
+      snapshotReviewAnchor = null;
+      const buffer = term.buffer.active;
+      if (buffer.type !== "normal" || !userHasVerticalScrollIntent()) return;
+      let matchingRow: number | null = null;
+      for (let row = 0; row <= buffer.length - saved.rows.length; row++) {
+        const matches = saved.rows.every(
+          (line, offset) => buffer.getLine(row + offset)?.translateToString(true) === line,
+        );
+        if (!matches) continue;
+        if (matchingRow !== null) return;
+        matchingRow = row;
+      }
+      if (matchingRow !== null) {
+        setLiveReviewAnchor(matchingRow, saved.rowOffset);
+        relayout();
+      }
+    });
   };
 
   const reconcileLiveReviewAnchor = (
@@ -664,7 +724,7 @@ export function attachPtyScrollController(
       else clearLiveReviewAnchor();
     }
     if (result.notifyTouchReviewStart) {
-      cancelPendingPageResumeRestore("touch-review");
+      cancelPendingReviewRestore("touch-review");
       onTouchReviewStart?.();
     }
     return result;
@@ -854,7 +914,7 @@ export function attachPtyScrollController(
       // An explicit request to resume live output supersedes every older restore transaction.
       // Otherwise a reconnect that has not replayed enough history yet can re-enter reviewing on
       // the next render after raw input already returned the user to the live tail.
-      cancelPendingPageResumeRestore(`scroll-to-bottom:${reason}`);
+      cancelPendingReviewRestore(`scroll-to-bottom:${reason}`);
     }
     const frame = readLiveFrameSnapshot();
     const anchor = frame.anchor;
@@ -928,11 +988,8 @@ export function attachPtyScrollController(
     updateSpacer();
 
     if (preserveReviewIntent) {
-      // A new authoritative normal row space has no old->new row identity mapping. Do not invent
-      // one, but also never reinterpret "the user is reviewing" as permission to jump to the live
-      // tail. Anchor the replacement buffer at its earliest surviving row and let subsequent live
-      // output grow below it. This is deterministic, keeps the follow lock intact, and prevents a
-      // reconnect/reset from turning into an implicit Back-to-bottom action.
+      // Keep review active on the earliest surviving row while the replacement is parsed.
+      // A snapshot that contains the former reviewed rows can then restore their position.
       prevCursorBufferRow = null;
       pendingProgrammaticScrollTop = null;
       pendingFollowCursorScrollTop = null;
@@ -972,7 +1029,7 @@ export function attachPtyScrollController(
 
   const restorePageResume = (): boolean => {
     preparePageResumeRestore();
-    if (liveReviewAnchor && userHasVerticalScrollIntent()) {
+    if ((liveReviewAnchor || snapshotReviewAnchor) && userHasVerticalScrollIntent()) {
       pageResumeRestorePending = false;
       pendingContainerSyncRetry = false;
       relayout();
@@ -986,7 +1043,7 @@ export function attachPtyScrollController(
   };
 
   const scrollToRatio = (ratio: number): void => {
-    cancelPendingPageResumeRestore("vertical-ratio");
+    cancelPendingReviewRestore("vertical-ratio");
     trace("scroll-to-ratio:start");
     const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
     const clamped = Math.max(0, Math.min(1, ratio));
@@ -1075,7 +1132,7 @@ export function attachPtyScrollController(
   };
 
   const markSelectionAutoscrollIntent = (reason: string = "selection-autoscroll"): void => {
-    cancelPendingPageResumeRestore(`vertical:${reason}`);
+    cancelPendingReviewRestore(`vertical:${reason}`);
     dispatchVerticalIntent({
       type: "mark-review",
       source: "selection-autoscroll",
@@ -1920,7 +1977,7 @@ export function attachPtyScrollController(
     trace("wheel:enter", {
       details: `deltaY=${event.deltaY} deltaMode=${event.deltaMode} cancelable=${event.cancelable ? 1 : 0} prevented=0`,
     });
-    cancelPendingPageResumeRestore("native-wheel");
+    cancelPendingReviewRestore("native-wheel");
     invalidateNativeWheelOnLayoutChange();
     const continuingNativeWheel = nativeWheelDirection !== 0;
     nativeWheelDirection = Math.sign(event.deltaY);
@@ -2079,6 +2136,8 @@ export function attachPtyScrollController(
     scrollToBottom,
     preparePageResumeRestore,
     restorePageResume,
+    captureReviewBeforeSnapshotReset,
+    restoreReviewAfterSnapshot,
     scrollToRatio,
     scrollToXRatio,
     resetHorizontalScroll,

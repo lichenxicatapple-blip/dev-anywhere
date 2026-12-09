@@ -14,6 +14,8 @@ import { formatRelativeTime } from "@/utils/relative-time";
 import { formatSessionName, formatUnlockedTerminalPathName } from "@/lib/format-session-name";
 import { providerLabel } from "@/lib/session-provider";
 import { useFileStore } from "@/stores/file-store";
+import { copyText } from "@/lib/copy-text";
+import { toast } from "@/components/toast";
 
 interface SessionRowProps {
   session: SessionInfo;
@@ -190,6 +192,22 @@ export function SessionRow({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" data-slot="session-row-menu">
+            {session.kind === "agent" && (
+              <DropdownMenuItem
+                data-slot="session-row-copy-id-item"
+                onSelect={(event) => {
+                  event.stopPropagation();
+                  void copyText(session.sessionId, { allowUserGestureFallback: true }).then(
+                    (result) => {
+                      if (result === "failed") toast.error("复制会话 ID 失败");
+                      else toast.success("已复制会话 ID");
+                    },
+                  );
+                }}
+              >
+                复制会话 ID
+              </DropdownMenuItem>
+            )}
             {onRename && (
               <DropdownMenuItem
                 data-slot="session-row-rename-item"

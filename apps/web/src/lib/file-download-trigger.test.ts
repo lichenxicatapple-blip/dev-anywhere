@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ControlErrorCode } from "@dev-anywhere/shared";
 import type { ControlErrorCode as ControlErrorCodeType } from "@dev-anywhere/shared";
+import { toast } from "@/components/toast";
 import { useAppStore } from "@/stores/app-store";
 import { triggerFileDownload } from "./file-download-trigger";
 import type { RelayClient } from "@/services/relay-client";
+
+vi.mock("@/components/toast", () => ({
+  toast: { loading: vi.fn(() => "download-id"), dismiss: vi.fn(), info: vi.fn() },
+}));
 
 function makeRelayWithResponse(
   resp: Partial<{
@@ -34,6 +39,7 @@ describe("triggerFileDownload", () => {
   let clickSpy: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    vi.clearAllMocks();
     clickSpy = vi.fn();
     // 拦截 anchor click 防 jsdom 真去导航
     HTMLAnchorElement.prototype.click = clickSpy as unknown as () => void;
@@ -86,6 +92,11 @@ describe("triggerFileDownload", () => {
         expect(fetchMock.mock.calls[0]![1].body).toBe(JSON.stringify({ transport: "cloudflare" }));
         expect(fetchMock.mock.calls[1]![1].method).toBe("HEAD");
         expect(target).toBe(reachable ? url : relayUrl);
+        expect(toast.loading).toHaveBeenCalledExactlyOnceWith(
+          "正在下载 build.log",
+          expect.objectContaining({ action: expect.objectContaining({ label: "取消" }) }),
+        );
+        expect(toast.info).not.toHaveBeenCalled();
       } finally {
         useAppStore.getState().setCloudflareFileTransferEnabled(false);
         vi.unstubAllGlobals();

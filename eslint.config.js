@@ -9,6 +9,7 @@ export default tseslint.config(
     ignores: [
       "**/dist/**",
       "**/dist-h5/**",
+      "**/.tmp/**",
       "**/test-results/**",
       "**/node_modules/**",
       "apps/relay/assets/web/**",

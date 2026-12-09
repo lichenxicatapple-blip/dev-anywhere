@@ -1,3 +1,5 @@
+import { copyFile, mkdir } from "node:fs/promises";
+import { resolve } from "node:path";
 import { defineConfig } from "tsup";
 
 // noExternal @dev-anywhere/shared: 发 npm 时 shared 是 workspace-only 包, 不对外单独发,
@@ -27,5 +29,13 @@ export default defineConfig({
   },
   banner: {
     js: "#!/usr/bin/env node",
+  },
+  async onSuccess() {
+    const skillDirectory = resolve("dist/skills/da-delegate");
+    await mkdir(skillDirectory, { recursive: true });
+    await copyFile(
+      resolve("../../skills/da-delegate/SKILL.md"),
+      resolve(skillDirectory, "SKILL.md"),
+    );
   },
 });

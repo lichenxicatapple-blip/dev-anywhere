@@ -35,6 +35,7 @@ import type { CloudflareFileTunnel } from "./cloudflare-file-tunnel.js";
 import type { DirectFileTransfers } from "./direct-file-transfer.js";
 import type { RelayFileChannel } from "./relay-file-channel.js";
 import type { TerminalSubscriptionBacklog } from "./terminal-subscription-backlog.js";
+import type { AgentDelegation } from "./agent-delegation.js";
 import type { CodexActiveWriter } from "../common/codex-active-writer.js";
 import {
   isPreviewControlRequest,
@@ -70,6 +71,7 @@ interface RelayRouterDeps {
   directFileTransfers?: DirectFileTransfers;
   relayFileChannel?: RelayFileChannel;
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
+  agentDelegation?: AgentDelegation;
   voiceSummaryRunner?: VoiceSummaryRunner;
   findCodexActiveWriter?: (threadId: string, env?: NodeJS.ProcessEnv) => CodexActiveWriter | null;
   findClosestAncestorPid?: (processPid: number, candidatePids: readonly number[]) => number | null;
@@ -194,6 +196,14 @@ export class RelayRouter {
       return;
     }
     switch (msg.type) {
+      case "agent_delegate_deliver":
+        this.deps.agentDelegation?.deliver(msg, (text, displayText) =>
+          this.inputHandlers.onDelegation(msg.targetSessionId, text, displayText, msg.messageId),
+        );
+        return;
+      case "agent_delegate_result":
+        this.deps.agentDelegation?.acknowledge(msg);
+        return;
       case "remote_input_raw":
         this.inputHandlers.onRemoteInputRaw(msg);
         return;
@@ -233,8 +243,11 @@ export class RelayRouter {
       case "remote_file_tunnel_cancel_upload":
         void this.deps.cloudflareFileTunnel?.cancelUpload(msg);
         return;
-      case "remote_file_peer_offer":
-        void this.deps.directFileTransfers?.accept(msg);
+      case "remote_file_peer_start":
+        void this.deps.directFileTransfers?.start(msg);
+        return;
+      case "remote_file_peer_answer":
+        this.deps.directFileTransfers?.answer(msg);
         return;
       case "remote_file_direct_request":
         this.deps.directFileTransfers?.authorize(msg);

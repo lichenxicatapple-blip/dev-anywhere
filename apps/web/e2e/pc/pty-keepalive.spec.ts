@@ -1,6 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 import { gotoWithFakeProxy, installFakeRelay, sentFakeRelayMessages } from "../helpers";
-import { expectPtyCursorAwareBottom, expectPtyRendered } from "../pty-scroll-helpers";
+import {
+  expectPtyCursorAwareBottom,
+  expectPtyRendered,
+  waitForStableVisiblePtyRow,
+} from "../pty-scroll-helpers";
 
 function subscribeCount(messages: Array<Record<string, unknown>>, sessionId: string): number {
   return messages.filter((msg) => msg.type === "session_subscribe" && msg.sessionId === sessionId)
@@ -159,6 +163,55 @@ test.describe("PTY keep-alive", () => {
       "inert",
       false,
     );
+  });
+
+  test("restores the same history row after a reconnect replaces the terminal snapshot", async ({
+    page,
+  }) => {
+    const reviewed = ptyEntry(page, "claude-pty");
+    const alternate = ptyEntry(page, "codex-pty");
+    const outputDuringDisconnect = "OUTPUT-DURING-DISCONNECT";
+    const reviewedRow = "reconnect history line 240";
+    await expect(reviewed.locator('[data-slot="pty-host"] .xterm')).toBeVisible();
+    await page.evaluate(() => {
+      window.__devAnywhereE2E?.socket?.emitPty(
+        "claude-pty",
+        Array.from({ length: 280 }, (_, i) => `reconnect history line ${i}\r\n`).join(""),
+      );
+    });
+    await expectPtyCursorAwareBottom(page);
+    await reviewed.locator('[data-slot="pty-terminal"]').hover();
+    await page.mouse.wheel(0, -630);
+    const before = await waitForStableVisiblePtyRow(page, reviewedRow);
+
+    await page.locator('[data-slot="session-row"][data-session-id="codex-pty"]:visible').click();
+    await expect(alternate).toHaveAttribute("data-active", "true");
+    await page.evaluate(() => {
+      window.__devAnywhereE2E?.holdConnections();
+      window.__devAnywhereE2E?.socket?.close();
+    });
+    await expect(page.locator('[data-slot="status-line"]')).toHaveAttribute(
+      "data-state",
+      "disconnected",
+    );
+    await page.evaluate((line) => {
+      // This frame updates the fixture's server buffer while the browser transport is paused.
+      window.__devAnywhereE2E?.socket?.emitPty("claude-pty", `${line}\r\n`);
+      window.__devAnywhereE2E?.releaseConnections();
+    }, outputDuringDisconnect);
+    await expect(alternate.locator('[data-slot="chat-pty-view"]')).toHaveAttribute(
+      "data-connection-ready",
+      "true",
+    );
+
+    await page.locator('[data-slot="session-row"][data-session-id="claude-pty"]:visible').click();
+    await expect(reviewed).toHaveAttribute("data-active", "true");
+    await expect
+      .poll(() => page.evaluate(() => window.__ccTest?.pty.serialize("claude-pty") ?? ""))
+      .toContain(outputDuringDisconnect);
+    const after = await waitForStableVisiblePtyRow(page, reviewedRow);
+    expect(after.top).toBeCloseTo(before.top, 0);
+    await expectPtyRendered(page);
   });
 
   test("does not restore stale review after typing resumes live output", async ({ page }) => {

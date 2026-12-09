@@ -2,6 +2,7 @@ import { onFileNetworkChange } from "./file-network";
 import {
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_CHUNK_BYTES,
+  DIRECT_FILE_PEER_READY,
   DirectFileChannel,
   DirectFileConnectionError,
   expectFileControl,
@@ -51,7 +52,10 @@ function eventOrTimeout(
   });
 }
 
-type Negotiate = (id: string, offer: string, signal: AbortSignal) => Promise<string | undefined>;
+type PeerSignaling = {
+  requestOffer(id: string, signal: AbortSignal): Promise<string | undefined>;
+  sendAnswer(id: string, answer: string): boolean;
+};
 type WarmPeer = {
   id: string;
   pc: RTCPeerConnection;
@@ -60,6 +64,37 @@ type WarmPeer = {
   close(): void;
 };
 type PeerFileConnection = { channel: DirectFileChannel; close(): void };
+
+function waitForReadyChannel(
+  peer: RTCPeerConnection,
+  signal: AbortSignal,
+): Promise<RTCDataChannel | undefined> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(undefined);
+      return;
+    }
+    signal.addEventListener("abort", () => resolve(undefined), { once: true });
+    peer.addEventListener(
+      "datachannel",
+      ({ channel }) => {
+        if (channel.label !== DIRECT_FILE_CHANNEL) {
+          channel.close();
+          return;
+        }
+        channel.addEventListener(
+          "message",
+          ({ data }) => {
+            // The browser can receive the channel before the Proxy can accept file grants.
+            if (data === DIRECT_FILE_PEER_READY) resolve(channel);
+          },
+          { signal, once: true },
+        );
+      },
+      { signal },
+    );
+  });
+}
 
 export class DirectFileRoute {
   private peer?: WarmPeer;
@@ -78,7 +113,7 @@ export class DirectFileRoute {
     clearTimeout(this.retry);
   }
 
-  start(negotiate: Negotiate): void {
+  start(signaling: PeerSignaling): void {
     this.reset();
     if (typeof RTCPeerConnection === "undefined") return;
     const binding = new AbortController();
@@ -105,7 +140,7 @@ export class DirectFileRoute {
         binding.signal,
         AbortSignal.timeout(CONNECT_TIMEOUT_MS),
       ]);
-      void this.connect(negotiate, signal, binding.signal, (peer) => {
+      void this.connect(signaling, signal, binding.signal, (peer) => {
         if (this.peer !== peer) return;
         this.peer = undefined;
         schedule();
@@ -133,7 +168,7 @@ export class DirectFileRoute {
   }
 
   private async connect(
-    negotiate: Negotiate,
+    signaling: PeerSignaling,
     signal: AbortSignal,
     binding: AbortSignal,
     lost: (peer: WarmPeer) => void,
@@ -141,14 +176,35 @@ export class DirectFileRoute {
     let pc: RTCPeerConnection | undefined;
     let established = false;
     try {
+      const id = crypto.randomUUID();
+      const offer = await signaling.requestOffer(id, signal);
+      signal.throwIfAborted();
+      if (!offer) return;
       pc = new RTCPeerConnection({ iceServers: [] });
       const connection = pc;
-      const control = pc.createDataChannel(DIRECT_FILE_CHANNEL);
+      const ready = waitForReadyChannel(connection, signal);
+      await pc.setRemoteDescription({ type: "offer", sdp: offer });
+      await pc.setLocalDescription(await pc.createAnswer());
+      const gatherUntil = performance.now() + ICE_GATHER_MS;
+      while (pc.iceGatheringState !== "complete") {
+        const remaining = gatherUntil - performance.now();
+        if (
+          remaining <= 0 ||
+          !(await eventOrTimeout(pc, "icegatheringstatechange", signal, remaining))
+        )
+          break;
+      }
+      const answer = pc.localDescription?.sdp;
+      signal.throwIfAborted();
+      if (!answer?.includes("a=candidate:") || !signaling.sendAnswer(id, answer)) return;
+      const control = await ready;
+      signal.throwIfAborted();
+      if (control?.readyState !== "open") return;
       const close = () => {
         binding.removeEventListener("abort", close);
         if (connection.signalingState !== "closed") connection.close();
       };
-      const peer: WarmPeer = { id: crypto.randomUUID(), pc, control, active: 0, close };
+      const peer: WarmPeer = { id, pc, control, active: 0, close };
       const disconnected = () => {
         if (
           ["closed", "failed", "disconnected"].includes(connection.connectionState) ||
@@ -162,28 +218,6 @@ export class DirectFileRoute {
       pc.addEventListener("connectionstatechange", disconnected);
       pc.addEventListener("iceconnectionstatechange", disconnected);
       control.addEventListener("close", disconnected);
-      await pc.setLocalDescription(await pc.createOffer());
-      const gatherUntil = performance.now() + ICE_GATHER_MS;
-      while (pc.iceGatheringState !== "complete") {
-        const remaining = gatherUntil - performance.now();
-        if (
-          remaining <= 0 ||
-          !(await eventOrTimeout(pc, "icegatheringstatechange", signal, remaining))
-        )
-          break;
-      }
-      const offer = pc.localDescription?.sdp;
-      if (!offer?.includes("a=candidate:")) return;
-      signal.throwIfAborted();
-      const answer = await negotiate(peer.id, offer, signal);
-      if (!answer) return;
-      await pc.setRemoteDescription({ type: "answer", sdp: answer });
-      if (
-        control.readyState !== "open" &&
-        !(await eventOrTimeout(control, "open", signal, CONNECT_TIMEOUT_MS))
-      )
-        return;
-      signal.throwIfAborted();
       binding.addEventListener("abort", close, { once: true });
       established = true;
       return peer;

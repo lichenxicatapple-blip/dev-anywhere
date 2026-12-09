@@ -8,7 +8,7 @@ Transparent local proxy for AI coding CLIs that bridges local sessions to a mobi
 npm install -g @dev-anywhere/proxy
 ```
 
-This installs the `dev-anywhere` command globally.
+Global installation and upgrades install the `dev-anywhere` command and sync the bundled `da-delegate` skill to the current user's supported agent skill directories.
 
 Supported development machines: macOS, Linux, and native Windows 11. WSL is not required on Windows.
 

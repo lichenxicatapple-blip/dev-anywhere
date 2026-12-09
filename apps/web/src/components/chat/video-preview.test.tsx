@@ -8,7 +8,10 @@ const { requestRemoteFileUrl, download } = vi.hoisted(() => ({
   download: vi.fn(async () => ({ ok: true })),
 }));
 vi.mock("@/hooks/use-relay-setup", () => ({ relayClientRef: { requestRemoteFileUrl } }));
-vi.mock("@/lib/file-download-trigger", () => ({ triggerFileDownload: download }));
+vi.mock("@/lib/file-download-trigger", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/file-download-trigger")>()),
+  triggerFileDownload: download,
+}));
 
 function Probe({ path = "D:/clips/demo.mp4" }: { path?: string }) {
   const { openMediaPreview } = useMediaPreview();

@@ -96,7 +96,7 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
       ws.onMessage((raw) => {
         if (typeof raw === "string") {
           const message = JSON.parse(raw);
-          if (message.type === "remote_file_peer_offer") return;
+          if (message.type === "remote_file_peer_start") return;
           if (
             message.type === "remote_input_raw" &&
             message.sessionId === session.sessionId &&
@@ -171,17 +171,30 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
   const peerIds = new Set<string>();
   const outputs = new Set<string>();
   const bytes = 24 * 1024 * 1024;
-  let blockOffers = true;
-  let offers = 0;
+  let blockProbes = true;
+  let probes = 0;
+  const receivedOffers: string[] = [];
+  const sentAnswers: string[] = [];
   try {
     await page.routeWebSocket("**/client", (ws) => {
       const server = ws.connectToServer();
       ws.onMessage((raw) => {
-        if (typeof raw === "string" && JSON.parse(raw).type === "remote_file_peer_offer") {
-          offers++;
-          if (blockOffers) return;
+        if (typeof raw === "string") {
+          const message = JSON.parse(raw);
+          if (message.type === "remote_file_peer_start") {
+            probes++;
+            if (blockProbes) return;
+          }
+          if (message.type === "remote_file_peer_answer") sentAnswers.push(message.requestId);
         }
         server.send(raw);
+      });
+      server.onMessage((raw) => {
+        if (typeof raw === "string") {
+          const message = JSON.parse(raw);
+          if (message.type === "remote_file_peer_offer") receivedOffers.push(message.requestId);
+        }
+        ws.send(raw);
       });
     });
     await page.goto(localRuntime.relayHttpUrl + "/health");
@@ -246,7 +259,7 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
       return sent.path!;
     };
     // The signaling answer is withheld throughout both transfers. No foreground negotiation.
-    await expect.poll(() => offers).toBe(1);
+    await expect.poll(() => probes).toBe(1);
     const first = await expectRelay();
     await page.evaluate(async () => {
       await navigator.serviceWorker.register("/direct-download-sw.js");
@@ -271,10 +284,12 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
     expect(new URL(relayDownload.url()).pathname).toMatch(/^\/api\/remote-files\//);
     await relayDownload.delete();
     expect(routes).toEqual(["PUT"]);
-    expect(offers).toBe(1);
-    blockOffers = false;
+    expect(probes).toBe(1);
+    blockProbes = false;
     await changeNetwork();
     await expect.poll(() => client.evaluate((c) => c.fileDirect.ready)).toBe(true);
+    expect(receivedOffers).toHaveLength(1);
+    expect(sentAnswers).toEqual(receivedOffers);
 
     const sent = await upload(bytes, "large.bin");
     if (sent.path) outputs.add(sent.path);
@@ -348,9 +363,9 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
       .toEqual([]);
     expect(routes).toEqual(["PUT", "POST", "POST", "POST", "POST"]);
     expect(peerIds.size).toBe(1);
-    expect(offers).toBe(2);
+    expect(probes).toBe(2);
 
-    blockOffers = true;
+    blockProbes = true;
     const moving = await upload(bytes, "moving.bin", false, true);
     if (moving.path) outputs.add(moving.path);
     expect(moving.modes).toEqual(["direct"]);

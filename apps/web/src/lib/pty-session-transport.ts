@@ -31,6 +31,8 @@ interface PtySessionTransportOptions {
   cancelFrameFlush?: (handle: number) => void;
   onFramePending?: () => void;
   onFrameWritten?: () => void;
+  onBeforeSnapshotReset?: () => void;
+  onSnapshotParsed?: () => void;
   onReady?: () => void;
   onSubscribeDelayed?: () => void;
   onSubscribeStarted?: () => void;
@@ -59,6 +61,8 @@ export function attachPtySessionTransport(
     cancelFrameFlush,
     onFramePending,
     onFrameWritten,
+    onBeforeSnapshotReset,
+    onSnapshotParsed,
     onReady,
     onSubscribeDelayed,
     onSubscribeStarted,
@@ -67,12 +71,19 @@ export function attachPtySessionTransport(
 
   const recovery = createPtyRecoveryController();
   const tracedTarget: PtyRenderTarget = {
-    reset: () => target.reset(),
+    reset: () => {
+      onBeforeSnapshotReset?.();
+      target.reset();
+    },
     resize: (cols, rows) => target.resize(cols, rows),
     write: (data, callback) => {
       target.write(data, () => {
         if (data instanceof Uint8Array) {
           markPtyOutputWritten(sessionId, data.byteLength);
+        } else if (!disposed) {
+          // Recovery writes snapshots as strings. Live frames and parser barriers use
+          // separate paths, so only a completed snapshot can restore the old review position.
+          onSnapshotParsed?.();
         }
         callback?.();
       });

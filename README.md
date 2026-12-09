@@ -7,6 +7,8 @@
     ·
     <a href="#快速开始">快速开始</a>
     ·
+    <a href="#agent-跨会话协作">Agent 协作</a>
+    ·
     <a href="#升级">升级</a>
     ·
     <a href="./docs/DEPLOYMENT.md">VPS 部署</a>
@@ -259,6 +261,35 @@ dev-anywhere serve status
 - 在多台开发机之间切换，管理已连接的客户端和离线开发机。
 
 ![从浏览器创建真实 coding agent 会话](./docs/assets/readme-create-session.gif)
+
+### Agent 跨会话协作
+
+通过本项目提供的 `da-delegate` Skill，可以实现消息在 Agent 之间自由传递。
+
+比如，你想请另一个会话中的 Agent 评审代码，可以把目标会话 ID 和评审要求交给当前 Agent，让它用 `da-delegate` 发出请求。接收方 Agent 按要求评审代码、运行测试，再用 `da-delegate` 回信。请求和回信的路由与投递都由 DEV Anywhere 自动完成。参与协作的 Agent 类型可以不同（例如 Codex 和 Antigravity），甚至可以运行在不同的开发机上。
+
+基于这套机制，也可以实现更多有趣的玩法，例如让两个 Agent 互相评审，或让一个 Agent 协调多个 Agent 分工完成同一个目标。
+
+[![Codex 向 Antigravity 发出评审请求，Antigravity 收到任务](./docs/assets/readme-agent-collaboration.jpg)](./docs/assets/readme-agent-collaboration.mp4)
+
+[观看协作演示](./docs/assets/readme-agent-collaboration.mp4)
+
+**使用举例**
+
+> 用 `da-delegate` 把任务交给会话 `<会话 ID>`<sup>\*</sup> 中的 Agent。请它评审 `src/timeline/range.mjs` 的改动并运行相关测试，完成后用 `da-delegate` 回信，附上测试结果、发现的问题和修复建议。
+
+<sub>\* 在目标会话的「⋯」菜单里选择「复制会话 ID」，即可获取完整 ID。</sub>
+
+提供多个会话 ID，就能把同一任务发给多个 Agent。
+
+通过 npm 全局安装或升级 DEV Anywhere 时（包括自动升级），会同步内置的 [`da-delegate` Skill](./skills/da-delegate/)。手动安装时，在运行 Agent 的开发机上执行 `npx skills add lichenxicatapple-blip/dev-anywhere --skill da-delegate --global`，或把仓库中的 `skills/da-delegate` 整个目录复制到该 Agent 的 Skill 目录，复制后的文件路径是 `<Skill 目录>/da-delegate/SKILL.md`。
+
+<details>
+<summary>连接条件与投递行为</summary>
+
+参与的会话需要在线并连接到同一个 Relay 服务器。每个目标会话都有独立的投递回执，离线或已结束的会话会返回失败。终端模式会把任务送入目标 Agent 的输入框并提交。如果输入区域已有草稿，也会被一并提交，因此不建议在消息自动转发期间进行输入等操作。
+
+</details>
 
 ### 终端与聊天视图
 

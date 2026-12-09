@@ -6,8 +6,10 @@ import { prepareCommandLaunch } from "../common/command-launch.js";
 import { createPtyInputCompat } from "../common/pty-input-compat.js";
 import { withPtyLocaleFallback } from "../common/pty-locale.js";
 import { withSystemHttpProxy } from "../common/system-http-proxy.js";
+import { delegationEnvironment } from "../common/delegation-identity.js";
 
 interface PtyManagerOptions {
+  sessionId?: string;
   provider: ProviderAdapter;
   providerArgs: string[];
   cwd: string;
@@ -30,6 +32,7 @@ export class PtyManager {
   private readonly cwd: string;
   private readonly initialSize?: { cols: number; rows: number };
   private readonly hook?: ProviderHookContext;
+  private readonly sessionId?: string;
   private readonly tap: (data: string) => void;
   private readonly onInput?: (data: string) => void;
   private readonly stdin: NodeJS.ReadStream;
@@ -44,6 +47,7 @@ export class PtyManager {
     this.cwd = options.cwd;
     this.initialSize = options.initialSize;
     this.hook = options.hook;
+    this.sessionId = options.sessionId;
     this.tap = options.tap;
     this.onInput = options.onInput;
     this.stdin = options.stdin;
@@ -57,7 +61,7 @@ export class PtyManager {
 
     const command = this.provider.buildTerminalCommand(
       { args: this.providerArgs, hook: this.hook, cwd: this.cwd },
-      withSystemHttpProxy(process.env),
+      withSystemHttpProxy({ ...process.env, ...delegationEnvironment(this.sessionId) }),
     );
     const launch = prepareCommandLaunch(
       command.command,

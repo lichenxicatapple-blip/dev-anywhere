@@ -27,6 +27,8 @@ type PtyTransportAttacher = (opts: {
   target: PtyRenderTarget;
   onFramePending?: () => void;
   onFrameWritten?: () => void;
+  onBeforeSnapshotReset?: () => void;
+  onSnapshotParsed?: () => void;
   onReady?: () => void;
   onSubscribeStarted?: () => void;
   onSubscribeDelayed?: () => void;
@@ -54,6 +56,8 @@ interface PtyTerminalControllerOptions {
   onTerminalReady?: (term: PtyControlledTerminal) => void;
   onFramePending?: () => void;
   onFrameWritten?: () => void;
+  onBeforeSnapshotReset?: () => void;
+  onSnapshotParsed?: () => void;
   onRawInput?: (data: string) => void;
   isInputEnabled?: () => boolean;
   canFocus?: () => boolean;
@@ -86,6 +90,8 @@ export function attachPtyTerminalController(
     onTerminalReady,
     onFramePending,
     onFrameWritten,
+    onBeforeSnapshotReset,
+    onSnapshotParsed,
     onRawInput,
     isInputEnabled,
     canFocus = () => true,
@@ -127,6 +133,8 @@ export function attachPtyTerminalController(
       target: terminal,
       onFramePending,
       onFrameWritten,
+      onBeforeSnapshotReset,
+      onSnapshotParsed,
       onReady,
       onSubscribeStarted,
       onSubscribeDelayed,

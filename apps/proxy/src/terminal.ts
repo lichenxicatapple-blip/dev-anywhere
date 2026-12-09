@@ -224,8 +224,11 @@ class TerminalSession {
 
   private startPtyManager(initialSize: { cols: number; rows: number }): void {
     this.ptyManager = new PtyManager({
+      sessionId: this.sessionId ?? undefined,
       provider: this.provider,
-      providerArgs: this.codexDirectory?.launchArgs(this.providerArgs) ?? this.providerArgs,
+      providerArgs:
+        this.codexDirectory?.launchArgs(this.providerArgs, this.sessionId ?? undefined) ??
+        this.providerArgs,
       cwd: this.sessionCwd,
       initialSize,
       hook: this.hookContext ?? undefined,

@@ -28,7 +28,7 @@ import {
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { useImagePreviewSource } from "@/hooks/use-image-preview-source";
 import { copyLoadedImageToClipboard } from "@/lib/copy-image";
-import { triggerFileDownload } from "@/lib/file-download-trigger";
+import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
 import { cn } from "@/lib/utils";
 import { toast } from "@/components/toast";
 
@@ -205,7 +205,7 @@ export function ImagePreviewDialog({
   async function downloadImage(): Promise<void> {
     const relay = relayClientRef;
     if (!relay || !state.path) return;
-    const toastId = toast.loading(`下载 ${state.path} ...`);
+    const toastId = toast.loading(`正在下载 ${getDownloadFileName(state.path)}`);
     const result = await triggerFileDownload({ relay, sessionId, path: state.path, toastId });
     if (result.ok) toast.success(`已开始下载 ${state.path}`, { id: toastId });
     else if ("cancelled" in result) toast.dismiss(toastId);

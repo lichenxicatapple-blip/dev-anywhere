@@ -11,6 +11,7 @@ import { resolveCodexCommand } from "../providers/codex.js";
 import { prepareCommandLaunch, spawnCommand } from "./command-launch.js";
 import { findExecutableCandidates } from "./executable.js";
 import { terminalLogger as log } from "./logger.js";
+import { codexDelegationContextArg } from "./delegation-identity.js";
 
 type Request = (method: string, params: object) => Promise<Record<string, unknown>>;
 interface Context {
@@ -267,8 +268,15 @@ export class CodexTerminalDirectory {
     }
   }
 
-  launchArgs(args: string[]): string[] {
-    return ["--remote", "unix://", "-c", 'tui.terminal_title=["project","session-id"]', ...args];
+  launchArgs(args: string[], sessionId?: string): string[] {
+    return [
+      "--remote",
+      "unix://",
+      "-c",
+      'tui.terminal_title=["project","session-id"]',
+      ...codexDelegationContextArg(sessionId),
+      ...args,
+    ];
   }
 
   observeTitle(title: string, report: (cwd: string) => void): void {

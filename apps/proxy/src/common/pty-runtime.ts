@@ -1,5 +1,6 @@
 import * as pty from "node-pty";
 import type { IPty } from "node-pty";
+import { delegationEnvironment } from "./delegation-identity.js";
 import { ControlErrorCode, type PtySemanticState } from "@dev-anywhere/shared";
 import { defaultShell, normalizeProcessEnvironment } from "./executable.js";
 import { prepareCommandLaunch } from "./command-launch.js";
@@ -188,17 +189,22 @@ export class PtyRuntime {
       throw new Error("PTY runtime has already been started or disposed");
     this.started = true;
     const options = this.options;
+    const env = {
+      ...options.env,
+      ...delegationEnvironment(options.kind === "agent" ? options.sessionId : undefined),
+    };
     const command =
       options.kind === "terminal"
-        ? buildTerminalShellCommand(options.shell ?? defaultShell(options.env), options.env)
+        ? buildTerminalShellCommand(options.shell ?? defaultShell(env), env)
         : PROVIDERS[options.provider].buildTerminalCommand(
             {
-              args: options.codexDirectory?.launchArgs(options.args) ?? options.args,
+              args:
+                options.codexDirectory?.launchArgs(options.args, options.sessionId) ?? options.args,
               cwd: options.cwd,
               permissionMode: options.permissionMode,
               hook: options.hook,
             },
-            options.env,
+            env,
           );
     const launch = prepareCommandLaunch(
       command.command,

@@ -135,6 +135,45 @@ test.describe("PTY mobile controls — portrait layout geometry", () => {
     expect(arrowGeometry.up!.x).toBe(arrowGeometry.down!.x);
   });
 
+  test("keeps the Codex line-end deletion label on one line on a narrow phone", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 667 });
+    await setupPtyChat(page, {
+      sessionId: `${SESSION_ID}-codex-narrow`,
+      sessionKind: "agent",
+      provider: "codex",
+      ptyOwner: "proxy-hosted",
+      cols: 80,
+      rows: 24,
+      withVisualViewportMock: true,
+    });
+    await expectPtyTerminalMounted(page);
+    await page.locator('[data-slot="pty-terminal"]').click();
+    await page.evaluate(() =>
+      window.__devAnywhereSetVisualViewport?.({
+        height: Math.floor(window.innerHeight * 0.55),
+        offsetTop: 0,
+      }),
+    );
+
+    const label = page
+      .getByRole("button", { name: "删到行尾（Ctrl+K）" })
+      .locator(".dev-pty-mobile-key-pill");
+    await expect(label).toBeVisible();
+    await expect(label).toHaveText("删行尾");
+    expect(
+      await label.evaluate((element) => {
+        const text = document.createRange();
+        text.selectNodeContents(element);
+        const rects = text.getClientRects();
+        const key = element.getBoundingClientRect();
+        return rects.length === 1 && rects[0].left > key.left && rects[0].right < key.right;
+      }),
+    ).toBe(true);
+    await expectNoHorizontalDocumentOverflow(page);
+  });
+
   test("uses light theme tokens instead of hard-coded dark controls", async ({ page }) => {
     await page.addInitScript(() => {
       localStorage.setItem("dev_anywhere_theme", "light");

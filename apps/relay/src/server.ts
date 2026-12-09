@@ -9,6 +9,7 @@ import { DEVICE_PREVIEW_FRAME_MAX_BYTES } from "@dev-anywhere/shared";
 import type { Logger } from "@dev-anywhere/shared/logger";
 import { RelayRegistry } from "./registry.js";
 import { healthRouter } from "./health.js";
+import { AgentDelegation } from "./agent-delegation.js";
 import { handleProxyConnection } from "./handlers/proxy.js";
 import { handleClientConnection } from "./handlers/client.js";
 import { setupHeartbeat } from "./heartbeat.js";
@@ -119,6 +120,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   }
 
   const registry = new RelayRegistry();
+  const agentDelegation = new AgentDelegation(registry);
   const ptySnapshotRoutes = new PtySnapshotRouteRegistry();
   const sessionHistoryRoutes = new SessionHistoryRouteRegistry();
   const webPreviewRoutes = new WebPreviewRouteRegistry();
@@ -339,6 +341,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       relayChaos,
       remoteFileBridge,
       options.proxyAdmissionTimeoutMs,
+      agentDelegation,
     );
   });
 

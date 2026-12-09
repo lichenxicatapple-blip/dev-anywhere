@@ -30,6 +30,7 @@
     "dist",
     "assets",
     "licenses",
+    "scripts/install-delegation-skill.cjs",
     "scripts/postinstall.cjs",
     "README.md",
     "LICENSE",

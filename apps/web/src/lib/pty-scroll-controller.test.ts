@@ -709,6 +709,49 @@ describe("attachPtyScrollController", () => {
     expect(controller.getDebugProbe().verticalIntentMode).toBe("reviewing");
   });
 
+  it.each([
+    { scenario: "trimmed scrollback", matches: [30], scrollTop: 607 },
+    { scenario: "repeated context", matches: [30, 50], scrollTop: 0 },
+    { scenario: "missing context", matches: [], scrollTop: 0 },
+  ])("restores review after a snapshot with $scenario", async ({ matches, scrollTop }) => {
+    const { container, spacer, host } = createDom();
+    const reviewRows = ["reviewed output", "adjacent row", "more context"];
+    const lines: Record<number, string> = { 99: "normal prompt" };
+    reviewRows.forEach((line, offset) => (lines[60 + offset] = line));
+    const { terminal, emitBufferChange, emitWriteParsed } = createTerminal(lines);
+    const controller = attachPtyScrollController({
+      container,
+      spacer,
+      host,
+      term: terminal,
+      hasNewFrame: () => false,
+      consumeNewFrame: vi.fn(),
+      hasNewFramesWhileAway: () => false,
+      setNewFramesWhileAway: vi.fn(),
+    });
+
+    simulateBrowserWheel(container, -393);
+    expect(container.scrollTop).toBe(1207);
+    controller.captureReviewBeforeSnapshotReset();
+    reviewRows.forEach((_, offset) => delete lines[60 + offset]);
+    terminal.buffer.active.length = terminal.rows;
+    terminal.buffer.active.viewportY = 0;
+    emitBufferChange();
+    await Promise.resolve();
+
+    for (const row of matches) {
+      reviewRows.forEach((line, offset) => (lines[row + offset] = line));
+    }
+    terminal.buffer.active.length = 100;
+    terminal.buffer.active.viewportY = 80;
+    controller.restoreReviewAfterSnapshot();
+    emitWriteParsed();
+    await Promise.resolve();
+
+    expect(container.scrollTop).toBe(scrollTop);
+    expect(controller.getDebugProbe().verticalIntentMode).toBe("reviewing");
+  });
+
   it("treats an alternate-screen round trip in one parser task as a real type switch", async () => {
     const { container, spacer, host } = createDom();
     const { terminal, emitBufferChange, markers } = createTerminal({ 99: "normal prompt" });

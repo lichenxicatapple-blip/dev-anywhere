@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from "react";
-import { triggerFileDownload } from "@/lib/file-download-trigger";
+import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { toast } from "@/components/toast";
 
@@ -28,7 +28,7 @@ export function FileDownloadProvider({
         return;
       }
       const displayLabel = options?.label ?? path;
-      const toastId = toast.loading(`下载 ${displayLabel} ...`);
+      const toastId = toast.loading(`正在下载 ${options?.label ?? getDownloadFileName(path)}`);
       void triggerFileDownload({ relay, sessionId, path, toastId }).then((result) => {
         if (result.ok) toast.success(`已开始下载 ${displayLabel}`, { id: toastId });
         else if ("cancelled" in result) toast.dismiss(toastId);

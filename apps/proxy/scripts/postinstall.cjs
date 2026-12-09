@@ -20,3 +20,12 @@ if (process.platform === "darwin") {
     }
   }
 }
+
+// The repository also runs this hook during dependency setup.
+if (process.env.npm_config_global === "true") {
+  try {
+    require("./install-delegation-skill.cjs").installDelegationSkill();
+  } catch (error) {
+    console.warn(`Could not install da-delegate: ${error.message}`);
+  }
+}

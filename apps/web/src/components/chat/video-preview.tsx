@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "@/components/toast";
 import { relayClientRef } from "@/hooks/use-relay-setup";
-import { triggerFileDownload } from "@/lib/file-download-trigger";
+import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
 import type { MediaPreviewState } from "./media-preview";
 
 export function VideoPreviewDialog({
@@ -28,7 +28,7 @@ export function VideoPreviewDialog({
   async function downloadVideo() {
     const relay = relayClientRef;
     if (!relay) return;
-    const toastId = toast.loading(`下载 ${state.path} ...`);
+    const toastId = toast.loading(`正在下载 ${getDownloadFileName(state.path)}`);
     try {
       const result = await triggerFileDownload({ relay, sessionId, path: state.path, toastId });
       if (result.ok) toast.success(`已开始下载 ${state.path}`, { id: toastId });

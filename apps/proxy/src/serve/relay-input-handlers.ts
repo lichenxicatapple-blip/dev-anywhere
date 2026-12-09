@@ -1,10 +1,13 @@
 import type { Socket } from "node:net";
 import {
+  buildMessage,
   MessageEnvelopeSchema,
   isCompactCommandText,
   type ControlMessage,
   type Envelope,
+  type DelegationResult,
 } from "@dev-anywhere/shared";
+import { getSeqCounterFor } from "../common/seq-counter.js";
 import { serviceLogger } from "../common/logger.js";
 import type { RemoteFileUploadManager } from "./remote-file-upload.js";
 import type { RemoteFileStreamManager } from "./remote-file-stream.js";
@@ -27,14 +30,14 @@ interface RelayInputHandlersDeps {
 export class RelayInputHandlers {
   constructor(private readonly deps: RelayInputHandlersDeps) {}
 
-  onUserInput(msg: Envelope<"user_input">): void {
+  onUserInput(msg: Envelope<"user_input">, displayText = msg.payload.text): boolean {
     const { sessionId } = msg;
-    if (!sessionId) return;
+    if (!sessionId) return false;
 
     const session = this.deps.sessionManager.getSession(sessionId);
     if (!session) {
       serviceLogger.warn({ sessionId }, "Remote input dropped: session not found");
-      return;
+      return false;
     }
 
     const text = msg.payload.text;
@@ -49,7 +52,7 @@ export class RelayInputHandlers {
       });
       if (!sent) {
         serviceLogger.warn({ sessionId }, "Remote input dropped: JSON worker socket not available");
-        return;
+        return false;
       }
       if (isCompactCommand) {
         this.deps.jsonObserver.onTurnStart(sessionId, { compacting: true });
@@ -58,7 +61,7 @@ export class RelayInputHandlers {
       }
       if (isCompactCommand) {
         serviceLogger.info({ sessionId }, "Remote compact command forwarded to JSON worker");
-        return;
+        return true;
       }
       const messageId =
         msg.payload.messageId && msg.payload.messageId.length > 0
@@ -72,17 +75,45 @@ export class RelayInputHandlers {
           timestamp: msg.timestamp,
           source: "proxy",
           version: msg.version,
-          payload: { text, messageId },
+          payload: { text: displayText, messageId },
         }),
       );
       serviceLogger.info({ sessionId }, "Remote input forwarded to JSON worker");
-      return;
+      return true;
     }
 
     serviceLogger.warn(
       { sessionId, mode: session.mode },
       "Remote batch input dropped: PTY sessions require remote_input_raw",
     );
+    return false;
+  }
+
+  onDelegation(
+    sessionId: string,
+    text: string,
+    displayText: string,
+    messageId: string,
+  ): DelegationResult["status"] {
+    const session = this.deps.sessionManager.getSession(sessionId);
+    if (!session) return "session_missing";
+    if (session.kind !== "agent") return "target_unavailable";
+    if (session.mode === "json") {
+      const envelope = buildMessage(
+        "user_input",
+        sessionId,
+        getSeqCounterFor(sessionId).next(),
+        { text, messageId },
+        "proxy",
+      );
+      return this.onUserInput(envelope, displayText) ? "delivered" : "target_unavailable";
+    }
+    const socket = this.deps.terminalSockets.get(sessionId);
+    if (!socket?.writable) return "target_unavailable";
+    // A single IPC frame is written in arrival order. Keeps the paste and its Enter together.
+    const paste = text.replace(/\r\n|\n/g, "\r");
+    socket.write(serializeRawPtyInput(sessionId, `\x1b[200~${paste}\x1b[201~\r`));
+    return "delivered";
   }
 
   onRemoteInputRaw(msg: ControlMessage<"remote_input_raw">): void {

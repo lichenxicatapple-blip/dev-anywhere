@@ -7,6 +7,8 @@
     ·
     <a href="#quick-start">Quick start</a>
     ·
+    <a href="#agent-collaboration-across-sessions">Agent collaboration</a>
+    ·
     <a href="#upgrading">Upgrading</a>
     ·
     <a href="./docs/DEPLOYMENT.md">VPS deployment (Chinese)</a>
@@ -259,6 +261,35 @@ For pinned versions, disabled automatic updates, or migration from a release old
 - Switch between development machines and manage connected clients and offline machines.
 
 ![Creating a real coding agent session from the browser](./docs/assets/readme-create-session.gif)
+
+### Agent collaboration across sessions
+
+The `da-delegate` skill lets agents exchange messages across DEV Anywhere sessions.
+
+For example, to request a code review from an agent in another session, give your current agent the target session ID and your review instructions, and ask it to send the request with `da-delegate`. The receiving agent reviews the code, runs the requested tests, and replies with `da-delegate`. DEV Anywhere automatically routes and delivers the request and the reply. The agents can be of different types (such as Codex and Antigravity) and can even run on different development machines.
+
+This gives you room to try other ways of working together. Have two agents review each other's work, or let one agent coordinate several others toward a shared goal.
+
+[![Codex sends a review request and Antigravity receives it](./docs/assets/readme-agent-collaboration.jpg)](./docs/assets/readme-agent-collaboration.mp4)
+
+[Watch the collaboration demo](./docs/assets/readme-agent-collaboration.mp4)
+
+**Example prompt**
+
+> Use `da-delegate` to send a task to the agent in session `<session ID>`<sup>\*</sup>. Ask it to review the changes in `src/timeline/range.mjs`, run the relevant tests, and send back the test results, findings, and suggested fixes with `da-delegate`.
+
+<sub>\* To get the full session ID, choose **复制会话 ID** (Copy session ID) from the target session's **⋯** menu.</sub>
+
+Provide multiple session IDs to send the same task to several agents.
+
+Global npm installs and upgrades of DEV Anywhere, including automatic upgrades, sync the bundled [`da-delegate` skill](./skills/da-delegate/). To install it manually, run `npx skills add lichenxicatapple-blip/dev-anywhere --skill da-delegate --global` on the machine where the agent runs, or copy the entire `skills/da-delegate` directory into the agent's skills directory so it contains `<skills directory>/da-delegate/SKILL.md`.
+
+<details>
+<summary>Connection requirements and delivery</summary>
+
+Sessions need to be online and connected to the same Relay server. You get a delivery status for each target. Offline or ended sessions return a failure. In terminal mode, the task goes into the target agent's input box and is submitted automatically. Any existing draft is submitted with it, so avoid typing or editing the input while a message is being forwarded.
+
+</details>
 
 ### Terminal and chat views
 

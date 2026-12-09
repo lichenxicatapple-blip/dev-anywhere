@@ -600,6 +600,14 @@ export class RelayConnection extends EventEmitter {
   }
 
   // 发送原始 JSON 字符串到 relay，根据 connectionState 决定直发、入队或丢弃
+  sendRawNow(raw: string): boolean {
+    if (!this.fsm.is(RelayConnectionState.SYNCED) || this.ws?.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.ws.send(raw);
+    return true;
+  }
+
   sendRaw(raw: string): void {
     if (
       this.fsm.current() === RelayConnectionState.SYNCED &&

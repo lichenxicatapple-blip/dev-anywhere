@@ -47,6 +47,8 @@ import { createTerminalIpcAdmissionController } from "./serve/terminal-ipc-admis
 import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
 import { createServeShutdown } from "./serve/shutdown.js";
 import { recoverInterruptedUploads } from "./serve/upload-storage.js";
+import { AgentDelegation } from "./serve/agent-delegation.js";
+import { loadDelegationKey } from "./common/delegation-identity.js";
 import { RemoteFileUploadManager } from "./serve/remote-file-upload.js";
 import { RemoteFileStreamManager } from "./serve/remote-file-stream.js";
 import { FileUploadReceiver } from "./serve/file-upload-receiver.js";
@@ -144,6 +146,7 @@ function parseServiceOptions(argv: readonly string[]): ServiceOptions {
 export async function startService(options?: ServiceOptions): Promise<void> {
   ensureProfileWorkspace();
   await claimServiceRuntime();
+  const delegationKey = loadDelegationKey();
   await recoverInterruptedUploads();
   const instanceId = randomUUID();
 
@@ -263,6 +266,9 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     version: PROXY_VERSION,
     proxyIdPath: PROXY_ID_PATH,
   });
+  const agentDelegation = new AgentDelegation(delegationKey, sessionManager, (message) =>
+    relayConnection.sendRawNow(message),
+  );
   const autoUpdater = createRelayAutoUpdater({
     enabled: proxyConfig.autoUpdate,
     profileName: PROFILE_NAME,
@@ -397,6 +403,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     cloudflareFileTunnel,
     relayFileChannel,
     terminalSubscriptionBacklog,
+    agentDelegation,
     previewRuntime,
   });
 
@@ -424,6 +431,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     broadcastBridgeStatus(true);
   });
   relayConnection.on("disconnected", () => {
+    agentDelegation.disconnect();
     previewRuntime.disconnectRelay();
     remoteFileStreamManager.cancelAll();
     remoteFileUploadManager.cancelAll();
@@ -537,6 +545,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   control = await startServiceControl({
     socketPath: SERVICE_CONTROL_PATH,
     onStop: stop,
+    delegate: (input) => agentDelegation.send(input),
     getStatus: () => ({
       pid: process.pid,
       instanceId,

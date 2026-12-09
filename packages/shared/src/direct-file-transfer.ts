@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const DIRECT_FILE_CHANNEL = "dev-anywhere-file";
+export const DIRECT_FILE_PEER_READY = "dev-anywhere-file-ready";
 export const DIRECT_FILE_CHUNK_BYTES = 32 * 1024;
 const WINDOW_BYTES = 512 * 1024;
 const MAX_QUEUED_BYTES = WINDOW_BYTES + DIRECT_FILE_CHUNK_BYTES;

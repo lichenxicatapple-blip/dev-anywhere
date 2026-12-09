@@ -20,6 +20,10 @@ type DownloadResult =
   | { ok: false; error: string }
   | { ok: false; cancelled: true };
 
+export function getDownloadFileName(path: string): string {
+  return path.split(/[\\/]/).pop() || "download";
+}
+
 export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadResult> {
   const startedAt = Date.now();
   const { path, response: resp } = await requestRemoteFileUrlWithFallback(
@@ -46,7 +50,7 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
     });
     return { ok: false, error: errorMessage };
   }
-  const fileName = path.split(/[\\/]/).pop() || "download";
+  const fileName = getDownloadFileName(path);
   const worker = navigator.serviceWorker?.controller;
   const allowCloudflare = useAppStore.getState().cloudflareFileTransferEnabled;
   const canTryDirect = worker && opts.relay.fileDirect.ready;
@@ -56,7 +60,7 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
   ) {
     const controller = new AbortController();
     const action = { label: "取消", onClick: () => controller.abort() };
-    const toastId = toast.loading(`正在连接 ${fileName}`, { id: opts.toastId, action });
+    const toastId = toast.loading(`正在下载 ${fileName}`, { id: opts.toastId, action });
     let started = false;
     try {
       if (
@@ -74,10 +78,7 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
             started = true;
             return destination;
           },
-          {
-            signal: controller.signal,
-            onTransport: () => toast.loading(`正在直连下载 ${fileName}`, { id: toastId, action }),
-          },
+          { signal: controller.signal },
         ))
       ) {
         toast.dismiss(toastId);
@@ -102,7 +103,6 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
     const origin =
       useAppStore.getState().cloudflareFileTransferEnabled && opts.relay.fileTunnel.readyOrigin;
     if (origin) {
-      toast.loading(`正在连接 Cloudflare 下载 ${fileName}`, { id: toastId, action });
       const url = await cloudflareDownloadUrl(resp.url, controller.signal, origin).catch(
         () => undefined,
       );
@@ -116,7 +116,7 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
         return { ok: true, path };
       }
     }
-    toast.info(`正在通过 Relay 下载 ${fileName}`, { id: toastId });
+    toast.dismiss(toastId);
   }
   downloadFromUrl(resp.url, fileName);
   console.debug("[file-download] ok", {

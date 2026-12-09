@@ -145,7 +145,8 @@ export async function readPtyHorizontalScrollMetrics(
  * history-position identity; the row's offset from the terminal content edge is.
  */
 export async function readVisiblePtyRow(page: Page, needle: string): Promise<PtyVisibleRow | null> {
-  return ptyTerminal(page).evaluate((container, targetText) => {
+  const terminal = ptyTerminal(page).filter({ visible: true });
+  return terminal.evaluate((container, targetText) => {
     const containerRect = container.getBoundingClientRect();
     const containerStyle = getComputedStyle(container);
     const contentTop = containerRect.top + (Number.parseFloat(containerStyle.paddingTop) || 0);

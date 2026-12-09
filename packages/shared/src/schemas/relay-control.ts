@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { IdSchema } from "./id.js";
+import { DelegationStatusSchema, DelegationTextSchema } from "./delegation.js";
 import {
   AgentStatusPayloadSchema,
   createSessionIdentitySchema,
@@ -1008,17 +1009,22 @@ const relayControlDefinitions = [
   control("remote_file_upload_stream_cancel", {
     uploadId: IdSchema,
   }),
-  control("remote_file_peer_offer", {
+  control("remote_file_peer_start", {
     ...RequiredRequestIdShape,
     scope: PreviewScopeSchema,
     clientId: IdSchema.optional(),
-    offer: z.string().min(1).max(65536),
+  }),
+  control("remote_file_peer_offer", {
+    ...RequiredRequestIdShape,
+    scope: PreviewScopeSchema,
+    clientId: IdSchema,
+    offer: z.string().min(1).max(65536).optional(),
   }),
   control("remote_file_peer_answer", {
     ...RequiredRequestIdShape,
     scope: PreviewScopeSchema,
-    clientId: IdSchema,
-    answer: z.string().min(1).max(65536).optional(),
+    clientId: IdSchema.optional(),
+    answer: z.string().min(1).max(65536),
   }),
   control("remote_file_direct_request", {
     ...RequiredRequestIdShape,
@@ -1830,6 +1836,30 @@ const relayControlDefinitions = [
         state: z.enum(sessionStateValues),
       }),
     ),
+  }),
+
+  control("agent_delegate_send", {
+    requestId: IdSchema,
+    sourceSessionId: IdSchema,
+    targetSessionId: IdSchema,
+    text: DelegationTextSchema,
+    replyTo: IdSchema.optional(),
+  }),
+  control("agent_delegate_deliver", {
+    requestId: IdSchema,
+    messageId: IdSchema,
+    sourceSessionId: IdSchema,
+    targetSessionId: IdSchema,
+    text: DelegationTextSchema,
+    replyTo: IdSchema.optional(),
+  }),
+  control("agent_delegate_ack", {
+    requestId: IdSchema,
+    status: DelegationStatusSchema,
+  }),
+  control("agent_delegate_result", {
+    requestId: IdSchema,
+    status: DelegationStatusSchema,
   }),
 
   // PTY 会话订阅，client -> proxy，触发 terminal serialize() 返回当前状态

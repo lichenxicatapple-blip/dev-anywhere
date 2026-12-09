@@ -1900,20 +1900,23 @@ export class RelayClient {
   private startDirectFileRoute(): void {
     const scope = this.previewScope;
     if (!scope) return;
-    this.fileDirect.start(async (requestId, offer, signal) => {
-      const response = await this.waitForMessage(
-        (msg): msg is Extract<RelayControlMessage, { type: "remote_file_peer_answer" }> =>
-          msg.type === "remote_file_peer_answer" &&
-          msg.requestId === requestId &&
-          samePreviewScope(scope, msg.scope),
-        () =>
-          this.ws.send(JSON.stringify({ type: "remote_file_peer_offer", scope, requestId, offer })),
-        "局域网直连探测超时",
-        DEFAULT_REQUEST_TIMEOUT_MS,
-        requestId,
-        signal,
-      );
-      return response.answer;
+    this.fileDirect.start({
+      requestOffer: async (requestId, signal) => {
+        const response = await this.waitForMessage(
+          (msg): msg is Extract<RelayControlMessage, { type: "remote_file_peer_offer" }> =>
+            msg.type === "remote_file_peer_offer" &&
+            msg.requestId === requestId &&
+            samePreviewScope(scope, msg.scope),
+          () => this.ws.send(JSON.stringify({ type: "remote_file_peer_start", scope, requestId })),
+          "局域网直连探测超时",
+          DEFAULT_REQUEST_TIMEOUT_MS,
+          requestId,
+          signal,
+        );
+        return response.offer;
+      },
+      sendAnswer: (requestId, answer) =>
+        this.ws.send(JSON.stringify({ type: "remote_file_peer_answer", scope, requestId, answer })),
     });
   }
 

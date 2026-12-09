@@ -47,7 +47,7 @@ import {
   hasXtermLinkAtPoint,
   type XtermLinkActivationPoint,
 } from "@/lib/xterm-touch-link-activation";
-import { triggerFileDownload } from "@/lib/file-download-trigger";
+import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
 import { uploadFilesAndShowToast } from "@/lib/file-upload-payload";
 import { toast } from "@/components/toast";
 import { createRafScheduler } from "@/lib/raf-scheduler";
@@ -167,6 +167,8 @@ interface ScrollControllerHandle {
   scrollToBottom: (reason?: string, opts?: { force?: boolean }) => void;
   preparePageResumeRestore: () => void;
   restorePageResume: () => boolean;
+  captureReviewBeforeSnapshotReset: () => void;
+  restoreReviewAfterSnapshot: () => void;
   scrollToRatio: (ratio: number) => void;
   scrollToXRatio: (ratio: number) => void;
   resetHorizontalScroll: (reason?: string, opts?: { holdUntilCursorVisible?: boolean }) => void;
@@ -710,7 +712,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         toast.error("请先连接开发机");
         return;
       }
-      const toastId = toast.loading(`下载 ${path} ...`);
+      const toastId = toast.loading(`正在下载 ${getDownloadFileName(path)}`);
       void triggerFileDownload({ relay, sessionId, path, fallbackPath, toastId })
         .then((result) => {
           if (result.ok) toast.success(`已开始下载 ${result.path}`, { id: toastId });
@@ -924,6 +926,8 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         }),
       isInputEnabled: canAcceptInput,
       canFocus: canAcceptInput,
+      onBeforeSnapshotReset: () => scrollControllerRef.current?.captureReviewBeforeSnapshotReset(),
+      onSnapshotParsed: () => scrollControllerRef.current?.restoreReviewAfterSnapshot(),
       onTerminalReady: (term) => {
         // A rebuilt Terminal is a new buffer identity. Managed ranges, captured selection rows,
         // markers and overlay listeners from the previous instance must never cross that boundary.

@@ -138,7 +138,7 @@ export function PtyMobileControls({
           onPress={() => onInput("\x1b[C")}
         />
       </div>
-      <div className="dev-pty-mobile-action-grid grid w-[4.375rem] shrink-0 grid-rows-2 gap-1">
+      <div className="dev-pty-mobile-action-grid grid w-[clamp(3.5rem,17vw,4.375rem)] shrink-0 grid-rows-2 gap-1">
         <button
           type="button"
           className={KEY_BUTTON_OUTER_CLASS}
@@ -147,7 +147,7 @@ export function PtyMobileControls({
           onPointerDown={(event) => event.preventDefault()}
           onClick={onPaste}
         >
-          <span className="dev-pty-mobile-key-pill dev-pty-mobile-key-pill-paste inline-flex h-9 w-full items-center justify-center gap-1 rounded-[6px] border px-1.5 text-xs">
+          <span className="dev-pty-mobile-key-pill dev-pty-mobile-key-pill-paste inline-flex h-9 w-full items-center justify-center gap-1 whitespace-nowrap rounded-[6px] border px-1 text-xs">
             <ClipboardPaste aria-hidden="true" className="size-3.5" />
             <span>粘贴</span>
           </span>
@@ -160,7 +160,7 @@ export function PtyMobileControls({
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => onInput("\r")}
         >
-          <span className="dev-pty-mobile-key-pill dev-pty-mobile-key-pill-enter inline-flex h-9 w-full items-center justify-center gap-1 rounded-[6px] border px-1.5 text-xs">
+          <span className="dev-pty-mobile-key-pill dev-pty-mobile-key-pill-enter inline-flex h-9 w-full items-center justify-center gap-1 whitespace-nowrap rounded-[6px] border px-1 text-xs">
             <CornerDownLeft aria-hidden="true" className="size-3.5" />
             <span>回车</span>
           </span>
@@ -174,7 +174,7 @@ const KEY_BUTTON_OUTER_CLASS =
   "dev-pty-mobile-key inline-flex h-11 min-w-0 items-center justify-center rounded-[6px] transition-colors";
 
 const KEY_PILL_BASE_CLASS =
-  "dev-pty-mobile-key-pill inline-flex h-9 w-full items-center justify-center rounded-[6px] border px-1 text-xs font-mono";
+  "dev-pty-mobile-key-pill inline-flex h-9 w-full items-center justify-center whitespace-nowrap rounded-[6px] border text-xs font-mono";
 const KEY_PILL_CLASS = `${KEY_PILL_BASE_CLASS} dev-pty-mobile-key-pill-default`;
 const ARROW_KEY_PILL_CLASS =
   "dev-pty-mobile-key-pill dev-pty-mobile-key-pill-arrow inline-flex h-9 w-full items-center justify-center rounded-[6px] border px-1 text-xs font-mono";

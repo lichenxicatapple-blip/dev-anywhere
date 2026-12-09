@@ -20,6 +20,7 @@ import {
 } from "../common/stream-json-schema.js";
 import { DATA_DIR, sessionPaths } from "../common/paths.js";
 import { spawnScript } from "../common/env.js";
+import { delegationEnvironment } from "../common/delegation-identity.js";
 import { isManagedSessionProcess } from "../common/managed-session-process.js";
 import { getSeqCounterFor } from "../common/seq-counter.js";
 import {
@@ -259,7 +260,7 @@ export class WorkerRegistry {
     }
     args.push("--");
 
-    const providerEnv = this.deps.getProviderEnv();
+    const providerEnv = { ...this.deps.getProviderEnv(), ...delegationEnvironment(sessionId) };
     const child = spawnScript("session-worker", args, {
       logger: serviceLogger,
       env: options.hook
