@@ -16,6 +16,7 @@ test("edits terminal dimensions above the Android numeric keyboard", async ({
     baseUrl: mobileBaseUrl,
   });
   await expectPtyTerminalMounted(page, { timeout: 30_000 });
+  const terminalUrl = page.url();
   try {
     await page.locator('[data-slot="chat-overflow-trigger"]').click();
     const menu = page.locator('[data-slot="chat-overflow-menu"]');
@@ -66,4 +67,5 @@ test("edits terminal dimensions above the Android numeric keyboard", async ({
   } finally {
     await dismissSoftKeyboard(page);
   }
+  await expect(page).toHaveURL(terminalUrl);
 });

@@ -429,9 +429,8 @@ async function waitForPtyControlsToSettleAboveKeyboard(page: Page): Promise<void
 
 export async function dismissSoftKeyboard(page: Page): Promise<void> {
   const serialArgs = await adbArgs();
-  if (await isNativeSoftKeyboardVisible(serialArgs)) {
-    await execFileAsync("adb", [...serialArgs, "shell", "input", "keyevent", "4"]);
-  }
+  // Blurring the editor dismisses its IME even if Enter already started closing it.
+  // Android Back during that transition can navigate Chrome to the previous document.
   await page.evaluate(() => {
     const active = document.activeElement;
     if (active instanceof HTMLElement) active.blur();
