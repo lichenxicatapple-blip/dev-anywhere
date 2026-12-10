@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import { addAbortListener } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { DevicePreviewToolStatus, DevicePreviewTouchPhase } from "@dev-anywhere/shared";
 import {
@@ -15,6 +16,9 @@ const SIMCTL_OUTPUT_LIMIT_BYTES = 4 * 1024 * 1024;
 const MAX_SIMULATOR_COUNT = 1_024;
 const MAX_LOGICAL_POINT_EDGE = 16_384;
 const MAX_INPUT_TEXT_BYTES = 64 * 1024;
+// UIKit's 300 ms interface transition can discard HID events even after the first rotated frame.
+const ROTATION_SETTLE_MS = 400;
+const ROTATED_FRAME_TIMEOUT_MS = 800;
 const IOS_RUNTIME_PATTERN = /(?:^|\.)iOS(?:-|$)/i;
 const IOS_DEVICE_TYPE_PREFIX = "com.apple.CoreSimulator.SimDeviceType.";
 
@@ -101,6 +105,8 @@ interface Capture {
   close(): Promise<void>;
   session?: IdbSession;
   highFrameRate: boolean;
+  rotation?: Promise<void>;
+  frameSizeChanged?: () => void;
   lastFrame?: Buffer;
   metadata?: StoredTargetMetadata;
 }
@@ -436,11 +442,39 @@ export class IosSimulatorAdapter {
   }
 
   updateFrameSize(udid: string, width: number, height: number): void {
-    const display = this.captures.get(normalizeUdid(udid))?.metadata;
-    if (!display) return;
+    const capture = this.captures.get(normalizeUdid(udid));
+    const display = capture?.metadata;
+    if (!capture || !display) return;
     const portrait = display.portraitPointSize;
     display.framePointSize =
       width > height ? { width: portrait.height, height: portrait.width } : portrait;
+    capture.frameSizeChanged?.();
+  }
+
+  private async waitForRotation(capture: Capture, landscape: boolean): Promise<void> {
+    const matches = () => {
+      const size = capture.metadata?.framePointSize;
+      return !!size && (landscape ? size.width > size.height : size.width <= size.height);
+    };
+    if (!matches()) {
+      const timeout = AbortSignal.timeout(ROTATED_FRAME_TIMEOUT_MS);
+      try {
+        const frame = new Promise<void>((resolve) => {
+          capture.frameSizeChanged = () => {
+            if (matches()) resolve();
+          };
+        });
+        await untilAborted(frame, AbortSignal.any([timeout, capture.signal]));
+      } catch (error) {
+        capture.signal.throwIfAborted();
+        // Portrait-locked apps can decline rotation. Continue using the displayed geometry.
+        if (timeout.aborted) return;
+        throw error;
+      } finally {
+        capture.frameSizeChanged = undefined;
+      }
+    }
+    await delay(ROTATION_SETTLE_MS, undefined, { signal: capture.signal });
   }
 
   async *streamMjpeg(options: { udid: string; signal?: AbortSignal }): AsyncGenerator<Buffer> {
@@ -544,6 +578,12 @@ export class IosSimulatorAdapter {
     const session = signal ? await untilAborted(capture.ready, signal) : await capture.ready;
     signal?.throwIfAborted();
     capture.signal.throwIfAborted();
+    if (capture.rotation) {
+      if (signal) await untilAborted(capture.rotation, signal);
+      else await capture.rotation;
+      signal?.throwIfAborted();
+      capture.signal.throwIfAborted();
+    }
     switch (input.type) {
       case "touch": {
         const display = capture.metadata;
@@ -573,6 +613,16 @@ export class IosSimulatorAdapter {
         await session.rotate(orientation, signal);
         if (capture.metadata) capture.metadata.orientation = orientation;
         capture.lastFrame = undefined;
+        const rotation = this.waitForRotation(capture, isLandscape(orientation));
+        capture.rotation = rotation;
+        // An input lease may end while UIKit is still rotating. Keep the transition gate for a
+        // subsequent controller while promptly releasing the original caller.
+        const clear = () => {
+          if (capture.rotation === rotation) capture.rotation = undefined;
+        };
+        void rotation.then(clear, clear);
+        if (signal) await untilAborted(rotation, signal);
+        else await rotation;
         break;
       }
     }

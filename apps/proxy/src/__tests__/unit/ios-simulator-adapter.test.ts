@@ -243,6 +243,30 @@ describe("iOS simulator discovery and control", () => {
     await frames.return(undefined);
   });
 
+  it("holds the first tap through the visible rotation, including a handover during the transition", async () => {
+    const { adapter, session } = fixture();
+    await adapter.discoverDevices();
+    const frames = adapter.streamMjpeg({ udid: UDID });
+    await frames.next();
+    adapter.updateFrameSize(UDID, 402, 874);
+    const lease = new AbortController();
+    const rotating = adapter.sendInput(
+      UDID,
+      { type: "orientation", orientation: "landscape-left" },
+      { signal: lease.signal },
+    );
+    await vi.waitFor(() => expect(session.rotate).toHaveBeenCalledOnce());
+    lease.abort();
+    await expect(rotating).rejects.toThrow();
+    const tap = adapter.sendInput(UDID, { type: "touch", phase: "down", x: 0.5, y: 0.5 });
+    adapter.updateFrameSize(UDID, 874, 402);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(session.touch).not.toHaveBeenCalled();
+    await tap;
+    expect(session.touch).toHaveBeenCalledExactlyOnceWith("down", 437, 201, undefined);
+    await frames.return(undefined);
+  });
+
   it("rejects invalid coordinates and input from a revoked controller", async () => {
     const { adapter, session } = fixture();
     await adapter.discoverDevices();
