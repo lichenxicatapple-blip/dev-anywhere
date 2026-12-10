@@ -29,7 +29,8 @@ const CONTROL_WRITE_TIMEOUT_MS = 1_000;
 const DEFAULT_MAX_PACKET_BYTES = 2 * 1024 * 1024;
 const DEFAULT_FRAME_DURATION_MS = 33;
 const MIN_FRAME_DURATION_MS = 1;
-const MAX_FRAME_DURATION_MS = 250;
+// scrcpy can be silent on a static display. Avoid turning that idle time into playback delay.
+const MAX_FRAME_DURATION_MS = DEFAULT_FRAME_DURATION_MS * 2;
 const VIDEO_RESET_INTERVAL_MS = 500;
 const CONTROL_MESSAGE_SET_CLIPBOARD = 0x09;
 const CONTROL_MESSAGE_MAX_BYTES = 1 << 18;

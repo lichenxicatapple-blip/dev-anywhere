@@ -23,7 +23,8 @@ const INPUT_LINE_LIMIT_BYTES = 64 * 1024;
 const INPUT_TEXT_LIMIT_BYTES = 64 * 1024;
 const DEFAULT_MAX_JPEG_FRAME_BYTES = 32 * 1024 * 1024;
 const IOS_PREVIEW_FRAME_RATE = 15;
-const IOS_PREVIEW_FRAME_INTERVAL_MS = 1_000 / IOS_PREVIEW_FRAME_RATE;
+const STATIC_JPEG_REFRESH_MS = 1_000;
+const IOS_PREVIEW_SCALE_DIVISOR = 3;
 const DEFAULT_SERVE_STARTUP_TIMEOUT_MS = 10_000;
 const SERVE_CONNECT_ATTEMPT_TIMEOUT_MS = 250;
 const SERVE_CONNECT_RETRY_DELAY_MS = 50;
@@ -608,14 +609,28 @@ function parseSimctlDevices(output: string): StoredDevice[] {
 
 class LatestFrameSampler {
   private latest: Buffer | null = null;
+  private lastDelivered: Buffer | null = null;
   private readonly waiters: Array<{
     resolve: (result: IteratorResult<Buffer>) => void;
     reject: (error: Error) => void;
   }> = [];
   private timer: NodeJS.Timeout | null = null;
-  private nextDeliveryAt = 0;
+  private timerAt = 0;
+  private lastDeliveryAt = Number.NEGATIVE_INFINITY;
+  private maxFps = IOS_PREVIEW_FRAME_RATE;
   private ended = false;
   private error: Error | null = null;
+
+  setMaxFps(fps: number): void {
+    if (fps === this.maxFps) return;
+    this.maxFps = fps;
+    this.invalidateLastFrame();
+  }
+
+  invalidateLastFrame(): void {
+    this.lastDelivered = null;
+    this.flush();
+  }
 
   push(value: Buffer): void {
     if (this.ended || this.error) return;
@@ -649,13 +664,23 @@ class LatestFrameSampler {
   private flush(): void {
     if (this.ended || this.error || !this.latest || this.waiters.length === 0) return;
     const now = performance.now();
-    const delayMs = this.nextDeliveryAt - now;
-    if (delayMs > 0) {
-      if (!this.timer) {
-        this.timer = setTimeout(() => {
-          this.timer = null;
-          this.flush();
-        }, delayMs);
+    // Duplicate source JPEGs would consume a high-rate slot before the next changed
+    // image arrives. A real, unchanged input still refreshes a static screen.
+    const interval = this.lastDelivered?.equals(this.latest)
+      ? STATIC_JPEG_REFRESH_MS
+      : 1_000 / this.maxFps;
+    const deliverAt = this.lastDeliveryAt + interval;
+    if (deliverAt > now) {
+      if (!this.timer || deliverAt < this.timerAt) {
+        if (this.timer) clearTimeout(this.timer);
+        this.timerAt = deliverAt;
+        this.timer = setTimeout(
+          () => {
+            this.timer = null;
+            this.flush();
+          },
+          Math.ceil(deliverAt - now),
+        );
       }
       return;
     }
@@ -666,12 +691,14 @@ class LatestFrameSampler {
     }
     const frame = this.latest;
     this.latest = null;
-    this.nextDeliveryAt = now + IOS_PREVIEW_FRAME_INTERVAL_MS;
+    this.lastDelivered = this.maxFps > IOS_PREVIEW_FRAME_RATE ? frame : null;
+    this.lastDeliveryAt = now;
     this.waiters.shift()!.resolve({ done: false, value: frame });
   }
 
   private clearPendingFrame(): void {
     this.latest = null;
+    this.lastDelivered = null;
     if (!this.timer) return;
     clearTimeout(this.timer);
     this.timer = null;
@@ -1109,6 +1136,10 @@ class BaguetteServeSession {
     return this.frames.next();
   }
 
+  invalidateLastFrame(): void {
+    this.frames.invalidateLastFrame();
+  }
+
   runExclusive<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.inputTail.then(async () => {
       if (this.closed) throw inputFailure("Baguette preview session is closed");
@@ -1169,6 +1200,13 @@ class BaguetteServeSession {
     if (!this.heartbeatTimeoutTimer) return;
     clearTimeout(this.heartbeatTimeoutTimer);
     this.heartbeatTimeoutTimer = null;
+  }
+
+  setFrameRate(fps: number, signal?: AbortSignal): Promise<void> {
+    return this.runExclusive(async () => {
+      this.frames.setMaxFps(fps);
+      await this.sendJson({ type: "set_fps", fps }, signal);
+    });
   }
 
   sendEnvelope(envelope: Record<string, unknown>, signal?: AbortSignal): Promise<void> {
@@ -1531,6 +1569,11 @@ export class IosSimulatorAdapter {
     };
   }
 
+  async setCaptureFrameRate(udid: string, fps: number): Promise<void> {
+    const session = await this.requireActiveSession(udid);
+    await session.setFrameRate(fps);
+  }
+
   async *streamMjpeg(options: StreamMjpegOptions): AsyncGenerator<Buffer> {
     const udid = this.requireBootedDevice(options.udid).udid;
     this.requireBaguetteCommand();
@@ -1554,17 +1597,33 @@ export class IosSimulatorAdapter {
       session = await slot.promise;
       lifecycle.signal.addEventListener("abort", closeForAbort, { once: true });
       if (lifecycle.signal.aborted) closeForAbort();
+      let firstFrame = true;
       while (true) {
         const next = await session.nextFrame();
         if (next.done) return;
+        if (firstFrame) {
+          firstFrame = false;
+          setImmediate(() => {
+            if (lifecycle.signal.aborted || this.serveSessions.get(udid) !== slot) return;
+            try {
+              // InputCommand resolves the simulator before reading stdin. Leave stdin empty
+              // until the controller sends an actual touch.
+              this.requireInputSession(udid);
+            } catch {
+              // Keep rendering; a later touch will attempt to open its own helper.
+            }
+          });
+        }
         yield next.value;
       }
     } finally {
       options.signal?.removeEventListener("abort", forwardAbort);
       lifecycle.signal.removeEventListener("abort", closeForAbort);
-      if (this.serveSessions.get(udid) === slot) this.serveSessions.delete(udid);
-      this.activeTouchByDevice.delete(udid);
-      this.closeInputSession(udid);
+      if (this.serveSessions.get(udid) === slot) {
+        this.serveSessions.delete(udid);
+        this.activeTouchByDevice.delete(udid);
+        this.closeInputSession(udid);
+      }
       lifecycle.abort();
       session?.close();
     }
@@ -1601,6 +1660,7 @@ export class IosSimulatorAdapter {
           }
           const metadata = this.metadata.get(device.udid);
           if (metadata) metadata.orientation = orientation;
+          active.invalidateLastFrame();
         }),
       );
     }
@@ -1966,7 +2026,11 @@ export class IosSimulatorAdapter {
         child.off("close", onProcessClose);
         promoted = true;
         try {
-          await session.sendEnvelope({ type: "set_fps", fps: IOS_PREVIEW_FRAME_RATE }, signal);
+          await session.sendEnvelope(
+            { type: "set_scale", scale: IOS_PREVIEW_SCALE_DIVISOR },
+            signal,
+          );
+          await session.setFrameRate(IOS_PREVIEW_FRAME_RATE, signal);
         } catch (error) {
           session.close(
             error instanceof Error ? error : streamFailure("Could not configure stream"),

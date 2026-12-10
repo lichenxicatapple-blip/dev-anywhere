@@ -7,6 +7,7 @@ import {
   type DevicePreviewStreamFormat,
   type DevicePreviewSummary,
   type DevicePreviewTarget,
+  type PreviewScope,
 } from "@dev-anywhere/shared";
 import { nanoid } from "nanoid";
 import { serviceLogger } from "../../common/logger.js";
@@ -16,6 +17,7 @@ import {
 } from "../preview/preview-name.js";
 import type {
   DevicePreviewBackend,
+  DirectPreviewTransport,
   DevicePreviewH264Packet,
   DevicePreviewJpegFrame,
   DevicePreviewManagerEvent,
@@ -32,6 +34,10 @@ const MAX_OUTSTANDING_INPUTS_PER_LEASE = 32;
 const DEFAULT_MAX_FPS = 15;
 const MIN_MAX_FPS = 1;
 const MAX_MAX_FPS = 30;
+const DEFAULT_JPEG_BYTES_PER_SECOND = 200_000;
+const MAX_JPEG_BYTES_PER_SECOND = 340_000;
+const MAX_JPEG_PACING_INTERVAL_MS = 1_000;
+const JPEG_CAPTURE_RETRY_MS = 1_000;
 const MAX_H264_QUEUE_PACKETS = 4;
 const H264_KEYFRAME_REQUEST_COOLDOWN_MS = 500;
 const H264_KEYFRAME_RESPONSE_TIMEOUT_MS = 2_500;
@@ -49,11 +55,16 @@ interface Viewer {
   targetId: string;
   format: DevicePreviewStreamFormat;
   maxFps: number;
+  directMaxFps: number;
   paused: boolean;
+  relayPaused: boolean;
+  owner?: { clientId: string; scope: PreviewScope };
+  direct?: DirectPreviewTransport;
+  pendingDirect?: DirectPreviewTransport;
   stopped: boolean;
   sending: boolean;
   frameSequence: number;
-  lastSentAt: number;
+  nextJpegFrameAt: number;
   pendingFrame?: DevicePreviewJpegFrame;
   h264Queue: DevicePreviewH264Packet[];
   needsKeyframe: boolean;
@@ -67,6 +78,7 @@ interface CaptureGroup {
   abort: AbortController;
   task: Promise<void>;
   latestFrame?: DevicePreviewJpegFrame;
+  jpegCaptureRate?: { fps: number; retryAfter?: number };
   h264Configuration?: DevicePreviewH264Packet;
   keyframeRequestInFlight: boolean;
   keyframeRequestGeneration: number;
@@ -397,18 +409,28 @@ export class DevicePreviewManager {
     // Each target has one canonical wire format. Android requires the Scrcpy H.264 pipeline.
     const format = validateStreamProfile(input, target.platform);
 
+    const relayFps = boundedMaxFps(input.format === "jpeg" ? input.maxFps : undefined);
     const viewer: Viewer = {
       streamId: input.streamId,
       leaseId: input.leaseId,
       previewId: input.previewId,
       targetId: target.targetId,
       format,
-      maxFps: boundedMaxFps(input.format === "jpeg" ? input.maxFps : undefined),
+      maxFps: relayFps,
+      directMaxFps:
+        input.format === "jpeg" && input.directMaxFps !== undefined
+          ? boundedMaxFps(input.directMaxFps)
+          : relayFps,
       paused: false,
+      relayPaused: false,
+      owner:
+        input.clientId && input.scope
+          ? { clientId: input.clientId, scope: input.scope }
+          : undefined,
       stopped: false,
       sending: false,
       frameSequence: 0,
-      lastSentAt: 0,
+      nextJpegFrameAt: 0,
       h264Queue: [],
       needsKeyframe: format === "h264_annex_b",
       inputAbort: new AbortController(),
@@ -421,6 +443,7 @@ export class DevicePreviewManager {
       pendingSequences: new Set(),
     });
     this.addViewerToCapture(viewer);
+    this.updateJpegCaptureRate(viewer.targetId);
     if (record.summary.state !== "ready") this.updateState(record, "ready");
 
     const result = {
@@ -446,6 +469,75 @@ export class DevicePreviewManager {
     return !!viewer && !viewer.stopped;
   }
 
+  attachDirectTransport(
+    leaseId: string,
+    clientId: string,
+    scope: PreviewScope,
+    transport: DirectPreviewTransport,
+  ): (() => void) | undefined {
+    const viewer = this.leaseViewers.get(leaseId);
+    if (
+      !viewer ||
+      viewer.stopped ||
+      viewer.direct ||
+      viewer.pendingDirect ||
+      viewer.owner?.clientId !== clientId ||
+      viewer.owner.scope.proxyId !== scope.proxyId ||
+      viewer.owner.scope.bindingId !== scope.bindingId
+    )
+      return;
+
+    if (viewer.format === "h264_annex_b") {
+      // Continue delivering Relay deltas until a complete GOP exists for the new route.
+      viewer.pendingDirect = transport;
+      const capture = this.captures.get(viewer.targetId);
+      if (capture?.h264Configuration) this.requestH264Keyframe(capture);
+    } else {
+      viewer.direct = transport;
+      this.updateJpegCaptureRate(viewer.targetId);
+      this.applyFlow(viewer, false, true);
+    }
+    return () => this.detachDirectTransport(viewer, transport);
+  }
+
+  private detachDirectTransport(viewer: Viewer, transport: DirectPreviewTransport): void {
+    if (viewer.stopped) return;
+    if (viewer.pendingDirect === transport) {
+      viewer.pendingDirect = undefined;
+      transport.close();
+      const capture = this.captures.get(viewer.targetId);
+      if (capture) this.cancelSatisfiedKeyframeRequest(capture);
+      return;
+    }
+    if (viewer.direct !== transport) return;
+    viewer.direct = undefined;
+    this.updateJpegCaptureRate(viewer.targetId);
+    transport.close();
+    this.applyFlow(viewer, viewer.relayPaused, true);
+  }
+
+  private updateJpegCaptureRate(targetId: string): void {
+    const capture = this.captures.get(targetId);
+    if (!capture || !this.backend.setJpegCaptureFrameRate) return;
+    let fps = DEFAULT_MAX_FPS;
+    for (const id of capture.viewers) {
+      const other = this.viewers.get(id);
+      if (other) fps = Math.max(fps, other.direct ? other.directMaxFps : other.maxFps);
+    }
+    const previous = capture.jpegCaptureRate;
+    if (fps === (previous?.fps ?? DEFAULT_MAX_FPS) && previous?.retryAfter === undefined) return;
+    const rate: NonNullable<CaptureGroup["jpegCaptureRate"]> = { fps };
+    capture.jpegCaptureRate = rate;
+    void this.backend.setJpegCaptureFrameRate(targetId, fps).catch((error) => {
+      if (capture.abort.signal.aborted || capture.jpegCaptureRate !== rate) return;
+      rate.retryAfter = this.now() + JPEG_CAPTURE_RETRY_MS;
+      serviceLogger.warn(
+        { targetId, error: publicError(error) },
+        "Could not retune iOS capture frame rate",
+      );
+    });
+  }
+
   async reconnect(previewId: string): Promise<void> {
     this.assertRunning();
     const record = this.previews.get(previewId);
@@ -465,10 +557,15 @@ export class DevicePreviewManager {
   setFlowPaused(streamId: string, paused: boolean, resyncRequired: boolean): void {
     const viewer = this.viewers.get(streamId);
     if (!viewer || viewer.stopped) return;
+    viewer.relayPaused = paused;
+    if (!viewer.direct) this.applyFlow(viewer, paused, resyncRequired);
+  }
+
+  private applyFlow(viewer: Viewer, paused: boolean, resyncRequired: boolean): void {
     if (paused) {
-      if (viewer.paused) return;
+      if (viewer.paused && !resyncRequired) return;
       viewer.paused = true;
-      if (viewer.format === "h264_annex_b" && viewer.h264Queue.length > 0) {
+      if (viewer.format === "h264_annex_b" && (viewer.h264Queue.length > 0 || resyncRequired)) {
         viewer.h264Queue = [];
         viewer.needsKeyframe = true;
       }
@@ -716,6 +813,10 @@ export class DevicePreviewManager {
           }
         } else {
           capture.latestFrame = frame;
+          const retryAfter = capture.jpegCaptureRate?.retryAfter;
+          if (retryAfter !== undefined && this.now() >= retryAfter) {
+            this.updateJpegCaptureRate(capture.targetId);
+          }
         }
         for (const streamId of capture.viewers) {
           const viewer = this.viewers.get(streamId);
@@ -866,20 +967,22 @@ export class DevicePreviewManager {
   }
 
   private failH264Recovery(capture: CaptureGroup, error: unknown): void {
-    const awaitingViewers = [...capture.viewers]
-      .map((streamId) => this.viewers.get(streamId))
-      .filter(
-        (viewer): viewer is Viewer =>
-          viewer?.format === "h264_annex_b" && !viewer.paused && viewer.needsKeyframe,
-      );
     this.clearKeyframeRequest(capture);
-    for (const viewer of awaitingViewers) this.failViewer(viewer, error);
+    for (const streamId of [...capture.viewers]) {
+      const viewer = this.viewers.get(streamId);
+      if (!viewer || viewer.format !== "h264_annex_b") continue;
+      if (viewer.pendingDirect) this.detachDirectTransport(viewer, viewer.pendingDirect);
+      if (!viewer.paused && viewer.needsKeyframe) this.failViewer(viewer, error);
+    }
   }
 
   private captureNeedsH264Keyframe(capture: CaptureGroup): boolean {
     for (const streamId of capture.viewers) {
       const viewer = this.viewers.get(streamId);
-      if (viewer?.format === "h264_annex_b" && !viewer.paused && viewer.needsKeyframe) {
+      if (
+        viewer?.format === "h264_annex_b" &&
+        (viewer.pendingDirect || (!viewer.paused && viewer.needsKeyframe))
+      ) {
         return true;
       }
     }
@@ -918,6 +1021,13 @@ export class DevicePreviewManager {
       viewer.h264Queue = [];
       return;
     }
+    if (viewer.pendingDirect && packet.keyframe && capture.h264Configuration) {
+      viewer.direct = viewer.pendingDirect;
+      viewer.pendingDirect = undefined;
+      viewer.paused = false;
+      viewer.needsKeyframe = true;
+      viewer.h264Queue = [];
+    }
     if (viewer.paused) {
       viewer.needsKeyframe = true;
       viewer.h264Queue = [];
@@ -947,8 +1057,7 @@ export class DevicePreviewManager {
       return;
     }
     if (!viewer.pendingFrame) return;
-    const minimumInterval = 1_000 / viewer.maxFps;
-    const delay = minimumInterval - (this.now() - viewer.lastSentAt);
+    const delay = viewer.nextJpegFrameAt - this.now();
     if (delay > 0) {
       if (!viewer.sendTimer) {
         viewer.sendTimer = setTimeout(() => {
@@ -965,9 +1074,21 @@ export class DevicePreviewManager {
     viewer.sending = true;
     const sequence = viewer.frameSequence;
     viewer.frameSequence = (viewer.frameSequence + 1) >>> 0;
-    viewer.lastSentAt = this.now();
+    // Large JPEGs can fill the network buffers before downstream backpressure reaches the Proxy.
+    // Pace their transmission while the capture keeps replacing the pending frame.
+    const direct = viewer.direct;
+    const fps = direct ? viewer.directMaxFps : viewer.maxFps;
+    const byteBudget = Math.min(
+      MAX_JPEG_BYTES_PER_SECOND,
+      (DEFAULT_JPEG_BYTES_PER_SECOND * fps) / DEFAULT_MAX_FPS,
+    );
+    const byteInterval =
+      !direct || direct.shouldPaceJpegs?.()
+        ? Math.min(MAX_JPEG_PACING_INTERVAL_MS, (frame.jpeg.byteLength * 1_000) / byteBudget)
+        : 0;
+    viewer.nextJpegFrameAt = this.now() + Math.max(1_000 / fps, byteInterval);
     void Promise.resolve(
-      this.streamTransport.sendFrame(viewer.streamId, sequence, frame.jpeg),
+      (direct ?? this.streamTransport).sendFrame(viewer.streamId, sequence, frame.jpeg),
     ).then(
       () => {
         viewer.sending = false;
@@ -975,15 +1096,7 @@ export class DevicePreviewManager {
       },
       (error: unknown) => {
         viewer.sending = false;
-        if (viewer.stopped) return;
-        this.streamTransport.sendComplete({
-          streamId: viewer.streamId,
-          leaseId: viewer.leaseId,
-          previewId: viewer.previewId,
-          success: false,
-          error: publicError(error),
-        });
-        this.removeViewer(viewer);
+        this.handleSendFailure(viewer, direct, error);
       },
     );
   }
@@ -991,22 +1104,34 @@ export class DevicePreviewManager {
   private flushH264Viewer(viewer: Viewer): void {
     const packet = viewer.h264Queue.shift();
     if (!packet) return;
-    const sendH264Packet = this.streamTransport.sendH264Packet;
+    const direct = viewer.direct;
+    const transport = direct ?? this.streamTransport;
     viewer.sending = true;
     const sequence = viewer.frameSequence;
     viewer.frameSequence = (viewer.frameSequence + 1) >>> 0;
-    void Promise.resolve(
-      sendH264Packet.call(this.streamTransport, viewer.streamId, sequence, packet),
-    ).then(
+    void Promise.resolve(transport.sendH264Packet(viewer.streamId, sequence, packet)).then(
       () => {
         viewer.sending = false;
         this.flushViewer(viewer);
       },
       (error: unknown) => {
         viewer.sending = false;
-        this.failViewer(viewer, error);
+        this.handleSendFailure(viewer, direct, error);
       },
     );
+  }
+
+  private handleSendFailure(
+    viewer: Viewer,
+    direct: DirectPreviewTransport | undefined,
+    error: unknown,
+  ): void {
+    if (!direct) {
+      this.failViewer(viewer, error);
+      return;
+    }
+    this.detachDirectTransport(viewer, direct);
+    this.flushViewer(viewer);
   }
 
   private failViewer(viewer: Viewer, error: unknown): void {
@@ -1024,6 +1149,10 @@ export class DevicePreviewManager {
   private removeViewer(viewer: Viewer): void {
     if (viewer.stopped) return;
     viewer.stopped = true;
+    viewer.direct?.close();
+    viewer.pendingDirect?.close();
+    viewer.direct = undefined;
+    viewer.pendingDirect = undefined;
     viewer.inputAbort.abort();
     const touchRelease = this.queueActiveTouchRelease(viewer);
     if (viewer.sendTimer) clearTimeout(viewer.sendTimer);
@@ -1043,6 +1172,7 @@ export class DevicePreviewManager {
     }
     capture.viewers.delete(viewer.streamId);
     if (capture.viewers.size > 0) {
+      this.updateJpegCaptureRate(viewer.targetId);
       this.cancelSatisfiedKeyframeRequest(capture);
       return;
     }

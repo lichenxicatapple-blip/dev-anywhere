@@ -80,6 +80,7 @@ async function main(): Promise<void> {
   const server = createServer((socket) => {
     sockets.add(socket);
     let configured = false;
+    let acknowledgeMedia: ((sequence: number) => void) | undefined;
     const commands = runtime.bindConnection(
       () => current === socket && socket.writable && !socket.destroyed && !stopping,
       (raw) => sendToSocket(socket, raw),
@@ -87,8 +88,11 @@ async function main(): Promise<void> {
     readWorkerConnection(socket, {
       read: readPreviewWorkerMessages,
       isHello: (message) =>
-        message.type === "serve_preview_hello" || message.type === "preview_worker_hello",
+        message.type === "serve_preview_media" ||
+        message.type === "serve_preview_hello" ||
+        message.type === "preview_worker_hello",
       acceptHello: (message) => {
+        if (message.type === "serve_preview_media") return !!current && !stopping;
         if (message.type !== "serve_preview_hello") return false;
         if (
           message.profile !== PROFILE_NAME ||
@@ -102,7 +106,11 @@ async function main(): Promise<void> {
         }
         return true;
       },
-      onAccepted: () => {
+      onAccepted: (message) => {
+        if (message.type === "serve_preview_media") {
+          acknowledgeMedia = runtime.attachDirectMedia(socket, message);
+          return;
+        }
         if (stopping) {
           socket.destroy();
           return;
@@ -119,6 +127,10 @@ async function main(): Promise<void> {
         });
       },
       onMessage: (message) => {
+        if (acknowledgeMedia && message.type === "serve_preview_media_ack") {
+          acknowledgeMedia(message.sequence);
+          return;
+        }
         if (!acceptCurrentWorkerSocketMessage(current, socket) || stopping) return;
         if (message.type === "preview_worker_configure") {
           commands.configure(message.relay);

@@ -311,7 +311,12 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   upgradeBootstrap.request();
   const relaySend = (data: string): void => relayConnection.sendRaw(data);
   const previewRuntime = new PreviewWorkerClient({
-    relay: { relayUrl, proxyId: relayConnection.getProxyId(), token: relayToken },
+    relay: {
+      relayUrl,
+      proxyId: relayConnection.getProxyId(),
+      token: relayToken,
+      supportsDirectPreview: true,
+    },
     send: relaySend,
   });
   previewRuntime.start();
@@ -364,7 +369,12 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     sessionManager,
   });
   const fileUploads = new FileUploadReceiver();
-  const directFileTransfers = new DirectFileTransfers(sessionManager, relayConnection, fileUploads);
+  const directFileTransfers = new DirectFileTransfers(
+    sessionManager,
+    relayConnection,
+    fileUploads,
+    (leaseId, clientId, scope) => previewRuntime.openDirectMedia(leaseId, clientId, scope),
+  );
   const cloudflareFileTunnel = new CloudflareFileTunnel(
     sessionManager,
     relayConnection,

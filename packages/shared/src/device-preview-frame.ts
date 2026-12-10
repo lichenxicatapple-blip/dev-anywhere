@@ -9,6 +9,12 @@ const FRAME_SEQUENCE_BYTES = 4;
 const STREAM_FRAME_FIXED_HEADER_BYTES = STREAM_ID_LENGTH_BYTES + FRAME_SEQUENCE_BYTES;
 export const DEVICE_PREVIEW_FRAME_MAX_BYTES = 2 * 1024 * 1024;
 
+// A separate ordered RTC channel carries the same length-prefixed records as Relay HTTP.
+export const DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX = "device-preview-v1:";
+export const DEVICE_PREVIEW_DIRECT_CHUNK_BYTES = 16 * 1024;
+export const DEVICE_PREVIEW_DIRECT_PING = "ping";
+export const DEVICE_PREVIEW_DIRECT_PONG = "pong";
+
 const H264_PACKET_SENTINEL_BYTES = 1;
 const H264_PACKET_VERSION_BYTES = 1;
 const H264_PACKET_FLAGS_BYTES = 1;

@@ -23,6 +23,7 @@ interface PendingFrame {
 
 interface DevicePreviewStreamConnectionOptions {
   relayUrl: string;
+  supportsDirectPreview?: boolean;
   proxyId: string;
   token?: string;
   onFlow: (streamId: string, paused: boolean, resyncRequired: boolean) => void;
@@ -38,6 +39,7 @@ function streamError(message: string): Error {
 
 export class DevicePreviewStreamConnection {
   private readonly relayUrl: string;
+  private readonly supportsDirectPreview: boolean;
   private readonly proxyId: string;
   private readonly token?: string;
   private readonly onFlow: (streamId: string, paused: boolean, resyncRequired: boolean) => void;
@@ -56,6 +58,7 @@ export class DevicePreviewStreamConnection {
 
   constructor(options: DevicePreviewStreamConnectionOptions) {
     this.relayUrl = options.relayUrl;
+    this.supportsDirectPreview = options.supportsDirectPreview === true;
     this.proxyId = options.proxyId;
     this.token = options.token;
     this.onFlow = options.onFlow;
@@ -180,6 +183,8 @@ export class DevicePreviewStreamConnection {
           type: "device_preview_stream_register",
           proxyId: this.proxyId,
           connectionId,
+          // The attached Serve must also understand scoped stream_start messages.
+          ...(this.supportsDirectPreview && { supportsDirectPreview: true }),
         }),
       );
     });

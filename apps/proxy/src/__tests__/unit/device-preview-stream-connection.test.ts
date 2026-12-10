@@ -38,6 +38,24 @@ describe("DevicePreviewStreamConnection", () => {
     vi.useRealTimers();
   });
 
+  it("advertises legacy HTTP-only streaming when an older Serve owns this worker", () => {
+    const ws = new FakeWebSocket();
+    const connection = new DevicePreviewStreamConnection({
+      relayUrl: "ws://relay.test",
+      proxyId: "proxy-1",
+      onFlow: vi.fn(),
+      createWebSocket: () => ws as unknown as WebSocket,
+    });
+    connection.register("attachment-1");
+    ws.open();
+    expect(JSON.parse(String(ws.sent[0]?.data))).toEqual({
+      type: "device_preview_stream_register",
+      proxyId: "proxy-1",
+      connectionId: "attachment-1",
+    });
+    connection.close();
+  });
+
   it("authenticates the dedicated socket before flushing binary device frames", async () => {
     const sockets: FakeWebSocket[] = [];
     const createWebSocket = vi.fn(() => {
@@ -48,6 +66,7 @@ describe("DevicePreviewStreamConnection", () => {
     const onFlow = vi.fn();
     const connection = new DevicePreviewStreamConnection({
       relayUrl: "wss://relay.example/ws/",
+      supportsDirectPreview: true,
       proxyId: "proxy-1",
       token: "secret token",
       onFlow,
@@ -65,6 +84,7 @@ describe("DevicePreviewStreamConnection", () => {
       type: "device_preview_stream_register",
       proxyId: "proxy-1",
       connectionId: "connection-1",
+      supportsDirectPreview: true,
     });
 
     const pending = connection.sendFrame("stream-1", 7, Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]));

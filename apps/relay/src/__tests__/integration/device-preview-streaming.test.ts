@@ -55,7 +55,10 @@ describe("Device Preview Relay data plane", () => {
     return ws;
   }
 
-  async function setupProxy(proxyId = "device-proxy"): Promise<{
+  async function setupProxy(
+    proxyId = "device-proxy",
+    supportsDirectPreview?: boolean,
+  ): Promise<{
     proxy: WebSocket;
     streamTransport: WebSocket;
     connectionId: string;
@@ -87,6 +90,7 @@ describe("Device Preview Relay data plane", () => {
         type: "device_preview_stream_register",
         proxyId,
         connectionId: registered.connectionId,
+        supportsDirectPreview,
       }),
     );
     expect(JSON.parse(await streamRegisteredPromise)).toMatchObject({ success: true });
@@ -176,10 +180,14 @@ describe("Device Preview Relay data plane", () => {
     proxy: WebSocket,
     access: { url: string; leaseId: string },
     signal?: AbortSignal,
+    frameAck = false,
   ): Promise<{ response: Response; start: JsonMessage & { streamId: string } }> {
     const startPromise = waitForMessageType(proxy, "device_preview_stream_start");
     const responsePromise = fetch(`http://127.0.0.1:${port}${access.url}`, {
-      headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      headers: {
+        authorization: `Bearer ${CLIENT_TOKEN}`,
+        ...(frameAck ? { "X-Device-Preview-Frame-Ack": "1" } : {}),
+      },
       signal,
     });
     const start = JSON.parse(await startPromise) as JsonMessage & { streamId: string };
@@ -207,7 +215,11 @@ describe("Device Preview Relay data plane", () => {
   it("authenticates, consumes a URL once, and routes exact framed JPEG bytes", async () => {
     const { proxy, streamTransport } = await setupProxy();
     const client = await setupClient("device-client-a");
-    const access = await requestStreamUrl(client, "stream-url-a");
+    const access = await requestStreamUrl(client, "stream-url-a", "ios-preview", {
+      format: "jpeg",
+      maxFps: 15,
+      directMaxFps: 30,
+    });
 
     // The long-lived Client token is a second factor. A failed check must not consume the
     // short-lived stream token.
@@ -216,10 +228,14 @@ describe("Device Preview Relay data plane", () => {
 
     const controller = new AbortController();
     const { response, start } = await startHttpStream(proxy, access, controller.signal);
+    expect(start).not.toHaveProperty("clientId");
+    expect(start).not.toHaveProperty("scope");
+    expect(start).not.toHaveProperty("directMaxFps");
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/x-dev-anywhere-device-preview");
     expect(response.headers.get("cache-control")).toContain("no-store");
     expect(response.headers.get("x-device-width")).toBe("1179");
+    expect(response.headers.has("x-device-preview-direct")).toBe(false);
 
     const replay = await fetch(`http://127.0.0.1:${port}${access.url}`, {
       headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
@@ -258,8 +274,66 @@ describe("Device Preview Relay data plane", () => {
     });
   });
 
+  it("waits for the bound viewer and releases only the latest pending JPEG", async () => {
+    const { proxy, streamTransport } = await setupProxy("device-proxy", true);
+    const owner = await setupClient("viewer");
+    const other = await setupClient("other-viewer");
+    const access = await requestStreamUrl(owner, "stream-ack", "ios-preview", {
+      format: "jpeg",
+      maxFps: 15,
+      directMaxFps: 30,
+    });
+    const controller = new AbortController();
+    const { response, start } = await startHttpStream(proxy, access, controller.signal, true);
+    expect(start).toMatchObject({ maxFps: 15, directMaxFps: 30 });
+    expect(response.headers.get("x-device-preview-frame-ack")).toBe("1");
+    const reader = response.body!.getReader();
+    const jpeg = Uint8Array.of(0xff, 0xd8, 0x20, 0xff, 0xd9);
+    const received: number[] = [];
+    const readUntil = async (count: number) => {
+      const recordLength = 8 + jpeg.length;
+      const buffer: number[] = [];
+      while (received.length < count) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("JPEG stream closed");
+        buffer.push(...value);
+        while (buffer.length >= recordLength) {
+          const record = Uint8Array.from(buffer.splice(0, recordLength));
+          received.push(decodeDevicePreviewHttpFrameHeader(record)!.frameSequence);
+        }
+      }
+    };
+    const ack = (client: WebSocket, sequence: number) =>
+      client.send(
+        JSON.stringify({
+          type: "device_preview_frame_ack",
+          scope: previewScope(client),
+          leaseId: access.leaseId,
+          sequence,
+        }),
+      );
+    try {
+      for (const sequence of [0, 1, 2, 3]) {
+        streamTransport.send(encodeDevicePreviewFrame(start.streamId, sequence, jpeg));
+      }
+      await readUntil(2);
+      expect(received).toEqual([0, 1]);
+      ack(other, 1);
+      ack(owner, 99);
+      const next = readUntil(3);
+      await settle(25);
+      expect(received).toEqual([0, 1]);
+      ack(owner, 1);
+      await next;
+      expect(received).toEqual([0, 1, 3]);
+    } finally {
+      await reader.cancel();
+      controller.abort();
+    }
+  });
+
   it("preserves H.264 configuration and keyframes that arrive before stream start completes", async () => {
-    const { proxy, streamTransport } = await setupProxy();
+    const { proxy, streamTransport } = await setupProxy("device-proxy", true);
     const client = await setupClient("device-client-h264");
     const access = await requestStreamUrl(client, "stream-url-h264", "android-preview", {
       format: "h264_annex_b",
@@ -274,6 +348,8 @@ describe("Device Preview Relay data plane", () => {
     expect(start).toMatchObject({
       previewId: "android-preview",
       format: "h264_annex_b",
+      clientId: "device-client-h264",
+      scope: previewScope(client),
     });
     expect(start).not.toHaveProperty("maxFps");
 
@@ -315,6 +391,7 @@ describe("Device Preview Relay data plane", () => {
 
     const response = await responsePromise;
     expect(response.status).toBe(200);
+    expect(response.headers.get("x-device-preview-direct")).toBe("1");
     expect(response.headers.get("x-device-preview-format")).toBe("h264_annex_b");
     const expectedLength =
       DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES * 2 + configuration.length + keyframe.length;

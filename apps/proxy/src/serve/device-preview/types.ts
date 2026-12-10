@@ -3,7 +3,6 @@ import type {
   DevicePreviewCapability,
   DevicePreviewInput,
   DevicePreviewStreamFormat,
-  DevicePreviewStreamProfile,
   DevicePreviewSummary,
   DevicePreviewTarget,
 } from "@dev-anywhere/shared";
@@ -37,6 +36,7 @@ export interface DevicePreviewBackend {
     signal: AbortSignal,
     onFrame: (frame: DevicePreviewFrame) => void | Promise<void>,
   ): Promise<void>;
+  setJpegCaptureFrameRate?(targetId: string, fps: number): Promise<void>;
   requestKeyframe(targetId: string): Promise<void>;
   sendInput(targetId: string, input: DevicePreviewInput, signal: AbortSignal): Promise<void>;
   /** Best-effort release for an active or partially completed touch gesture. */
@@ -76,11 +76,7 @@ export interface DevicePreviewSnapshot {
   previews: DevicePreviewSummary[];
 }
 
-export type DevicePreviewStreamStart = {
-  streamId: string;
-  leaseId: string;
-  previewId: string;
-} & DevicePreviewStreamProfile;
+export type DevicePreviewStreamStart = WithoutType<ControlMessage<"device_preview_stream_start">>;
 
 interface DevicePreviewStreamStartedBase {
   previewId: string;
@@ -91,3 +87,11 @@ interface DevicePreviewStreamStartedBase {
 
 export type DevicePreviewStreamStarted = DevicePreviewStreamStartedBase &
   ({ width: number; height: number } | { width?: never; height?: never });
+
+export type DirectPreviewTransport = Pick<
+  DevicePreviewStreamTransport,
+  "sendFrame" | "sendH264Packet"
+> & {
+  shouldPaceJpegs?(): boolean;
+  close(): void;
+};

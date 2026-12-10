@@ -319,26 +319,31 @@ const ProxySelectResponseSchema = z.discriminatedUnion("success", [
   }),
 ]);
 
+const ClientRegisterResponseShape = {
+  type: z.literal("client_register_response"),
+  protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
+  devicePreviewCapabilities: z
+    .object({ frameAck: z.boolean(), directMaxFps: z.number().int().min(1).max(30).optional() })
+    .optional(),
+};
+
 const ClientRegisterResponseSchema = z.discriminatedUnion("status", [
   z.object({
-    type: z.literal("client_register_response"),
-    protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
+    ...ClientRegisterResponseShape,
     status: z.literal("restored"),
     clientId: IdSchema.optional(),
     proxyId: IdSchema,
     bindingId: IdSchema,
   }),
   z.object({
-    type: z.literal("client_register_response"),
-    protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
+    ...ClientRegisterResponseShape,
     status: z.literal("proxy_offline"),
     clientId: IdSchema.optional(),
     proxyId: IdSchema,
     bindingId: IdSchema,
   }),
   z.object({
-    type: z.literal("client_register_response"),
-    protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
+    ...ClientRegisterResponseShape,
     status: z.literal("new"),
     // 已知的绑定字段不能作为扩展信息被忽略；new 状态明确表示尚未绑定。
     proxyId: z.never().optional(),
@@ -680,6 +685,8 @@ const DevicePreviewStreamCompleteSchema = z.object({
   error: z.string().min(1),
 });
 const DevicePreviewStreamStartBaseShape = {
+  clientId: IdSchema.optional(),
+  scope: PreviewScopeSchema.optional(),
   type: z.literal("device_preview_stream_start"),
   streamId: IdSchema,
   leaseId: IdSchema,
@@ -1436,6 +1443,11 @@ const relayControlDefinitions = [
     "client_to_proxy",
   ),
   controlSchema("device_preview_input_ack", DevicePreviewInputAckSchema, "proxy_to_client"),
+  strictControl("device_preview_frame_ack", {
+    scope: PreviewScopeSchema,
+    leaseId: IdSchema,
+    sequence: z.number().int().min(0).max(0xffffffff),
+  }),
   // Relay-internal ordering barrier. It is deliberately absent from both public direction sets:
   // browsers cannot abort another viewer's queued input, and Proxy never sends it to browsers.
   strictControl("device_preview_input_revoke", {

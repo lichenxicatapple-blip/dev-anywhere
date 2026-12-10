@@ -284,7 +284,7 @@ describe("ScrcpyVideoAdapter streaming", () => {
       {
         kind: "frame",
         keyframe: false,
-        durationMs: 250,
+        durationMs: 66,
         data: longDelta,
       },
     ]);
