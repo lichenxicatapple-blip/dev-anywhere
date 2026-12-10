@@ -8,14 +8,15 @@ import {
   DIRECT_FILE_PEER_READY,
   DirectFileChannel,
   expectFileControl,
+  isPrivateLanIpv4,
   sendDirectFile,
   serializeControl,
   type ControlMessage,
-  type RemoteFileDirectRange,
 } from "@dev-anywhere/shared";
 import type { RelayConnection } from "./relay-connection.js";
 import { resolveRemoteFilePath } from "./remote-file-path.js";
 import { FileUploadReceiver } from "./file-upload-receiver.js";
+import { isLanDownloadOrigin, openLanDownload, waitForLanDownloadSaved } from "./lan-download.js";
 import type { SessionManager } from "./session-manager.js";
 
 type DirectRequest = ControlMessage<"remote_file_direct_request">;
@@ -190,17 +191,29 @@ export class DirectFileTransfers {
       data.close();
       return;
     }
+    const controller = new AbortController();
+    let usingHttp = false;
+    let idle: NodeJS.Timeout | undefined;
+    const pauseIdle = () => {
+      clearTimeout(idle);
+      idle = undefined;
+    };
     const close = () => {
       if (!peer.active.delete(close)) return;
-      clearTimeout(idle);
+      pauseIdle();
+      controller.abort();
       channel.close();
       data.close();
     };
-    const idle = setTimeout(close, TRANSFER_IDLE_TIMEOUT_MS);
-    idle.unref();
+    const markActive = () => {
+      if (controller.signal.aborted) return;
+      if (idle) idle.refresh();
+      else idle = setTimeout(close, TRANSFER_IDLE_TIMEOUT_MS).unref();
+    };
+    markActive();
     const channel = new DirectFileChannel((value) => {
       if (!data.isOpen()) throw new Error("文件直连已断开");
-      idle.refresh();
+      idle?.refresh();
       if (typeof value === "string") data.sendMessage(value);
       else data.sendMessageBinary(value);
     });
@@ -208,14 +221,22 @@ export class DirectFileTransfers {
     data.onClosed(close);
     data.onError(close);
     data.onMessage((value) => {
-      idle.refresh();
+      if (!usingHttp) idle?.refresh();
       channel.receive(typeof value === "string" ? value : new Uint8Array(value));
     });
     const run = () => {
       const operation =
         transfer.direction === "upload"
           ? this.uploads.receive(channel, transfer)
-          : this.sendDownload(channel, session.cwd, transfer.path, transfer.range);
+          : this.sendDownload(channel, session.cwd, transfer, {
+              connection: peer.connection,
+              signal: controller.signal,
+              onActivity: markActive,
+              onPermissionPrompt: pauseIdle,
+              onLanUse: () => {
+                usingHttp = true;
+              },
+            });
       void operation.catch((error: unknown) => {
         try {
           channel.send({
@@ -239,17 +260,59 @@ export class DirectFileTransfers {
   private async sendDownload(
     channel: DirectFileChannel,
     cwd: string,
-    path: string,
-    range?: RemoteFileDirectRange,
+    { path, range }: Extract<DirectRequest["transfer"], { direction: "download" }>,
+    network: {
+      connection: PeerConnection;
+      signal: AbortSignal;
+      onActivity: () => void;
+      onPermissionPrompt: () => void;
+      onLanUse: () => void;
+    },
   ): Promise<void> {
     const file = resolveRemoteFilePath(path, cwd);
     const metadata = await stat(file);
     if (!metadata.isFile()) throw new Error("路径不是普通文件");
     if (range && range.size !== metadata.size) throw new Error("预览文件大小已改变");
     const size = range ? range.end - range.start + 1 : metadata.size;
-    channel.send({ type: "ready", size });
+    const pair = !range && size > 0 ? network.connection.getSelectedCandidatePair() : null;
+    const lan =
+      pair?.local.type === "host" &&
+      pair.remote.type === "host" &&
+      isPrivateLanIpv4(pair.local.address) &&
+      isPrivateLanIpv4(pair.remote.address)
+        ? { localAddress: pair.local.address, remoteAddress: pair.remote.address }
+        : undefined;
+    channel.send({ type: "ready", size, ...(lan && { lanDownload: true as const }) });
     const ready = expectFileControl(await channel.read(), "ready");
     if (ready.size !== size) throw new Error("接收端的文件大小不一致");
+    if (lan && ready.lanOrigin) {
+      const download = isLanDownloadOrigin(ready.lanOrigin)
+        ? await openLanDownload({
+            ...lan,
+            file,
+            size,
+            origin: ready.lanOrigin,
+            signal: network.signal,
+            onActivity: network.onActivity,
+          }).catch(() => undefined)
+        : undefined;
+      try {
+        channel.send({ type: "lan-download", source: download?.source });
+        if (download) {
+          if (ready.lanPermissionPending) network.onPermissionPrompt();
+          const decision = await channel.read();
+          network.onActivity();
+          if (decision instanceof Uint8Array || decision.type !== "lan-fallback") {
+            expectFileControl(decision, "lan-use");
+            network.onLanUse();
+            await waitForLanDownloadSaved(channel, size, network.onActivity);
+            return;
+          }
+        }
+      } finally {
+        download?.close();
+      }
+    }
     await sendDirectFile(
       channel,
       createReadStream(file, {

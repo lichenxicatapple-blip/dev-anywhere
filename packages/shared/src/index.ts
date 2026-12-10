@@ -341,6 +341,13 @@ export {
   sendDirectFile,
   type DirectFileFrame,
 } from "./direct-file-transfer.js";
+export {
+  isPrivateLanIpv4,
+  lanDownloadCiphertextLength,
+  lanDownloadNonce,
+  LAN_DOWNLOAD_RECORD_BYTES,
+  LAN_DOWNLOAD_TAG_BYTES,
+} from "./lan-download.js";
 export { encodeContentDisposition } from "./file-content-disposition.js";
 export {
   parseRemoteFileRange,

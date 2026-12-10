@@ -7,7 +7,29 @@ const WINDOW_BYTES = 512 * 1024;
 const MAX_QUEUED_BYTES = WINDOW_BYTES + DIRECT_FILE_CHUNK_BYTES;
 
 const controlSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("ready"), size: z.number().int().nonnegative().safe() }),
+  z.object({
+    type: z.literal("ready"),
+    size: z.number().int().nonnegative().safe(),
+    lanDownload: z.literal(true).optional(),
+    lanOrigin: z.string().max(512).optional(),
+    lanPermissionPending: z.literal(true).optional(),
+  }),
+  z.object({
+    type: z.literal("lan-download"),
+    source: z
+      .object({
+        url: z.string().max(512),
+        key: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
+      })
+      .optional(),
+  }),
+  z.object({ type: z.literal("lan-use") }),
+  z.object({ type: z.literal("lan-fallback") }),
+  z.object({
+    type: z.literal("lan-progress"),
+    received: z.number().int().nonnegative().safe(),
+    written: z.number().int().nonnegative().safe(),
+  }),
   z.object({ type: z.literal("ack"), bytes: z.number().int().nonnegative().safe() }),
   z.object({ type: z.literal("finish") }),
   z.object({ type: z.literal("saved"), path: z.string().min(1).optional() }),

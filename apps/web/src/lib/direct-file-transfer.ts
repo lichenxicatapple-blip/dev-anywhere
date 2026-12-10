@@ -1,4 +1,5 @@
 import { onFileNetworkChange } from "./file-network";
+import { getLanDownloadPermission, openLanDownload, receiveLanDownload } from "./lan-download";
 import {
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_CHUNK_BYTES,
@@ -64,7 +65,14 @@ type WarmPeer = {
   active: number;
   close(): void;
 };
-type PeerFileConnection = { channel: DirectFileChannel; close(): void };
+type PeerFileConnection = {
+  channel: DirectFileChannel;
+  connection: RTCPeerConnection;
+  signal: AbortSignal;
+  setWaitingForPermission(waiting: boolean): void;
+  onLanProgress(received: number, written: number): void;
+  close(completed?: boolean): void;
+};
 
 function waitForReadyChannel(
   peer: RTCPeerConnection,
@@ -238,28 +246,57 @@ export class DirectFileRoute {
     const peer = this.peer;
     if (!peer || !this.ready) return;
     peer.active++;
+    const lifetime = new AbortController();
     let data: RTCDataChannel | undefined;
     let idle: ReturnType<typeof setTimeout> | undefined;
+    let report: ReturnType<typeof setTimeout> | undefined;
+    let reportedAt = performance.now();
+    let waitingForPermission = false;
+    let progress: { type: "lan-progress"; received: number; written: number } | undefined;
     let closed = false;
-    const close = () => {
+    const dispose = (completed = false) => {
       if (closed) return;
       closed = true;
       clearTimeout(idle);
+      clearTimeout(report);
       signal?.removeEventListener("abort", close);
+      if (!completed)
+        lifetime.abort(signal?.reason ?? new DirectFileConnectionError("文件直连已断开"));
       channel.close();
       data?.close();
       if (--peer.active === 0 && this.peer !== peer) peer.close();
     };
+    const close = () => dispose();
     const resetIdle = () => {
       clearTimeout(idle);
-      idle = setTimeout(close, TRANSFER_IDLE_TIMEOUT_MS);
+      if (!closed && !waitingForPermission) idle = setTimeout(close, TRANSFER_IDLE_TIMEOUT_MS);
     };
     const channel = new DirectFileChannel((value) => {
       if (data?.readyState !== "open") throw new DirectFileConnectionError("文件直连已断开");
-      resetIdle();
+      if (!progress) resetIdle();
       if (typeof value === "string") data.send(value);
       else data.send(Uint8Array.from(value));
     });
+    const reportProgress = () => {
+      clearTimeout(report);
+      report = undefined;
+      if (closed || !progress) return;
+      try {
+        channel.send(progress);
+        reportedAt = performance.now();
+      } catch {
+        close();
+      }
+    };
+    const onLanProgress = (received: number, written: number) => {
+      lifetime.signal.throwIfAborted();
+      resetIdle();
+      progress = { type: "lan-progress", received, written };
+      // The sender may have buffered its last byte while the browser is still reading or saving.
+      const remaining = TRANSFER_IDLE_TIMEOUT_MS / 4 - (performance.now() - reportedAt);
+      if (remaining <= 0) reportProgress();
+      else if (report === undefined) report = setTimeout(reportProgress, remaining);
+    };
     signal?.addEventListener("abort", close, { once: true });
     let opened = false;
     try {
@@ -278,7 +315,7 @@ export class DirectFileRoute {
       data = peer.pc.createDataChannel(channelId);
       data.binaryType = "arraybuffer";
       data.addEventListener("message", ({ data: frame }) => {
-        resetIdle();
+        if (!progress) resetIdle();
         channel.receive(typeof frame === "string" ? frame : new Uint8Array(frame as ArrayBuffer));
       });
       data.addEventListener("close", close, { once: true });
@@ -291,7 +328,17 @@ export class DirectFileRoute {
       if (closed) return;
       opened = true;
       resetIdle();
-      return { channel, close };
+      return {
+        channel,
+        connection: peer.pc,
+        signal: lifetime.signal,
+        setWaitingForPermission(waiting) {
+          waitingForPermission = waiting;
+          resetIdle();
+        },
+        onLanProgress,
+        close: dispose,
+      };
     } catch {
       signal?.throwIfAborted();
       return;
@@ -341,32 +388,75 @@ export async function uploadFileDirect(
 export async function downloadFileDirect(
   route: DirectFileRoute,
   url: string,
-  openDestination: (size: number) => Promise<WritableStreamDefaultWriter<Uint8Array>>,
-  options: FileTransferOptions & { range?: RemoteFileDirectRange },
+  openDestination: (
+    size: number,
+    signal: AbortSignal,
+  ) => Promise<WritableStreamDefaultWriter<Uint8Array>>,
+  options: FileTransferOptions & { range?: RemoteFileDirectRange; allowLanDownload?: boolean },
 ): Promise<boolean> {
   const peer = await route.open(url, options.signal, options.range);
   if (!peer) return false;
   let destination: WritableStreamDefaultWriter<Uint8Array> | undefined;
+  let download: Awaited<ReturnType<typeof openLanDownload>>;
+  let saved = false;
   try {
-    const { size } = expectFileControl(await peer.channel.read(), "ready");
-    destination = await openDestination(size);
+    const { size, lanDownload } = expectFileControl(await peer.channel.read(), "ready");
+    const permission =
+      lanDownload && options.allowLanDownload ? await getLanDownloadPermission() : undefined;
+    if (permission) {
+      const pending = permission.state === "prompt";
+      peer.channel.send({
+        type: "ready",
+        size,
+        lanOrigin: location.origin,
+        ...(pending && { lanPermissionPending: true as const }),
+      });
+      const { source } = expectFileControl(await peer.channel.read(), "lan-download");
+      if (source) {
+        if (pending) peer.setWaitingForPermission(true);
+        try {
+          download = await openLanDownload(
+            source,
+            peer.connection,
+            size,
+            permission,
+            CONNECT_TIMEOUT_MS,
+            peer.signal,
+          );
+        } finally {
+          if (pending) peer.setWaitingForPermission(false);
+        }
+        peer.channel.send({ type: download ? "lan-use" : "lan-fallback" });
+      }
+    }
+    destination = await openDestination(size, peer.signal);
     const writer = destination;
+    if (options.allowLanDownload) {
+      console.debug("[file-download] direct transport selected", {
+        transport: download ? "lan-http" : "webrtc",
+        size,
+      });
+    }
     options.onTransport?.("direct");
-    peer.channel.send({ type: "ready", size });
+    if (!permission) peer.channel.send({ type: "ready", size });
     let written = 0;
-    await receiveDirectFile(peer.channel, size, async (chunk) => {
+    const write = async (chunk: Uint8Array) => {
       options.signal?.throwIfAborted();
       await writer.write(chunk);
       written += chunk.byteLength;
       options.onProgress?.(written, size);
-    });
+    };
+    if (download) await receiveLanDownload(download, size, write, peer.onLanProgress);
+    else await receiveDirectFile(peer.channel, size, write);
     await writer.close();
     peer.channel.send({ type: "saved" });
+    saved = true;
     return true;
   } catch (error) {
     await destination?.abort(error).catch(() => {});
     throw error;
   } finally {
-    peer.close();
+    if (!saved) void download?.body.cancel().catch(() => {});
+    peer.close(saved);
   }
 }

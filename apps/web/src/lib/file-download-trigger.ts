@@ -70,17 +70,17 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
               const received = await downloadFileDirect(
                 route,
                 relayUrl,
-                async (size) => {
+                async (size, signal) => {
                   const destination = await openDirectDownloadDestination(
                     worker,
                     fileName,
                     size,
-                    controller.signal,
+                    signal,
                   );
                   started = true;
                   return destination;
                 },
-                { signal: controller.signal },
+                { signal: controller.signal, allowLanDownload: true },
               );
               if (received) return { ok: true, path };
             } catch (error) {
