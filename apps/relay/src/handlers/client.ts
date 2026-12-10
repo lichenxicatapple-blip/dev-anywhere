@@ -65,6 +65,7 @@ interface ClientRegisterInfo {
 }
 
 const DEFAULT_CLIENT_ADMISSION_TIMEOUT_MS = 10_000;
+const DEVICE_PREVIEW_CAPABILITIES = { frameAck: true, directMaxFps: 30 } as const;
 // 1013 (Try Again Later) deliberately remains outside the permanent protocol-rejection codes.
 // A client which merely failed to finish registration in time should use its ordinary backoff.
 const RETRYABLE_CLIENT_ADMISSION_TIMEOUT_CLOSE_CODE = 1013;
@@ -108,6 +109,7 @@ function handleClientRegister(
     clientWs.send(
       serializeControl({
         type: "client_register_response",
+        devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "new",
       }),
@@ -139,6 +141,7 @@ function handleClientRegister(
     clientWs.send(
       serializeControl({
         type: "client_register_response",
+        devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "proxy_offline",
         ...assignedId,
@@ -154,6 +157,7 @@ function handleClientRegister(
   clientWs.send(
     serializeControl({
       type: "client_register_response",
+      devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "restored",
       ...assignedId,
@@ -816,6 +820,12 @@ export function handleClientConnection(
         return;
       }
 
+      if (msg.type === "device_preview_frame_ack") {
+        if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
+          devicePreviewBridge.handleClientControl(clientWs, msg);
+        }
+        return;
+      }
       const isScopedDevicePreviewMessage =
         isDevicePreviewRequestMessage(msg) ||
         msg.type === "device_preview_stream_url_request" ||

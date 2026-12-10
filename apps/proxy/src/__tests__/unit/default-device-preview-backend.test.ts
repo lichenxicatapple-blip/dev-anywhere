@@ -75,6 +75,7 @@ function iosAdapterFake() {
       orientation: "portrait" as const,
     })),
     streamMjpeg: vi.fn(),
+    setCaptureFrameRate: vi.fn(async () => undefined),
     sendInput: vi.fn(async () => undefined),
     releaseTouch: vi.fn(async () => undefined),
     closeInput: vi.fn(),
@@ -452,6 +453,52 @@ describe("DefaultDevicePreviewBackend", () => {
       targetId: `ios:${IOS_UDID}`,
       interactive: false,
     });
+  });
+
+  it("uses the high FPS JPEG encoding only after a successful capture rate change", async () => {
+    const ios = iosAdapterFake();
+    const jpeg = await sharp(
+      Buffer.from(
+        '<svg width="256" height="96"><rect width="256" height="96" fill="#172e47"/>' +
+          '<rect x="103" width="3" height="96" fill="#09bfda"/>' +
+          '<text x="3" y="40" font-size="17" fill="#ff8460">Aa 0123456789</text></svg>',
+      ),
+    )
+      .jpeg()
+      .toBuffer();
+    const backend = new DefaultDevicePreviewBackend({
+      platform: "darwin",
+      findCandidates: vi.fn(() => ["/tools/baguette"]),
+      createAndroidAdapter: () => androidAdapterFake(),
+      createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
+      createIosAdapter: () => ios,
+    });
+    const id = `ios:${IOS_UDID}`;
+    vi.mocked(ios.setCaptureFrameRate).mockRejectedValueOnce(new Error("unavailable"));
+    vi.mocked(ios.streamMjpeg).mockImplementation(async function* () {
+      yield jpeg;
+      await expect(backend.setJpegCaptureFrameRate(id, 30)).rejects.toThrow("unavailable");
+      yield jpeg;
+      await backend.setJpegCaptureFrameRate(id, 30);
+      yield jpeg;
+      await backend.setJpegCaptureFrameRate(id, 15);
+      yield jpeg;
+    });
+    await backend.discoverTargets();
+    const outputs: Buffer[] = [];
+    await backend.capture(id, new AbortController().signal, (frame) => {
+      if (frame.format !== "h264_annex_b") outputs.push(frame.jpeg);
+    });
+    const standard = await sharp(jpeg).jpeg({ quality: 70 }).toBuffer();
+    expect(outputs).toHaveLength(4);
+    expect(outputs[0]).toEqual(standard);
+    expect(outputs[1]).toEqual(standard);
+    expect(outputs[2]).not.toEqual(standard);
+    expect(outputs[3]).toEqual(standard);
+    const highFps = outputs[2]!;
+    expect(await sharp(highFps).metadata()).toMatchObject({ width: 256, height: 96 });
+    expect(await sharp(highFps).raw().toBuffer()).toEqual(await sharp(standard).raw().toBuffer());
+    await backend.dispose();
   });
 
   it("rotates iOS frames and publishes live dimensions from the requested orientation", async () => {

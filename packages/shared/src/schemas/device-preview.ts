@@ -118,6 +118,7 @@ export const DevicePreviewJpegStreamProfileSchema = z
   .object({
     format: z.literal("jpeg"),
     maxFps: z.number().int().min(1).max(30).optional(),
+    directMaxFps: z.number().int().min(1).max(30).optional(),
   })
   .strict();
 
@@ -195,6 +196,7 @@ export type DevicePreviewInput = z.infer<typeof DevicePreviewInputSchema>;
 // on the main `/proxy` or `/client` sockets.
 export const DevicePreviewStreamRegisterSchema = z.object({
   type: z.literal("device_preview_stream_register"),
+  supportsDirectPreview: z.boolean().optional(),
   proxyId: IdSchema,
   connectionId: IdSchema,
 });

@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
+import type { Socket } from "node:net";
 import type { DataChannel, PeerConnection } from "node-datachannel";
 import {
+  DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
+  IdSchema,
+  type PreviewScope,
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_CHUNK_BYTES,
   DIRECT_FILE_PEER_READY,
@@ -13,6 +17,7 @@ import {
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
+import { forwardDirectPreview } from "./device-preview/direct-preview-media.js";
 import type { RelayConnection } from "./relay-connection.js";
 import { resolveRemoteFilePath } from "./remote-file-path.js";
 import { FileUploadReceiver } from "./file-upload-receiver.js";
@@ -28,6 +33,7 @@ type FilePeer = {
   connection: PeerConnection;
   control?: DataChannel;
   ready: boolean;
+  media: Set<AbortController>;
   grants: Map<string, { request: DirectRequest; timer: NodeJS.Timeout }>;
   active: Set<() => void>;
   close(): void;
@@ -46,6 +52,11 @@ export class DirectFileTransfers {
     private readonly sessions: Pick<SessionManager, "getSession">,
     private readonly relay: Pick<RelayConnection, "sendRaw">,
     private readonly uploads = new FileUploadReceiver(),
+    private readonly previewSource?: (
+      leaseId: string,
+      clientId: string,
+      scope: PreviewScope,
+    ) => Socket | undefined,
   ) {}
 
   async start({ requestId, scope, clientId }: PeerStart): Promise<void> {
@@ -75,6 +86,7 @@ export class DirectFileTransfers {
         connection,
         ready: false,
         grants: new Map(),
+        media: new Set(),
         active: new Set(),
         close: () => {
           if (this.peers.get(requestId) !== peer) return;
@@ -83,6 +95,7 @@ export class DirectFileTransfers {
           for (const { timer } of peer.grants.values()) clearTimeout(timer);
           peer.grants.clear();
           for (const close of peer.active) close();
+          for (const controller of peer.media) controller.abort();
           peer.control?.close();
           connection.close();
         },
@@ -95,6 +108,29 @@ export class DirectFileTransfers {
       });
       connection.onDataChannel((data) => {
         const label = data.getLabel();
+        if (label.startsWith(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX)) {
+          const leaseId = label.slice(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX.length);
+          const source = this.previewSource;
+          const load = [...this.peers.values()].reduce((n, p) => n + p.media.size, 0);
+          if (
+            !peer.ready ||
+            !source ||
+            !IdSchema.safeParse(leaseId).success ||
+            load >= MAX_TRANSFERS
+          ) {
+            data.close();
+            return;
+          }
+          const controller = new AbortController();
+          peer.media.add(controller);
+          forwardDirectPreview(
+            data,
+            () => source(leaseId, peer.clientId, peer.scope),
+            controller.signal,
+            () => peer.media.delete(controller),
+          );
+          return;
+        }
         const grant = peer.grants.get(label);
         if (!grant || !peer.ready) {
           data.close();

@@ -327,6 +327,10 @@ export class RelayClient {
   private pendingMessages: InboundMessage[] = [];
   private devicePreviewInputSequence = 0;
   private registered = false;
+  devicePreviewCapabilities: Extract<
+    RelayControlMessage,
+    { type: "client_register_response" }
+  >["devicePreviewCapabilities"];
   readonly fileDirect = new DirectFileRoute();
   readonly fileTunnel = new CloudflareFileRoute();
 
@@ -346,6 +350,7 @@ export class RelayClient {
       }
       if (parsed.type === "client_register_response") {
         this.registered = true;
+        this.devicePreviewCapabilities = parsed.devicePreviewCapabilities;
         if (parsed.status === "restored" || parsed.status === "proxy_offline") {
           if (parsed.clientId && parsed.clientId !== this.clientId) {
             if (useAppStore.getState().clientId === this.clientId) {
@@ -412,6 +417,7 @@ export class RelayClient {
   register(): void {
     this.resetFileRoutes();
     this.registered = false;
+    this.devicePreviewCapabilities = undefined;
     this.boundProxyId = null;
     this.previewScope = null;
     const clientDevice = describeCurrentClientDevice();

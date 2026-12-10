@@ -14,6 +14,9 @@ const {
   h264PlayerOptions,
   h264PlayerFeed,
   h264PlayerDestroy,
+  webCodecsAvailable,
+  webCodecsOptions,
+  webCodecsDestroy,
   framePainterOnSize,
   sendDevicePreviewInput,
   sendDevicePreviewInputScoped,
@@ -86,6 +89,9 @@ const {
     h264PlayerOptions: vi.fn(),
     h264PlayerFeed: vi.fn(),
     h264PlayerDestroy: vi.fn(),
+    webCodecsAvailable: vi.fn(),
+    webCodecsOptions: vi.fn(),
+    webCodecsDestroy: vi.fn(),
     framePainterOnSize: vi.fn(),
     sendDevicePreviewInput,
     sendDevicePreviewInputScoped,
@@ -139,6 +145,18 @@ vi.mock("@/services/device-preview-h264-player", () => ({
 
     feed = h264PlayerFeed;
     destroy = h264PlayerDestroy;
+  },
+}));
+
+vi.mock("@/services/device-preview-webcodecs-player", () => ({
+  DevicePreviewWebCodecsPlayer: class {
+    static isAvailable = webCodecsAvailable;
+    feed = vi.fn();
+    destroy = webCodecsDestroy;
+
+    constructor(_canvas: HTMLCanvasElement, options: { onError: (error: Error) => void }) {
+      webCodecsOptions(options);
+    }
   },
 }));
 
@@ -258,6 +276,9 @@ describe("DevicePreviewPage", () => {
     h264PlayerOptions.mockReset();
     h264PlayerFeed.mockReset();
     h264PlayerDestroy.mockReset();
+    webCodecsAvailable.mockReset().mockReturnValue(false);
+    webCodecsOptions.mockReset();
+    webCodecsDestroy.mockReset();
     framePainterOnSize.mockReset();
     sendDevicePreviewInput.mockReset();
     sendDevicePreviewInputScoped.mockClear();
@@ -319,17 +340,11 @@ describe("DevicePreviewPage", () => {
       durationMs: 33,
       data: Uint8Array.of(0, 0, 0, 1, 0x65),
     });
-    const shell = slot(baseElement, "device-preview-device-shell");
-    const chrome = slot(baseElement, "device-preview-device-chrome");
     const surface = slot(baseElement, "device-preview-surface");
     const video = slot(baseElement, "device-preview-video");
-    expect(shell).toHaveAttribute("data-platform", "android");
-    expect(shell).toHaveAttribute("data-orientation", "portrait");
-    expect(shell.style.aspectRatio).toBe("324 / 720");
-    expect(chrome).toHaveAttribute("data-platform", "android");
-    expect(chrome).toHaveAttribute("data-orientation", "portrait");
-    expect(chrome.parentElement).toBe(shell);
-    expect(surface.parentElement).toBe(shell);
+    expect(surface).toHaveAttribute("data-orientation", "portrait");
+    expect(surface.style.aspectRatio).toBe("324 / 720");
+    expect(surface.parentElement).toBe(slot(baseElement, "device-preview-viewport"));
     expect(video.parentElement).toBe(surface);
     expect(slot(baseElement, "device-preview-control-dock")).toHaveAttribute(
       "data-orientation",
@@ -341,8 +356,8 @@ describe("DevicePreviewPage", () => {
       videoHeight: { configurable: true, value: 324 },
     });
     fireEvent(video, new Event("resize"));
-    await waitFor(() => expect(shell).toHaveAttribute("data-orientation", "landscape"));
-    expect(shell.style.aspectRatio).toBe("720 / 324");
+    await waitFor(() => expect(surface).toHaveAttribute("data-orientation", "landscape"));
+    expect(surface.style.aspectRatio).toBe("720 / 324");
     expect(slot(baseElement, "device-preview-control-dock")).toHaveAttribute(
       "data-orientation",
       "landscape",
@@ -374,12 +389,12 @@ describe("DevicePreviewPage", () => {
     });
   });
 
-  it("adapts the iPhone shell to the captured frame orientation", async () => {
+  it("fits the iOS picture and touch surface to the captured frame orientation", async () => {
     requestDevicePreviewStream.mockResolvedValue({
       previewId: "device-one",
       success: true,
-      url: "/api/device-preview-streams/token-ios-shell",
-      leaseId: "lease-ios-shell",
+      url: "/api/device-preview-streams/token-ios",
+      leaseId: "lease-ios",
       controlMode: "controller",
     });
     consumeDevicePreviewStream.mockImplementation(
@@ -396,21 +411,12 @@ describe("DevicePreviewPage", () => {
     );
 
     const { baseElement } = renderPage();
-    const shell = await waitFor(() => {
-      const element = slot(baseElement, "device-preview-device-shell");
-      expect(element).toHaveAttribute("data-orientation", "portrait");
-      return element;
-    });
-    const chrome = slot(baseElement, "device-preview-device-chrome");
     const surface = slot(baseElement, "device-preview-surface");
-
-    expect(shell).toHaveAttribute("data-platform", "ios");
-    expect(shell.style.aspectRatio).toBe("100 / 200");
-    expect(chrome).toHaveAttribute("aria-hidden", "true");
-    expect(chrome).toHaveAttribute("data-platform", "ios");
-    expect(chrome).toHaveAttribute("data-orientation", "portrait");
-    expect(chrome).toHaveClass("pointer-events-none");
-    expect(surface.parentElement).toBe(shell);
+    await waitFor(() => expect(surface.style.aspectRatio).toBe("100 / 200"));
+    expect(surface).toHaveAttribute("data-orientation", "portrait");
+    expect(surface.parentElement).toBe(slot(baseElement, "device-preview-viewport"));
+    expect(slot(baseElement, "device-preview-canvas").parentElement).toBe(surface);
+    expect(slot(baseElement, "device-preview-input-surface").parentElement).toBe(surface);
 
     const onSize = framePainterOnSize.mock.calls[0]?.[0] as
       | ((size: { width: number; height: number }) => void)
@@ -418,10 +424,26 @@ describe("DevicePreviewPage", () => {
     expect(onSize).toBeTypeOf("function");
     act(() => onSize?.({ width: 720, height: 331 }));
 
-    expect(shell).toHaveAttribute("data-orientation", "landscape");
-    expect(shell.style.aspectRatio).toBe("720 / 331");
-    expect(shell.style.width).toContain("720px");
-    expect(chrome).toHaveAttribute("data-orientation", "landscape");
+    expect(surface).toHaveAttribute("data-orientation", "landscape");
+    expect(surface.style.aspectRatio).toBe("720 / 331");
+    expect(surface.style.width).toContain("720px");
+  });
+
+  it("requests the full JPEG profile even when the browser starts with a low downlink estimate", async () => {
+    const hint = vi.spyOn(window, "navigator", "get");
+    const browser = window.navigator;
+    hint.mockReturnValue(Object.assign(Object.create(browser), { connection: { downlink: 1.5 } }));
+    try {
+      renderPage();
+      await waitFor(() =>
+        expect(requestDevicePreviewStream).toHaveBeenCalledWith("device-one", {
+          format: "jpeg",
+          maxFps: 30,
+        }),
+      );
+    } finally {
+      hint.mockRestore();
+    }
   });
 
   it("drops a deferred stream access when the same Proxy gets a new binding", async () => {
@@ -543,6 +565,54 @@ describe("DevicePreviewPage", () => {
       ),
     );
     expect(h264PlayerDestroy).toHaveBeenCalled();
+  });
+
+  it("switches a failing WebCodecs decoder to MSE using a fresh stream", async () => {
+    vi.useFakeTimers();
+    webCodecsAvailable.mockReturnValue(true);
+    const preview = selectDevicePreviews(useDevicePreviewStore.getState())[0]!;
+    useDevicePreviewStore
+      .getState()
+      .applyPreviewState(previewScope, { ...preview, platform: "android" }, "device-epoch", 1);
+    for (const route of ["decode", "fallback"]) {
+      requestDevicePreviewStream.mockResolvedValueOnce({
+        previewId: "device-one",
+        success: true,
+        url: `/api/device-preview-streams/${route}`,
+        leaseId: `lease-${route}`,
+        controlMode: "controller",
+      });
+    }
+    consumeDevicePreviewH264Stream.mockImplementation((_url, options) => streamUntilAbort(options));
+
+    const { baseElement } = renderPage();
+    await act(async () => {});
+    const video = slot(baseElement, "device-preview-video");
+    const canvas = slot(baseElement, "device-preview-canvas");
+    expect(video).toHaveAttribute("hidden");
+    expect(canvas).not.toHaveAttribute("hidden");
+    expect(h264PlayerOptions).not.toHaveBeenCalled();
+
+    await act(async () => {
+      webCodecsOptions.mock.calls[0]?.[0].onError(new Error("Codec unavailable"));
+    });
+    expect(consumeDevicePreviewH264Stream.mock.calls[0]?.[1].signal.aborted).toBe(true);
+    expect(webCodecsDestroy).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(video).not.toHaveAttribute("hidden");
+    expect(canvas).toHaveAttribute("hidden");
+    expect(h264PlayerOptions).toHaveBeenCalledOnce();
+    expect(consumeDevicePreviewH264Stream.mock.calls.map(([url]) => url)).toEqual([
+      "/api/device-preview-streams/decode",
+      "/api/device-preview-streams/fallback",
+    ]);
+    expect(slot(baseElement, "device-preview-page")).toHaveAttribute(
+      "data-stream-status",
+      "streaming",
+    );
   });
 
   it("reconnects Android with a fresh stream URL when H.264 playback requires resync", async () => {
@@ -2238,7 +2308,6 @@ describe("DevicePreviewPage", () => {
 
     const surface = slot<HTMLDivElement>(baseElement, "device-preview-surface");
     const inputSurface = slot<HTMLDivElement>(baseElement, "device-preview-input-surface");
-    const chrome = slot<HTMLDivElement>(baseElement, "device-preview-device-chrome");
     inputSurface.setPointerCapture = vi.fn();
     surface.getBoundingClientRect = () =>
       ({
@@ -2252,10 +2321,6 @@ describe("DevicePreviewPage", () => {
         y: 0,
         toJSON: () => ({}),
       }) as DOMRect;
-
-    dispatchPointer(chrome, "pointerdown", { pointerId: 9, clientX: 150, clientY: 150 });
-    dispatchPointer(chrome, "pointerup", { pointerId: 9, clientX: 150, clientY: 150 });
-    expect(sendDevicePreviewInput).not.toHaveBeenCalled();
 
     dispatchPointer(inputSurface, "pointerdown", { pointerId: 1, clientX: 10, clientY: 150 });
     dispatchPointer(inputSurface, "pointerup", { pointerId: 1, clientX: 10, clientY: 150 });

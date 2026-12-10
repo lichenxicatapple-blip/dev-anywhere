@@ -44,6 +44,9 @@ const DEFAULT_MAX_STREAMS_PER_CLIENT = 2;
 const DEFAULT_MAX_STREAMS_PER_PREVIEW = 3;
 const DEFAULT_MAX_INPUTS_PER_SECOND = 120;
 const DEFAULT_MAX_OUTSTANDING_INPUTS_PER_LEASE = 32;
+// A small window lets the next JPEG travel while its predecessor is being acknowledged.
+const MAX_UNACKNOWLEDGED_JPEGS = 2;
+const JPEG_ACK_TIMEOUT_MS = 20_000;
 const STREAM_CONTENT_TYPE = "application/x-dev-anywhere-device-preview";
 const MAX_BUFFERED_STARTING_H264_BYTES = 4 * 1024 * 1024;
 const MAX_BUFFERED_STARTING_H264_PACKETS = 512;
@@ -71,6 +74,7 @@ interface StreamTransport {
   ws: StreamTransportSocket;
   proxyId: string;
   connectionId: string;
+  supportsDirectPreview: boolean;
 }
 
 interface ControlLease {
@@ -130,6 +134,11 @@ interface ActiveStream {
   h264SyncState: H264SyncState;
   h264DroppedWhilePaused: boolean;
   lastFrameSequence: number | null;
+  jpegFeedback?: {
+    inFlight: number[];
+    latest?: BufferedStartingFrame;
+    timer?: ReturnType<typeof setTimeout>;
+  };
   bufferedStartingFrame?: BufferedStartingFrame;
   bufferedStartingH264?: BufferedStartingH264State;
   drainListener?: () => void;
@@ -317,6 +326,7 @@ export class DevicePreviewBridge {
           ws: transportWs,
           proxyId: parsed.data.proxyId,
           connectionId: parsed.data.connectionId,
+          supportsDirectPreview: parsed.data.supportsDirectPreview === true,
         };
         transportWs.devicePreviewProxyId = parsed.data.proxyId;
         transportWs.devicePreviewConnectionId = parsed.data.connectionId;
@@ -389,6 +399,9 @@ export class DevicePreviewBridge {
     switch (message.type) {
       case "device_preview_stream_url_request":
         this.issueStreamUrl(socket, message);
+        return true;
+      case "device_preview_frame_ack":
+        this.acknowledgeJpeg(socket, message);
         return true;
       case "device_preview_input":
         this.forwardInput(socket, message);
@@ -508,6 +521,10 @@ export class DevicePreviewBridge {
       finished: false,
       paused: false,
       requestedFormat: token.profile.format,
+      jpegFeedback:
+        token.profile.format === "jpeg" && req.get("X-Device-Preview-Frame-Ack") === "1"
+          ? { inFlight: [] }
+          : undefined,
       h264SyncState: "awaiting_configuration",
       h264DroppedWhilePaused: false,
       lastFrameSequence: null,
@@ -527,8 +544,17 @@ export class DevicePreviewBridge {
       leaseId: lease.leaseId,
       previewId: lease.previewId,
       format: profile.format,
+      ...(transport.supportsDirectPreview && {
+        clientId: lease.clientId,
+        scope: { proxyId: lease.proxyId, bindingId: lease.bindingId },
+      }),
       ...(profile.format === "jpeg" && profile.maxFps !== undefined
         ? { maxFps: profile.maxFps }
+        : {}),
+      ...(profile.format === "jpeg" &&
+      transport.supportsDirectPreview &&
+      profile.directMaxFps !== undefined
+        ? { directMaxFps: profile.directMaxFps }
         : {}),
     });
     try {
@@ -1158,6 +1184,9 @@ export class DevicePreviewBridge {
       stream.res.setHeader("X-Content-Type-Options", "nosniff");
       stream.res.setHeader("X-Accel-Buffering", "no");
       stream.res.setHeader("X-Device-Preview-Format", format);
+      if (stream.transport.supportsDirectPreview)
+        stream.res.setHeader("X-Device-Preview-Direct", "1");
+      if (stream.jpegFeedback) stream.res.setHeader("X-Device-Preview-Frame-Ack", "1");
       if (message.width !== undefined)
         stream.res.setHeader("X-Device-Width", String(message.width));
       if (message.height !== undefined)
@@ -1336,8 +1365,53 @@ export class DevicePreviewBridge {
     this.writeH264Packet(stream, packet);
   }
 
+  private acknowledgeJpeg(
+    client: ClientSocket,
+    ack: ControlMessage<"device_preview_frame_ack">,
+  ): void {
+    const lease = this.leases.get(ack.leaseId);
+    if (
+      !lease?.streamId ||
+      lease.clientWs !== client ||
+      lease.proxyId !== ack.scope.proxyId ||
+      lease.bindingId !== ack.scope.bindingId ||
+      !this.clientLeaseStillValid(lease)
+    )
+      return;
+    const stream = this.streams.get(lease.streamId);
+    const feedback = stream?.jpegFeedback;
+    if (!stream || !feedback) return;
+    const index = feedback.inFlight.indexOf(ack.sequence);
+    if (index < 0) return;
+    feedback.inFlight.splice(0, index + 1);
+    clearTimeout(feedback.timer);
+    feedback.timer = undefined;
+    this.flushPendingJpeg(stream);
+  }
+
+  private flushPendingJpeg(stream: ActiveStream): void {
+    const feedback = stream.jpegFeedback;
+    if (stream.paused || !feedback?.latest || feedback.inFlight.length >= MAX_UNACKNOWLEDGED_JPEGS)
+      return;
+    const { sequence, jpeg } = feedback.latest;
+    feedback.latest = undefined;
+    this.writeFrame(stream, sequence, jpeg);
+  }
+
   private writeFrame(stream: ActiveStream, sequence: number, jpeg: Uint8Array): void {
+    const feedback = stream.jpegFeedback;
+    if (feedback && (stream.paused || feedback.inFlight.length >= MAX_UNACKNOWLEDGED_JPEGS)) {
+      feedback.latest = { sequence, jpeg };
+      if (!feedback.timer && feedback.inFlight.length >= MAX_UNACKNOWLEDGED_JPEGS) {
+        feedback.timer = setTimeout(() => {
+          this.failStream(stream.streamId, 504, "等待浏览器接收画面超时", "stream_error");
+        }, JPEG_ACK_TIMEOUT_MS);
+        feedback.timer.unref?.();
+      }
+      return;
+    }
     if (stream.paused) return;
+    feedback?.inFlight.push(sequence);
 
     const record = encodeDevicePreviewHttpFrame(sequence, jpeg);
     const writeResult = this.writeStreamRecord(stream, record);
@@ -1392,6 +1466,7 @@ export class DevicePreviewBridge {
         stream.h264SyncState = "awaiting_configuration";
       }
       this.sendFlow(stream, false, resyncRequired);
+      this.flushPendingJpeg(stream);
     };
     stream.drainListener = onDrain;
     stream.res.once("drain", onDrain);
@@ -1484,6 +1559,8 @@ export class DevicePreviewBridge {
     stopReason?: DevicePreviewStreamStopReason,
   ): void {
     stream.finished = true;
+    clearTimeout(stream.jpegFeedback?.timer);
+    stream.jpegFeedback = undefined;
     this.streams.delete(stream.streamId);
     stream.bufferedStartingFrame = undefined;
     stream.bufferedStartingH264 = undefined;

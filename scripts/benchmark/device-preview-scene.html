@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Simulator preview latency fixture</title>
+  <style>
+    html,
+    body,
+    canvas {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      touch-action: none;
+    }
+  </style>
+  <canvas width="360" height="720" aria-label="Tap to toggle the centre marker"></canvas>
+  <script>
+    const canvas = document.querySelector("canvas");
+    const ctx = canvas.getContext("2d");
+    const showSourceFrames = new URLSearchParams(location.search).get("sourceFrames") === "1";
+    let active = false;
+    canvas.addEventListener("pointerdown", () => {
+      active = !active;
+    });
+    function draw(now) {
+      const frame = Math.floor(now / (1000 / 30));
+      ctx.fillStyle = "#182438";
+      ctx.fillRect(0, 0, 360, 720);
+      for (let i = 0; i < 12; i++) {
+        ctx.fillStyle = `hsl(${(frame * 5 + i * 19) % 360} 85% 58%)`;
+        ctx.fillRect(
+          ((frame * 7 + i * 110) % 460) - 50,
+          ((frame * 11 + i * 55) % 800) - 40,
+          72,
+          80,
+        );
+      }
+      // The three steady fields identify the fixture even with mobile browser chrome.
+      for (const [x, color] of [
+        [0, "#ff00ff"],
+        [120, active ? "#ff0000" : "#00ff00"],
+        [240, "#00ffff"],
+      ]) {
+        ctx.fillStyle = color;
+        ctx.fillRect(x, 205, 120, 310);
+      }
+      if (showSourceFrames) {
+        // A black/white guard at each end authenticates the eight source-frame bits.
+        // The original tap probe is at x=60, outside this strip.
+        const code = (1 << 10) | ((frame & 255) << 2) | 2;
+        for (let i = 0; i < 12; i++) {
+          ctx.fillStyle = code & (1 << (11 - i)) ? "white" : "black";
+          ctx.fillRect(68 + i * 4, 352, 4, 16);
+        }
+      }
+      ctx.fillStyle = "#fff";
+      ctx.font = "32px monospace";
+      ctx.fillText(String(frame), 40, 60);
+      requestAnimationFrame(draw);
+    }
+    requestAnimationFrame(draw);
+  </script>
+</html>

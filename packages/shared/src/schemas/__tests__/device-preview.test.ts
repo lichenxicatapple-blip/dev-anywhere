@@ -586,8 +586,11 @@ describe("device preview schemas", () => {
     for (const profile of [
       { format: "jpeg", maxWidth: 720 },
       { format: "jpeg", jpegQuality: 70 },
+      { format: "jpeg", directMaxFps: 31 },
+      { format: "jpeg", directMaxFps: 0 },
       { format: "h264_annex_b", jpegQuality: 70 },
       { format: "h264_annex_b", maxFps: 30 },
+      { format: "h264_annex_b", directMaxFps: 30 },
       { format: "h264_annex_b", extra: true },
     ]) {
       expect(DevicePreviewStreamProfileSchema.safeParse(profile).success).toBe(false);

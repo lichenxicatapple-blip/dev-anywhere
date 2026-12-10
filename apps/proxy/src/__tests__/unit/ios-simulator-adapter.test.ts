@@ -465,11 +465,14 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
         windowsHide: true,
       },
     );
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
     expect(harness.urls).toEqual([
       `ws://127.0.0.1:43123/simulators/${BOOTED_UDID}/stream?format=mjpeg`,
     ]);
-    expect(JSON.parse(harness.socket.sent[0]!)).toEqual({ type: "set_fps", fps: 15 });
+    expect(harness.socket.sent.map((message) => JSON.parse(message))).toEqual([
+      { type: "set_scale", scale: 3 },
+      { type: "set_fps", fps: 15 },
+    ]);
 
     harness.socket.receiveBinary(Buffer.from([0xff, 0xd8, 0x41, 0xff, 0xd9]));
     await expect(first).resolves.toEqual({
@@ -482,6 +485,188 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(process.kill).toHaveBeenCalledWith("SIGTERM");
     expect(harness.socket.terminate).toHaveBeenCalledOnce();
+  });
+
+  it("starts exactly one idle input helper after the first valid frame and reuses it for the first touch", async () => {
+    const serve = mockChild();
+    const input = mockChild();
+    const spawn = spawnWithInputProcess(serve, input);
+    const envelopes = acknowledgeInputProcess(input);
+    const harness = mockSocketHarness();
+    const adapter = adapterWith(discoveryExecFile(), spawn, {
+      createWebSocket: harness.createWebSocket,
+    });
+    await adapter.discoverDevices();
+    const abort = new AbortController();
+    const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal });
+    const first = iterator.next();
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
+    expect(spawn).toHaveBeenCalledOnce();
+    harness.socket.receiveBinary(jpeg(1));
+    expect((await first).value).toEqual(jpeg(1));
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+    expect(envelopes).toEqual([]);
+    const next = iterator.next();
+    harness.socket.receiveBinary(jpeg(2));
+    expect((await next).value).toEqual(jpeg(2));
+    expect(envelopes).toEqual([]);
+    await adapter.sendInput(BOOTED_UDID, { type: "touch", phase: "down", x: 0.5, y: 0.5 });
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(envelopes).toHaveLength(1);
+    abort.abort();
+    await iterator.return(undefined);
+    expect(input.kill).toHaveBeenCalledWith("SIGTERM");
+  });
+
+  it.each(["spawn", "exit"] as const)(
+    "keeps the stream alive after input prewarm %s failure and retries on the first touch",
+    async (failure) => {
+      const serve = mockChild();
+      const warm = mockChild();
+      const recovered = mockChild();
+      const envelopes = acknowledgeInputProcess(recovered);
+      const harness = mockSocketHarness();
+      let starts = 0;
+      const spawn: SpawnRunner = vi.fn((_cmd, args) => {
+        if (args[0] !== "input") return serve.child;
+        if (++starts > 1) return recovered.child;
+        if (failure === "spawn") throw new Error("test startup failed");
+        return warm.child;
+      });
+      const adapter = adapterWith(discoveryExecFile(), spawn, {
+        createWebSocket: harness.createWebSocket,
+      });
+      await adapter.discoverDevices();
+      const abort = new AbortController();
+      const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal });
+      const first = iterator.next();
+      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
+      harness.socket.receiveBinary(jpeg(1));
+      await first;
+      await vi.waitFor(() => expect(starts).toBe(1));
+      if (failure === "exit") warm.child.emit("close", 1, null);
+      const next = iterator.next();
+      harness.socket.receiveBinary(jpeg(2));
+      expect((await next).value).toEqual(jpeg(2));
+      expect(starts).toBe(1);
+      await adapter.sendInput(BOOTED_UDID, { type: "touch", phase: "down", x: 0.5, y: 0.5 });
+      expect(envelopes).toHaveLength(1);
+      expect(starts).toBe(2);
+      abort.abort();
+      await iterator.return(undefined);
+      expect(recovered.kill).toHaveBeenCalledWith("SIGTERM");
+    },
+  );
+
+  it("retunes a live MJPEG sampler and preserves only its newest frame at both cadences", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = mockSocketHarness();
+      const adapter = adapterWith(
+        discoveryExecFile(),
+        vi.fn(() => mockChild().child),
+        { createWebSocket: harness.createWebSocket },
+      );
+      await adapter.discoverDevices();
+      const abort = new AbortController();
+      const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal });
+      const first = iterator.next();
+      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
+      harness.socket.receiveBinary(jpeg(1));
+      await first;
+      for (const [fps, interval] of [
+        [30, 34],
+        [15, 67],
+      ] as const) {
+        await adapter.setCaptureFrameRate(BOOTED_UDID, fps);
+        expect(JSON.parse(harness.socket.sent.at(-1)!)).toEqual({ type: "set_fps", fps });
+        let delivered = false;
+        const next = iterator.next().then((result) => {
+          delivered = true;
+          return result;
+        });
+        harness.socket.receiveBinary(jpeg(2));
+        await vi.advanceTimersByTimeAsync(interval - 2);
+        expect(delivered).toBe(false);
+        harness.socket.receiveBinary(jpeg(3));
+        await vi.advanceTimersByTimeAsync(2);
+        expect(await next).toEqual({ done: false, value: jpeg(3) });
+      }
+      abort.abort();
+      await iterator.return(undefined);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reserves high-rate slots for changed JPEGs and refreshes real static input", async () => {
+    vi.useFakeTimers();
+    const abort = new AbortController();
+    try {
+      const harness = mockSocketHarness();
+      const adapter = adapterWith(
+        discoveryExecFile(async () => ({ stdout: "", stderr: "" })),
+        vi.fn(() => mockChild().child),
+        { createWebSocket: harness.createWebSocket },
+      );
+      await adapter.discoverDevices();
+      const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal });
+      const first = iterator.next();
+      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
+      await adapter.setCaptureFrameRate(BOOTED_UDID, 30);
+      harness.socket.receiveBinary(jpeg(1));
+      await expect(first).resolves.toMatchObject({ value: jpeg(1) });
+
+      const drawn = vi.fn();
+      const changed = iterator.next().then(drawn);
+      harness.socket.receiveBinary(jpeg(2));
+      harness.socket.receiveBinary(jpeg(1));
+      await vi.advanceTimersByTimeAsync(35);
+      expect(drawn).not.toHaveBeenCalled();
+      harness.socket.receiveBinary(jpeg(3)); // different bytes, identical length
+      await changed;
+      expect(drawn).toHaveBeenCalledWith({ done: false, value: jpeg(3) });
+
+      drawn.mockClear();
+      const refresh = iterator.next().then(drawn);
+      harness.socket.receiveBinary(jpeg(3));
+      await vi.advanceTimersByTimeAsync(999);
+      expect(drawn).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await refresh;
+      expect(drawn).toHaveBeenCalledWith({ done: false, value: jpeg(3) });
+
+      drawn.mockClear();
+      const still = iterator.next().then(drawn);
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(drawn).not.toHaveBeenCalled();
+      harness.socket.receiveBinary(jpeg(3));
+      await still;
+
+      const rotated = iterator.next();
+      harness.socket.receiveBinary(jpeg(3));
+      await vi.advanceTimersByTimeAsync(35);
+      await adapter.sendInput(BOOTED_UDID, { type: "orientation", orientation: "landscape-left" });
+      await expect(rotated).resolves.toMatchObject({ value: jpeg(3) });
+      const lowRate = iterator.next();
+      harness.socket.receiveBinary(jpeg(3));
+      await vi.advanceTimersByTimeAsync(67);
+      await adapter.setCaptureFrameRate(BOOTED_UDID, 15);
+      await expect(lowRate).resolves.toMatchObject({ value: jpeg(3) });
+
+      await adapter.setCaptureFrameRate(BOOTED_UDID, 30);
+      const resumed = iterator.next();
+      harness.socket.receiveBinary(jpeg(3));
+      await vi.advanceTimersByTimeAsync(35);
+      await resumed;
+      const pending = iterator.next();
+      harness.socket.receiveBinary(jpeg(3));
+      abort.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      abort.abort();
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a static MJPEG stream alive while every heartbeat receives a pong", async () => {
@@ -498,7 +683,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
       const abort = new AbortController();
       const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal });
       const first = iterator.next();
-      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
       harness.socket.receiveBinary(jpeg(1));
       await expect(first).resolves.toEqual({ done: false, value: jpeg(1) });
 
@@ -536,7 +721,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
       await adapter.discoverDevices();
       const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID });
       const first = iterator.next();
-      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
       harness.socket.receiveBinary(jpeg(1));
       await expect(first).resolves.toEqual({ done: false, value: jpeg(1) });
 
@@ -589,7 +774,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
       const firstPending = adapter
         .streamMjpeg({ udid: BOOTED_UDID, signal: firstAbort.signal })
         .next();
-      await vi.waitFor(() => expect(firstSocket.sent).toHaveLength(1));
+      await vi.waitFor(() => expect(firstSocket.sent).toHaveLength(2));
       firstAbort.abort();
       await expect(firstPending).rejects.toMatchObject({ name: "AbortError" });
       expect(firstSocket.listenerCount("pong")).toBe(0);
@@ -600,7 +785,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
         signal: secondAbort.signal,
       });
       const secondFirst = secondIterator.next();
-      await vi.waitFor(() => expect(secondSocket.sent).toHaveLength(1));
+      await vi.waitFor(() => expect(secondSocket.sent).toHaveLength(2));
       secondSocket.receiveBinary(jpeg(2));
       await expect(secondFirst).resolves.toEqual({ done: false, value: jpeg(2) });
       const secondPending = secondIterator.next();
@@ -637,7 +822,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
     await adapter.discoverDevices();
 
     const frame = adapter.streamMjpeg({ udid: BOOTED_UDID }).next();
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
     harness.socket.receiveBinary(Buffer.from("not-a-jpeg"));
 
     await expect(frame).rejects.toMatchObject({ code: "STREAM_FAILED" });
@@ -689,7 +874,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
 
     const firstFrame = iterator.next();
     await vi.waitFor(() => expect(createWebSocket).toHaveBeenCalledTimes(2));
-    await vi.waitFor(() => expect(readySocket.sent).toHaveLength(1));
+    await vi.waitFor(() => expect(readySocket.sent).toHaveLength(2));
     readySocket.receiveBinary(Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]));
     await expect(firstFrame).resolves.toMatchObject({ done: false });
     expect(spawn).toHaveBeenCalledOnce();
@@ -713,7 +898,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
     const abort = new AbortController();
     const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal });
     const first = iterator.next();
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
 
     vi.useFakeTimers();
     try {
@@ -753,7 +938,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
     const abort = new AbortController();
     const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal });
     const first = iterator.next();
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
 
     vi.useFakeTimers();
     try {
@@ -798,7 +983,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
       await adapter.discoverDevices();
       const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID });
       const first = iterator.next();
-      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+      await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
       harness.socket.receiveBinary(jpeg(1));
       await expect(first).resolves.toMatchObject({ done: false });
 
@@ -827,7 +1012,7 @@ describe("IosSimulatorAdapter MJPEG streaming", () => {
     await adapter.discoverDevices();
     const iterator = adapter.streamMjpeg({ udid: BOOTED_UDID });
     const first = iterator.next();
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
     harness.socket.receiveBinary(jpeg(1));
     await expect(first).resolves.toEqual({ done: false, value: jpeg(1) });
     harness.socket.receiveBinary(jpeg(2));
@@ -849,7 +1034,7 @@ describe("IosSimulatorAdapter input", () => {
   }> {
     const abort = new AbortController();
     const pendingFrame = adapter.streamMjpeg({ udid: BOOTED_UDID, signal: abort.signal }).next();
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(1));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
     return { abort, pendingFrame };
   }
 
@@ -877,10 +1062,10 @@ describe("IosSimulatorAdapter input", () => {
       text: '你好 👋\n"quoted"',
     });
 
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(3));
-    expect(JSON.parse(harness.socket.sent[1]!)).toEqual({ type: "button", button: "home" });
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(4));
+    expect(JSON.parse(harness.socket.sent[2]!)).toEqual({ type: "button", button: "home" });
     await expect(home).resolves.toBeUndefined();
-    expect(JSON.parse(harness.socket.sent[2]!)).toEqual({
+    expect(JSON.parse(harness.socket.sent[3]!)).toEqual({
       type: "paste",
       text: '你好 👋\n"quoted"',
     });
@@ -944,7 +1129,7 @@ describe("IosSimulatorAdapter input", () => {
         height: 874,
       },
     ]);
-    expect(harness.socket.sent).toHaveLength(1);
+    expect(harness.socket.sent).toHaveLength(2);
     expect(spawn).toHaveBeenNthCalledWith(2, BAGUETTE, ["input", "--udid", BOOTED_UDID], {
       env: { PATH: "/isolated", BAGUETTE_MARKER: "test" },
       stdio: ["pipe", "pipe", "pipe"],
@@ -1058,10 +1243,10 @@ describe("IosSimulatorAdapter input", () => {
 
     const home = adapter.sendInput(BOOTED_UDID, { type: "home" });
     await Promise.resolve();
-    expect(harness.socket.sent).toHaveLength(1);
+    expect(harness.socket.sent).toHaveLength(2);
     inputProcess.stdout.write('{"ok":true}\n');
     await expect(down).resolves.toBeUndefined();
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(3));
     await expect(home).resolves.toBeUndefined();
 
     let moveSettled = false;
@@ -1091,7 +1276,7 @@ describe("IosSimulatorAdapter input", () => {
     await vi.waitFor(() => expect(inputEnvelopes).toHaveLength(3));
     inputProcess.stdout.write('{"ok":true}\n');
     await expect(up).resolves.toBeUndefined();
-    expect(JSON.parse(harness.socket.sent[1]!)).toEqual({ type: "button", button: "home" });
+    expect(JSON.parse(harness.socket.sent[2]!)).toEqual({ type: "button", button: "home" });
 
     await stopPreview(preview.abort, preview.pendingFrame);
   });
@@ -1579,7 +1764,7 @@ describe("IosSimulatorAdapter input", () => {
     });
     await expect(home).resolves.toBeUndefined();
     await expect(rotate).resolves.toBeUndefined();
-    expect(JSON.parse(harness.socket.sent[1]!)).toEqual({ type: "button", button: "home" });
+    expect(JSON.parse(harness.socket.sent[2]!)).toEqual({ type: "button", button: "home" });
     expect(orientationCalls).toEqual([
       {
         command: BAGUETTE,
@@ -1651,7 +1836,7 @@ describe("IosSimulatorAdapter input", () => {
       { type: "text", text: "cancel me" },
       { signal: abort.signal },
     );
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(3));
     abort.abort();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     await expect(
@@ -1659,7 +1844,7 @@ describe("IosSimulatorAdapter input", () => {
     ).rejects.toMatchObject({ code: "INPUT_PROTOCOL_ERROR" });
     harness.socket.receiveJson({ type: "paste_result", ok: true });
     const resynchronized = adapter.sendInput(BOOTED_UDID, { type: "text", text: "after ACK" });
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(3));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(4));
     harness.socket.receiveJson({ type: "paste_result", ok: true });
     await expect(resynchronized).resolves.toBeUndefined();
     await expect(adapter.sendInput(BOOTED_UDID, { type: "home" })).resolves.toBeUndefined();
@@ -1681,7 +1866,7 @@ describe("IosSimulatorAdapter input", () => {
     const preview = await startPreview(adapter, harness);
 
     const rejected = adapter.sendInput(BOOTED_UDID, { type: "text", text: "first" });
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(2));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(3));
     harness.socket.receiveJson({ type: "server_status", ok: true });
     harness.socket.receiveJson({ type: "paste_result", ok: false, error: "not permitted" });
     await expect(rejected).rejects.toMatchObject({
@@ -1690,7 +1875,7 @@ describe("IosSimulatorAdapter input", () => {
     });
 
     const malformed = adapter.sendInput(BOOTED_UDID, { type: "text", text: "second" });
-    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(3));
+    await vi.waitFor(() => expect(harness.socket.sent).toHaveLength(4));
     harness.socket.receiveJson({ type: "paste_result", ok: "yes" });
     await expect(malformed).rejects.toMatchObject({ code: "INPUT_PROTOCOL_ERROR" });
     await expect(adapter.sendInput(BOOTED_UDID, { type: "home" })).resolves.toBeUndefined();

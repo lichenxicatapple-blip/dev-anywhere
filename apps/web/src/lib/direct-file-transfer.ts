@@ -1,6 +1,7 @@
 import { onFileNetworkChange } from "./file-network";
 import { getLanDownloadPermission, openLanDownload, receiveLanDownload } from "./lan-download";
 import {
+  DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_CHUNK_BYTES,
   DIRECT_FILE_PEER_READY,
@@ -107,6 +108,8 @@ function waitForReadyChannel(
 
 export class DirectFileRoute {
   private peer?: WarmPeer;
+  private readonly peerEvents = new EventTarget();
+  private readonly failedPreviewPeers = new WeakSet<WarmPeer>();
   private binding?: AbortController;
   private probe?: AbortController;
   private retry?: ReturnType<typeof setTimeout>;
@@ -161,6 +164,7 @@ export class DirectFileRoute {
         this.probe = undefined;
         if (peer) {
           this.peer = peer;
+          this.peerEvents.dispatchEvent(new Event("ready"));
           retryMs = 15_000;
         } else schedule();
       });
@@ -235,6 +239,39 @@ export class DirectFileRoute {
     } finally {
       if (!established) pc?.close();
     }
+  }
+
+  /** Open a media channel on the bound peer as soon as one is ready. The Proxy validates the
+   * active Relay lease before serving any bytes. Files keep their own independent channels. */
+  watchDevicePreview(
+    leaseId: string,
+    signal: AbortSignal,
+    onChannel: (channel: RTCDataChannel, markUnreachable: () => void) => void,
+  ): void {
+    if (signal.aborted) return;
+    const open = () => {
+      const peer = this.peer;
+      if (!peer || this.failedPreviewPeers.has(peer) || !this.ready || signal.aborted) return;
+      let channel: RTCDataChannel;
+      try {
+        channel = peer.pc.createDataChannel(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX + leaseId);
+      } catch {
+        return;
+      }
+      peer.active++;
+      channel.binaryType = "arraybuffer";
+      const close = () => {
+        signal.removeEventListener("abort", close);
+        channel.removeEventListener("close", close);
+        channel.close();
+        if (--peer.active === 0 && this.peer !== peer) peer.close();
+      };
+      channel.addEventListener("close", close, { once: true });
+      signal.addEventListener("abort", close, { once: true });
+      onChannel(channel, () => this.failedPreviewPeers.add(peer));
+    };
+    this.peerEvents.addEventListener("ready", open, { signal });
+    open();
   }
 
   async open(

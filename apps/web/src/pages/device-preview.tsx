@@ -8,7 +8,6 @@ import {
   Undo2,
 } from "lucide-react";
 import {
-  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type FormEvent,
   useCallback,
@@ -28,8 +27,10 @@ import {
   normalizedPointInDeviceFrame,
 } from "@/lib/device-preview-pointer";
 import { cn } from "@/lib/utils";
+import type { DevicePreviewTransport } from "@/services/device-preview-direct";
 import { LatestDevicePreviewFramePainter } from "@/services/device-preview-frame-painter";
 import { DevicePreviewH264Player } from "@/services/device-preview-h264-player";
+import { DevicePreviewWebCodecsPlayer } from "@/services/device-preview-webcodecs-player";
 import {
   consumeDevicePreviewH264Stream,
   consumeDevicePreviewStream,
@@ -51,10 +52,6 @@ type FailActiveStream = (leaseId: string, error: unknown, reportError?: boolean)
 
 const H264_PLAYBACK_START_TIMEOUT_MS = 15_000;
 const STREAM_STABLE_BACKOFF_RESET_MS = 10_000;
-const DEVICE_SHELL_CLEARANCE_PX = {
-  ios: 40,
-  android: 28,
-} as const;
 const DEFAULT_DEVICE_FRAME_SIZE = {
   ios: { width: 390, height: 844 },
   android: { width: 412, height: 915 },
@@ -81,8 +78,10 @@ export function DevicePreviewPage() {
   const claimRequestRef = useRef<symbol | null>(null);
   const [streamGeneration, setStreamGeneration] = useState(0);
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("waiting");
+  const [streamTransport, setStreamTransport] = useState<DevicePreviewTransport>("relay");
   const [streamError, setStreamError] = useState<string | null>(null);
   const [access, setAccess] = useState<ActiveDevicePreviewStreamAccess | null>(null);
+  const [androidUsesCanvas, setAndroidUsesCanvas] = useState(false);
   const [frameSize, setFrameSize] = useState<{ width: number; height: number } | null>(null);
   const [text, setText] = useState("");
   const [textEntryOpen, setTextEntryOpen] = useState(false);
@@ -146,7 +145,8 @@ export function DevicePreviewPage() {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let stableStreamTimer: ReturnType<typeof setTimeout> | null = null;
     let activeAbort: AbortController | null = null;
-    let activePlayer: DevicePreviewH264Player | null = null;
+    let activePlayer: DevicePreviewH264Player | DevicePreviewWebCodecsPlayer | null = null;
+    let useWebCodecs = DevicePreviewWebCodecsPlayer.isAvailable();
     let activeLeaseId: string | null = null;
     let retryAttempt = 0;
     let failureHandled = false;
@@ -206,6 +206,7 @@ export function DevicePreviewPage() {
       failureHandled = false;
       painterRef.current?.reset();
       setFrameSize(null);
+      setStreamTransport("relay");
       setStreamStatus("connecting");
       setStreamError(null);
       setAccess(null);
@@ -217,7 +218,15 @@ export function DevicePreviewPage() {
           previewId,
           previewPlatform === "android"
             ? { format: "h264_annex_b" }
-            : { format: "jpeg", maxFps: 15 },
+            : {
+                format: "jpeg",
+                // The Proxy paces actual JPEG bytes. A browser-wide downlink estimate can
+                // keep a healthy Relay preview at a low frame rate for its whole lease.
+                maxFps: 30,
+                ...(relay.devicePreviewCapabilities?.directMaxFps && {
+                  directMaxFps: relay.devicePreviewCapabilities.directMaxFps,
+                }),
+              },
           { signal: abort.signal },
         );
         if (
@@ -234,48 +243,77 @@ export function DevicePreviewPage() {
         const activeAccess: ActiveDevicePreviewStreamAccess = nextAccess;
         activeLeaseId = activeAccess.leaseId;
         setAccess(activeAccess);
+        const direct = relay.fileDirect && {
+          leaseId: activeAccess.leaseId,
+          route: relay.fileDirect,
+          onTransport: (transport: DevicePreviewTransport) => {
+            if (!activeAccess.signal.aborted) setStreamTransport(transport);
+          },
+        };
         if (previewPlatform === "android") {
+          const canvas = canvasRef.current;
           const video = videoRef.current;
           if (!video) throw new Error("无法初始化 Android 模拟器播放器");
           let rejectPlayback!: (error: Error) => void;
           const playbackFailure = new Promise<never>((_resolve, reject) => {
             rejectPlayback = reject;
           });
-          const playbackStartTimer = setTimeout(() => {
-            rejectPlayback(new Error("Android 模拟器画面启动超时"));
-          }, H264_PLAYBACK_START_TIMEOUT_MS);
-          const failPlayback = (error: Error): void => {
-            rejectPlayback(error instanceof Error ? error : new Error(String(error)));
+          const onStart = (): void => {
+            clearTimeout(playbackStartTimer);
+            if (
+              disposed ||
+              activeAccess.signal.aborted ||
+              !previewController.isActive(relay, scope)
+            ) {
+              return;
+            }
+            markStreamStarted(activeAccess);
           };
-          const player = new DevicePreviewH264Player(video, {
-            onStart: () => {
-              clearTimeout(playbackStartTimer);
-              if (
-                disposed ||
-                activeAccess.signal.aborted ||
-                !previewController.isActive(relay, scope)
-              ) {
-                return;
-              }
-              markStreamStarted(activeAccess);
-            },
-            onError: failPlayback,
-            onResyncRequired: failPlayback,
-          });
+          const onSize = (size: { width: number; height: number }): void => {
+            if (
+              !disposed &&
+              !activeAccess.signal.aborted &&
+              previewController.isActive(relay, scope)
+            ) {
+              setFrameSize(size);
+            }
+          };
+          const failWebCodecs = (error: Error): void => {
+            useWebCodecs = false;
+            rejectPlayback(error);
+          };
+          let canvasPlayer: DevicePreviewWebCodecsPlayer | undefined;
+          if (useWebCodecs && canvas) {
+            try {
+              canvasPlayer = new DevicePreviewWebCodecsPlayer(canvas, {
+                onStart,
+                onSize,
+                onError: failWebCodecs,
+              });
+            } catch {
+              useWebCodecs = false;
+            }
+          }
+          setAndroidUsesCanvas(Boolean(canvasPlayer));
+          const playbackStartTimer = setTimeout(() => {
+            const error = new Error("Android 模拟器画面启动超时");
+            if (canvasPlayer) failWebCodecs(error);
+            else rejectPlayback(error);
+          }, H264_PLAYBACK_START_TIMEOUT_MS);
+          const player =
+            canvasPlayer ??
+            new DevicePreviewH264Player(video, {
+              onStart,
+              onError: rejectPlayback,
+              onResyncRequired: rejectPlayback,
+            });
           activePlayer = player;
           try {
             await Promise.race([
               consumeDevicePreviewH264Stream(activeAccess.url, {
+                direct,
                 signal: activeAccess.signal,
-                onSize: (size) => {
-                  if (
-                    !disposed &&
-                    !activeAccess.signal.aborted &&
-                    previewController.isActive(relay, scope)
-                  ) {
-                    setFrameSize(size);
-                  }
-                },
+                onSize,
                 onPacket: (packet) => {
                   if (
                     !disposed &&
@@ -302,7 +340,18 @@ export function DevicePreviewPage() {
         }
         let receivedFirstFrame = false;
         await consumeDevicePreviewStream(activeAccess.url, {
+          direct,
           signal: activeAccess.signal,
+          onRelayFrameReceived: (sequence) => {
+            if (!activeAccess.signal.aborted && previewController.isActive(relay, scope)) {
+              relay.sendControl({
+                type: "device_preview_frame_ack",
+                scope,
+                leaseId: activeAccess.leaseId,
+                sequence,
+              });
+            }
+          },
           onFrame: (frame) => {
             if (
               disposed ||
@@ -313,7 +362,7 @@ export function DevicePreviewPage() {
             }
             const painter = painterRef.current;
             if (!painter) return;
-            painter.enqueue(frame.sequence, frame.jpeg);
+            painter.enqueue(frame.sequence, frame.jpeg, frame.onPaint);
             if (!receivedFirstFrame) {
               receivedFirstFrame = true;
               markStreamStarted(activeAccess);
@@ -463,21 +512,11 @@ export function DevicePreviewPage() {
 
   const visibleFrameSize =
     frameSize ?? DEFAULT_DEVICE_FRAME_SIZE[preview?.platform === "android" ? "android" : "ios"];
-  const shellClearance =
-    DEVICE_SHELL_CLEARANCE_PX[preview?.platform === "android" ? "android" : "ios"];
   const frameAspectRatio = visibleFrameSize.width / visibleFrameSize.height;
   const frameOrientation =
     visibleFrameSize.width > visibleFrameSize.height ? "landscape" : "portrait";
   const landscapeFrameWidthLimit =
     frameOrientation === "landscape" ? `, ${visibleFrameSize.width}px` : "";
-  const deviceShellStyle: CSSProperties = {
-    aspectRatio: `${visibleFrameSize.width} / ${visibleFrameSize.height}`,
-    width: `max(1px, min(calc(100cqw - ${shellClearance}px), calc(${(
-      frameAspectRatio * 100
-    ).toFixed(6)}cqh - ${(frameAspectRatio * shellClearance).toFixed(
-      6,
-    )}px)${landscapeFrameWidthLimit}))`,
-  };
 
   useEffect(() => {
     if (!canControl) setTextEntryOpen(false);
@@ -664,6 +703,7 @@ export function DevicePreviewPage() {
       className="flex h-full min-h-0 flex-col bg-background"
       data-slot="device-preview-page"
       data-preview-id={preview.previewId}
+      data-stream-transport={streamTransport}
       data-stream-status={streamStatus}
       data-control-mode={
         preview.interactive ? (currentAccess?.controlMode ?? "none") : "unavailable"
@@ -684,6 +724,8 @@ export function DevicePreviewPage() {
           <p className="truncate text-sm font-medium">{preview.name}</p>
           <p className="truncate text-xs text-muted-foreground">
             {preview.model} · {preview.platform === "ios" ? "iOS" : "Android"} {preview.osVersion}
+            {streamStatus === "streaming" &&
+              (streamTransport === "direct" ? " · 局域网直连" : " · Relay")}
           </p>
         </div>
         {preview.interactive &&
@@ -721,60 +763,49 @@ export function DevicePreviewPage() {
             data-slot="device-preview-viewport"
           >
             <div
-              className={cn(
-                "relative isolate shrink-0 transition-[width,aspect-ratio] duration-300 ease-out motion-reduce:transition-none [container-type:size]",
-                preview.platform === "ios"
-                  ? "[--device-screen-radius:clamp(22px,14cqmin,56px)] [--ios-rail:clamp(10px,4cqmin,16px)]"
-                  : "[--device-screen-radius:clamp(14px,6.5cqw,38px)]",
-              )}
-              style={deviceShellStyle}
-              data-slot="device-preview-device-shell"
-              data-platform={preview.platform}
+              ref={surfaceRef}
+              className="relative shrink-0 overflow-hidden bg-black"
+              style={{
+                aspectRatio: `${visibleFrameSize.width} / ${visibleFrameSize.height}`,
+                width: `min(100cqw, ${frameAspectRatio * 100}cqh${landscapeFrameWidthLimit})`,
+              }}
+              data-slot="device-preview-surface"
               data-orientation={frameOrientation}
+              data-control-enabled={canControl ? "true" : "false"}
             >
-              <DeviceChrome platform={preview.platform} orientation={frameOrientation} />
-              <div
-                ref={surfaceRef}
-                className={cn(
-                  "relative z-10 flex h-full w-full min-h-0 min-w-0 items-center justify-center overflow-hidden rounded-[var(--device-screen-radius)] bg-black ring-1 ring-black",
-                  canControl && "cursor-pointer",
-                )}
-                data-slot="device-preview-surface"
-                data-control-enabled={canControl ? "true" : "false"}
-              >
-                {preview.platform === "android" ? (
-                  <video
-                    ref={videoRef}
-                    className="pointer-events-none h-full w-full object-contain"
-                    data-slot="device-preview-video"
-                    muted
-                    autoPlay
-                    playsInline
-                    disableRemotePlayback
-                    onLoadedMetadata={(event) => {
-                      const video = event.currentTarget;
-                      if (video.videoWidth > 0 && video.videoHeight > 0) {
-                        setFrameSize({ width: video.videoWidth, height: video.videoHeight });
-                      }
-                    }}
-                    onResize={(event) => {
-                      const video = event.currentTarget;
-                      if (video.videoWidth > 0 && video.videoHeight > 0) {
-                        setFrameSize({ width: video.videoWidth, height: video.videoHeight });
-                      }
-                    }}
-                  />
-                ) : (
-                  <canvas
-                    ref={canvasRef}
-                    className="pointer-events-none h-full w-full object-contain"
-                    data-slot="device-preview-canvas"
-                  />
-                )}
-              </div>
+              {preview.platform === "android" && (
+                <video
+                  ref={videoRef}
+                  className="pointer-events-none h-full w-full object-contain"
+                  data-slot="device-preview-video"
+                  hidden={androidUsesCanvas}
+                  muted
+                  autoPlay
+                  playsInline
+                  disableRemotePlayback
+                  onLoadedMetadata={(event) => {
+                    const video = event.currentTarget;
+                    if (video.videoWidth > 0 && video.videoHeight > 0) {
+                      setFrameSize({ width: video.videoWidth, height: video.videoHeight });
+                    }
+                  }}
+                  onResize={(event) => {
+                    const video = event.currentTarget;
+                    if (video.videoWidth > 0 && video.videoHeight > 0) {
+                      setFrameSize({ width: video.videoWidth, height: video.videoHeight });
+                    }
+                  }}
+                />
+              )}
+              <canvas
+                ref={canvasRef}
+                className="pointer-events-none h-full w-full object-contain"
+                data-slot="device-preview-canvas"
+                hidden={preview.platform === "android" && !androidUsesCanvas}
+              />
               <div
                 className={cn(
-                  "absolute inset-0 z-20 select-none rounded-[var(--device-screen-radius)]",
+                  "absolute inset-0 select-none",
                   canControl ? "touch-none cursor-pointer" : "pointer-events-none",
                 )}
                 onPointerDown={onPointerDown}
@@ -996,81 +1027,5 @@ function DeviceControlButton({
         {label}
       </TooltipContent>
     </Tooltip>
-  );
-}
-
-function DeviceChrome({
-  platform,
-  orientation,
-}: {
-  platform: "ios" | "android";
-  orientation: "portrait" | "landscape";
-}) {
-  const portrait = orientation === "portrait";
-
-  if (platform === "ios") {
-    return (
-      <div
-        aria-hidden="true"
-        data-slot="device-preview-device-chrome"
-        data-platform="ios"
-        data-orientation={orientation}
-        className={cn(
-          "pointer-events-none absolute -inset-[var(--ios-rail)] z-0 select-none rounded-[calc(var(--device-screen-radius)+var(--ios-rail))] border border-black/85 bg-[#202024] ring-1 ring-black/30",
-          "shadow-[inset_1px_1px_0_rgba(255,255,255,0.16),inset_-1px_-1px_0_rgba(0,0,0,0.72)]",
-        )}
-      >
-        <span className="absolute inset-[2px] rounded-[calc(var(--device-screen-radius)+var(--ios-rail)-2px)] ring-1 ring-inset ring-white/[0.05]" />
-
-        {portrait ? (
-          <>
-            <span className="absolute -left-[4px] top-[16%] h-[clamp(12px,4%,22px)] w-[4px] rounded-l-[3px] border border-r-0 border-black/70 bg-[#343439] shadow-[inset_1px_0_0_rgba(255,255,255,0.14)]" />
-            <span className="absolute -left-[4px] top-[23%] h-[clamp(24px,7%,42px)] w-[4px] rounded-l-[3px] border border-r-0 border-black/70 bg-[#343439] shadow-[inset_1px_0_0_rgba(255,255,255,0.14)]" />
-            <span className="absolute -left-[4px] top-[32%] h-[clamp(24px,7%,42px)] w-[4px] rounded-l-[3px] border border-r-0 border-black/70 bg-[#343439] shadow-[inset_1px_0_0_rgba(255,255,255,0.14)]" />
-            <span className="absolute -right-[4px] top-[28%] h-[clamp(36px,12%,64px)] w-[4px] rounded-r-[3px] border border-l-0 border-black/70 bg-[#343439] shadow-[inset_-1px_0_0_rgba(255,255,255,0.14)]" />
-          </>
-        ) : (
-          <>
-            <span className="absolute -top-[4px] left-[16%] h-[4px] w-[clamp(12px,4%,22px)] rounded-t-[3px] border border-b-0 border-black/70 bg-[#343439] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]" />
-            <span className="absolute -top-[4px] left-[23%] h-[4px] w-[clamp(24px,7%,42px)] rounded-t-[3px] border border-b-0 border-black/70 bg-[#343439] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]" />
-            <span className="absolute -top-[4px] left-[32%] h-[4px] w-[clamp(24px,7%,42px)] rounded-t-[3px] border border-b-0 border-black/70 bg-[#343439] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]" />
-            <span className="absolute -bottom-[4px] left-[28%] h-[4px] w-[clamp(36px,12%,64px)] rounded-b-[3px] border border-t-0 border-black/70 bg-[#343439] shadow-[inset_0_-1px_0_rgba(255,255,255,0.14)]" />
-          </>
-        )}
-      </div>
-    );
-  }
-
-  return (
-    <div
-      aria-hidden="true"
-      data-slot="device-preview-device-chrome"
-      data-platform="android"
-      data-orientation={orientation}
-      className={cn(
-        "pointer-events-none absolute -inset-[9px] z-0 select-none rounded-[calc(var(--device-screen-radius)+9px)] border border-black/70 bg-[linear-gradient(145deg,#68717a_0%,#22272d_22%,#08090b_58%,#454c55_100%)] ring-1 ring-white/15",
-      )}
-    >
-      <span
-        className={cn(
-          "absolute rounded-full bg-white/25 shadow-sm",
-          portrait
-            ? "left-1/2 top-[3px] h-px w-[14%] -translate-x-1/2"
-            : "left-[3px] top-1/2 h-[14%] w-px -translate-y-1/2",
-        )}
-      />
-
-      {portrait ? (
-        <>
-          <span className="absolute -right-[4px] top-[20%] h-[14%] min-h-7 w-[3px] rounded-r-sm bg-slate-500 shadow-sm" />
-          <span className="absolute -right-[4px] top-[38%] h-[9%] min-h-4 w-[3px] rounded-r-sm bg-slate-400 shadow-sm" />
-        </>
-      ) : (
-        <>
-          <span className="absolute -top-[4px] left-[20%] h-[3px] w-[14%] min-w-7 rounded-t-sm bg-slate-500 shadow-sm" />
-          <span className="absolute -top-[4px] left-[38%] h-[3px] w-[9%] min-w-4 rounded-t-sm bg-slate-400 shadow-sm" />
-        </>
-      )}
-    </div>
   );
 }

@@ -18,7 +18,14 @@ import {
 import type { DevicePreviewBackend, DevicePreviewFrame } from "./types.js";
 
 const FRAME_WIDTH = 720;
-const FRAME_QUALITY = 70;
+const STANDARD_JPEG_OPTIONS = { quality: 70 };
+// Keep the same quantised coefficients and chroma sampling. Progressive scan optimisation
+// reduces transport bytes without changing the decoded pixels.
+const HIGH_FRAME_RATE_JPEG_OPTIONS = {
+  ...STANDARD_JPEG_OPTIONS,
+  optimiseScans: true,
+  optimiseCoding: true,
+};
 
 interface IosRuntimeTarget {
   platform: "ios";
@@ -27,6 +34,7 @@ interface IosRuntimeTarget {
 }
 
 interface ActiveIosCaptureBinding {
+  highFrameRate: boolean;
   nativeId: string;
   adapter: IosSimulatorAdapter;
 }
@@ -100,12 +108,17 @@ function iosFrameRotation(orientation: IosSimulatorOrientation): number {
   }
 }
 
-async function normalizeJpeg(jpeg: Buffer, signal: AbortSignal, rotation: number): Promise<Buffer> {
+async function normalizeJpeg(
+  jpeg: Buffer,
+  signal: AbortSignal,
+  rotation: number,
+  highFrameRate: boolean,
+): Promise<Buffer> {
   throwIfAborted(signal);
   const normalized = await sharp(jpeg, { limitInputPixels: 32_768 * 32_768 })
     .rotate(rotation)
     .resize({ width: FRAME_WIDTH, withoutEnlargement: true })
-    .jpeg({ quality: FRAME_QUALITY })
+    .jpeg(highFrameRate ? HIGH_FRAME_RATE_JPEG_OPTIONS : STANDARD_JPEG_OPTIONS)
     .toBuffer();
   throwIfAborted(signal);
   return normalized;
@@ -367,6 +380,7 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
       throw new Error("该 iOS 模拟器画面已在采集中");
     }
     const binding: ActiveIosCaptureBinding = {
+      highFrameRate: false,
       nativeId: runtime.nativeId,
       adapter: runtime.adapter,
     };
@@ -379,6 +393,7 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
           jpeg,
           signal,
           iosFrameRotation(metadata?.orientation ?? "portrait"),
+          binding.highFrameRate,
         );
         await onFrame({
           format: "jpeg",
@@ -390,6 +405,14 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
         this.activeIosCaptures.delete(targetId);
       }
       this.releaseIosAdapter(runtime.adapter);
+    }
+  }
+
+  async setJpegCaptureFrameRate(targetId: string, fps: number): Promise<void> {
+    const capture = this.activeIosCaptures.get(targetId);
+    if (capture) {
+      await capture.adapter.setCaptureFrameRate(capture.nativeId, fps);
+      capture.highFrameRate = fps > 15;
     }
   }
 

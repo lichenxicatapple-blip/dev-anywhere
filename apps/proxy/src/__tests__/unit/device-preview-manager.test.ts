@@ -659,6 +659,47 @@ describe("DevicePreviewManager shared capture and backpressure", () => {
     expect(backend.releaseTarget).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    [15, 200],
+    [30, 118],
+    [6, 500],
+  ])(
+    "paces large JPEGs at %i FPS and sends the newest frame when the next slot opens",
+    async (maxFps, interval) => {
+      vi.useFakeTimers({ now: 1_000 });
+      const backend = backendFake();
+      const transport = transportFake();
+      const manager = new DevicePreviewManager({ backend, streamTransport: transport });
+      try {
+        const previewId = await createPreview(manager);
+        await manager.startStream({
+          streamId: "stream",
+          leaseId: "lease",
+          previewId,
+          format: "jpeg",
+          maxFps,
+        });
+        const largeFrame = { ...frame(1), jpeg: Buffer.alloc(40_000) };
+        await backend.emitFrame(largeFrame);
+        expect(transport.sendFrame).toHaveBeenCalledWith("stream", 0, largeFrame.jpeg);
+
+        await vi.advanceTimersByTimeAsync(70);
+        await backend.emitFrame(frame(2));
+        await vi.advanceTimersByTimeAsync(interval - 71);
+        const latest = frame(3);
+        await backend.emitFrame(latest);
+        expect(transport.sendFrame).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(transport.sendFrame).toHaveBeenCalledTimes(2);
+        expect(transport.sendFrame).toHaveBeenLastCalledWith("stream", 1, latest.jpeg);
+      } finally {
+        manager.stopStream("stream");
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("immediately gives a later viewer the shared capture's latest frame", async () => {
     const backend = backendFake();
     const transport = transportFake();
@@ -1190,6 +1231,347 @@ describe("DevicePreviewManager shared capture and backpressure", () => {
     finishProbe([TARGET]);
     await shutdown;
     expect(backend.dispose).toHaveBeenCalledOnce();
+  });
+});
+
+describe("DevicePreviewManager direct media", () => {
+  const scope = { proxyId: "proxy", bindingId: "binding" };
+  const direct = () => ({ sendFrame: vi.fn(), sendH264Packet: vi.fn(), close: vi.fn() });
+
+  it("paces a constrained direct lease against its own requested JPEG rate", async () => {
+    vi.useFakeTimers();
+    const backend = backendFake();
+    const manager = new DevicePreviewManager({ backend, streamTransport: transportFake() });
+    try {
+      await manager.startStream({
+        previewId: await createPreview(manager),
+        streamId: "stream",
+        leaseId: "lease",
+        clientId: "client",
+        scope,
+        format: "jpeg",
+        maxFps: 6,
+        directMaxFps: 30,
+      });
+      const transport = { ...direct(), shouldPaceJpegs: vi.fn(() => true) };
+      manager.attachDirectTransport("lease", "client", scope, transport);
+      const picture: DevicePreviewJpegFrame = { format: "jpeg", jpeg: Buffer.alloc(17_000) };
+      await backend.emitFrame(picture);
+      await backend.emitFrame(picture);
+      // At 340 kB/s a 17 kB frame occupies 50 ms, while the uncapped 30 fps slot is 34 ms.
+      await vi.advanceTimersByTimeAsync(49);
+      expect(transport.sendFrame).toHaveBeenCalledTimes(1);
+      transport.shouldPaceJpegs.mockReturnValue(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.sendFrame).toHaveBeenCalledTimes(2);
+      await backend.emitFrame(picture);
+      await vi.advanceTimersByTimeAsync(34);
+      expect(transport.sendFrame).toHaveBeenCalledTimes(3);
+    } finally {
+      await manager.shutdown();
+      vi.useRealTimers();
+    }
+  });
+
+  it("requires all three owner identifiers and a live stream, including for legacy Relay starts", async () => {
+    const manager = new DevicePreviewManager({
+      backend: backendFake(),
+      streamTransport: transportFake(),
+    });
+    const previewId = await createPreview(manager);
+    await manager.startStream({
+      streamId: "s",
+      previewId,
+      leaseId: "lease",
+      format: "jpeg",
+      clientId: "client",
+      scope,
+    });
+    await startJpegStream(manager, "legacy", "legacy", previewId);
+    const transport = direct();
+    expect(manager.attachDirectTransport("legacy", "client", scope, transport)).toBeUndefined();
+    expect(manager.attachDirectTransport("lease", "other", scope, transport)).toBeUndefined();
+    expect(
+      manager.attachDirectTransport("lease", "client", { ...scope, bindingId: "other" }, transport),
+    ).toBeUndefined();
+    expect(
+      manager.attachDirectTransport("lease", "client", { ...scope, proxyId: "other" }, transport),
+    ).toBeUndefined();
+    expect(manager.attachDirectTransport("missing", "client", scope, transport)).toBeUndefined();
+    expect(manager.attachDirectTransport("lease", "client", scope, transport)).toBeTypeOf(
+      "function",
+    );
+    expect(manager.attachDirectTransport("lease", "client", scope, direct())).toBeUndefined();
+    manager.stopStream("s");
+    expect(transport.close).toHaveBeenCalledOnce();
+    expect(manager.attachDirectTransport("lease", "client", scope, transport)).toBeUndefined();
+    await manager.shutdown();
+  });
+
+  it("replays a still JPEG on each switch and honors the Relay's own flow state on fallback", async () => {
+    vi.useFakeTimers();
+    try {
+      const backend = backendFake();
+      const relay = transportFake();
+      const transport = direct();
+      const manager = new DevicePreviewManager({ backend, streamTransport: relay });
+      const previewId = await createPreview(manager);
+      await manager.startStream({
+        streamId: "s",
+        previewId,
+        leaseId: "lease",
+        format: "jpeg",
+        clientId: "c",
+        scope,
+      });
+      await backend.emitFrame(frame(1));
+      const detach = manager.attachDirectTransport("lease", "c", scope, transport)!;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(transport.sendFrame).toHaveBeenCalledWith("s", 1, frame(1).jpeg);
+      expect(relay.sendFrame).toHaveBeenCalledTimes(1);
+      manager.setFlowPaused("s", true, false);
+      await backend.emitFrame(frame(2));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(transport.sendFrame).toHaveBeenCalledWith("s", 2, frame(2).jpeg);
+      detach();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(relay.sendFrame).toHaveBeenCalledTimes(1);
+      manager.setFlowPaused("s", false, false);
+      expect(relay.sendFrame).toHaveBeenLastCalledWith("s", 3, frame(2).jpeg);
+      expect(transport.close).toHaveBeenCalledOnce();
+      await manager.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["new viewer", "next second"])(
+    "retries a failed iOS capture rate on %s",
+    async (trigger) => {
+      let now = 1_000;
+      const retune = vi.fn(async (_targetId: string, _fps: number) => undefined);
+      retune.mockRejectedValueOnce(new Error("temporary capture error"));
+      const backend = Object.assign(backendFake(), { setJpegCaptureFrameRate: retune });
+      const transport = transportFake();
+      const manager = new DevicePreviewManager({
+        backend,
+        streamTransport: transport,
+        now: () => now,
+      });
+      try {
+        const previewId = await createPreview(manager);
+        await startJpegStream(manager, "legacy", "legacy", previewId);
+        const fast = (id: string) =>
+          manager.startStream({
+            streamId: id,
+            leaseId: id,
+            previewId,
+            format: "jpeg",
+            maxFps: 30,
+          });
+        await fast("high");
+        await backend.emitFrame(frame(1));
+        expect(retune.mock.calls.map((call) => call[1])).toEqual([30]);
+        if (trigger === "new viewer") {
+          await fast("second");
+          manager.stopStream("second");
+        } else {
+          now += 1_000;
+          await backend.emitFrame(frame(2));
+        }
+        expect(retune.mock.calls.map((call) => call[1])).toEqual([30, 30]);
+        // A Relay HTTP write/drain pauses one viewer without reconfiguring the shared encoder.
+        manager.setFlowPaused("high", true, false);
+        vi.mocked(transport.sendFrame).mockClear();
+        now += 100;
+        const latest = frame(3);
+        await backend.emitFrame(latest);
+        expect(vi.mocked(transport.sendFrame).mock.calls.map(([id]) => id)).toEqual(["legacy"]);
+        manager.setFlowPaused("high", false, false);
+        expect(vi.mocked(transport.sendFrame).mock.calls.at(-1)?.[2]).toBe(latest.jpeg);
+        expect(retune).toHaveBeenCalledTimes(2);
+        manager.stopStream("high");
+        expect(retune.mock.calls.map((call) => call[1])).toEqual([30, 30, 15]);
+        expect(backend.capture).toHaveBeenCalledTimes(1);
+      } finally {
+        await manager.shutdown();
+      }
+    },
+  );
+
+  it("raises one shared iOS capture for fast viewers and preserves each Relay cap", async () => {
+    vi.useFakeTimers();
+    try {
+      const backend = Object.assign(backendFake(), {
+        setJpegCaptureFrameRate: vi.fn(async (_targetId: string, _fps: number) => undefined),
+      });
+      const relay = transportFake();
+      const manager = new DevicePreviewManager({ backend, streamTransport: relay });
+      const previewId = await createPreview(manager);
+      const add = (streamId: string, maxFps: number, directMaxFps?: number) =>
+        manager.startStream({
+          streamId,
+          leaseId: streamId,
+          clientId: streamId,
+          scope,
+          format: "jpeg",
+          previewId,
+          maxFps,
+          directMaxFps,
+        });
+      await add("fast", 15, 30);
+      await add("wan", 6);
+      await add("medium", 15, 24);
+      await backend.emitFrame(frame(0));
+      expect(backend.setJpegCaptureFrameRate).not.toHaveBeenCalled();
+      const medium = direct();
+      const fast = direct();
+      manager.attachDirectTransport("medium", "medium", scope, medium);
+      const detach = manager.attachDirectTransport("fast", "fast", scope, fast)!;
+      vi.mocked(relay.sendFrame).mockClear();
+      for (let t = 0; t < 1_000; t += 10) {
+        await vi.advanceTimersByTimeAsync(10);
+        await backend.emitFrame(frame(t % 256));
+      }
+      expect(fast.sendFrame.mock.calls.length).toBeGreaterThanOrEqual(28);
+      expect(fast.sendFrame.mock.calls.length).toBeLessThanOrEqual(30);
+      expect(medium.sendFrame.mock.calls.length).toBeGreaterThanOrEqual(22);
+      expect(medium.sendFrame.mock.calls.length).toBeLessThanOrEqual(24);
+      expect(
+        vi.mocked(relay.sendFrame).mock.calls.filter((call) => call[0] === "wan").length,
+      ).toBeLessThanOrEqual(6);
+      detach();
+      manager.stopStream("medium");
+      await add("legacy", 6);
+      manager.attachDirectTransport("legacy", "legacy", scope, direct());
+      await add("fast-relay", 30);
+      manager.stopStream("fast-relay");
+      expect(backend.setJpegCaptureFrameRate.mock.calls.map((call) => call[1])).toEqual([
+        24, 30, 24, 15, 30, 15,
+      ]);
+      await manager.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("requests an IDR for an idle Android screen and preserves the other viewer's synchronization", async () => {
+    const backend = backendFake();
+    vi.mocked(backend.discoverTargets).mockResolvedValue([ANDROID_TARGET]);
+    const relay = transportFake();
+    const manager = new DevicePreviewManager({ backend, streamTransport: relay });
+    const { previewId } = await manager.create(ANDROID_TARGET.targetId);
+    for (const streamId of ["a", "b"]) {
+      await manager.startStream({
+        previewId,
+        streamId,
+        leaseId: streamId,
+        format: "h264_annex_b",
+        clientId: streamId,
+        scope,
+      });
+    }
+    await backend.emitFrame(h264Configuration());
+    await backend.emitFrame(h264Frame(0x65, true));
+    const transport = direct();
+    manager.attachDirectTransport("a", "a", scope, transport);
+    expect(backend.requestKeyframe).toHaveBeenCalledWith(ANDROID_TARGET.targetId);
+    vi.mocked(relay.sendH264Packet).mockClear();
+    await backend.emitFrame(h264Configuration(0x68));
+    await backend.emitFrame(h264Frame(0x41));
+    await backend.emitFrame(h264Frame(0x65, true));
+    expect(transport.sendH264Packet.mock.calls.map((call) => call[2].kind)).toEqual([
+      "configuration",
+      "frame",
+    ]);
+    expect(
+      vi.mocked(relay.sendH264Packet).mock.calls.map((call) => [call[0], call[2].kind]),
+    ).toEqual([
+      ["b", "configuration"],
+      ["b", "frame"],
+    ]);
+    expect(relay.sendComplete).not.toHaveBeenCalled();
+    await manager.shutdown();
+  });
+
+  it("keeps the healthy Relay stream if the encoder rejects a direct upgrade keyframe", async () => {
+    const backend = backendFake();
+    vi.mocked(backend.discoverTargets).mockResolvedValue([ANDROID_TARGET]);
+    vi.mocked(backend.requestKeyframe).mockRejectedValueOnce(new Error("reset unavailable"));
+    const relay = transportFake();
+    const manager = new DevicePreviewManager({ backend, streamTransport: relay });
+    const { previewId } = await manager.create(ANDROID_TARGET.targetId);
+    await manager.startStream({
+      previewId,
+      streamId: "s",
+      leaseId: "l",
+      format: "h264_annex_b",
+      clientId: "c",
+      scope,
+    });
+    await backend.emitFrame(h264Configuration());
+    await backend.emitFrame(h264Frame(0x65, true));
+    const transport = direct();
+    manager.attachDirectTransport("l", "c", scope, transport);
+    await backend.emitFrame(h264Frame(0x41));
+    expect(transport.close).toHaveBeenCalledOnce();
+    expect(transport.sendH264Packet).not.toHaveBeenCalled();
+    expect(relay.sendH264Packet).toHaveBeenCalledTimes(3);
+    expect(relay.sendComplete).not.toHaveBeenCalled();
+    expect(manager.hasLease("l")).toBe(true);
+    await manager.shutdown();
+  });
+
+  it("resumes Relay H.264 from configuration and keyframe after a failed direct write", async () => {
+    vi.useFakeTimers();
+    try {
+      const backend = backendFake();
+      vi.mocked(backend.discoverTargets).mockResolvedValue([ANDROID_TARGET]);
+      const relay = transportFake();
+      const transport = direct();
+      const manager = new DevicePreviewManager({ backend, streamTransport: relay });
+      const { previewId } = await manager.create(ANDROID_TARGET.targetId);
+      await manager.startStream({
+        streamId: "s",
+        previewId,
+        leaseId: "lease",
+        format: "h264_annex_b",
+        clientId: "c",
+        scope,
+      });
+      await backend.emitFrame(h264Configuration());
+      await backend.emitFrame(h264Frame(0x65, true));
+      expect(relay.sendH264Packet).toHaveBeenCalledTimes(2);
+      const detach = manager.attachDirectTransport("lease", "c", scope, transport)!;
+      await backend.emitFrame(h264Frame(0x41));
+      expect(transport.sendH264Packet).not.toHaveBeenCalled();
+      expect(relay.sendH264Packet).toHaveBeenCalledTimes(3);
+      await backend.emitFrame(h264Frame(0x65, true));
+      expect(transport.sendH264Packet.mock.calls.map((call) => call[2].kind)).toEqual([
+        "configuration",
+        "frame",
+      ]);
+      transport.sendH264Packet.mockRejectedValueOnce(new Error("broken media pipe"));
+      await backend.emitFrame(h264Frame(0x41));
+      await backend.emitFrame(h264Frame(0x41));
+      expect(transport.close).toHaveBeenCalledOnce();
+      expect(relay.sendH264Packet).toHaveBeenCalledTimes(3);
+      await backend.emitFrame(h264Frame(0x65, true));
+      expect(
+        vi
+          .mocked(relay.sendH264Packet)
+          .mock.calls.slice(-2)
+          .map((call) => [call[1], call[2].kind]),
+      ).toEqual([
+        [6, "configuration"],
+        [7, "frame"],
+      ]);
+      detach();
+      expect(relay.sendComplete).not.toHaveBeenCalled();
+      await manager.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

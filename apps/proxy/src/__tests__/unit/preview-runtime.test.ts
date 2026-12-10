@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { Socket } from "node:net";
 import type { ChildProcess } from "node:child_process";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -253,6 +254,39 @@ async function startViewer(runtime: PreviewRuntime, previewId: string, leaseId: 
 }
 
 describe("PreviewRuntime command binding", () => {
+  it("admits media attachments only on the current control connection and closes them on detach", async () => {
+    const { runtime, binding } = await fixture();
+    binding.configure({ ...RELAY, supportsDirectPreview: true });
+    const { previewId } = await runtime.device.create(TARGET.targetId);
+    await binding.handle({
+      type: "device_preview_stream_start",
+      clientId: "c",
+      scope: SCOPE,
+      previewId,
+      streamId: "s",
+      leaseId: "l",
+      format: "jpeg",
+    });
+    const request = {
+      type: "serve_preview_media",
+      connectionId: RELAY.connectionId,
+      clientId: "c",
+      scope: SCOPE,
+      leaseId: "l",
+    } as const;
+    const stale = new Socket();
+    runtime.attachDirectMedia(stale, { ...request, connectionId: "old-serve" });
+    expect(stale.destroyed).toBe(true);
+    const current = new Socket();
+    runtime.attachDirectMedia(current, request);
+    expect(current.destroyed).toBe(false);
+    runtime.disconnect();
+    expect(current.destroyed).toBe(true);
+    const late = new Socket();
+    runtime.attachDirectMedia(late, request);
+    expect(late.destroyed).toBe(true);
+  });
+
   it.each(["configure", "takeover", "disconnect"] as const)(
     "drops a queued stream start invalidated by %s before it can create an old lease",
     async (change) => {
@@ -408,6 +442,18 @@ describe("PreviewRuntime command binding", () => {
 });
 
 describe("PreviewRuntime resource ownership", () => {
+  it("withdraws direct preview when an older Serve takes over a surviving worker", async () => {
+    const { runtime, binding } = await fixture();
+    binding.configure({ ...RELAY, supportsDirectPreview: true });
+    binding.configure(RELAY);
+    const options = stream.constructed.mock.calls.map(([value]) => value);
+    expect(options).toHaveLength(2);
+    expect(options[0]).toMatchObject({ supportsDirectPreview: true });
+    expect(options[1]).not.toHaveProperty("supportsDirectPreview");
+    expect(stream.close).toHaveBeenCalledOnce();
+    await runtime.shutdown();
+  });
+
   it("keeps renamed resources, epochs and public URL across Serve disconnect/reconfigure while revoking old viewers", async () => {
     const test = await fixture();
     const { runtime, binding, backend, captureSignals, frameCallbacks, messages, gateway, tunnel } =

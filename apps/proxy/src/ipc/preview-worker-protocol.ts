@@ -1,6 +1,11 @@
 import type { Socket } from "node:net";
 import { z } from "zod";
-import { RelayControlSchema, type RelayControlMessage } from "@dev-anywhere/shared";
+import {
+  IdSchema,
+  PreviewScopeSchema,
+  RelayControlSchema,
+  type RelayControlMessage,
+} from "@dev-anywhere/shared";
 import { LineBuffer } from "./line-buffer.js";
 
 // Independent of the npm version: compatible Serve upgrades reconnect to the same runtime.
@@ -39,6 +44,7 @@ export function isPreviewControlRequest(
 
 export const PreviewWorkerRelaySchema = z.object({
   relayUrl: z.string().min(1),
+  supportsDirectPreview: z.boolean().optional(),
   proxyId: z.string().min(1),
   token: z.string().optional(),
   connectionId: z.string().min(1).nullable(),
@@ -46,6 +52,17 @@ export const PreviewWorkerRelaySchema = z.object({
 export type PreviewWorkerRelay = z.infer<typeof PreviewWorkerRelaySchema>;
 
 export const PreviewWorkerMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("serve_preview_media_ack"),
+    sequence: z.number().int().min(0).max(0xffffffff),
+  }),
+  z.object({
+    type: z.literal("serve_preview_media"),
+    connectionId: IdSchema,
+    leaseId: IdSchema,
+    clientId: IdSchema,
+    scope: PreviewScopeSchema,
+  }),
   z.object({
     type: z.literal("serve_preview_hello"),
     protocolVersion: z.number().int(),

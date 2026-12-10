@@ -6,6 +6,7 @@ interface DevicePreviewFrameSize {
 type FrameBitmapDecoder = (jpeg: Uint8Array) => Promise<ImageBitmap>;
 
 interface PendingFrame {
+  onPaint?: () => void;
   generation: number;
   sequence: number;
   jpeg: Uint8Array;
@@ -31,13 +32,14 @@ export class LatestDevicePreviewFramePainter {
     private readonly decoder: FrameBitmapDecoder = decodeJpeg,
   ) {}
 
-  enqueue(sequence: number, jpeg: Uint8Array): void {
+  enqueue(sequence: number, jpeg: Uint8Array, onPaint?: () => void): void {
     if (this.disposed || sequence <= this.lastSequence) return;
     if (this.latest?.generation === this.generation && sequence <= this.latest.sequence) {
       return;
     }
     this.latest = {
       generation: this.generation,
+      onPaint,
       sequence,
       jpeg: jpeg.slice(),
     };
@@ -96,8 +98,11 @@ export class LatestDevicePreviewFramePainter {
             this.sizeReportedGeneration = frame.generation;
             this.onSize({ width: bitmap.width, height: bitmap.height });
           }
-          this.canvas.getContext("2d", { alpha: false })?.drawImage(bitmap, 0, 0);
+          const context = this.canvas.getContext("2d", { alpha: false });
+          if (!context) continue;
+          context.drawImage(bitmap, 0, 0);
           this.lastSequence = frame.sequence;
+          frame.onPaint?.();
         } finally {
           bitmap.close();
         }

@@ -121,9 +121,11 @@ describe("LatestDevicePreviewFramePainter", () => {
       .mockReturnValueOnce(latestDecode.promise);
     const painter = new LatestDevicePreviewFramePainter(canvas, vi.fn(), decoder);
 
-    painter.enqueue(1, Uint8Array.of(1));
-    painter.enqueue(2, Uint8Array.of(2));
-    painter.enqueue(3, Uint8Array.of(3));
+    const painted = vi.fn();
+    painter.enqueue(1, Uint8Array.of(1), () => painted(1));
+    painter.enqueue(2, Uint8Array.of(2), () => painted(2));
+    painter.enqueue(3, Uint8Array.of(3), () => painted(3));
+    expect(painted).not.toHaveBeenCalled();
     const firstBitmap = bitmap(390, 844);
     firstDecode.resolve(firstBitmap);
 
@@ -136,5 +138,6 @@ describe("LatestDevicePreviewFramePainter", () => {
     latestDecode.resolve(latestBitmap);
     await vi.waitFor(() => expect(context.drawImage).toHaveBeenCalledTimes(2));
     expect(context.drawImage).toHaveBeenLastCalledWith(latestBitmap, 0, 0);
+    expect(painted.mock.calls.flat()).toEqual([1, 3]);
   });
 });

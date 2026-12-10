@@ -1045,6 +1045,7 @@ describe("Proxy preview push routing", () => {
     expect(client.sent.map((raw) => JSON.parse(raw))).toEqual([
       {
         type: "client_register_response",
+        devicePreviewCapabilities: { frameAck: true, directMaxFps: 30 },
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "new",
       },
