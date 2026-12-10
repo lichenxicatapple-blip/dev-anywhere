@@ -1,6 +1,6 @@
 import { test, expect, mobileBaseUrl } from "../fixtures/cdp";
 import { expectPtyTerminalMounted, readRawPtyInput, setupPtyChat } from "../pty-fixture";
-import { dismissSoftKeyboard, tapWithAdb, waitForSoftKeyboard } from "./pty-soft-keyboard";
+import { dismissSoftKeyboard, waitForSoftKeyboard } from "./pty-soft-keyboard";
 
 test("edits terminal dimensions above the Android numeric keyboard", async ({
   emuPage: page,
@@ -24,7 +24,7 @@ test("edits terminal dimensions above the Android numeric keyboard", async ({
     const rows = page.getByRole("textbox", { name: "设置行数" });
     await expect(columns).toBeVisible();
     const initialWidth = (await menu.boundingBox())!.width;
-    await tapWithAdb(columns);
+    await columns.click();
     await waitForSoftKeyboard(page);
     await expect(columns).toBeFocused();
     await expect(columns).toHaveAttribute("inputmode", "numeric");
