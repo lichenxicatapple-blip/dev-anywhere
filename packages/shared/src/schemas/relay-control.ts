@@ -651,6 +651,7 @@ const DevicePreviewStreamStartSuccessSchema = z
     success: z.literal(true),
     ...NoRequestErrorShape,
     format: DevicePreviewStreamFormatSchema,
+    preparingTool: z.literal(true).optional(),
     width: z.number().int().positive().max(16_384).optional(),
     height: z.number().int().positive().max(16_384).optional(),
   })
@@ -670,6 +671,7 @@ const DevicePreviewStreamStartResponseSchema = z.discriminatedUnion("success", [
     ...DevicePreviewStreamStartResponseBaseShape,
     success: z.literal(false),
     format: z.never().optional(),
+    preparingTool: z.never().optional(),
     width: z.never().optional(),
     height: z.never().optional(),
     ...RequiredRequestErrorShape,

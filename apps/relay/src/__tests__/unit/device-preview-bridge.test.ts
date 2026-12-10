@@ -65,6 +65,7 @@ interface DevicePreviewBridgeInternals {
       previewId: string;
       success: true;
       format: DevicePreviewStreamFormat;
+      preparingTool?: true;
     },
   ): void;
   writeH264Packet(stream: TestStream, packet: DevicePreviewH264Packet): void;
@@ -716,7 +717,10 @@ describe("DevicePreviewBridge backpressure", () => {
     }
   });
 
-  it("fails a started JPEG stream that never produces its first frame", async () => {
+  it.each([
+    { setup: false, deadline: 50 },
+    { setup: true, deadline: 210_000 },
+  ])("bounds the first JPEG frame (setup=$setup)", async ({ setup, deadline }) => {
     vi.useFakeTimers();
     try {
       const bridge = new DevicePreviewBridge({
@@ -784,10 +788,11 @@ describe("DevicePreviewBridge backpressure", () => {
         previewId: lease.previewId,
         success: true,
         format: "jpeg",
+        ...(setup ? { preparingTool: true as const } : {}),
       });
       expect(stream.firstFrameTimer).not.toBeNull();
 
-      await vi.advanceTimersByTimeAsync(49);
+      await vi.advanceTimersByTimeAsync(deadline - 1);
       expect(internals.streams.get(stream.streamId)).toBe(stream);
       await vi.advanceTimersByTimeAsync(1);
 

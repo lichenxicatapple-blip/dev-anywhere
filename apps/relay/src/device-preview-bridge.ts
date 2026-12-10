@@ -36,6 +36,8 @@ import { rewriteForwardedControl } from "./forwarded-control.js";
 const DEFAULT_TOKEN_TTL_MS = 20_000;
 const DEFAULT_START_TIMEOUT_MS = 10_000;
 const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 20_000;
+// The macOS Proxy bounds a first-use iOS companion installation at three minutes.
+const IOS_TOOL_SETUP_FIRST_FRAME_TIMEOUT_MS = 210_000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
 const DEFAULT_REGISTER_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_STREAMS = 64;
@@ -1198,7 +1200,7 @@ export class DevicePreviewBridge {
       // nothing after its first renderable image. This deadline proves startup only. Ongoing
       // liveness comes from the Proxy stream WebSocket heartbeat and explicit capture completion,
       // not from visual changes on the device.
-      this.armFirstFrameTimer(stream);
+      this.armFirstFrameTimer(stream, format === "jpeg" && message.preparingTool === true);
       const bufferedFrame = stream.bufferedStartingFrame;
       stream.bufferedStartingFrame = undefined;
       const bufferedH264 = stream.bufferedStartingH264;
@@ -1487,11 +1489,16 @@ export class DevicePreviewBridge {
     this.sendFlow(stream, false, true);
   }
 
-  private armFirstFrameTimer(stream: ActiveStream): void {
+  private armFirstFrameTimer(stream: ActiveStream, preparingTool = false): void {
     if (stream.firstFrameTimer || stream.finished) return;
-    stream.firstFrameTimer = setTimeout(() => {
-      this.failStream(stream.streamId, 504, "等待设备画面首帧超时", "stream_error");
-    }, this.firstFrameTimeoutMs);
+    stream.firstFrameTimer = setTimeout(
+      () => {
+        this.failStream(stream.streamId, 504, "等待设备画面首帧超时", "stream_error");
+      },
+      preparingTool
+        ? Math.max(IOS_TOOL_SETUP_FIRST_FRAME_TIMEOUT_MS, this.firstFrameTimeoutMs)
+        : this.firstFrameTimeoutMs,
+    );
     stream.firstFrameTimer.unref?.();
   }
 

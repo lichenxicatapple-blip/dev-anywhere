@@ -313,7 +313,7 @@ Updating or restarting the Proxy preserves web-preview links, and simulator vide
 ![Creating an iPhone simulator preview and launching Settings](./docs/assets/readme-ios-simulator.gif)
 
 - Web previews require `cloudflared` or `cpolar`; Cpolar must also be authenticated before use.
-- iOS Simulator previews are available only from a macOS development machine and require Baguette 0.1.96 or later.
+- iOS Simulator previews require a Mac with Apple silicon and Xcode 26 or later. DEV Anywhere downloads the simulator controls the first time you open a preview.
 - Android Emulator previews require `adb`.
 
 ### Approvals, search, and files

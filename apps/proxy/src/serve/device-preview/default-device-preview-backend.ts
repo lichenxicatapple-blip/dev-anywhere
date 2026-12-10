@@ -7,8 +7,8 @@ import type {
 import sharp from "sharp";
 import { refreshLoginShellPath } from "../../common/login-shell-path.js";
 import { serviceLogger } from "../../common/logger.js";
-import { findExecutableCandidates } from "../../providers/path-resolver.js";
 import { AndroidEmulatorAdapter, type AndroidEmulatorInput } from "./android-adapter.js";
+import { hasManagedIdbCompanion } from "./idb-companion.js";
 import { ScrcpyVideoAdapter } from "./scrcpy-video-adapter.js";
 import {
   IosSimulatorAdapter,
@@ -34,6 +34,7 @@ interface IosRuntimeTarget {
 }
 
 interface ActiveIosCaptureBinding {
+  signal: AbortSignal;
   highFrameRate: boolean;
   nativeId: string;
   adapter: IosSimulatorAdapter;
@@ -76,13 +77,12 @@ interface DefaultDevicePreviewBackendOptions {
   baseEnv?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   refreshPath?: typeof refreshLoginShellPath;
-  findCandidates?: typeof findExecutableCandidates;
   createAndroidAdapter?: (options: { env: NodeJS.ProcessEnv }) => AndroidEmulatorAdapter;
   createScrcpyVideoAdapter?: (options: {
     adbCommand: string;
     env: NodeJS.ProcessEnv;
   }) => ScrcpyVideoAdapter;
-  createIosAdapter?: (options: { command?: string; env: NodeJS.ProcessEnv }) => IosSimulatorAdapter;
+  createIosAdapter?: (options: { env: NodeJS.ProcessEnv }) => IosSimulatorAdapter;
 }
 
 function abortError(): Error {
@@ -95,37 +95,8 @@ function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw abortError();
 }
 
-function iosFrameRotation(orientation: IosSimulatorOrientation): number {
-  switch (orientation) {
-    case "landscape-left":
-      return 90;
-    case "portrait-upside-down":
-      return 180;
-    case "landscape-right":
-      return 270;
-    default:
-      return 0;
-  }
-}
-
-async function normalizeJpeg(
-  jpeg: Buffer,
-  signal: AbortSignal,
-  rotation: number,
-  highFrameRate: boolean,
-): Promise<Buffer> {
-  throwIfAborted(signal);
-  const normalized = await sharp(jpeg, { limitInputPixels: 32_768 * 32_768 })
-    .rotate(rotation)
-    .resize({ width: FRAME_WIDTH, withoutEnlargement: true })
-    .jpeg(highFrameRate ? HIGH_FRAME_RATE_JPEG_OPTIONS : STANDARD_JPEG_OPTIONS)
-    .toBuffer();
-  throwIfAborted(signal);
-  return normalized;
-}
-
 function iosVersion(runtimeIdentifier: string): string | undefined {
-  const match = /\.iOS-([0-9-]+)$/u.exec(runtimeIdentifier);
+  const match = /\.iOS-(\d+(?:-\d+)*)(?:-[A-Za-z][\w-]*)?$/u.exec(runtimeIdentifier);
   return match?.[1]?.replaceAll("-", ".");
 }
 
@@ -191,7 +162,6 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly platform: NodeJS.Platform;
   private readonly refreshPath: typeof refreshLoginShellPath;
-  private readonly findCandidates: typeof findExecutableCandidates;
   private readonly createAndroidAdapter: NonNullable<
     DefaultDevicePreviewBackendOptions["createAndroidAdapter"]
   >;
@@ -211,10 +181,8 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
   private readonly publicTargets = new Map<string, DevicePreviewTarget>();
   private androidAdapter?: AndroidEmulatorAdapter;
   private iosAdapter?: IosSimulatorAdapter;
-  private baguetteSuggestions: string[] = [];
   private configuredEnv: NodeJS.ProcessEnv = {};
   private configuredPath?: string;
-  private configuredBaguetteCommand?: string;
   private configurationVersion = 0;
   private discoveryGeneration = 0;
   private configured = false;
@@ -225,21 +193,18 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     this.baseEnv = { ...(options.baseEnv ?? process.env) };
     this.platform = options.platform ?? process.platform;
     this.refreshPath = options.refreshPath ?? refreshLoginShellPath;
-    this.findCandidates = options.findCandidates ?? findExecutableCandidates;
     this.createAndroidAdapter =
       options.createAndroidAdapter ??
       ((adapterOptions) => new AndroidEmulatorAdapter(adapterOptions));
     this.createIosAdapter =
-      options.createIosAdapter ??
-      ((adapterOptions) =>
-        new IosSimulatorAdapter({
-          baguetteCommand: adapterOptions.command,
-          baguetteEnv: adapterOptions.env,
-          simctlEnv: adapterOptions.env,
-        }));
+      options.createIosAdapter ?? ((options) => new IosSimulatorAdapter(options));
     this.createScrcpyVideoAdapter =
       options.createScrcpyVideoAdapter ??
       ((adapterOptions) => new ScrcpyVideoAdapter(adapterOptions));
+  }
+
+  isPreparingTargetTool(targetId: string): boolean {
+    return targetId.startsWith("ios:") && !hasManagedIdbCompanion();
   }
 
   async inspectCapabilities(refreshPath = false): Promise<DevicePreviewCapability> {
@@ -247,13 +212,12 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     const configurationVersion = this.configurationVersion;
     const androidAdapter = this.androidAdapter!;
     const iosAdapter = this.iosAdapter!;
-    const baguetteSuggestions = [...this.baguetteSuggestions];
     this.retainIosAdapter(iosAdapter);
     let android: DevicePreviewToolStatus;
     let ios: DevicePreviewToolStatus;
     try {
       android = await this.androidCapability(androidAdapter);
-      ios = await this.iosCapability(iosAdapter, baguetteSuggestions);
+      ios = await this.iosCapability(iosAdapter);
     } finally {
       this.releaseIosAdapter(iosAdapter);
     }
@@ -376,10 +340,12 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
       return;
     }
 
-    if (this.activeIosCaptures.has(targetId)) {
+    const previousCapture = this.activeIosCaptures.get(targetId);
+    if (previousCapture && !previousCapture.signal.aborted) {
       throw new Error("该 iOS 模拟器画面已在采集中");
     }
     const binding: ActiveIosCaptureBinding = {
+      signal,
       highFrameRate: false,
       nativeId: runtime.nativeId,
       adapter: runtime.adapter,
@@ -388,17 +354,16 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     this.activeIosCaptures.set(targetId, binding);
     try {
       for await (const jpeg of runtime.adapter.streamMjpeg({ udid: runtime.nativeId, signal })) {
-        const metadata = runtime.adapter.getTargetMetadata(runtime.nativeId);
-        const normalized = await normalizeJpeg(
-          jpeg,
-          signal,
-          iosFrameRotation(metadata?.orientation ?? "portrait"),
-          binding.highFrameRate,
-        );
-        await onFrame({
-          format: "jpeg",
-          jpeg: normalized,
-        });
+        throwIfAborted(signal);
+        // idb composites the live image in the interface orientation, which may differ from the
+        // simulator's physical orientation (for example, an app can remain portrait-locked).
+        const { data, info } = await sharp(jpeg, { limitInputPixels: 32_768 * 32_768 })
+          .resize({ width: FRAME_WIDTH, withoutEnlargement: true })
+          .jpeg(binding.highFrameRate ? HIGH_FRAME_RATE_JPEG_OPTIONS : STANDARD_JPEG_OPTIONS)
+          .toBuffer({ resolveWithObject: true });
+        throwIfAborted(signal);
+        runtime.adapter.updateFrameSize(runtime.nativeId, info.width, info.height);
+        await onFrame({ format: "jpeg", jpeg: data });
       }
     } finally {
       if (this.activeIosCaptures.get(targetId) === binding) {
@@ -516,11 +481,11 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     if (!nativeId) return;
     for (const adapter of this.iosAdapters) {
       try {
-        adapter.closeInput(nativeId);
+        adapter.closeTarget(nativeId);
       } catch (error) {
         serviceLogger.warn(
           { targetId, error: String(error) },
-          "Could not release iOS Simulator input helper",
+          "Could not release iOS Simulator session",
         );
       }
     }
@@ -558,27 +523,16 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
 
       // Build the next configuration into locals, then publish it atomically. If refresh or adapter
       // construction fails, active captures keep using the last complete configuration.
-      const baguetteSuggestions = this.findCandidates("baguette", env)
-        .filter((candidate) => candidate.length > 0 && candidate.length <= 4_096)
-        .slice(0, 32);
-      const baguetteCommand = baguetteSuggestions[0];
       const androidAdapter = this.createAndroidAdapter({ env });
       const previousIosAdapter = this.iosAdapter;
       const canReuseIosAdapter =
-        this.configured &&
-        previousIosAdapter !== undefined &&
-        this.configuredPath === env.PATH &&
-        this.configuredBaguetteCommand === baguetteCommand;
-      const iosAdapter = canReuseIosAdapter
-        ? previousIosAdapter
-        : this.createIosAdapter({ command: baguetteCommand, env });
+        this.configured && previousIosAdapter !== undefined && this.configuredPath === env.PATH;
+      const iosAdapter = canReuseIosAdapter ? previousIosAdapter : this.createIosAdapter({ env });
 
       this.androidAdapter = androidAdapter;
-      this.baguetteSuggestions = baguetteSuggestions;
       this.iosAdapter = iosAdapter;
       this.configuredEnv = env;
       this.configuredPath = env.PATH;
-      this.configuredBaguetteCommand = baguetteCommand;
       this.iosAdapters.add(iosAdapter);
       this.configured = true;
       this.configurationVersion += 1;
@@ -632,10 +586,7 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     });
   }
 
-  private async iosCapability(
-    adapter: IosSimulatorAdapter,
-    baguetteSuggestions: string[],
-  ): Promise<DevicePreviewToolStatus> {
+  private async iosCapability(adapter: IosSimulatorAdapter): Promise<DevicePreviewToolStatus> {
     if (this.platform !== "darwin") {
       return {
         supported: false,
@@ -644,30 +595,7 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
         error: "iOS 模拟器仅支持 macOS 开发机",
       };
     }
-    const capability = await adapter.inspectBaguetteCapability();
-    const unavailableError =
-      capability.reason === "unsupported_version"
-        ? "Baguette 版本过低，请升级到 0.1.96 或更高版本"
-        : "未找到 Baguette";
-    if (!capability.available || !capability.command) {
-      return {
-        supported: true,
-        available: false,
-        interactive: false,
-        ...(capability.command ? { command: capability.command } : {}),
-        ...(capability.version ? { version: capability.version } : {}),
-        ...(baguetteSuggestions.length > 0 ? { suggestions: baguetteSuggestions } : {}),
-        error: unavailableError,
-      };
-    }
-    return {
-      supported: true,
-      available: true,
-      interactive: true,
-      command: capability.command,
-      ...(capability.version ? { version: capability.version } : {}),
-      ...(baguetteSuggestions.length > 0 ? { suggestions: baguetteSuggestions } : {}),
-    };
+    return adapter.inspectCapability();
   }
 
   private async settlePlatformDiscovery(
@@ -735,7 +663,7 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     const runtimeTargets = new Map<string, RuntimeTarget>();
     this.retainIosAdapter(adapter);
     try {
-      if (!(await adapter.inspectBaguetteCapability()).available) {
+      if (!(await adapter.inspectCapability()).available) {
         return { platform: "ios", authoritative: false, targets, runtimeTargets };
       }
       const devices = await adapter.discoverDevices();
@@ -743,20 +671,6 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
         if (!device.booted) continue;
         const osVersion = iosVersion(device.runtimeIdentifier);
         if (!osVersion) continue;
-        let width: number | undefined;
-        let height: number | undefined;
-        let interactive = false;
-        if (device.logicalPointSize) {
-          width = device.logicalPointSize.width;
-          height = device.logicalPointSize.height;
-          interactive = true;
-        } else {
-          serviceLogger.warn(
-            { udid: device.udid },
-            "iOS Simulator layout unavailable; target is view-only",
-          );
-        }
-
         const targetId = `ios:${device.udid}`;
         const target = {
           targetId,
@@ -764,11 +678,9 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
           name: device.name.slice(0, 256),
           model: device.model.slice(0, 256),
           osVersion,
-          interactive,
+          interactive: device.interactive,
         };
-        targets.push(
-          width !== undefined && height !== undefined ? { ...target, width, height } : target,
-        );
+        targets.push(device.logicalPointSize ? { ...target, ...device.logicalPointSize } : target);
         runtimeTargets.set(targetId, {
           platform: "ios",
           nativeId: device.udid,

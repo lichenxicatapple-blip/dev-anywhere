@@ -342,29 +342,16 @@ function DeviceToolStatus({
   tool: DevicePreviewToolStatus | undefined;
 }) {
   if (!tool || tool.available) return null;
-  const androidPreviewUnavailable = platform === "android" && Boolean(tool.command);
-  const name = platform === "ios" ? "Baguette" : "adb";
-  const status = !tool.supported
-    ? "unsupported"
-    : platform === "ios" && tool.version
-      ? "outdated"
-      : tool.command
-        ? "unavailable"
-        : "missing";
-  const title = androidPreviewUnavailable
-    ? "Android 模拟器预览不可用"
-    : status === "unsupported"
-      ? `${PLATFORM_LABEL[platform]} 不可用`
-      : status === "outdated"
-        ? `需要更新 ${name}`
-        : status === "unavailable"
-          ? `${name} 暂时不可用`
-          : `未找到 ${name}`;
-  const description =
-    tool.error ??
-    (platform === "ios"
-      ? "需要先在开发机上安装 Baguette 0.1.96 或更高版本。"
-      : "需要先在开发机上安装 adb。");
+  const missingAdb = platform === "android" && tool.supported && !tool.command;
+  const status = !tool.supported ? "unsupported" : missingAdb ? "missing" : "unavailable";
+  const title = !tool.supported
+    ? `${PLATFORM_LABEL[platform]} 不可用`
+    : platform === "ios"
+      ? "iOS Simulator 预览不可用"
+      : missingAdb
+        ? "未找到 adb"
+        : "Android 模拟器预览不可用";
+  const description = tool.error ?? (missingAdb ? "需要先在开发机上安装 adb。" : title);
   const showDescription = description.trim() !== title.trim();
   return (
     <div
@@ -381,13 +368,9 @@ function DeviceToolStatus({
               {description}
             </p>
           ) : null}
-          {status !== "unsupported" && !androidPreviewUnavailable ? (
+          {missingAdb ? (
             <a
-              href={
-                platform === "ios"
-                  ? "https://github.com/tddworks/baguette#install"
-                  : "https://developer.android.com/tools/releases/platform-tools"
-              }
+              href="https://developer.android.com/tools/releases/platform-tools"
               target="_blank"
               rel="noreferrer"
               className="mt-1 inline-block text-primary underline underline-offset-4"

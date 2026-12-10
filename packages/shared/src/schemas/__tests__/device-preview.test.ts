@@ -46,9 +46,9 @@ describe("device preview schemas", () => {
         supported: true,
         available: false,
         interactive: false,
-        command: "/opt/bin/baguette",
-        version: "0.1.90",
-        error: "Baguette is too old",
+        command: "/usr/bin/xcrun",
+        version: "16.0",
+        error: "Xcode 26 or later is required",
       },
       {
         supported: true,
@@ -68,7 +68,7 @@ describe("device preview schemas", () => {
         supported: false,
         available: false,
         interactive: false,
-        command: "baguette",
+        command: "xcrun",
         error: "unsupported",
       },
       { supported: true, available: false, interactive: false },
@@ -101,7 +101,7 @@ describe("device preview schemas", () => {
           supported: true,
           available: true,
           interactive: true,
-          command: "baguette",
+          command: "xcrun",
           displayName: "iOS",
         },
         android: {
@@ -113,7 +113,7 @@ describe("device preview schemas", () => {
         },
       }),
     ).toEqual({
-      ios: { supported: true, available: true, interactive: true, command: "baguette" },
+      ios: { supported: true, available: true, interactive: true, command: "xcrun" },
       android: { supported: true, available: true, interactive: true, command: "adb" },
     });
   });
@@ -657,7 +657,7 @@ describe("device preview schemas", () => {
         scope: previewScope,
         success: true,
         capability: {
-          ios: { supported: true, available: true, interactive: true, command: "baguette" },
+          ios: { supported: true, available: true, interactive: true, command: "xcrun" },
           android: { supported: true, available: true, interactive: true, command: "adb" },
         },
       }),
@@ -702,7 +702,7 @@ describe("device preview schemas", () => {
         success: true,
         error: "failed",
         capability: {
-          ios: { supported: true, available: true, interactive: true, command: "baguette" },
+          ios: { supported: true, available: true, interactive: true, command: "xcrun" },
           android: { supported: true, available: true, interactive: true, command: "adb" },
         },
       },

@@ -757,7 +757,7 @@ export async function installFakeRelay(
                   supported: true,
                   available: true,
                   interactive: true,
-                  command: "/usr/local/bin/baguette",
+                  command: "/usr/bin/xcrun",
                 },
                 android: {
                   supported: true,

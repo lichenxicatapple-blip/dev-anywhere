@@ -62,7 +62,7 @@ import { selectDevicePreviews, useDevicePreviewStore } from "@/stores/device-pre
 import { CreateDevicePreviewDialog } from "./create-device-preview-dialog";
 
 const capability: DevicePreviewCapability = {
-  ios: { supported: true, available: true, interactive: true, command: "baguette" },
+  ios: { supported: true, available: true, interactive: true, command: "xcrun" },
   android: { supported: true, available: true, interactive: true, command: "adb" },
 };
 
@@ -279,23 +279,22 @@ describe("CreateDevicePreviewDialog", () => {
     ]);
   });
 
-  it("distinguishes an outdated iOS helper from a missing executable", async () => {
-    const outdatedCapability: DevicePreviewCapability = {
+  it("shows the iOS preview preparation error without asking users to install a separate tool", async () => {
+    const unavailableCapability: DevicePreviewCapability = {
       ...capability,
       ios: {
         supported: true,
         available: false,
         interactive: false,
-        command: "/opt/homebrew/bin/baguette",
-        version: "0.1.95",
-        error: "Baguette 版本过低，请升级到 0.1.96 或更高版本",
+        command: "xcrun",
+        error: "找不到可用的 Xcode 工具链",
       },
     };
     requestDevicePreviewCapability.mockImplementationOnce(async (candidateScope) => {
-      useDevicePreviewStore.getState().setCapability(candidateScope, outdatedCapability);
+      useDevicePreviewStore.getState().setCapability(candidateScope, unavailableCapability);
       return {
         success: true,
-        capability: outdatedCapability,
+        capability: unavailableCapability,
       };
     });
     requestDevicePreviewTargets.mockResolvedValueOnce({ success: true, targets: [] });
@@ -307,9 +306,13 @@ describe("CreateDevicePreviewDialog", () => {
     await waitFor(() =>
       expect(slot(baseElement, "device-preview-tool-status")).toHaveAttribute(
         "data-status",
-        "outdated",
+        "unavailable",
       ),
     );
+    expect(slot(baseElement, "device-preview-tool-description")).toHaveTextContent(
+      "找不到可用的 Xcode 工具链",
+    );
+    expect(baseElement.querySelector("a")).toBeNull();
     expect(slot<HTMLButtonElement>(baseElement, "create-device-preview-submit")).toBeDisabled();
   });
 
@@ -320,7 +323,7 @@ describe("CreateDevicePreviewDialog", () => {
         supported: true,
         available: false,
         interactive: false,
-        error: "未找到 Baguette",
+        error: "iOS Simulator 预览不可用",
       },
     };
     requestDevicePreviewCapability.mockImplementationOnce(async (candidateScope) => {

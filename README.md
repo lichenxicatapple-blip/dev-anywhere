@@ -313,7 +313,7 @@ Claude Code、Codex、Kimi Code、Cursor CLI 和 Antigravity CLI 都支持这两
 ![从新建预览到在 iPhone 模拟器中打开“设置”](./docs/assets/readme-ios-simulator.gif)
 
 - 网页预览需要安装 `cloudflared` 或 `cpolar`；使用 Cpolar 前还需要完成账号认证。
-- iOS Simulator 预览仅支持 macOS 开发机，并需要 Baguette 0.1.96 或更高版本。
+- iOS Simulator 预览需要配备 Apple 芯片的 Mac 和 Xcode 26 或更高版本。首次预览时，DEV Anywhere 会自动下载模拟器控制组件。
 - Android Emulator 预览需要 `adb`。
 
 ### 审批、搜索与文件

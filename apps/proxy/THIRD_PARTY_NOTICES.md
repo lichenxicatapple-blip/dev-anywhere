@@ -38,5 +38,9 @@ Direct file transfers use the optional [node-datachannel](https://github.com/mur
 dependency and its platform-specific binaries, distributed under the Mozilla
 Public License 2.0. The source and license are available from that project.
 
+iOS Simulator previews use Meta's [idb companion](https://github.com/meta/idb/releases/tag/v1.8.0).
+The Proxy downloads the upstream macOS arm64 release on first use. The idb source
+is distributed under the [MIT License](https://github.com/meta/idb/blob/v1.8.0/LICENSE).
+
 The third-party licenses apply only to their respective components. They do not
 change the MIT license for DEV Anywhere's own source code.

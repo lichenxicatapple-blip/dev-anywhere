@@ -38,10 +38,12 @@ function androidAdapterFake() {
 
 function iosAdapterFake() {
   return {
-    inspectBaguetteCapability: vi.fn(async () => ({
+    inspectCapability: vi.fn(async () => ({
+      supported: true,
       available: true,
-      command: "/tools/baguette",
-      version: "0.1.97",
+      interactive: true,
+      command: "idb_companion",
+      version: "1.8.0",
     })),
     discoverDevices: vi.fn(async () => [
       {
@@ -69,16 +71,12 @@ function iosAdapterFake() {
         interactive: false,
       },
     ]),
-    getTargetMetadata: vi.fn(() => ({
-      udid: IOS_UDID,
-      logicalPointSize: { width: 402, height: 874 },
-      orientation: "portrait" as const,
-    })),
+    updateFrameSize: vi.fn(),
     streamMjpeg: vi.fn(),
     setCaptureFrameRate: vi.fn(async () => undefined),
     sendInput: vi.fn(async () => undefined),
     releaseTouch: vi.fn(async () => undefined),
-    closeInput: vi.fn(),
+    closeTarget: vi.fn(),
     dispose: vi.fn(),
   } as unknown as IosSimulatorAdapter;
 }
@@ -130,13 +128,9 @@ describe("DefaultDevicePreviewBackend", () => {
   it("returns only currently running Android and Booted iOS targets", async () => {
     const android = androidAdapterFake();
     const ios = iosAdapterFake();
-    const findCandidates = vi.fn((name: string) =>
-      name === "baguette" ? ["/tools/baguette"] : [],
-    );
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
       baseEnv: { PATH: "/tools:/sdk/platform-tools" },
-      findCandidates,
       createAndroidAdapter: () => android,
       createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
       createIosAdapter: () => ios,
@@ -165,8 +159,6 @@ describe("DefaultDevicePreviewBackend", () => {
       },
     ]);
     expect(ios.discoverDevices).toHaveBeenCalledOnce();
-    expect(findCandidates).toHaveBeenCalledWith("baguette", expect.any(Object));
-    expect(findCandidates).not.toHaveBeenCalledWith("scrcpy", expect.anything());
   });
 
   it("preserves the last Android snapshot when only Android discovery fails", async () => {
@@ -426,7 +418,7 @@ describe("DefaultDevicePreviewBackend", () => {
     await firstCapture;
   });
 
-  it("keeps an iOS target view-only when Baguette layout has no logical point size", async () => {
+  it("supports interactive simulator discovery before logical dimensions are available", async () => {
     const ios = iosAdapterFake();
     vi.mocked(ios.discoverDevices).mockResolvedValueOnce([
       {
@@ -434,16 +426,15 @@ describe("DefaultDevicePreviewBackend", () => {
         udid: IOS_UDID,
         name: "iPhone 17 Pro",
         model: "iPhone 17 Pro",
-        runtimeIdentifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+        runtimeIdentifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4",
         rawState: "Booted",
         state: "booted",
         booted: true,
-        interactive: false,
+        interactive: true,
       },
     ]);
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createIosAdapter: () => ios,
     });
@@ -451,7 +442,8 @@ describe("DefaultDevicePreviewBackend", () => {
     const targets = await backend.discoverTargets();
     expect(targets.find((target) => target.platform === "ios")).toMatchObject({
       targetId: `ios:${IOS_UDID}`,
-      interactive: false,
+      osVersion: "27.2",
+      interactive: true,
     });
   });
 
@@ -468,7 +460,6 @@ describe("DefaultDevicePreviewBackend", () => {
       .toBuffer();
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
       createIosAdapter: () => ios,
@@ -501,24 +492,18 @@ describe("DefaultDevicePreviewBackend", () => {
     await backend.dispose();
   });
 
-  it("rotates iOS frames and publishes live dimensions from the requested orientation", async () => {
+  it("preserves native landscape frames and passes their onscreen dimensions to the input adapter", async () => {
     const ios = iosAdapterFake();
-    const portraitJpeg = await sharp({
-      create: { width: 40, height: 80, channels: 3, background: "#4477aa" },
+    const landscapeJpeg = await sharp({
+      create: { width: 80, height: 40, channels: 3, background: "#4477aa" },
     })
       .jpeg()
       .toBuffer();
-    vi.mocked(ios.getTargetMetadata).mockReturnValue({
-      udid: IOS_UDID,
-      logicalPointSize: { width: 874, height: 402 },
-      orientation: "landscape-left",
-    });
     vi.mocked(ios.streamMjpeg).mockImplementation(async function* () {
-      yield portraitJpeg;
+      yield landscapeJpeg;
     });
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
       createIosAdapter: () => ios,
@@ -530,21 +515,21 @@ describe("DefaultDevicePreviewBackend", () => {
       if (frame.format !== "h264_annex_b") received = frame;
     });
 
+    expect(ios.updateFrameSize).toHaveBeenCalledWith(IOS_UDID, 80, 40);
     expect(received).toMatchObject({ format: "jpeg" });
     expect(await sharp(received!.jpeg).metadata()).toMatchObject({ width: 80, height: 40 });
   });
 
-  it("asks the user to upgrade when Baguette predates the safe serve implementation", async () => {
+  it("reports a missing compatible Xcode toolchain", async () => {
     const ios = iosAdapterFake();
-    vi.mocked(ios.inspectBaguetteCapability).mockResolvedValue({
+    vi.mocked(ios.inspectCapability).mockResolvedValue({
       available: false,
-      command: "/tools/baguette",
-      version: "0.1.95",
-      reason: "unsupported_version",
+      supported: true,
+      interactive: false,
+      error: "iOS 模拟器预览需要安装并选择 Xcode 26 或更高版本",
     });
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createIosAdapter: () => ios,
     });
@@ -554,8 +539,7 @@ describe("DefaultDevicePreviewBackend", () => {
         supported: true,
         available: false,
         interactive: false,
-        version: "0.1.95",
-        error: "Baguette 版本过低，请升级到 0.1.96 或更高版本",
+        error: "iOS 模拟器预览需要安装并选择 Xcode 26 或更高版本",
       },
     });
   });
@@ -566,7 +550,6 @@ describe("DefaultDevicePreviewBackend", () => {
     const ios = iosAdapterFake();
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => android,
       createScrcpyVideoAdapter: () => scrcpy,
       createIosAdapter: () => ios,
@@ -651,7 +634,7 @@ describe("DefaultDevicePreviewBackend", () => {
     expect(scrcpy.releaseTouch).toHaveBeenCalledWith("emulator-5554");
 
     backend.releaseTarget(`ios:${IOS_UDID}`);
-    expect(ios.closeInput).toHaveBeenCalledWith(IOS_UDID);
+    expect(ios.closeTarget).toHaveBeenCalledWith(IOS_UDID);
     expect(ios.dispose).not.toHaveBeenCalled();
   });
 
@@ -729,7 +712,6 @@ describe("DefaultDevicePreviewBackend", () => {
       platform: "darwin",
       baseEnv: { PATH: "/tools" },
       refreshPath: vi.fn(async () => ({ source: "login-shell" as const, path: "/tools" })),
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createIosAdapter,
     });
@@ -759,14 +741,13 @@ describe("DefaultDevicePreviewBackend", () => {
       if (!signal?.aborted) yield Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
     });
     const createIosAdapter = vi
-      .fn<(options: { command?: string; env: NodeJS.ProcessEnv }) => IosSimulatorAdapter>()
+      .fn<(options: { env: NodeJS.ProcessEnv }) => IosSimulatorAdapter>()
       .mockReturnValueOnce(oldIos)
       .mockReturnValueOnce(freshIos);
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
       baseEnv: { PATH: "/old" },
       refreshPath: vi.fn(async () => ({ source: "login-shell" as const, path: "/fresh" })),
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createIosAdapter,
     });
@@ -801,22 +782,23 @@ describe("DefaultDevicePreviewBackend", () => {
     expect(freshIos.dispose).toHaveBeenCalledOnce();
   });
 
-  it("keeps the published iOS route when a refreshed Baguette is unavailable", async () => {
+  it("keeps the published iOS route when a refreshed Xcode toolchain is unavailable", async () => {
     const oldIos = iosAdapterFake();
     const freshIos = iosAdapterFake();
-    vi.mocked(freshIos.inspectBaguetteCapability).mockResolvedValue({
+    vi.mocked(freshIos.inspectCapability).mockResolvedValue({
       available: false,
-      reason: "not_found",
+      supported: true,
+      interactive: false,
+      error: "工具链不可用",
     });
     const createIosAdapter = vi
-      .fn<(options: { command?: string; env: NodeJS.ProcessEnv }) => IosSimulatorAdapter>()
+      .fn<(options: { env: NodeJS.ProcessEnv }) => IosSimulatorAdapter>()
       .mockReturnValueOnce(oldIos)
       .mockReturnValueOnce(freshIos);
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
       baseEnv: { PATH: "/old" },
       refreshPath: vi.fn(async () => ({ source: "login-shell" as const, path: "/fresh" })),
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
       createIosAdapter,
@@ -861,14 +843,13 @@ describe("DefaultDevicePreviewBackend", () => {
       ),
     );
     const createIosAdapter = vi
-      .fn<(options: { command?: string; env: NodeJS.ProcessEnv }) => IosSimulatorAdapter>()
+      .fn<(options: { env: NodeJS.ProcessEnv }) => IosSimulatorAdapter>()
       .mockReturnValueOnce(oldIos)
       .mockReturnValueOnce(freshIos);
     const backend = new DefaultDevicePreviewBackend({
       platform: "darwin",
       baseEnv: { PATH: "/old" },
       refreshPath: vi.fn(async () => ({ source: "login-shell" as const, path: "/fresh" })),
-      findCandidates: vi.fn(() => ["/tools/baguette"]),
       createAndroidAdapter: () => androidAdapterFake(),
       createIosAdapter,
     });

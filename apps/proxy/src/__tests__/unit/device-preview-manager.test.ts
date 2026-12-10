@@ -143,6 +143,22 @@ function h264Frame(marker: number, keyframe = false): DevicePreviewFrame {
 }
 
 describe("DevicePreviewManager resources", () => {
+  it("reports initial simulator tool preparation while it is pending", async () => {
+    const backend = backendFake();
+    const preparing = vi.fn().mockReturnValue(true);
+    backend.isPreparingTargetTool = preparing;
+    const manager = new DevicePreviewManager({ backend, streamTransport: transportFake() });
+    const preview = await createPreview(manager);
+    expect(await startJpegStream(manager, "stream", "lease", preview)).toMatchObject({
+      preparingTool: true,
+    });
+    expect(preparing).toHaveBeenCalledWith(TARGET.targetId);
+    preparing.mockReturnValue(false);
+    expect(await startJpegStream(manager, "stream", "lease", preview)).not.toHaveProperty(
+      "preparingTool",
+    );
+    await manager.shutdown();
+  });
   it("deduplicates one target into one sidebar resource", async () => {
     const backend = backendFake();
     const events: unknown[] = [];

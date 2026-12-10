@@ -1771,7 +1771,7 @@ describe("PreviewController scoped capability, target, and inspection wrappers",
       cpolar: { available: false, error: "Cpolar not found" },
     };
     const deviceCapability: DevicePreviewCapability = {
-      ios: { supported: true, available: true, interactive: true, command: "baguette" },
+      ios: { supported: true, available: true, interactive: true, command: "xcrun" },
       android: { supported: true, available: true, interactive: true, command: "adb" },
     };
     fake.api.requestWebPreviewCapability.mockResolvedValue({
@@ -1946,7 +1946,7 @@ describe("PreviewController scoped capability, target, and inspection wrappers",
     capabilityRequest.resolve({
       success: true,
       capability: {
-        ios: { supported: true, available: true, interactive: true, command: "baguette" },
+        ios: { supported: true, available: true, interactive: true, command: "xcrun" },
         android: { supported: true, available: true, interactive: true, command: "adb" },
       },
     });

@@ -8,7 +8,7 @@ import { createPreviewScope, type PreviewScope } from "@/services/preview-scope"
 import { selectDevicePreviews, useDevicePreviewStore } from "./device-preview-store";
 
 const capability: DevicePreviewCapability = {
-  ios: { supported: true, available: true, interactive: true, command: "baguette" },
+  ios: { supported: true, available: true, interactive: true, command: "xcrun" },
   android: { supported: true, available: true, interactive: true, command: "adb" },
 };
 

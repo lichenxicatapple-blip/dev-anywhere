@@ -31,6 +31,7 @@ export type DevicePreviewFrame = DevicePreviewJpegFrame | DevicePreviewH264Packe
 export interface DevicePreviewBackend {
   inspectCapabilities(refreshPath?: boolean): Promise<DevicePreviewCapability>;
   discoverTargets(refresh?: boolean): Promise<DevicePreviewTarget[]>;
+  isPreparingTargetTool?(targetId: string): boolean;
   capture(
     targetId: string,
     signal: AbortSignal,
@@ -83,6 +84,7 @@ interface DevicePreviewStreamStartedBase {
   streamId: string;
   leaseId: string;
   format: DevicePreviewStreamFormat;
+  preparingTool?: true;
 }
 
 export type DevicePreviewStreamStarted = DevicePreviewStreamStartedBase &

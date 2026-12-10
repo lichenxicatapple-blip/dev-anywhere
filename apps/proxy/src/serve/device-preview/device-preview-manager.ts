@@ -331,16 +331,7 @@ export class DevicePreviewManager {
           ControlErrorCode.CONTROL_LEASE_INVALID,
         );
       }
-      const target = this.targets.get(existing.targetId);
-      const result = {
-        streamId: existing.streamId,
-        leaseId: existing.leaseId,
-        previewId: existing.previewId,
-        format: existing.format,
-      };
-      return target?.width !== undefined && target.height !== undefined
-        ? { ...result, width: target.width, height: target.height }
-        : result;
+      return this.describeStartedStream(existing);
     }
 
     const pending = this.pendingStarts.get(input.streamId);
@@ -446,13 +437,19 @@ export class DevicePreviewManager {
     this.updateJpegCaptureRate(viewer.targetId);
     if (record.summary.state !== "ready") this.updateState(record, "ready");
 
-    const result = {
+    return this.describeStartedStream(viewer);
+  }
+
+  private describeStartedStream(viewer: Viewer): DevicePreviewStreamStarted {
+    const target = this.targets.get(viewer.targetId);
+    const result: DevicePreviewStreamStarted = {
       streamId: viewer.streamId,
       leaseId: viewer.leaseId,
       previewId: viewer.previewId,
       format: viewer.format,
     };
-    return target.width !== undefined && target.height !== undefined
+    if (this.backend.isPreparingTargetTool?.(viewer.targetId)) result.preparingTool = true;
+    return target?.width !== undefined && target.height !== undefined
       ? { ...result, width: target.width, height: target.height }
       : result;
   }
