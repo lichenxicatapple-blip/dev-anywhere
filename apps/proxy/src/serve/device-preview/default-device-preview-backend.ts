@@ -40,15 +40,15 @@ interface ActiveIosCaptureBinding {
   adapter: IosSimulatorAdapter;
 }
 
-interface ActiveAndroidCaptureBinding {
-  nativeId: string;
-  videoAdapter: ScrcpyVideoAdapter;
+interface ActiveAndroidCaptureBinding extends AndroidRuntimeTarget {
   signal: AbortSignal;
 }
 
 interface AndroidRuntimeTarget {
   platform: "android";
   nativeId: string;
+  transportId?: string;
+  bootId?: string;
   adapter: AndroidEmulatorAdapter;
   videoAdapter: ScrcpyVideoAdapter;
 }
@@ -319,19 +319,20 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
       if (previousCapture && !previousCapture.signal.aborted) {
         throw new Error("该 Android 模拟器画面已在采集中");
       }
-      const binding: ActiveAndroidCaptureBinding = {
-        nativeId: runtime.nativeId,
-        videoAdapter: runtime.videoAdapter,
-        signal,
-      };
+      const binding: ActiveAndroidCaptureBinding = { ...runtime, signal };
       this.activeAndroidCaptures.set(targetId, binding);
       try {
-        await runtime.videoAdapter.stream(runtime.nativeId, signal, async (packet) => {
-          await onFrame({
-            format: "h264_annex_b",
-            ...packet,
-          });
-        });
+        await runtime.videoAdapter.stream(
+          runtime.nativeId,
+          signal,
+          async (packet) => {
+            await onFrame({
+              format: "h264_annex_b",
+              ...packet,
+            });
+          },
+          runtime.transportId,
+        );
       } finally {
         if (this.activeAndroidCaptures.get(targetId) === binding) {
           this.activeAndroidCaptures.delete(targetId);
@@ -392,13 +393,11 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     const activeIosCapture = this.activeIosCaptures.get(targetId);
     const runtime = activeIosCapture
       ? { platform: "ios" as const, ...activeIosCapture }
-      : this.runtimeTargets.get(targetId);
+      : (this.activeAndroidCaptures.get(targetId) ?? this.runtimeTargets.get(targetId));
     if (!runtime) throw new Error("模拟器没有运行");
     if (runtime.platform === "android") {
       if (input.kind === "text" || input.kind === "touch") {
-        const activeCapture = this.activeAndroidCaptures.get(targetId);
-        const videoAdapter = activeCapture?.videoAdapter ?? runtime.videoAdapter;
-        const nativeId = activeCapture?.nativeId ?? runtime.nativeId;
+        const { videoAdapter, nativeId } = runtime;
         if (input.kind === "text") {
           await videoAdapter.pasteText(nativeId, input.text, signal);
         } else {
@@ -415,7 +414,7 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
         throwIfAborted(signal);
         return;
       }
-      await runtime.adapter.sendInput(runtime.nativeId, toAndroidInput(input));
+      await runtime.adapter.sendInput(runtime.nativeId, toAndroidInput(input), runtime.transportId);
       throwIfAborted(signal);
       return;
     }
@@ -488,6 +487,37 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
           "Could not release iOS Simulator session",
         );
       }
+    }
+  }
+
+  getAndroidBootId(targetId: string): string | undefined {
+    const runtime = this.runtimeTargets.get(targetId);
+    return runtime?.platform === "android" ? runtime.bootId : undefined;
+  }
+
+  async shutdownTarget(targetId: string, expectedAndroidBootId?: string): Promise<void> {
+    const runtime = this.runtimeTargets.get(targetId);
+    if (!runtime) throw new Error("模拟器没有运行");
+    if (runtime.platform === "ios") this.retainIosAdapter(runtime.adapter);
+    try {
+      if (runtime.platform === "android") {
+        if (!expectedAndroidBootId || expectedAndroidBootId !== runtime.bootId)
+          throw new Error("Android 模拟器的启动实例已变更，请重新创建设备预览");
+        await runtime.adapter.shutdownDevice(runtime.nativeId, expectedAndroidBootId);
+        if (this.getAndroidBootId(targetId) !== expectedAndroidBootId) return;
+      } else {
+        await runtime.adapter.shutdownDevice(runtime.nativeId);
+      }
+      // A discovery started before shutdown may still return its booted snapshot.
+      ++this.discoveryGeneration;
+      const remaining = new Map(this.runtimeTargets);
+      remaining.delete(targetId);
+      this.publishTargets(
+        remaining,
+        this.publishedTargetsSnapshot().filter((t) => t.targetId !== targetId),
+      );
+    } finally {
+      if (runtime.platform === "ios") this.releaseIosAdapter(runtime.adapter);
     }
   }
 
@@ -649,6 +679,8 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
       runtimeTargets.set(targetId, {
         platform: "android",
         nativeId: device.serial,
+        transportId: device.transportId,
+        bootId: device.bootId,
         adapter,
         videoAdapter,
       });

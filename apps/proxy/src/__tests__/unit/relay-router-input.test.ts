@@ -268,6 +268,7 @@ describe("RelayRouter preview runtime boundary", () => {
     },
     device_preview_reconnect_request: { ...mutation, type: "device_preview_reconnect_request" },
     device_preview_close_request: { ...mutation, type: "device_preview_close_request" },
+    device_preview_shutdown_request: { ...mutation, type: "device_preview_shutdown_request" },
     device_preview_stream_start: {
       type: "device_preview_stream_start",
       previewId: "preview-1",

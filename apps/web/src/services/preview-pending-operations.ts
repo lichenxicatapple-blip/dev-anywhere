@@ -1,6 +1,6 @@
 import { samePreviewScope, type PreviewScope } from "./preview-scope";
 
-export type PreviewPendingOperationKind = "create" | "reconnect" | "rename" | "close";
+export type PreviewPendingOperationKind = "create" | "reconnect" | "rename" | "close" | "shutdown";
 export type PreviewPendingResourceKind = "web" | "device";
 
 interface PreviewPendingOperationBase {
@@ -14,7 +14,7 @@ interface PreviewPendingOperationBase {
 export type PreviewPendingOperation =
   | (PreviewPendingOperationBase & { readonly kind: "create" })
   | (PreviewPendingOperationBase & {
-      readonly kind: "reconnect" | "rename" | "close";
+      readonly kind: Exclude<PreviewPendingOperationKind, "create">;
       readonly previewId: string;
     });
 

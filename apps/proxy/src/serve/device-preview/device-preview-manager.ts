@@ -74,6 +74,7 @@ interface Viewer {
 
 interface CaptureGroup {
   targetId: string;
+  androidBootId?: string;
   viewers: Set<string>;
   abort: AbortController;
   task: Promise<void>;
@@ -189,6 +190,7 @@ export class DevicePreviewManager {
   private readonly targetInputQueues = new Map<string, Promise<void>>();
   private readonly activeTouches = new Map<string, ActiveTouchState>();
   private readonly pendingTargetReleases = new Set<string>();
+  private readonly targetShutdowns = new Map<string, Promise<void>>();
   private discoveryGeneration = 0;
   private latestDiscovery?: TargetDiscovery;
   private shuttingDown = false;
@@ -233,7 +235,7 @@ export class DevicePreviewManager {
 
     for (const record of this.previews.values()) {
       const target = this.targets.get(record.summary.targetId);
-      if (target) {
+      if (target && !this.androidBootChanged(record.summary)) {
         this.updateTargetMetadata(record, target);
         if (record.summary.state === "disconnected") this.updateState(record, "ready");
       } else if (record.summary.state !== "disconnected") {
@@ -273,7 +275,12 @@ export class DevicePreviewManager {
   restorePreviews(summaries: readonly DevicePreviewSummary[]): void {
     this.assertRunning();
     for (const summary of summaries) {
-      this.previews.set(summary.previewId, { summary: cloneSummary(summary) });
+      this.previews.set(summary.previewId, {
+        summary: {
+          ...summary,
+          supportsShutdown: summary.platform === "ios" || !!summary.androidBootId,
+        },
+      });
     }
   }
 
@@ -286,12 +293,17 @@ export class DevicePreviewManager {
       await this.discoverTargets(true);
       target = this.targets.get(targetId);
     }
+    this.assertTargetNotShuttingDown(targetId);
     if (!target) throw new DevicePreviewOperationError("没有找到正在运行的模拟器");
 
     const existingTarget = [...this.previews.values()].find(
       (record) => record.summary.targetId === targetId,
     );
-    if (existingTarget) return cloneSummary(existingTarget.summary);
+    if (existingTarget) {
+      if (!this.androidBootChanged(existingTarget.summary))
+        return cloneSummary(existingTarget.summary);
+      this.close(existingTarget.summary.previewId);
+    }
     if (this.previews.size >= MAX_DEVICE_PREVIEWS) {
       throw new DevicePreviewOperationError(
         `最多可保留 ${MAX_DEVICE_PREVIEWS} 个设备预览`,
@@ -300,6 +312,7 @@ export class DevicePreviewManager {
     }
 
     const timestamp = this.now();
+    const androidBootId = this.backend.getAndroidBootId?.(targetId);
     const summary: DevicePreviewSummary = {
       previewId: nanoid(),
       name: customName ?? target.name,
@@ -309,6 +322,8 @@ export class DevicePreviewManager {
       osVersion: target.osVersion,
       state: "ready",
       interactive: target.interactive,
+      supportsShutdown: target.platform === "ios" || !!androidBootId,
+      ...(androidBootId ? { androidBootId } : {}),
       createdAt: timestamp,
       updatedAt: timestamp,
     };
@@ -401,6 +416,9 @@ export class DevicePreviewManager {
     if (this.previews.get(input.previewId) !== record) {
       throw new DevicePreviewOperationError("设备预览已关闭");
     }
+    this.assertTargetNotShuttingDown(record.summary.targetId);
+    if (this.androidBootChanged(record.summary))
+      throw new DevicePreviewOperationError("Android 模拟器的启动实例已变更，请重新创建设备预览");
     if (!target) {
       this.updateState(record, "disconnected");
       throw new DevicePreviewOperationError("模拟器没有运行");
@@ -552,6 +570,9 @@ export class DevicePreviewManager {
     if (this.previews.get(previewId) !== record) {
       throw new DevicePreviewOperationError("设备预览已关闭");
     }
+    this.assertTargetNotShuttingDown(record.summary.targetId);
+    if (this.androidBootChanged(record.summary))
+      throw new DevicePreviewOperationError("Android 模拟器的启动实例已变更，请重新创建设备预览");
     if (!this.targets.has(record.summary.targetId)) {
       this.updateState(record, "disconnected");
       throw new DevicePreviewOperationError("模拟器没有运行");
@@ -646,6 +667,7 @@ export class DevicePreviewManager {
         }
         const record = this.previews.get(viewer.previewId);
         if (!record) throw new DevicePreviewOperationError("设备预览不存在");
+        this.assertTargetNotShuttingDown(viewer.targetId);
         if (!record.summary.interactive) {
           throw new DevicePreviewOperationError("当前设备仅支持查看画面");
         }
@@ -738,6 +760,54 @@ export class DevicePreviewManager {
     this.onEvent?.({ type: "removed", epoch: this.epoch, revision: this.revision, previewId });
   }
 
+  async shutdownSimulator(previewId: string): Promise<void> {
+    this.assertRunning();
+    const record = this.previews.get(previewId);
+    if (!record) throw new DevicePreviewOperationError("设备预览不存在");
+    const targetId = record.summary.targetId;
+    const pending = this.targetShutdowns.get(targetId);
+    if (pending) return pending;
+    const operation = Promise.resolve()
+      .then(async () => {
+        // A restored preview may not have performed its first discovery yet.
+        if (!this.targets.has(targetId)) await this.discoverTargets(true);
+        if (this.previews.get(previewId) !== record)
+          throw new DevicePreviewOperationError("设备预览已关闭");
+        if (!this.targets.has(targetId)) throw new DevicePreviewOperationError("模拟器没有运行");
+        if (record.summary.platform === "android") {
+          if (!record.summary.androidBootId)
+            throw new DevicePreviewOperationError(
+              "请先打开设备预览，确认当前运行的 Android 模拟器",
+            );
+          if (this.androidBootChanged(record.summary))
+            throw new DevicePreviewOperationError(
+              "Android 模拟器的启动实例已变更，请重新创建设备预览",
+            );
+          await this.backend.shutdownTarget(targetId, record.summary.androidBootId);
+        } else {
+          await this.backend.shutdownTarget(targetId);
+        }
+        const currentBootId = this.backend.getAndroidBootId?.(targetId);
+        if (!currentBootId || currentBootId === record.summary.androidBootId)
+          this.targets.delete(targetId);
+        // Do not let a concurrent discovery republish the device after the OS confirmed shutdown.
+        this.latestDiscovery = {
+          generation: ++this.discoveryGeneration,
+          promise: Promise.resolve([...this.targets.values()].map(cloneTarget)),
+        };
+        for (const other of this.previews.values()) {
+          if (
+            other.summary.targetId === targetId &&
+            other.summary.androidBootId === record.summary.androidBootId
+          )
+            this.close(other.summary.previewId);
+        }
+      })
+      .finally(() => this.targetShutdowns.delete(targetId));
+    this.targetShutdowns.set(targetId, operation);
+    return operation;
+  }
+
   disconnectTransport(): void {
     this.cancelAllPendingStarts();
     for (const viewer of [...this.viewers.values()]) this.removeViewer(viewer);
@@ -770,7 +840,10 @@ export class DevicePreviewManager {
       ...captures.map((capture) => capture.task),
       ...pendingStarts.flatMap((start) => (start.promise ? [start.promise] : [])),
     ]);
-    await Promise.allSettled([...this.targetAvailabilityProbes.values()]);
+    await Promise.allSettled([
+      ...this.targetAvailabilityProbes.values(),
+      ...this.targetShutdowns.values(),
+    ]);
     await this.backend.dispose();
   }
 
@@ -780,6 +853,7 @@ export class DevicePreviewManager {
       const abort = new AbortController();
       capture = {
         targetId: viewer.targetId,
+        androidBootId: this.backend.getAndroidBootId?.(viewer.targetId),
         viewers: new Set(),
         abort,
         task: Promise.resolve(),
@@ -827,6 +901,23 @@ export class DevicePreviewManager {
           const viewer = this.viewers.get(streamId);
           if (!viewer) continue;
           if (frame.format === "h264_annex_b") {
+            // Old preview workers persisted only the emulator port. Bind the boot instance
+            // once its live screen is actually received by a viewer of that preview.
+            const record = this.previews.get(viewer.previewId);
+            if (
+              frame.kind === "frame" &&
+              capture.androidBootId &&
+              record &&
+              !record.summary.androidBootId
+            ) {
+              record.summary = {
+                ...record.summary,
+                androidBootId: capture.androidBootId,
+                supportsShutdown: true,
+                updatedAt: this.now(),
+              };
+              this.emitState(record);
+            }
             this.offerH264Packet(viewer, capture, frame);
           } else {
             this.offerJpegFrame(viewer, frame);
@@ -1297,6 +1388,12 @@ export class DevicePreviewManager {
     this.emitState(record);
   }
 
+  private androidBootChanged(summary: DevicePreviewSummary): boolean {
+    if (!summary.androidBootId) return false;
+    const current = this.backend.getAndroidBootId?.(summary.targetId);
+    return current !== undefined && summary.androidBootId !== current;
+  }
+
   private updateTargetMetadata(record: PreviewRecord, target: DevicePreviewTarget): void {
     if (
       record.summary.model === target.model &&
@@ -1327,6 +1424,10 @@ export class DevicePreviewManager {
 
   private assertRunning(): void {
     if (this.shuttingDown) throw new DevicePreviewOperationError("Proxy 正在停止");
+  }
+
+  private assertTargetNotShuttingDown(targetId: string): void {
+    if (this.targetShutdowns.has(targetId)) throw new DevicePreviewOperationError("模拟器正在关机");
   }
 
   private normalizeOptionalName(name: string | undefined): string | undefined {

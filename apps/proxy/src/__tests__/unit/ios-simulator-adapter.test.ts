@@ -85,6 +85,20 @@ function fixture() {
 }
 
 describe("iOS simulator discovery and control", () => {
+  it("shuts down only the discovered, booted UDID without invoking the preview helper", async () => {
+    const { adapter, xcrun, ensure, open } = fixture();
+    await expect(adapter.shutdownDevice(UDID)).rejects.toThrow("没有运行");
+    await adapter.discoverDevices();
+    await expect(adapter.shutdownDevice("all")).rejects.toThrow();
+    await expect(adapter.shutdownDevice(SHUTDOWN)).rejects.toThrow("没有运行");
+    await adapter.shutdownDevice(UDID.toLowerCase());
+    await expect(adapter.shutdownDevice(UDID)).rejects.toThrow("没有运行");
+    expect(xcrun.mock.calls.map(([, args]) => args).filter((a) => a[1] === "shutdown")).toEqual([
+      ["simctl", "shutdown", UDID],
+    ]);
+    expect(ensure).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
   it("discovers available iOS simulators and their primary displays without preparing any helper", async () => {
     const { adapter, xcrun, ensure, open } = fixture();
     expect(await adapter.inspectCapability()).toMatchObject({

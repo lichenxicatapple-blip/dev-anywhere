@@ -152,6 +152,12 @@ describe("device preview schemas", () => {
         operationId: "close-operation-1",
         previewId: "preview-1",
       },
+      {
+        type: "device_preview_shutdown_request",
+        requestId: "shutdown-1",
+        operationId: "shutdown-operation-1",
+        previewId: "preview-1",
+      },
     ] as const;
 
     for (const request of requests) {
@@ -163,7 +169,7 @@ describe("device preview schemas", () => {
     }
   });
 
-  it("requires operationId on every rename, reconnect, and close request and response", () => {
+  it("requires operationId on each device preview mutation request and response", () => {
     const messagesWithoutOperation = [
       {
         type: "device_preview_rename_request",
@@ -202,11 +208,41 @@ describe("device preview schemas", () => {
         previewId: "preview-1",
         success: true,
       },
+      {
+        type: "device_preview_shutdown_request",
+        requestId: "shutdown-1",
+        scope: previewScope,
+        previewId: "preview-1",
+      },
+      {
+        type: "device_preview_shutdown_response",
+        requestId: "shutdown-1",
+        scope: previewScope,
+        previewId: "preview-1",
+        success: true,
+      },
     ] as const;
 
     for (const message of messagesWithoutOperation) {
       expect(RelayControlSchema.safeParse(message).success).toBe(false);
     }
+  });
+
+  it("preserves a verified Android boot ID during worker handoff", () => {
+    const preview = {
+      ...readyDevicePreview,
+      platform: "android",
+      targetId: "android:emulator-5554",
+    };
+    const androidBootId = "ab123456-1234-4321-8765-123456789abc";
+    expect(DevicePreviewSummarySchema.parse({ ...preview, androidBootId })).toHaveProperty(
+      "androidBootId",
+      androidBootId,
+    );
+    expect(
+      DevicePreviewSummarySchema.safeParse({ ...preview, androidBootId: "emulator-5554" }).success,
+    ).toBe(false);
+    expect(DevicePreviewSummarySchema.safeParse(preview).success).toBe(true);
   });
 
   it("accepts a bounded target descriptor", () => {
@@ -774,6 +810,14 @@ describe("device preview schemas", () => {
         error: "failed",
         errorCode: "UNKNOWN",
       },
+      { type: "device_preview_shutdown_response", ...mutationBase, success: true },
+      {
+        type: "device_preview_shutdown_response",
+        ...mutationBase,
+        success: false,
+        error: "failed",
+        errorCode: "UNKNOWN",
+      },
     ] as const;
     for (const message of valid) {
       expect(RelayControlSchema.parse({ ...message, displayHint: "Device" })).toEqual(message);
@@ -804,6 +848,7 @@ describe("device preview schemas", () => {
       },
       { type: "device_preview_reconnect_response", ...mutationBase, success: false, error: "" },
       { type: "device_preview_close_response", ...mutationBase, success: false },
+      { type: "device_preview_shutdown_response", ...mutationBase, success: false },
     ] as const;
     for (const message of invalid)
       expect(RelayControlSchema.safeParse({ ...message, displayHint: "Device" }).success).toBe(

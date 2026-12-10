@@ -6,6 +6,8 @@ import {
 
 const ADB = "/opt/android/platform-tools/adb";
 const SERIAL = "emulator-5554";
+const BOOT_ID = "ab123456-1234-4321-8765-123456789abc";
+const NEXT_BOOT_ID = "bc234567-2345-4321-8765-123456789abc";
 
 function result(stdout = "", stderr = "") {
   return { stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) };
@@ -52,6 +54,65 @@ function createAdapter(execFile: AndroidExecFile) {
 }
 
 describe("AndroidEmulatorAdapter discovery", () => {
+  it("shuts down the discovered boot and waits for exactly its transport even when adb shell disconnects", async () => {
+    const responses = discoveryResponses({
+      [argsKey(["-t", "1", "shell", "cat", "/proc/sys/kernel/random/boot_id"])]: BOOT_ID,
+    });
+    const normal = createExecFile(responses);
+    const exec: AndroidExecFile = vi.fn(async (command, args, opts) => {
+      if (args[3]?.includes("svc power shutdown")) {
+        expect(args.slice(0, 3)).toEqual(["-t", "1", "shell"]);
+        expect(args[3]).toContain(BOOT_ID);
+        expect(args[3]).toContain("getprop ro.boot.qemu");
+        throw Object.assign(new Error("transport closed"), {
+          code: 255,
+          stdout: Buffer.from("dev-anywhere-shutdown\n"),
+        });
+      }
+      if (argsKey(args) === argsKey(["-t", "1", "wait-for-disconnect"])) return result();
+      return normal(command, args, opts);
+    });
+    const adapter = createAdapter(exec);
+    await expect(adapter.shutdownDevice(SERIAL, BOOT_ID)).rejects.toThrow("discovered");
+    await adapter.discover();
+    await expect(adapter.shutdownDevice("physical-device", BOOT_ID)).rejects.toThrow("discovered");
+    await expect(adapter.shutdownDevice("emulator-5556", BOOT_ID)).rejects.toThrow("discovered");
+    await adapter.shutdownDevice(SERIAL, BOOT_ID);
+    expect(vi.mocked(exec).mock.calls.at(-1)?.[1]).toEqual(["-t", "1", "wait-for-disconnect"]);
+    await expect(adapter.shutdownDevice(SERIAL, BOOT_ID)).rejects.toThrow("discovered");
+  });
+
+  it("refuses a replacement on the same emulator port and never falls back to the serial if the original transport vanished", async () => {
+    const bootRead = ["-t", "1", "shell", "cat", "/proc/sys/kernel/random/boot_id"];
+    const responses = discoveryResponses({ [argsKey(bootRead)]: BOOT_ID });
+    const normal = createExecFile(responses);
+    const exec: AndroidExecFile = vi.fn(async (command, args, opts) => {
+      if (args[3]?.includes("svc power shutdown")) {
+        throw Object.assign(new Error("transport vanished"), {
+          code: 255,
+          stdout: Buffer.alloc(0),
+        });
+      }
+      return normal(command, args, opts);
+    });
+    const adapter = createAdapter(exec);
+    await adapter.discover();
+    await expect(adapter.shutdownDevice(SERIAL, BOOT_ID)).rejects.toThrow("transport vanished");
+    responses[argsKey(["devices", "-l"])] = `${SERIAL} device transport_id:2\n`;
+    responses[argsKey(["-t", "2", "shell", "cat", "/proc/sys/kernel/random/boot_id"])] =
+      NEXT_BOOT_ID;
+    await adapter.discover();
+    const count = vi.mocked(exec).mock.calls.length;
+    await expect(adapter.shutdownDevice(SERIAL, BOOT_ID)).rejects.toThrow("实例已变更");
+    expect(vi.mocked(exec).mock.calls).toHaveLength(count);
+    expect(
+      vi
+        .mocked(exec)
+        .mock.calls.some(
+          ([, args]) => args.includes("emu") || args.includes("wait-for-disconnect"),
+        ),
+    ).toBe(false);
+  });
   it.each([
     [
       "win32",
@@ -96,6 +157,7 @@ describe("AndroidEmulatorAdapter discovery", () => {
         model: "Pixel 9 Pro",
         apiLevel: 35,
         release: "15",
+        transportId: "1",
         width: 2400,
         height: 1080,
         rotation: 90,

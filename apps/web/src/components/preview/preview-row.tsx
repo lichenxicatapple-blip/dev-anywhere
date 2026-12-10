@@ -14,10 +14,11 @@ import { formatRemotePath } from "@/lib/format-remote-path";
 import { resolveRemotePath } from "@/lib/remote-path";
 import { cn } from "@/lib/utils";
 import { useFileStore } from "@/stores/file-store";
+import type { PreviewPendingOperationKind } from "@/services/preview-pending-operations";
 
 interface PreviewRowProps {
   preview: PreviewSummary;
-  pendingOperation?: "rename" | "reconnect" | "close";
+  pendingOperation?: Exclude<PreviewPendingOperationKind, "create">;
   onRename: () => void;
   onReconnect: () => void;
   onClose: () => void;

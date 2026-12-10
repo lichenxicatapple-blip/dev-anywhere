@@ -26,6 +26,7 @@ const requestTypes = [
   "device_preview_rename_request",
   "device_preview_reconnect_request",
   "device_preview_close_request",
+  "device_preview_shutdown_request",
   "device_preview_stream_start",
   "device_preview_stream_stop",
   "device_preview_input_revoke",

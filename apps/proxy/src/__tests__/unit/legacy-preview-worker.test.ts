@@ -1,5 +1,6 @@
 import { createServer, type Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import type { DevicePreviewSummary, PreviewSummary } from "@dev-anywhere/shared";
@@ -8,6 +9,7 @@ import {
   writePreviewWorkerMessage,
 } from "#src/ipc/preview-worker-protocol.js";
 import { tryAcquireFileLock } from "#src/common/file-lock.js";
+import { localIpcEndpointPath } from "#src/common/paths.js";
 import {
   DevicePreviewHandoffStore,
   LegacyPreviewWorker,
@@ -37,10 +39,36 @@ const web: PreviewSummary = {
 };
 const scope = { proxyId: "p", bindingId: "b" };
 
-describe.skipIf(process.platform === "win32")("legacy preview worker handoff", () => {
+describe("legacy preview worker handoff", () => {
+  it("recovers a retired generation's checkpoint once and keeps newer device metadata", async () => {
+    const root = await mkdtemp(join(tmpdir(), "da-checkpoint-"));
+    try {
+      const oldPath = join(root, "old.json");
+      const old = new DevicePreviewHandoffStore(oldPath);
+      const current = new DevicePreviewHandoffStore(join(root, "current.json"));
+      const previousDevices = Array.from({ length: 15 }, (_, index) => ({
+        ...device,
+        previewId: `previous-${index}`,
+        targetId: `ios:previous-${index}`,
+      }));
+      const added = { ...device, previewId: "new-device", targetId: "ios:new" };
+      const renamed = { ...device, name: "Renamed" };
+      old.checkpoint([device, ...previousDevices]);
+      current.checkpoint([renamed, added]);
+      current.recoverFrom(oldPath);
+      expect(current.read()).toEqual([renamed, ...previousDevices, added]);
+      expect(old.read()).toEqual([]);
+      current.save([]);
+      current.recoverFrom(oldPath);
+      expect(current.read()).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("checkpoints device identities before releasing them, keeps the Web owner, then retires it when drained", async () => {
-    const root = await mkdtemp("/tmp/da-handoff-");
-    const endpoint = join(root, "old.sock");
+    const root = await mkdtemp(join(tmpdir(), "da-handoff-"));
+    const endpoint = localIpcEndpointPath(join(root, "old.sock"));
     const lockPath = join(root, "old.lock");
     const storePath = join(root, "identities.json");
     const lock = tryAcquireFileLock(lockPath)!;

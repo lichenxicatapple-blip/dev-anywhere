@@ -98,6 +98,8 @@ const DevicePreviewSummaryBaseSchema = z.object({
   model: z.string().min(1).max(DEVICE_PREVIEW_NAME_MAX_LENGTH),
   osVersion: z.string().min(1).max(DEVICE_PREVIEW_VERSION_MAX_LENGTH),
   interactive: z.boolean(),
+  supportsShutdown: z.boolean().optional(),
+  androidBootId: z.string().uuid().optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
@@ -113,6 +115,7 @@ export const DevicePreviewSummarySchema = z.discriminatedUnion("state", [
   }),
 ]);
 export type DevicePreviewSummary = z.infer<typeof DevicePreviewSummarySchema>;
+export const DevicePreviewListSchema = z.array(DevicePreviewSummarySchema).max(1_024);
 
 export const DevicePreviewJpegStreamProfileSchema = z
   .object({

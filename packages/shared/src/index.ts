@@ -130,6 +130,7 @@ export {
   DevicePreviewStreamServerMessageSchema,
   DevicePreviewStreamStopReasonSchema,
   DevicePreviewSummarySchema,
+  DevicePreviewListSchema,
   DevicePreviewStateSchema,
   DevicePreviewTargetSchema,
   DevicePreviewTouchPhaseSchema,

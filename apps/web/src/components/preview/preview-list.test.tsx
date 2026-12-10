@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DevicePreviewSummary, PreviewSummary } from "@dev-anywhere/shared";
@@ -11,6 +11,7 @@ const {
   renameWebPreview,
   reconnectDevicePreview,
   closeDevicePreview,
+  shutdownDevicePreview,
   renameDevicePreview,
   toastError,
 } = vi.hoisted(() => ({
@@ -26,6 +27,7 @@ const {
   renameWebPreview: vi.fn(),
   reconnectDevicePreview: vi.fn(),
   closeDevicePreview: vi.fn(),
+  shutdownDevicePreview: vi.fn(),
   renameDevicePreview: vi.fn(),
   toastError: vi.fn(),
 }));
@@ -38,6 +40,7 @@ vi.mock("@/services/preview-controller", () => ({
     renameWebPreview,
     reconnectDevicePreview,
     closeDevicePreview,
+    shutdownDevicePreview,
     renameDevicePreview,
   },
 }));
@@ -164,7 +167,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 
 function beginPendingOperation(
   previewKind: "web" | "device",
-  kind: "rename" | "reconnect" | "close",
+  kind: "rename" | "reconnect" | "close" | "shutdown",
   previewId: string,
   operationId: string,
 ): void {
@@ -197,6 +200,7 @@ describe("PreviewList", () => {
     renameWebPreview.mockReset();
     reconnectDevicePreview.mockReset();
     closeDevicePreview.mockReset();
+    shutdownDevicePreview.mockReset();
     renameDevicePreview.mockReset();
     toastError.mockReset();
   });
@@ -226,6 +230,62 @@ describe("PreviewList", () => {
     expect(
       document.querySelector('[data-slot="device-preview-row-reconnect-item"]'),
     ).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "关闭模拟器" })).not.toBeInTheDocument();
+  });
+
+  it("confirms shutdown of the named simulator separately from stopping its preview", async () => {
+    const preview = { ...devicePreview("ready", "结账演示"), supportsShutdown: true };
+    replaceDeviceSnapshot(preview);
+    renderList();
+    openDevicePreviewMenu();
+    expect(await screen.findByRole("menuitem", { name: "停止预览" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitem", { name: "关闭模拟器" }));
+    const dialog = await screen.findByRole("dialog", { name: "关闭模拟器？" });
+    expect(dialog).toHaveTextContent("结账演示");
+    expect(dialog).toHaveTextContent("iPhone 17 Pro");
+    expect(dialog).toHaveTextContent("App");
+    expect(shutdownDevicePreview).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(shutdownDevicePreview).not.toHaveBeenCalled();
+
+    const request = deferred<{ success: boolean; error: string }>();
+    shutdownDevicePreview.mockImplementationOnce(() => {
+      beginPendingOperation("device", "shutdown", preview.previewId, "shutdown-1");
+      return request.promise.finally(() => finishPendingOperation("shutdown-1"));
+    });
+    openDevicePreviewMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "关闭模拟器" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭模拟器" }));
+    expect(shutdownDevicePreview).toHaveBeenCalledWith(activeScope, preview.previewId);
+    expect(closeDevicePreview).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "正在关闭..." })).toBeDisabled();
+    await act(async () => {
+      request.resolve({ success: false, error: "开发机无法关闭模拟器" });
+      await request.promise;
+    });
+    expect(toastError).toHaveBeenCalledWith("开发机无法关闭模拟器");
+    expect(screen.getByRole("button", { name: "关闭模拟器" })).toBeEnabled();
+    shutdownDevicePreview.mockResolvedValueOnce({ success: true, previewId: preview.previewId });
+    fireEvent.click(screen.getByRole("button", { name: "关闭模拟器" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("drops a shutdown confirmation when the selected developer machine changes", async () => {
+    const preview = { ...devicePreview("ready"), supportsShutdown: true };
+    replaceDeviceSnapshot(preview);
+    renderList();
+    openDevicePreviewMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "关闭模拟器" }));
+    const confirm = screen.getByRole("button", { name: "关闭模拟器" });
+    const nextScope = { proxyId: "proxy-b", bindingId: "binding-b" };
+    scopeState.current = nextScope;
+    fireEvent.click(confirm);
+    expect(shutdownDevicePreview).not.toHaveBeenCalled();
+    act(() => {
+      useDevicePreviewStore.getState().activateScope(nextScope);
+      replaceDeviceSnapshot(preview, nextScope);
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
   it("keeps pending close separate from authoritative state until a removed push arrives", async () => {

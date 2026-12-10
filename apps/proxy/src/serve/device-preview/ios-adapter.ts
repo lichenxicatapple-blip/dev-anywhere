@@ -441,6 +441,15 @@ export class IosSimulatorAdapter {
     });
   }
 
+  async shutdownDevice(udid: string): Promise<void> {
+    const id = normalizeUdid(udid);
+    if (this.disposed || !this.devices.get(id)?.booted) throw new Error("iOS 模拟器没有运行");
+    await this.xcrun(["simctl", "shutdown", id]);
+    ++this.discoveryGeneration;
+    this.devices.delete(id);
+    this.displays.delete(id);
+  }
+
   updateFrameSize(udid: string, width: number, height: number): void {
     const capture = this.captures.get(normalizeUdid(udid));
     const display = capture?.metadata;

@@ -44,6 +44,8 @@ export interface DevicePreviewBackend {
   releaseInput(targetId: string): void | Promise<void>;
   /** Release helper/input resources for an idle target without stopping the simulator itself. */
   releaseTarget(targetId: string): void;
+  getAndroidBootId?(targetId: string): string | undefined;
+  shutdownTarget(targetId: string, expectedAndroidBootId?: string): Promise<void>;
   dispose(): void | Promise<void>;
 }
 

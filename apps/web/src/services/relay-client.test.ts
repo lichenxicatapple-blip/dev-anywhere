@@ -2251,6 +2251,43 @@ describe("RelayClient request handling", () => {
     });
   });
 
+  it("sends shutdown only to the selected preview and matches its shutdown response", async () => {
+    const { relay, ws } = createClient();
+    const scope = restorePreviewScope(relay, ws);
+    const result = relay.shutdownDevicePreview(scope, "device-1", { operationId: "shutdown-1" });
+    const ids = {
+      requestId: sentRequestId(ws),
+      scope,
+      operationId: "shutdown-1",
+      previewId: "device-1",
+    };
+    expect(JSON.parse(ws.sent[0] ?? "{}")).toEqual({
+      type: "device_preview_shutdown_request",
+      ...ids,
+    });
+    ws.emit({ type: "device_preview_close_response", ...ids, success: true });
+    ws.emit({
+      type: "device_preview_shutdown_response",
+      ...ids,
+      success: true,
+      previewId: "other",
+    });
+    ws.emit({
+      type: "device_preview_shutdown_response",
+      ...ids,
+      success: false,
+      error: "Simulator unavailable",
+      errorCode: "UNKNOWN",
+    });
+    await expect(result).resolves.toEqual({
+      operationId: "shutdown-1",
+      previewId: "device-1",
+      success: false,
+      error: "Simulator unavailable",
+      errorCode: "UNKNOWN",
+    });
+  });
+
   it("scopes Device Preview stream, input, and control traffic to one binding", async () => {
     const { relay, ws } = createClient();
     const scope = restorePreviewScope(relay, ws);

@@ -12,7 +12,8 @@ type PreviewOperationKind =
   | "device:create"
   | "device:rename"
   | "device:reconnect"
-  | "device:close";
+  | "device:close"
+  | "device:shutdown";
 
 interface OperationEntry {
   kind: PreviewOperationKind;

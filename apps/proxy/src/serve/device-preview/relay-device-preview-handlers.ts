@@ -221,6 +221,39 @@ export class RelayDevicePreviewHandlers {
     }
   }
 
+  async onShutdown(msg: ControlMessage<"device_preview_shutdown_request">): Promise<void> {
+    try {
+      await this.options.operationJournal.run(
+        msg.operationId,
+        "device:shutdown",
+        { previewId: msg.previewId },
+        () => this.options.manager.shutdownSimulator(msg.previewId),
+      );
+      this.options.relaySend(
+        serializeControl({
+          type: "device_preview_shutdown_response",
+          requestId: msg.requestId,
+          scope: msg.scope,
+          operationId: msg.operationId,
+          previewId: msg.previewId,
+          success: true,
+        }),
+      );
+    } catch (error) {
+      this.options.relaySend(
+        serializeControl({
+          type: "device_preview_shutdown_response",
+          requestId: msg.requestId,
+          scope: msg.scope,
+          operationId: msg.operationId,
+          previewId: msg.previewId,
+          success: false,
+          ...requestError(error),
+        }),
+      );
+    }
+  }
+
   async onStreamStart(msg: ControlMessage<"device_preview_stream_start">): Promise<void> {
     try {
       const stream = await this.options.manager.startStream(msg);

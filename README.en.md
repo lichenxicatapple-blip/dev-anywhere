@@ -306,7 +306,7 @@ Select Preview from the New menu to view a web app on the development machine or
 ![Creating a preview and opening the web app](./docs/assets/readme-previews.gif)
 
 - **Web previews** create a temporary HTTPS link for a local website (such as `http://localhost`), an HTML file, or a web directory on the development machine. Open the link on another device or share it with others. Stopping the preview invalidates the link.
-- **Mobile device simulator previews** let you view and operate a simulator directly in the browser. They support basic touch actions such as tap, long-press, and swipe, as well as rotation, Home, Android Back, and pasting text.
+- **Mobile device simulator previews** let you view and operate a simulator directly in the browser. They support basic touch actions such as tap, long-press, and swipe, as well as rotation, Home, Android Back, and pasting text. In the preview list, open **⋯** and choose **Stop preview** to end sharing or **Shut down simulator** to power off that simulator on the development machine.
 
 Updating or restarting the Proxy preserves web-preview links, and simulator video resumes after reconnection. To end sharing, stop the preview itself; stopping only the Proxy does not invalidate the shared link.
 

@@ -52,6 +52,8 @@ import { shouldUseRelayForSmallFile, useAppStore } from "@/stores/app-store";
 import { transferFile } from "@/lib/file-transfer-routes";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+// Shutting down can require rediscovery, the native command, and confirmation of disconnect.
+const SIMULATOR_SHUTDOWN_TIMEOUT_MS = 60_000;
 const VOICE_SUMMARY_REQUEST_TIMEOUT_MS = 20_000;
 const LATENCY_PROBE_TIMEOUT_MS = 3_000;
 
@@ -1244,39 +1246,12 @@ export class RelayClient {
     previewId: string,
     options: PreviewRequestOptions & { operationId: string },
   ): Promise<DevicePreviewMutationResult> {
-    const requestId = nextRequestId("device-preview-reconnect");
-    return this.waitForMessage(
-      (msg): msg is Extract<RelayControlMessage, { type: "device_preview_reconnect_response" }> =>
-        msg.type === "device_preview_reconnect_response" &&
-        msg.requestId === requestId &&
-        msg.operationId === options.operationId &&
-        msg.previewId === previewId &&
-        samePreviewScope(msg.scope, scope),
-      () =>
-        this.sendPreviewRequest(scope, {
-          type: "device_preview_reconnect_request",
-          requestId,
-          operationId: options.operationId,
-          previewId,
-        }),
+    return this.mutateDevicePreview(
+      "reconnect",
       "重新连接模拟器预览超时",
-      options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-      requestId,
-      options.signal,
-    ).then((resp) =>
-      resp.success
-        ? {
-            operationId: resp.operationId,
-            previewId: resp.previewId,
-            success: true as const,
-          }
-        : {
-            operationId: resp.operationId,
-            previewId: resp.previewId,
-            success: false as const,
-            error: resp.error,
-            errorCode: resp.errorCode,
-          },
+      scope,
+      previewId,
+      options,
     );
   }
 
@@ -1285,22 +1260,44 @@ export class RelayClient {
     previewId: string,
     options: PreviewRequestOptions & { operationId: string },
   ): Promise<DevicePreviewMutationResult> {
-    const requestId = nextRequestId("device-preview-close");
+    return this.mutateDevicePreview("close", "关闭模拟器预览超时", scope, previewId, options);
+  }
+
+  shutdownDevicePreview(
+    scope: PreviewScope,
+    previewId: string,
+    options: PreviewRequestOptions & { operationId: string },
+  ): Promise<DevicePreviewMutationResult> {
+    return this.mutateDevicePreview("shutdown", "关闭模拟器超时", scope, previewId, {
+      ...options,
+      timeoutMs: options.timeoutMs ?? SIMULATOR_SHUTDOWN_TIMEOUT_MS,
+    });
+  }
+
+  private mutateDevicePreview(
+    action: "reconnect" | "close" | "shutdown",
+    timeoutMessage: string,
+    scope: PreviewScope,
+    previewId: string,
+    options: PreviewRequestOptions & { operationId: string },
+  ): Promise<DevicePreviewMutationResult> {
+    const requestId = nextRequestId(`device-preview-${action}`);
+    const responseType = `device_preview_${action}_response` as const;
     return this.waitForMessage(
-      (msg): msg is Extract<RelayControlMessage, { type: "device_preview_close_response" }> =>
-        msg.type === "device_preview_close_response" &&
+      (msg): msg is Extract<RelayControlMessage, { type: typeof responseType }> =>
+        msg.type === responseType &&
         msg.requestId === requestId &&
         msg.operationId === options.operationId &&
         msg.previewId === previewId &&
         samePreviewScope(msg.scope, scope),
       () =>
         this.sendPreviewRequest(scope, {
-          type: "device_preview_close_request",
+          type: `device_preview_${action}_request`,
           requestId,
           operationId: options.operationId,
           previewId,
         }),
-      "关闭模拟器预览超时",
+      timeoutMessage,
       options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       requestId,
       options.signal,

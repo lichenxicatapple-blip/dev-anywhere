@@ -41,6 +41,7 @@ export type PreviewControllerRelay = Pick<
   | "renameDevicePreview"
   | "reconnectDevicePreview"
   | "closeDevicePreview"
+  | "shutdownDevicePreview"
 >;
 
 type WebPreviewReduceResult = ReturnType<
@@ -183,7 +184,8 @@ type PreviewMutationAck =
   | Awaited<ReturnType<PreviewControllerRelay["closeWebPreview"]>>
   | Awaited<ReturnType<PreviewControllerRelay["renameDevicePreview"]>>
   | Awaited<ReturnType<PreviewControllerRelay["reconnectDevicePreview"]>>
-  | Awaited<ReturnType<PreviewControllerRelay["closeDevicePreview"]>>;
+  | Awaited<ReturnType<PreviewControllerRelay["closeDevicePreview"]>>
+  | Awaited<ReturnType<PreviewControllerRelay["shutdownDevicePreview"]>>;
 
 type PreviewOperationAck = PreviewCreateAck | PreviewMutationAck;
 
@@ -796,6 +798,28 @@ export class PreviewController {
       "[]",
       (active) =>
         active.relay.closeDevicePreview(active.scope, previewId, {
+          operationId,
+          timeoutMs: options.timeoutMs,
+          signal: active.abortController.signal,
+        }),
+    );
+  }
+
+  shutdownDevicePreview(
+    scope: PreviewScope,
+    previewId: string,
+    options: PreviewOperationRequestOptions = {},
+  ): ReturnType<PreviewControllerRelay["shutdownDevicePreview"]> {
+    const operationId = options.operationId ?? this.createOperationId("device-preview-shutdown");
+    return this.runMutationOperation(
+      scope,
+      "device",
+      "shutdown",
+      previewId,
+      operationId,
+      "[]",
+      (active) =>
+        active.relay.shutdownDevicePreview(active.scope, previewId, {
           operationId,
           timeoutMs: options.timeoutMs,
           signal: active.abortController.signal,

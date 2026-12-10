@@ -12,6 +12,8 @@ import type {
 
 const IOS_UDID = "8A9E7E48-71B5-48C1-BD3F-E29CDBDC7A21";
 
+const ANDROID_BOOT_ID = "ab123456-1234-4321-8765-123456789abc";
+
 function androidAdapterFake() {
   return {
     inspect: vi.fn(async () => ({
@@ -23,6 +25,8 @@ function androidAdapterFake() {
       {
         platform: "android" as const,
         serial: "emulator-5554",
+        transportId: "1",
+        bootId: ANDROID_BOOT_ID,
         model: "Pixel 9 Pro",
         apiLevel: 35,
         release: "15",
@@ -32,6 +36,7 @@ function androidAdapterFake() {
       },
     ]),
     getDevice: vi.fn(),
+    shutdownDevice: vi.fn(async () => undefined),
     sendInput: vi.fn(async () => undefined),
   } as unknown as AndroidEmulatorAdapter;
 }
@@ -72,6 +77,7 @@ function iosAdapterFake() {
       },
     ]),
     updateFrameSize: vi.fn(),
+    shutdownDevice: vi.fn(async () => undefined),
     streamMjpeg: vi.fn(),
     setCaptureFrameRate: vi.fn(async () => undefined),
     sendInput: vi.fn(async () => undefined),
@@ -97,6 +103,69 @@ function scrcpyVideoAdapterFake() {
 }
 
 describe("DefaultDevicePreviewBackend", () => {
+  it("routes shutdown only to a published simulator and drops its route after success", async () => {
+    const android = androidAdapterFake();
+    const ios = iosAdapterFake();
+    const backend = new DefaultDevicePreviewBackend({
+      platform: "darwin",
+      createAndroidAdapter: () => android,
+      createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
+      createIosAdapter: () => ios,
+    });
+    await backend.discoverTargets();
+    await expect(backend.shutdownTarget("android:USB-DEVICE")).rejects.toThrow("没有运行");
+    await expect(backend.shutdownTarget("ios:all")).rejects.toThrow("没有运行");
+    vi.mocked(ios.shutdownDevice).mockRejectedValueOnce(new Error("simctl busy"));
+    await expect(backend.shutdownTarget(`ios:${IOS_UDID}`)).rejects.toThrow("simctl busy");
+    await backend.shutdownTarget(`ios:${IOS_UDID}`);
+    expect(ios.shutdownDevice).toHaveBeenCalledTimes(2);
+    await expect(backend.shutdownTarget(`ios:${IOS_UDID}`)).rejects.toThrow("没有运行");
+    expect(android.shutdownDevice).not.toHaveBeenCalled();
+    await expect(
+      backend.shutdownTarget("android:emulator-5554", "bc234567-2345-4321-8765-123456789abc"),
+    ).rejects.toThrow("实例已变更");
+    expect(android.shutdownDevice).not.toHaveBeenCalled();
+    await backend.shutdownTarget("android:emulator-5554", ANDROID_BOOT_ID);
+    expect(android.shutdownDevice).toHaveBeenCalledExactlyOnceWith(
+      "emulator-5554",
+      ANDROID_BOOT_ID,
+    );
+    await backend.dispose();
+  });
+  it("preserves a replacement AVD discovered while its predecessor is shutting down", async () => {
+    const android = androidAdapterFake();
+    const backend = new DefaultDevicePreviewBackend({
+      platform: "linux",
+      createAndroidAdapter: () => android,
+      createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
+    });
+    const id = "android:emulator-5554";
+    await backend.discoverTargets();
+    const devices = await android.discover();
+    let stopped!: () => void;
+    vi.mocked(android.shutdownDevice).mockReturnValueOnce(
+      new Promise((resolve) => {
+        stopped = resolve;
+      }),
+    );
+    const shutdown = backend.shutdownTarget(id, ANDROID_BOOT_ID);
+    const replacementBoot = "bc234567-2345-4321-8765-123456789abc";
+    vi.mocked(android.discover).mockResolvedValue([
+      { ...devices[0]!, transportId: "2", bootId: replacementBoot },
+    ]);
+    await backend.discoverTargets();
+    stopped();
+    await shutdown;
+    expect(backend.getAndroidBootId(id)).toBe(replacementBoot);
+    expect(android.shutdownDevice).toHaveBeenCalledExactlyOnceWith(
+      "emulator-5554",
+      ANDROID_BOOT_ID,
+    );
+    await expect(backend.shutdownTarget(id, ANDROID_BOOT_ID)).rejects.toThrow("实例已变更");
+    expect(android.shutdownDevice).toHaveBeenCalledTimes(1);
+    await backend.dispose();
+  });
+
   it("fails closed when the bundled Android preview component is missing", async () => {
     const android = androidAdapterFake();
     const scrcpy = scrcpyVideoAdapterFake();
@@ -186,7 +255,7 @@ describe("DefaultDevicePreviewBackend", () => {
       { kind: "orientation", orientation: "auto" },
       new AbortController().signal,
     );
-    expect(android.sendInput).toHaveBeenCalledWith("emulator-5554", { type: "free" });
+    expect(android.sendInput).toHaveBeenCalledWith("emulator-5554", { type: "free" }, "1");
   });
 
   it("rejects a fully failed discovery without discarding published routes", async () => {
@@ -211,7 +280,7 @@ describe("DefaultDevicePreviewBackend", () => {
       signal,
     );
     await backend.sendInput(`ios:${IOS_UDID}`, { kind: "button", button: "home" }, signal);
-    expect(android.sendInput).toHaveBeenCalledWith("emulator-5554", { type: "free" });
+    expect(android.sendInput).toHaveBeenCalledWith("emulator-5554", { type: "free" }, "1");
     expect(ios.sendInput).toHaveBeenCalledWith(IOS_UDID, { type: "home" }, { signal });
   });
 
@@ -318,6 +387,7 @@ describe("DefaultDevicePreviewBackend", () => {
       "emulator-5554",
       expect.any(AbortSignal),
       expect.any(Function),
+      "1",
     );
     expect(onFrame).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -589,7 +659,7 @@ describe("DefaultDevicePreviewBackend", () => {
       androidInputAbort.signal,
     );
 
-    expect(android.sendInput).toHaveBeenCalledWith("emulator-5554", { type: "free" });
+    expect(android.sendInput).toHaveBeenCalledWith("emulator-5554", { type: "free" }, "1");
     expect(scrcpy.pasteText).toHaveBeenCalledWith(
       "emulator-5554",
       "你好 👋🏽",

@@ -12,6 +12,7 @@ export const devicePreviewResponseByRequest = {
   device_preview_rename_request: "device_preview_rename_response",
   device_preview_reconnect_request: "device_preview_reconnect_response",
   device_preview_close_request: "device_preview_close_response",
+  device_preview_shutdown_request: "device_preview_shutdown_response",
 } as const;
 
 export type DevicePreviewRequestType = keyof typeof devicePreviewResponseByRequest;

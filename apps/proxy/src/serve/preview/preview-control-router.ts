@@ -69,6 +69,8 @@ export class PreviewControlRouter {
         return this.device.onReconnect(message);
       case "device_preview_close_request":
         return this.device.onClose(message);
+      case "device_preview_shutdown_request":
+        return this.device.onShutdown(message);
       case "device_preview_stream_start":
         return this.device.onStreamStart(message);
       case "device_preview_stream_stop":

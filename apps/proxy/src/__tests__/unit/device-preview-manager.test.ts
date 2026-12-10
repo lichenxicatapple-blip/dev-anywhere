@@ -87,6 +87,7 @@ function backendFake(): BackendFake {
     sendInput: vi.fn(async () => undefined),
     releaseInput: vi.fn(async () => undefined),
     releaseTarget: vi.fn(),
+    shutdownTarget: vi.fn(async () => undefined),
     dispose: vi.fn(),
     emitFrame: async (frame) => {
       if (!onFrame) throw new Error("capture has not started");
@@ -143,6 +144,132 @@ function h264Frame(marker: number, keyframe = false): DevicePreviewFrame {
 }
 
 describe("DevicePreviewManager resources", () => {
+  it("shuts down one target once, closes its viewers, and preserves the other previews", async () => {
+    const backend = backendFake();
+    vi.mocked(backend.discoverTargets).mockResolvedValue([TARGET, SECOND_TARGET]);
+    let finish!: () => void;
+    vi.mocked(backend.shutdownTarget).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const manager = new DevicePreviewManager({ backend, streamTransport: transportFake() });
+    const id = await createPreview(manager);
+    const second = await manager.create(SECOND_TARGET.targetId);
+    await startJpegStream(manager, "stream", "lease", id);
+    const shutdown = manager.shutdownSimulator(id);
+    const duplicate = manager.shutdownSimulator(id);
+    await expect(manager.create(TARGET.targetId)).rejects.toThrow("正在关机");
+    await expect(startJpegStream(manager, "other", "other-lease", id)).rejects.toThrow("正在关机");
+    expect(backend.shutdownTarget).toHaveBeenCalledExactlyOnceWith(TARGET.targetId);
+    finish();
+    await Promise.all([shutdown, duplicate]);
+    expect(manager.list().previews).toEqual([second]);
+    expect(backend.captureAborted()).toBe(true);
+    expect(manager.hasLease("lease")).toBe(false);
+    manager.close(second.previewId);
+    expect(backend.shutdownTarget).toHaveBeenCalledTimes(1);
+  });
+
+  it("binds a legacy Android preview on its first live frame and never shuts down a replacement at the same port", async () => {
+    const backend = backendFake();
+    vi.mocked(backend.discoverTargets).mockResolvedValue([ANDROID_TARGET]);
+    const original = "ab123456-1234-4321-8765-123456789abc";
+    const replacement = "bc234567-2345-4321-8765-123456789abc";
+    const bootId = vi.fn(() => original);
+    backend.getAndroidBootId = bootId;
+    const events = vi.fn();
+    const manager = new DevicePreviewManager({
+      backend,
+      streamTransport: transportFake(),
+      onEvent: events,
+    });
+    const initial = await manager.create(ANDROID_TARGET.targetId);
+    const restored = new DevicePreviewManager({
+      backend,
+      streamTransport: transportFake(),
+      onEvent: events,
+    });
+    restored.restorePreviews([
+      { ...initial, androidBootId: undefined, supportsShutdown: undefined },
+    ]);
+    expect(restored.list().previews[0]?.supportsShutdown).toBe(false);
+    await expect(restored.shutdownSimulator(initial.previewId)).rejects.toThrow("请先打开设备预览");
+    await restored.startStream({
+      streamId: "android",
+      leaseId: "android-lease",
+      previewId: initial.previewId,
+      format: "h264_annex_b",
+    });
+    await backend.emitFrame(h264Configuration());
+    await backend.emitFrame(h264Frame(0x65, true));
+    expect(restored.list().previews[0]).toMatchObject({
+      androidBootId: original,
+      supportsShutdown: true,
+    });
+    expect(events).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "state",
+        preview: expect.objectContaining({ androidBootId: original, supportsShutdown: true }),
+      }),
+    );
+    bootId.mockReturnValue(replacement);
+    await restored.discoverTargets(true);
+    expect(restored.list().previews[0]?.state).toBe("disconnected");
+    await expect(restored.shutdownSimulator(initial.previewId)).rejects.toThrow("实例已变更");
+    expect(backend.shutdownTarget).not.toHaveBeenCalled();
+    expect(backend.captureAborted()).toBe(true);
+    const fresh = await restored.create(ANDROID_TARGET.targetId);
+    expect(fresh.androidBootId).toBe(replacement);
+    expect(fresh.previewId).not.toBe(initial.previewId);
+    await restored.shutdownSimulator(fresh.previewId);
+    expect(backend.shutdownTarget).toHaveBeenCalledExactlyOnceWith(
+      ANDROID_TARGET.targetId,
+      replacement,
+    );
+  });
+
+  it("preserves the preview on shutdown failure and permits retry", async () => {
+    const backend = backendFake();
+    vi.mocked(backend.shutdownTarget).mockRejectedValueOnce(new Error("simctl failed"));
+    const manager = new DevicePreviewManager({ backend, streamTransport: transportFake() });
+    await expect(manager.shutdownSimulator("missing")).rejects.toThrow("预览不存在");
+    expect(backend.shutdownTarget).not.toHaveBeenCalled();
+    const id = await createPreview(manager);
+    await startJpegStream(manager, "stream", "lease", id);
+    await expect(manager.shutdownSimulator(id)).rejects.toThrow("simctl failed");
+    expect(manager.list().previews[0]?.previewId).toBe(id);
+    expect(manager.hasLease("lease")).toBe(true);
+    await manager.shutdownSimulator(id);
+    expect(backend.shutdownTarget).toHaveBeenCalledTimes(2);
+    expect(manager.list().previews).toEqual([]);
+  });
+
+  it("upgrades restored preview controls and discards an inventory captured before shutdown", async () => {
+    const backend = backendFake();
+    const manager = new DevicePreviewManager({ backend, streamTransport: transportFake() });
+    const original = await manager.create(TARGET.targetId);
+    const restored = new DevicePreviewManager({ backend, streamTransport: transportFake() });
+    restored.restorePreviews([{ ...original, supportsShutdown: undefined }]);
+    expect(restored.list().previews[0]?.supportsShutdown).toBe(true);
+    await restored.shutdownSimulator(original.previewId);
+    expect(backend.shutdownTarget).toHaveBeenCalledExactlyOnceWith(TARGET.targetId);
+
+    let publish!: (targets: DevicePreviewTarget[]) => void;
+    vi.mocked(backend.discoverTargets).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          publish = resolve;
+        }),
+    );
+    const inventory = manager.discoverTargets();
+    await manager.shutdownSimulator(original.previewId);
+    publish([TARGET]);
+    expect(await inventory).toEqual([]);
+    vi.mocked(backend.discoverTargets).mockResolvedValue([]);
+    await expect(manager.create(TARGET.targetId)).rejects.toThrow("没有找到");
+  });
   it("reports initial simulator tool preparation while it is pending", async () => {
     const backend = backendFake();
     const preparing = vi.fn().mockReturnValue(true);

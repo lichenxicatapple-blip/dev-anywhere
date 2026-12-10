@@ -608,6 +608,7 @@ export class ScrcpyVideoAdapter {
     serial: string,
     signal: AbortSignal,
     onPacket: (packet: ScrcpyVideoPacket) => void | Promise<void>,
+    transportId?: string,
   ): Promise<void> {
     if (!validSerial(serial)) {
       throw new ScrcpyVideoAdapterError("invalid-input", "Invalid Android device serial");
@@ -628,21 +629,22 @@ export class ScrcpyVideoAdapter {
     let activeControl: ActiveControlSocket | null = null;
     let primaryError: unknown;
     const cleanupErrors: unknown[] = [];
+    const target = transportId ? ["-t", transportId] : ["-s", serial];
 
     try {
       await this.runAdb(
-        ["-s", serial, "push", installation.serverPath, remoteServerPath],
+        [...target, "push", installation.serverPath, remoteServerPath],
         PUSH_TIMEOUT_MS,
         signal,
       );
       const forward = await this.runAdb(
-        ["-s", serial, "forward", "tcp:0", `localabstract:${socketName}`],
+        [...target, "forward", "tcp:0", `localabstract:${socketName}`],
         COMMAND_TIMEOUT_MS,
         signal,
       );
       forwardedPort = this.parseForwardedPort(outputText(forward.stdout));
 
-      child = this.spawnServer(serial, installation.version, scidHex, remoteServerPath);
+      child = this.spawnServer(target, installation.version, scidHex, remoteServerPath);
       const serverErrors = this.collectServerErrors(child);
       const opened = await this.openVideoSocket(forwardedPort, child, signal, serverErrors);
       videoSocket = opened.socket;
@@ -689,7 +691,7 @@ export class ScrcpyVideoAdapter {
       if (forwardedPort !== null) {
         try {
           await this.runAdb(
-            ["-s", serial, "forward", "--remove", `tcp:${forwardedPort}`],
+            [...target, "forward", "--remove", `tcp:${forwardedPort}`],
             COMMAND_TIMEOUT_MS,
           );
         } catch (error) {
@@ -697,10 +699,7 @@ export class ScrcpyVideoAdapter {
         }
       }
       try {
-        await this.runAdb(
-          ["-s", serial, "shell", "rm", "-f", remoteServerPath],
-          COMMAND_TIMEOUT_MS,
-        );
+        await this.runAdb([...target, "shell", "rm", "-f", remoteServerPath], COMMAND_TIMEOUT_MS);
       } catch (error) {
         cleanupErrors.push(error);
       }
@@ -765,7 +764,7 @@ export class ScrcpyVideoAdapter {
   }
 
   private spawnServer(
-    serial: string,
+    target: string[],
     version: string,
     scidHex: string,
     remoteServerPath: string,
@@ -774,8 +773,7 @@ export class ScrcpyVideoAdapter {
       return this.spawn(
         this.adbCommand,
         [
-          "-s",
-          serial,
+          ...target,
           "shell",
           `CLASSPATH=${remoteServerPath}`,
           "app_process",

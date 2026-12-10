@@ -10,14 +10,16 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import type { PreviewPendingOperationKind } from "@/services/preview-pending-operations";
 
 interface DevicePreviewRowProps {
   preview: DevicePreviewSummary;
   selected: boolean;
-  pendingOperation?: "rename" | "reconnect" | "close";
+  pendingOperation?: Exclude<PreviewPendingOperationKind, "create">;
   onRename: () => void;
   onReconnect: () => void;
   onClose: () => void;
+  onShutdown?: () => void;
 }
 
 const STATE_STYLE: Record<
@@ -43,6 +45,7 @@ export function DevicePreviewRow({
   onRename,
   onReconnect,
   onClose,
+  onShutdown,
 }: DevicePreviewRowProps) {
   const authoritativeStyle = STATE_STYLE[preview.state];
   const style =
@@ -53,11 +56,11 @@ export function DevicePreviewRow({
           label: "正在重新连接",
           busy: true,
         }
-      : pendingOperation === "close"
+      : pendingOperation === "close" || pendingOperation === "shutdown"
         ? {
             dot: "bg-muted-foreground animate-pulse",
             text: "text-muted-foreground",
-            label: "正在停止",
+            label: pendingOperation === "shutdown" ? "正在关闭模拟器" : "正在停止",
             busy: true,
           }
         : authoritativeStyle;
@@ -150,6 +153,15 @@ export function DevicePreviewRow({
           >
             停止预览
           </DropdownMenuItem>
+          {onShutdown && (
+            <DropdownMenuItem
+              variant="destructive"
+              data-slot="device-preview-row-shutdown-item"
+              onSelect={onShutdown}
+            >
+              关闭模拟器
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </li>

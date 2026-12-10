@@ -22,6 +22,7 @@ function harness(overrides: Partial<Record<keyof DevicePreviewManager, unknown>>
     list: vi.fn(() => ({ epoch: "epoch-1", revision: 1, previews: [] })),
     reconnect: vi.fn(async () => undefined),
     close: vi.fn(),
+    shutdownSimulator: vi.fn(async () => undefined),
     startStream: vi.fn(async () => ({
       streamId: "stream-1",
       leaseId: "lease-1",
@@ -181,6 +182,40 @@ describe("RelayDevicePreviewHandlers", () => {
       previewId: "preview-1",
       success: true,
     });
+  });
+
+  it("shuts down a simulator once across duplicate requests and rejects retargeting", async () => {
+    const { handlers, manager, sent } = harness();
+    const request = {
+      type: "device_preview_shutdown_request",
+      scope: previewScope,
+      requestId: "first",
+      operationId: "op",
+      previewId: "device-1",
+    } as const;
+    await Promise.all([
+      handlers.onShutdown(request),
+      handlers.onShutdown({ ...request, requestId: "retry" }),
+    ]);
+    await handlers.onShutdown({ ...request, previewId: "device-2", requestId: "conflict" });
+    expect(manager.shutdownSimulator).toHaveBeenCalledExactlyOnceWith("device-1");
+    expect(manager.close).not.toHaveBeenCalled();
+    const result = {
+      type: "device_preview_shutdown_response",
+      scope: previewScope,
+      operationId: "op",
+    };
+    expect(sent).toEqual([
+      { ...result, requestId: "first", previewId: "device-1", success: true },
+      { ...result, requestId: "retry", previewId: "device-1", success: true },
+      expect.objectContaining({
+        ...result,
+        requestId: "conflict",
+        previewId: "device-2",
+        success: false,
+        errorCode: ControlErrorCode.OPERATION_CONFLICT,
+      }),
+    ]);
   });
 
   it("ACKs stream starts and input only after manager acceptance", async () => {

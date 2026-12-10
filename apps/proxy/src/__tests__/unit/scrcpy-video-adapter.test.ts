@@ -220,129 +220,140 @@ describe("ScrcpyVideoAdapter resolution", () => {
 });
 
 describe("ScrcpyVideoAdapter streaming", () => {
-  it("parses split frame headers and payloads, preserves flags, and clamps durations", async () => {
-    const server = await portableServer();
-    const calls: Array<{ command: string; args: readonly string[] }> = [];
-    const execFile = createExecFile(calls);
-    const { child, kill } = fakeChild();
-    const spawn = vi.fn(() => child) as unknown as ScrcpySpawn;
-    const videoSocket = fakeSocket();
-    const controlSocket = fakeSocket();
-    const controlResume = vi.spyOn(controlSocket, "resume");
-    const connect = createSocketPairConnector(videoSocket, controlSocket);
-    const adapter = new ScrcpyVideoAdapter({
-      adbCommand: ADB,
-      serverPath: server,
-      execFile,
-      spawn,
-      connect,
-      randomBytes: () => Buffer.from([0x12, 0x34, 0x56, 0x78]),
-    });
-    const abort = new AbortController();
-    const received: ScrcpyVideoPacket[] = [];
-    const config = annexB(0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xce);
-    const keyframe = annexB(0x65, 1, 2, 3);
-    const shortDelta = annexB(0x41, 4, 5);
-    const longDelta = annexB(0x41, 6, 7);
-    const wire = Buffer.concat([
-      streamMetadata(),
-      packetRecord(CONFIGURATION_FLAG, config),
-      packetRecord(KEYFRAME_FLAG | 1_000_000n, keyframe),
-      packetRecord(1_000_100n, shortDelta),
-      packetRecord(2_000_100n, longDelta),
-    ]);
+  it.each([undefined, "17"])(
+    "streams and cleans up using the original adb selector (transport %s)",
+    async (transportId) => {
+      const selector = transportId ? ["-t", transportId] : ["-s", SERIAL];
+      const server = await portableServer();
+      const calls: Array<{ command: string; args: readonly string[] }> = [];
+      const execFile = createExecFile(calls);
+      const { child, kill } = fakeChild();
+      const spawn = vi.fn(() => child) as unknown as ScrcpySpawn;
+      const videoSocket = fakeSocket();
+      const controlSocket = fakeSocket();
+      const controlResume = vi.spyOn(controlSocket, "resume");
+      const connect = createSocketPairConnector(videoSocket, controlSocket);
+      const adapter = new ScrcpyVideoAdapter({
+        adbCommand: ADB,
+        serverPath: server,
+        execFile,
+        spawn,
+        connect,
+        randomBytes: () => Buffer.from([0x12, 0x34, 0x56, 0x78]),
+      });
+      const abort = new AbortController();
+      const received: ScrcpyVideoPacket[] = [];
+      const config = annexB(0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xce);
+      const keyframe = annexB(0x65, 1, 2, 3);
+      const shortDelta = annexB(0x41, 4, 5);
+      const longDelta = annexB(0x41, 6, 7);
+      const wire = Buffer.concat([
+        streamMetadata(),
+        packetRecord(CONFIGURATION_FLAG, config),
+        packetRecord(KEYFRAME_FLAG | 1_000_000n, keyframe),
+        packetRecord(1_000_100n, shortDelta),
+        packetRecord(2_000_100n, longDelta),
+      ]);
 
-    const streaming = adapter.stream(SERIAL, abort.signal, (packet) => {
-      received.push(packet);
-      if (received.length === 4) abort.abort();
-    });
-    await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(1));
-    videoSocket.write(Buffer.from([0]));
-    await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(2));
-    writeInPieces(videoSocket, wire);
-    await expect(streaming).resolves.toBeUndefined();
+      const streaming = adapter.stream(
+        SERIAL,
+        abort.signal,
+        (packet) => {
+          received.push(packet);
+          if (received.length === 4) abort.abort();
+        },
+        transportId,
+      );
+      await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(1));
+      videoSocket.write(Buffer.from([0]));
+      await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(2));
+      writeInPieces(videoSocket, wire);
+      await expect(streaming).resolves.toBeUndefined();
 
-    expect(received).toEqual([
-      {
-        kind: "configuration",
-        keyframe: false,
-        durationMs: 0,
-        data: config,
-      },
-      {
-        kind: "frame",
-        keyframe: true,
-        durationMs: 33,
-        data: keyframe,
-      },
-      {
-        kind: "frame",
-        keyframe: false,
-        durationMs: 1,
-        data: shortDelta,
-      },
-      {
-        kind: "frame",
-        keyframe: false,
-        durationMs: 66,
-        data: longDelta,
-      },
-    ]);
-    expect(connect).toHaveBeenNthCalledWith(1, { host: "127.0.0.1", port: FORWARDED_PORT });
-    expect(connect).toHaveBeenNthCalledWith(2, { host: "127.0.0.1", port: FORWARDED_PORT });
-    expect(controlResume).toHaveBeenCalled();
-    expect(spawn).toHaveBeenCalledOnce();
-    const [spawnCommand, spawnArgs, spawnOptions] = vi.mocked(spawn).mock.calls[0]!;
-    expect(spawnCommand).toBe(ADB);
-    expect(spawnOptions).toMatchObject({ shell: false, stdio: ["ignore", "pipe", "pipe"] });
-    expect(spawnArgs).toEqual(
-      expect.arrayContaining([
-        "audio=false",
-        "control=true",
-        "clipboard_autosync=false",
-        "max_size=720",
-        "max_fps=30",
-        "video_bit_rate=4000000",
-        "video_codec_options=i-frame-interval=1",
-        "send_device_meta=false",
-        "send_dummy_byte=true",
-        "send_stream_meta=true",
-        "send_frame_meta=true",
-      ]),
-    );
-    expect(calls).toEqual(
-      expect.arrayContaining([
+      expect(received).toEqual([
         {
-          command: ADB,
-          args: [
-            "-s",
-            SERIAL,
-            "push",
-            await realpath(server),
-            `/data/local/tmp/dev-anywhere-scrcpy-${SCID}.jar`,
-          ],
+          kind: "configuration",
+          keyframe: false,
+          durationMs: 0,
+          data: config,
         },
         {
-          command: ADB,
-          args: ["-s", SERIAL, "forward", "--remove", `tcp:${FORWARDED_PORT}`],
+          kind: "frame",
+          keyframe: true,
+          durationMs: 33,
+          data: keyframe,
         },
         {
-          command: ADB,
-          args: [
-            "-s",
-            SERIAL,
-            "shell",
-            "rm",
-            "-f",
-            `/data/local/tmp/dev-anywhere-scrcpy-${SCID}.jar`,
-          ],
+          kind: "frame",
+          keyframe: false,
+          durationMs: 1,
+          data: shortDelta,
         },
-      ]),
-    );
-    expect(kill).toHaveBeenCalledWith("SIGKILL");
-    expect(videoSocket.destroyed).toBe(true);
-    expect(controlSocket.destroyed).toBe(true);
-  });
+        {
+          kind: "frame",
+          keyframe: false,
+          durationMs: 66,
+          data: longDelta,
+        },
+      ]);
+      expect(connect).toHaveBeenNthCalledWith(1, { host: "127.0.0.1", port: FORWARDED_PORT });
+      expect(connect).toHaveBeenNthCalledWith(2, { host: "127.0.0.1", port: FORWARDED_PORT });
+      expect(controlResume).toHaveBeenCalled();
+      expect(spawn).toHaveBeenCalledOnce();
+      const [spawnCommand, spawnArgs, spawnOptions] = vi.mocked(spawn).mock.calls[0]!;
+      expect(spawnCommand).toBe(ADB);
+      expect(spawnArgs.slice(0, 2)).toEqual(selector);
+      expect(calls.every(({ args }) => args[0] === selector[0] && args[1] === selector[1])).toBe(
+        true,
+      );
+      expect(spawnOptions).toMatchObject({ shell: false, stdio: ["ignore", "pipe", "pipe"] });
+      expect(spawnArgs).toEqual(
+        expect.arrayContaining([
+          "audio=false",
+          "control=true",
+          "clipboard_autosync=false",
+          "max_size=720",
+          "max_fps=30",
+          "video_bit_rate=4000000",
+          "video_codec_options=i-frame-interval=1",
+          "send_device_meta=false",
+          "send_dummy_byte=true",
+          "send_stream_meta=true",
+          "send_frame_meta=true",
+        ]),
+      );
+      expect(calls).toEqual(
+        expect.arrayContaining([
+          {
+            command: ADB,
+            args: [
+              ...selector,
+              "push",
+              await realpath(server),
+              `/data/local/tmp/dev-anywhere-scrcpy-${SCID}.jar`,
+            ],
+          },
+          {
+            command: ADB,
+            args: [...selector, "forward", "--remove", `tcp:${FORWARDED_PORT}`],
+          },
+          {
+            command: ADB,
+            args: [
+              ...selector,
+              "shell",
+              "rm",
+              "-f",
+              `/data/local/tmp/dev-anywhere-scrcpy-${SCID}.jar`,
+            ],
+          },
+        ]),
+      );
+      expect(kill).toHaveBeenCalledWith("SIGKILL");
+      expect(videoSocket.destroyed).toBe(true);
+      expect(controlSocket.destroyed).toBe(true);
+    },
+  );
 
   it("rejects oversized packets before buffering their payload and still cleans up", async () => {
     const server = await portableServer();

@@ -105,6 +105,7 @@ function backendFake() {
     ),
     releaseInput: vi.fn(async () => undefined),
     releaseTarget: vi.fn(),
+    shutdownTarget: vi.fn(async () => undefined),
     dispose: vi.fn(async () => undefined),
   } satisfies DevicePreviewBackend;
   return { backend, captureSignals, frameCallbacks };

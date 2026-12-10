@@ -180,6 +180,13 @@ function createFakeRelay(initialScope: PreviewScope) {
         success: true,
       }),
     ),
+    shutdownDevicePreview: vi.fn<PreviewControllerRelay["shutdownDevicePreview"]>(
+      async (_scope, previewId, options) => ({
+        operationId: options.operationId,
+        previewId,
+        success: true,
+      }),
+    ),
   } satisfies PreviewControllerRelay;
   return {
     api,
@@ -1751,13 +1758,24 @@ describe("PreviewController operations", () => {
     await controller.closeDevicePreview(scope, "device-1", {
       operationId: "device-close-1",
     });
+    await controller.shutdownDevicePreview(scope, "device-1", {
+      operationId: "device-shutdown-1",
+    });
 
     expect(fake.api.renameDevicePreview.mock.calls[0]?.[3]?.operationId).toBe("device-rename-1");
     expect(fake.api.reconnectDevicePreview.mock.calls[0]?.[2]?.operationId).toBe(
       "device-reconnect-1",
     );
     expect(fake.api.closeDevicePreview.mock.calls[0]?.[2]?.operationId).toBe("device-close-1");
-    expect(fake.api.requestDevicePreviewList).toHaveBeenCalledTimes(3);
+    expect(fake.api.shutdownDevicePreview).toHaveBeenCalledWith(
+      scope,
+      "device-1",
+      expect.objectContaining({
+        operationId: "device-shutdown-1",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(fake.api.requestDevicePreviewList).toHaveBeenCalledTimes(4);
     expect(usePreviewOperationStore.getState().registry.operations).toEqual([]);
   });
 });

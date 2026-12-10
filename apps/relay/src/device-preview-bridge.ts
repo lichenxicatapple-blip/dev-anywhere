@@ -801,6 +801,22 @@ export class DevicePreviewBridge {
           "device_preview_close_response",
         );
         return true;
+      case "device_preview_shutdown_request":
+        this.sendClient(
+          clientWs,
+          serializeControl({
+            type: "device_preview_shutdown_response",
+            requestId: message.requestId,
+            scope: message.scope,
+            operationId: message.operationId,
+            previewId: message.previewId,
+            success: false,
+            error,
+            errorCode,
+          }),
+          "device_preview_shutdown_response",
+        );
+        return true;
       case "device_preview_list_request":
         return false;
     }
@@ -812,7 +828,11 @@ export class DevicePreviewBridge {
     message: DevicePreviewResponseMessage,
     raw: string,
   ): void {
-    if (message.type === "device_preview_close_response" && message.success) {
+    if (
+      (message.type === "device_preview_close_response" ||
+        message.type === "device_preview_shutdown_response") &&
+      message.success
+    ) {
       // The current Proxy's authoritative resource cleanup applies even if the requesting
       // browser disconnected and its exact response route has become a tombstone.
       this.stopPreviewStreams(proxyId, message.previewId, "preview_closed");

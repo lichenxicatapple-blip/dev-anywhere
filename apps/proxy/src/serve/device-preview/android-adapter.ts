@@ -4,12 +4,16 @@ import { environmentValue, normalizeProcessEnvironment } from "../../common/exec
 
 const ADB_TIMEOUT_MS = 5_000;
 const ADB_OUTPUT_LIMIT_BYTES = 1024 * 1024;
+const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+const SHUTDOWN_ACCEPTED = "dev-anywhere-shutdown";
 
 export type AndroidDisplayRotation = 0 | 90 | 180 | 270;
 
 interface AndroidEmulatorDevice {
   platform: "android";
   serial: string;
+  transportId?: string;
+  bootId?: string;
   model: string;
   apiLevel: number;
   release: string;
@@ -17,6 +21,8 @@ interface AndroidEmulatorDevice {
   height: number;
   rotation: AndroidDisplayRotation;
 }
+
+type RunInputCommand = (args: string[]) => Promise<string>;
 
 export type AndroidEmulatorInput =
   | { type: "home" }
@@ -57,6 +63,7 @@ interface DisplayMetrics {
 
 interface ListedDevice {
   serial: string;
+  transportId?: string;
   modelHint?: string;
 }
 
@@ -88,7 +95,7 @@ function defaultExecFile(
       { ...options, encoding: "buffer" },
       (error, stdout, stderr) => {
         if (error) {
-          reject(error);
+          reject(Object.assign(error, { stdout, stderr }));
           return;
         }
         resolve({ stdout, stderr });
@@ -174,7 +181,8 @@ function parseDeviceList(output: string): ListedDevice[] {
     if (!serial || !validEmulatorSerial(serial) || seen.has(serial)) continue;
     seen.add(serial);
     const modelHint = /(?:^|\s)model:([^\s]+)/u.exec(match[2] ?? "")?.[1]?.replaceAll("_", " ");
-    devices.push({ serial, ...(modelHint ? { modelHint } : {}) });
+    const transportId = /(?:^|\s)transport_id:([1-9]\d*)(?:\s|$)/u.exec(match[2] ?? "")?.[1];
+    devices.push({ serial, transportId, ...(modelHint ? { modelHint } : {}) });
   }
   return devices;
 }
@@ -303,9 +311,25 @@ export class AndroidEmulatorAdapter {
           );
         }
 
+        let bootId: string | undefined;
+        if (entry.transportId) {
+          try {
+            const result = await this.execFile(
+              command,
+              ["-t", entry.transportId, "shell", "cat", "/proc/sys/kernel/random/boot_id"],
+              this.execOptions(),
+            );
+            const id = outputText(result.stdout).trim();
+            if (BOOT_ID.test(id)) bootId = id;
+          } catch {
+            /* Viewing still works when the guest does not expose its boot identity. */
+          }
+        }
         discovered.push({
           platform: "android",
           serial: entry.serial,
+          transportId: entry.transportId,
+          bootId,
           model: model || entry.modelHint || entry.serial,
           apiLevel,
           release,
@@ -316,7 +340,8 @@ export class AndroidEmulatorAdapter {
         // offline. Keep only a previously verified snapshot; a first-seen unverifiable device is
         // still excluded from the allow-list.
         const previous = previousDevices.get(entry.serial);
-        if (previous) discovered.push({ ...previous });
+        if (previous && previous.transportId === entry.transportId)
+          discovered.push({ ...previous });
       }
     }
 
@@ -327,9 +352,45 @@ export class AndroidEmulatorAdapter {
     return discovered.map((device) => ({ ...device }));
   }
 
-  sendInput(serial: string, input: AndroidEmulatorInput): Promise<void> {
+  async shutdownDevice(serial: string, expectedBootId: string): Promise<void> {
+    const device = this.requireAllowedDevice(serial);
+    if (
+      !device.transportId ||
+      !expectedBootId ||
+      !BOOT_ID.test(expectedBootId) ||
+      device.bootId !== expectedBootId
+    ) {
+      throw new Error("Android 模拟器的启动实例已变更或无法确认，请重新创建设备预览");
+    }
+    const adb = await this.requireCommand();
+    const target = ["-t", device.transportId];
+    // Port-based emulator console commands can reach a replacement AVD. Check the kernel
+    // boot ID inside the same transport-bound shell that orders the guest to power off.
+    const script = `[ "$(cat /proc/sys/kernel/random/boot_id)" = "${expectedBootId}" ] && [ "$(getprop ro.boot.qemu)" = 1 ] || exit 42; echo ${SHUTDOWN_ACCEPTED}; svc power shutdown`;
+    const options = { ...this.execOptions(), timeout: 15_000 };
+    try {
+      const result = await this.execFile(adb, [...target, "shell", script], options);
+      if (outputText(result.stdout).trim() !== SHUTDOWN_ACCEPTED)
+        throw new Error("模拟器未确认关机请求");
+    } catch (error) {
+      // adb shell exits 255 when the guest shuts down before sending its exit status.
+      const failure = error as { code?: number; stdout?: Buffer | string };
+      if (failure.code !== 255 || outputText(failure.stdout ?? "").trim() !== SHUTDOWN_ACCEPTED) {
+        if (failure.code === 42)
+          throw new Error("模拟器启动实例已变更，已取消关机", { cause: error });
+        throw error;
+      }
+    }
+    await this.execFile(adb, [...target, "wait-for-disconnect"], options);
+    if (this.allowedDevices.get(serial)?.bootId === expectedBootId)
+      this.allowedDevices.delete(serial);
+  }
+
+  sendInput(serial: string, input: AndroidEmulatorInput, transportId?: string): Promise<void> {
     const previous = this.inputQueues.get(serial) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(() => this.performInput(serial, input));
+    const current = previous
+      .catch(() => undefined)
+      .then(() => this.performInput(serial, input, transportId));
     this.inputQueues.set(serial, current);
     void current.then(
       () => {
@@ -342,14 +403,21 @@ export class AndroidEmulatorAdapter {
     return current;
   }
 
-  private async performInput(serial: string, input: AndroidEmulatorInput): Promise<void> {
-    this.requireAllowedDevice(serial);
+  private async performInput(
+    serial: string,
+    input: AndroidEmulatorInput,
+    transportId?: string,
+  ): Promise<void> {
+    const device = this.requireAllowedDevice(serial);
+    if (transportId && transportId !== device.transportId)
+      throw new Error("Android 模拟器连接已变更");
+    const run: RunInputCommand = (args) => this.adbText(serial, args, transportId);
     switch (input.type) {
       case "home":
-        await this.adbText(serial, ["shell", "input", "keyevent", "KEYCODE_HOME"]);
+        await run(["shell", "input", "keyevent", "KEYCODE_HOME"]);
         return;
       case "back":
-        await this.adbText(serial, ["shell", "input", "keyevent", "KEYCODE_BACK"]);
+        await run(["shell", "input", "keyevent", "KEYCODE_BACK"]);
         return;
       case "rotate":
         if (![0, 90, 180, 270].includes(input.rotation)) {
@@ -358,17 +426,17 @@ export class AndroidEmulatorAdapter {
             "Android rotation must be 0, 90, 180, or 270 degrees",
           );
         }
-        await this.lockRotation(serial, input.rotation / 90);
+        await this.lockRotation(run, input.rotation / 90);
         return;
       case "free":
-        await this.enableAutomaticRotation(serial);
+        await this.enableAutomaticRotation(run);
         return;
     }
   }
 
-  private async lockRotation(serial: string, quarterTurns: number): Promise<void> {
+  private async lockRotation(run: RunInputCommand, quarterTurns: number): Promise<void> {
     try {
-      await this.adbText(serial, ["shell", "wm", "fixed-to-user-rotation", "enabled"]);
+      await run(["shell", "wm", "fixed-to-user-rotation", "enabled"]);
     } catch (error) {
       throw new AndroidEmulatorAdapterError(
         "input-failed",
@@ -378,10 +446,10 @@ export class AndroidEmulatorAdapter {
     }
 
     try {
-      await this.adbText(serial, ["shell", "wm", "user-rotation", "lock", String(quarterTurns)]);
+      await run(["shell", "wm", "user-rotation", "lock", String(quarterTurns)]);
     } catch (error) {
       try {
-        await this.adbText(serial, ["shell", "wm", "fixed-to-user-rotation", "default"]);
+        await run(["shell", "wm", "fixed-to-user-rotation", "default"]);
       } catch (rollbackError) {
         throw new AndroidEmulatorAdapterError(
           "input-failed",
@@ -397,9 +465,9 @@ export class AndroidEmulatorAdapter {
     }
   }
 
-  private async enableAutomaticRotation(serial: string): Promise<void> {
+  private async enableAutomaticRotation(run: RunInputCommand): Promise<void> {
     try {
-      await this.adbText(serial, ["shell", "wm", "fixed-to-user-rotation", "default"]);
+      await run(["shell", "wm", "fixed-to-user-rotation", "default"]);
     } catch (error) {
       throw new AndroidEmulatorAdapterError(
         "input-failed",
@@ -411,10 +479,10 @@ export class AndroidEmulatorAdapter {
     try {
       // Keep this last: user-rotation free enables Android's sensor orientation listener
       // after fixed-to-user-rotation has stopped overriding app orientation requests.
-      await this.adbText(serial, ["shell", "wm", "user-rotation", "free"]);
+      await run(["shell", "wm", "user-rotation", "free"]);
     } catch (error) {
       try {
-        await this.adbText(serial, ["shell", "wm", "fixed-to-user-rotation", "enabled"]);
+        await run(["shell", "wm", "fixed-to-user-rotation", "enabled"]);
       } catch (rollbackError) {
         throw new AndroidEmulatorAdapterError(
           "input-failed",
@@ -470,7 +538,11 @@ export class AndroidEmulatorAdapter {
     };
   }
 
-  private async adbText(serial: string, args: readonly string[]): Promise<string> {
+  private async adbText(
+    serial: string,
+    args: readonly string[],
+    transportId?: string,
+  ): Promise<string> {
     if (!validEmulatorSerial(serial)) {
       throw new AndroidEmulatorAdapterError(
         "device-not-allowed",
@@ -478,7 +550,8 @@ export class AndroidEmulatorAdapter {
       );
     }
     const command = await this.requireCommand();
-    const result = await this.execFile(command, ["-s", serial, ...args], this.execOptions());
+    const target = transportId ? ["-t", transportId] : ["-s", serial];
+    const result = await this.execFile(command, [...target, ...args], this.execOptions());
     return outputText(result.stdout);
   }
 

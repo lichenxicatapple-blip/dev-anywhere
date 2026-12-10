@@ -46,6 +46,7 @@ import {
   DevicePreviewStreamProfileSchema,
   DevicePreviewStreamStopReasonSchema,
   DevicePreviewSummarySchema,
+  DevicePreviewListSchema,
   DevicePreviewTargetSchema,
 } from "./device-preview.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
@@ -548,68 +549,28 @@ const DevicePreviewTargetsResponseSchema = z.discriminatedUnion("success", [
   }),
 ]);
 
-const DevicePreviewRenameResponseSchema = z.discriminatedUnion("success", [
-  z.object({
-    type: z.literal("device_preview_rename_response"),
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    operationId: IdSchema,
-    previewId: IdSchema,
-    success: z.literal(true),
-    ...NoRequestErrorShape,
-  }),
-  z.object({
-    type: z.literal("device_preview_rename_response"),
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    operationId: IdSchema,
-    previewId: IdSchema,
-    success: z.literal(false),
-    ...RequiredRequestErrorShape,
-  }),
-]);
-
-const DevicePreviewReconnectResponseSchema = z.discriminatedUnion("success", [
-  z.object({
-    type: z.literal("device_preview_reconnect_response"),
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    operationId: IdSchema,
-    previewId: IdSchema,
-    success: z.literal(true),
-    ...NoRequestErrorShape,
-  }),
-  z.object({
-    type: z.literal("device_preview_reconnect_response"),
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    operationId: IdSchema,
-    previewId: IdSchema,
-    success: z.literal(false),
-    ...RequiredRequestErrorShape,
-  }),
-]);
-
-const DevicePreviewCloseResponseSchema = z.discriminatedUnion("success", [
-  z.object({
-    type: z.literal("device_preview_close_response"),
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    operationId: IdSchema,
-    previewId: IdSchema,
-    success: z.literal(true),
-    ...NoRequestErrorShape,
-  }),
-  z.object({
-    type: z.literal("device_preview_close_response"),
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    operationId: IdSchema,
-    previewId: IdSchema,
-    success: z.literal(false),
-    ...RequiredRequestErrorShape,
-  }),
-]);
+function devicePreviewMutationResponse<T extends string>(type: T) {
+  return z.discriminatedUnion("success", [
+    z.object({
+      type: z.literal(type),
+      ...RequiredRequestIdShape,
+      scope: PreviewScopeSchema,
+      operationId: IdSchema,
+      previewId: IdSchema,
+      success: z.literal(true),
+      ...NoRequestErrorShape,
+    }),
+    z.object({
+      type: z.literal(type),
+      ...RequiredRequestIdShape,
+      scope: PreviewScopeSchema,
+      operationId: IdSchema,
+      previewId: IdSchema,
+      success: z.literal(false),
+      ...RequiredRequestErrorShape,
+    }),
+  ]);
+}
 
 const DevicePreviewStreamUrlResponseSchema = z.discriminatedUnion("success", [
   z.object({
@@ -1340,7 +1301,7 @@ const relayControlDefinitions = [
       scope: PreviewScopeSchema,
       epoch: IdSchema,
       revision: z.number().int().nonnegative(),
-      previews: z.array(DevicePreviewSummarySchema).max(1_024),
+      previews: DevicePreviewListSchema,
     },
     "proxy_to_client",
   ),
@@ -1357,7 +1318,7 @@ const relayControlDefinitions = [
   ),
   controlSchema(
     "device_preview_rename_response",
-    DevicePreviewRenameResponseSchema,
+    devicePreviewMutationResponse("device_preview_rename_response"),
     "proxy_to_client",
   ),
   strictControl(
@@ -1372,7 +1333,7 @@ const relayControlDefinitions = [
   ),
   controlSchema(
     "device_preview_reconnect_response",
-    DevicePreviewReconnectResponseSchema,
+    devicePreviewMutationResponse("device_preview_reconnect_response"),
     "proxy_to_client",
   ),
   strictControl(
@@ -1387,7 +1348,22 @@ const relayControlDefinitions = [
   ),
   controlSchema(
     "device_preview_close_response",
-    DevicePreviewCloseResponseSchema,
+    devicePreviewMutationResponse("device_preview_close_response"),
+    "proxy_to_client",
+  ),
+  strictControl(
+    "device_preview_shutdown_request",
+    {
+      ...RequiredRequestIdShape,
+      scope: PreviewScopeSchema,
+      operationId: IdSchema,
+      previewId: IdSchema,
+    },
+    "client_to_proxy",
+  ),
+  controlSchema(
+    "device_preview_shutdown_response",
+    devicePreviewMutationResponse("device_preview_shutdown_response"),
     "proxy_to_client",
   ),
   control("device_preview_state_event", {

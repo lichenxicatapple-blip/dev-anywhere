@@ -724,8 +724,6 @@ export function DevicePreviewPage() {
           <p className="truncate text-sm font-medium">{preview.name}</p>
           <p className="truncate text-xs text-muted-foreground">
             {preview.model} · {preview.platform === "ios" ? "iOS" : "Android"} {preview.osVersion}
-            {streamStatus === "streaming" &&
-              (streamTransport === "direct" ? " · 局域网直连" : " · Relay")}
           </p>
         </div>
         {preview.interactive &&

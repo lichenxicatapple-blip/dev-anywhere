@@ -2,9 +2,8 @@ import type { Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
-import { z } from "zod";
 import {
-  DevicePreviewSummarySchema,
+  DevicePreviewListSchema,
   type DevicePreviewSummary,
   type RelayControlMessage,
 } from "@dev-anywhere/shared";
@@ -25,10 +24,7 @@ export class DevicePreviewHandoffStore {
 
   read(): DevicePreviewSummary[] {
     if (!existsSync(this.path)) return [];
-    const records = z
-      .array(DevicePreviewSummarySchema)
-      .max(16)
-      .parse(JSON.parse(readFileSync(this.path, "utf8")));
+    const records = DevicePreviewListSchema.parse(JSON.parse(readFileSync(this.path, "utf8")));
     for (const preview of records) this.ids.add(preview.previewId);
     return records;
   }
@@ -38,9 +34,22 @@ export class DevicePreviewHandoffStore {
     this.save(records);
   }
 
+  /** Recover a retired owner's interrupted handoff before removing its checkpoint. */
+  recoverFrom(previousPath: string): void {
+    const previous = new DevicePreviewHandoffStore(previousPath);
+    const records = previous.read();
+    if (!records.length) return;
+    const byId = new Map(records.map((preview) => [preview.previewId, preview]));
+    for (const preview of this.read()) byId.set(preview.previewId, preview);
+    this.checkpoint([...byId.values()]);
+    previous.save([]);
+  }
+
   save(records: DevicePreviewSummary[]): void {
     if (!this.ids.size) return;
-    const restored = records.filter((p) => this.ids.has(p.previewId));
+    const restored = DevicePreviewListSchema.parse(
+      records.filter((p) => this.ids.has(p.previewId)),
+    );
     if (restored.length)
       atomicWriteFileSync(this.path, JSON.stringify(restored), { mode: 0o600, ensureDir: true });
     else rmSync(this.path, { force: true });
@@ -57,7 +66,7 @@ interface LegacyWorkerOptions {
   onFailure: (error: Error) => void;
 }
 
-/** One transition from the combined v0.14.0 owner. Only existing Web resources keep it alive. */
+/** Transfers device identities while the previous worker continues serving its Web resources. */
 export class LegacyPreviewWorker {
   private readonly pending = new Map<
     string,

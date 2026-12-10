@@ -876,7 +876,7 @@ describe("DevicePreviewBridge backpressure", () => {
 });
 
 describe("DevicePreviewBridge management failures", () => {
-  it("returns a typed Proxy-offline capability failure", () => {
+  it("returns typed Proxy-offline capability and shutdown failures", () => {
     const registry = new RelayRegistry();
     const proxy = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket;
     registry.registerProxy("proxy-1", proxy, "0.9.0");
@@ -899,11 +899,26 @@ describe("DevicePreviewBridge management failures", () => {
         refreshPath: false,
       }),
     ).toBe(true);
+    const shutdown = {
+      type: "device_preview_shutdown_request",
+      requestId: "shutdown-1",
+      operationId: "op",
+      previewId: "preview-1",
+      scope: { proxyId: "proxy-1", bindingId },
+    } as const;
+    expect(bridge.handleClientControl(client, shutdown)).toBe(true);
     expect(sent.map((raw) => JSON.parse(raw))).toEqual([
       {
         type: "device_preview_capability_response",
         requestId: "capability-1",
         scope: { proxyId: "proxy-1", bindingId },
+        success: false,
+        error: "当前开发机不在线",
+        errorCode: "PROXY_OFFLINE",
+      },
+      {
+        ...shutdown,
+        type: "device_preview_shutdown_response",
         success: false,
         error: "当前开发机不在线",
         errorCode: "PROXY_OFFLINE",

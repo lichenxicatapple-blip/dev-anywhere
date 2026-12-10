@@ -11,8 +11,7 @@ import {
 } from "./common/local-ipc-endpoint.js";
 import {
   DEVICE_PREVIEW_HANDOFF_PATH,
-  LEGACY_PREVIEW_WORKER_LOCK,
-  LEGACY_PREVIEW_WORKER_SOCK,
+  PREVIOUS_PREVIEW_WORKERS,
   PREVIEW_WORKER_LOCK,
   PREVIEW_WORKER_SOCK,
   PREVIEWS_PATH,
@@ -68,41 +67,40 @@ async function main(): Promise<void> {
   const store = new DevicePreviewHandoffStore(DEVICE_PREVIEW_HANDOFF_PATH);
   let startupFailure: Error | undefined;
   let listening = false;
-  const legacy =
-    PREVIEW_WORKER_SOCK !== LEGACY_PREVIEW_WORKER_SOCK
-      ? new LegacyPreviewWorker({
-          endpoint: LEGACY_PREVIEW_WORKER_SOCK,
-          lockPath: LEGACY_PREVIEW_WORKER_LOCK,
-          profile: PROFILE_NAME,
-          sendWebEvent: send,
-          onFailure: (error) => {
-            startupFailure = error;
-            if (listening && !stopping) {
-              serviceLogger.warn(
-                { error: error.message },
-                "Reattaching to previous preview worker",
-              );
-              store.checkpoint(runtime.device.list().previews);
-              void stop();
-            }
-          },
-        })
-      : undefined;
+  let legacy: LegacyPreviewWorker | undefined;
+  const onLegacyFailure = (error: Error) => {
+    startupFailure = error;
+    if (listening && !stopping) {
+      serviceLogger.warn({ error: error.message }, "Reattaching to previous preview worker");
+      store.checkpoint(runtime.device.list().previews);
+      void stop();
+    }
+  };
+  for (const previous of PREVIOUS_PREVIEW_WORKERS) {
+    const owner = new LegacyPreviewWorker({
+      endpoint: previous.endpoint,
+      lockPath: previous.lockPath,
+      profile: PROFILE_NAME,
+      sendWebEvent: send,
+      onFailure: onLegacyFailure,
+    });
+    if (await owner.attach()) {
+      legacy = owner;
+      break;
+    }
+    if (previous.checkpoint) store.recoverFrom(previous.checkpoint);
+  }
   const runtime = new PreviewRuntime({
     web: { persistPath: PREVIEWS_PATH, runtimeRoot: PREVIEW_RUN_DIR },
     send,
     webHandoff: legacy,
-    persistRestoredDevices: legacy ? (summaries) => store.save(summaries) : undefined,
+    persistRestoredDevices: (summaries) => store.save(summaries),
   });
-  if (legacy) {
-    runtime.device.restorePreviews(store.read());
-    if (await legacy.attach()) {
-      await legacy.transferDevices((previews) => {
-        runtime.device.restorePreviews(previews);
-        store.checkpoint(runtime.device.list().previews);
-      });
-    }
-  }
+  runtime.device.restorePreviews(store.read());
+  await legacy?.transferDevices((previews) => {
+    runtime.device.restorePreviews(previews);
+    store.checkpoint(runtime.device.list().previews);
+  });
   if (startupFailure) throw startupFailure;
   if (!legacy?.active) await cleanupStalePreviewRuntimes(PREVIEW_RUN_DIR);
   const stop = async (): Promise<void> => {

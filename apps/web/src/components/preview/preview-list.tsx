@@ -21,6 +21,8 @@ interface PreviewDialogTarget {
   readonly scope: PreviewScope;
 }
 
+type PreviewCloseTarget = PreviewDialogTarget & { readonly action: "close" | "shutdown" };
+
 const NO_WEB_PREVIEWS: readonly PreviewSummary[] = Object.freeze([]);
 const NO_DEVICE_PREVIEWS: readonly DevicePreviewSummary[] = Object.freeze([]);
 
@@ -58,14 +60,22 @@ function scopeMatchesTarget(
   );
 }
 
-function targetStillExists(target: PreviewDialogTarget): boolean {
+function canShutdownSimulator(preview: DevicePreviewSummary): boolean {
+  return preview.state === "ready" && preview.supportsShutdown === true;
+}
+
+function targetStillExists(target: PreviewDialogTarget, forShutdown = false): boolean {
   const activeScope = previewController.getActiveScope();
   const authoritative =
     target.kind === "web"
       ? usePreviewStore.getState().authoritative
       : useDevicePreviewStore.getState().authoritative;
   if (!authoritative || !scopeMatchesTarget(target, activeScope, authoritative.scope)) return false;
-  return authoritative.previews.some((preview) => preview.previewId === target.previewId);
+  return authoritative.previews.some(
+    (preview) =>
+      preview.previewId === target.previewId &&
+      (!forShutdown || ("platform" in preview && canShutdownSimulator(preview))),
+  );
 }
 
 function scopeIsStillActive(scope: PreviewScope): boolean {
@@ -93,7 +103,7 @@ export function PreviewList() {
   const deviceMatch = useMatch("/preview/device/:id");
   const navigate = useNavigate();
   const [expanded, setExpanded] = useState(true);
-  const [pendingClose, setPendingClose] = useState<PreviewDialogTarget | null>(null);
+  const [pendingClose, setPendingClose] = useState<PreviewCloseTarget | null>(null);
   const [pendingRename, setPendingRename] = useState<PreviewDialogTarget | null>(null);
 
   const pendingRenameWebPreview =
@@ -115,7 +125,11 @@ export function PreviewList() {
   const pendingDeviceClosePreview =
     pendingClose?.kind === "device" &&
     scopeMatchesTarget(pendingClose, activeScope, deviceAuthoritative?.scope)
-      ? (devicePreviews.find((preview) => preview.previewId === pendingClose.previewId) ?? null)
+      ? (devicePreviews.find(
+          (preview) =>
+            preview.previewId === pendingClose.previewId &&
+            (pendingClose.action !== "shutdown" || canShutdownSimulator(preview)),
+        ) ?? null)
       : null;
 
   useEffect(() => {
@@ -123,7 +137,7 @@ export function PreviewList() {
       setPendingRename((current) => (sameDialogTarget(current, pendingRename) ? null : current));
     }
     if (pendingClose && !pendingWebClosePreview && !pendingDeviceClosePreview) {
-      setPendingClose((current) => (sameDialogTarget(current, pendingClose) ? null : current));
+      setPendingClose((current) => (current === pendingClose ? null : current));
     }
   }, [
     pendingClose,
@@ -133,11 +147,7 @@ export function PreviewList() {
     pendingWebClosePreview,
   ]);
 
-  function pendingOperation(
-    scope: PreviewScope,
-    previewKind: "web" | "device",
-    previewId: string,
-  ): "rename" | "reconnect" | "close" | undefined {
+  function pendingOperation(scope: PreviewScope, previewKind: "web" | "device", previewId: string) {
     return listPreviewPendingOperationsForPreview(
       operationRegistry,
       scope,
@@ -179,7 +189,7 @@ export function PreviewList() {
     throw new Error(result.error);
   }
 
-  async function closePreview(target: PreviewDialogTarget): Promise<void> {
+  async function closePreview(target: PreviewCloseTarget): Promise<void> {
     if (!targetStillExists(target)) return;
     try {
       const result = await previewController.closeWebPreview(target.scope, target.previewId);
@@ -188,7 +198,7 @@ export function PreviewList() {
         toast.error(result.error);
         return;
       }
-      setPendingClose((current) => (sameDialogTarget(current, target) ? null : current));
+      setPendingClose((current) => (current === target ? null : current));
     } catch (error) {
       if (!scopeIsStillActive(target.scope)) return;
       toast.error(error instanceof Error ? error.message : "无法关闭网页预览");
@@ -207,20 +217,25 @@ export function PreviewList() {
     }
   }
 
-  async function closeDevicePreview(target: PreviewDialogTarget): Promise<void> {
-    if (!targetStillExists(target)) return;
+  async function closeDevicePreview(target: PreviewCloseTarget): Promise<void> {
+    const shutdown = target.action === "shutdown";
+    if (!targetStillExists(target, shutdown)) return;
     try {
-      const result = await previewController.closeDevicePreview(target.scope, target.previewId);
+      const result = shutdown
+        ? await previewController.shutdownDevicePreview(target.scope, target.previewId)
+        : await previewController.closeDevicePreview(target.scope, target.previewId);
       if (!scopeIsStillActive(target.scope)) return;
       if (!result.success) {
         toast.error(result.error);
         return;
       }
-      setPendingClose((current) => (sameDialogTarget(current, target) ? null : current));
+      setPendingClose((current) => (current === target ? null : current));
       if (deviceMatch?.params.id === target.previewId) navigate("/sessions");
     } catch (error) {
       if (!scopeIsStillActive(target.scope)) return;
-      toast.error(error instanceof Error ? error.message : "无法停止模拟器预览");
+      toast.error(
+        error instanceof Error ? error.message : shutdown ? "无法关闭模拟器" : "无法停止模拟器预览",
+      );
     }
   }
 
@@ -229,7 +244,12 @@ export function PreviewList() {
     pendingOperation(pendingClose.scope, "web", pendingClose.previewId) === "close";
   const pendingDeviceCloseOperation =
     pendingClose?.kind === "device" &&
-    pendingOperation(pendingClose.scope, "device", pendingClose.previewId) === "close";
+    pendingOperation(pendingClose.scope, "device", pendingClose.previewId) === pendingClose.action;
+
+  function openDeviceClose(previewId: string, action: PreviewCloseTarget["action"]): void {
+    if (deviceScope)
+      setPendingClose({ ...createDialogTarget("device", previewId, deviceScope), action });
+  }
 
   const renameTarget = pendingRename;
   const closeTarget = pendingClose;
@@ -259,7 +279,11 @@ export function PreviewList() {
               void reconnectPreview(createDialogTarget("web", preview.previewId, webScope))
             }
             onClose={() =>
-              webScope && setPendingClose(createDialogTarget("web", preview.previewId, webScope))
+              webScope &&
+              setPendingClose({
+                ...createDialogTarget("web", preview.previewId, webScope),
+                action: "close",
+              })
             }
           />
         ))}
@@ -281,9 +305,11 @@ export function PreviewList() {
                 createDialogTarget("device", preview.previewId, deviceScope),
               )
             }
-            onClose={() =>
-              deviceScope &&
-              setPendingClose(createDialogTarget("device", preview.previewId, deviceScope))
+            onClose={() => openDeviceClose(preview.previewId, "close")}
+            onShutdown={
+              canShutdownSimulator(preview)
+                ? () => openDeviceClose(preview.previewId, "shutdown")
+                : undefined
             }
           />
         ))}
@@ -311,17 +337,18 @@ export function PreviewList() {
         closing={pendingWebClose}
         onOpenChange={(open) => {
           if (!open && !pendingWebClose && closeTarget) {
-            setPendingClose((current) => (sameDialogTarget(current, closeTarget) ? null : current));
+            setPendingClose((current) => (current === closeTarget ? null : current));
           }
         }}
         onConfirm={() => closeTarget && void closePreview(closeTarget)}
       />
       <DevicePreviewCloseDialog
         preview={pendingDeviceClosePreview}
+        action={closeTarget?.action ?? "close"}
         closing={pendingDeviceCloseOperation}
         onOpenChange={(open) => {
           if (!open && !pendingDeviceCloseOperation && closeTarget) {
-            setPendingClose((current) => (sameDialogTarget(current, closeTarget) ? null : current));
+            setPendingClose((current) => (current === closeTarget ? null : current));
           }
         }}
         onConfirm={() => closeTarget && void closeDevicePreview(closeTarget)}
