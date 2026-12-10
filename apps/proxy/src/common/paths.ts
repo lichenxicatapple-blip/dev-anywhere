@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { supportsManagedIdbCompanion } from "./ios-preview-host.js";
 import { isAgentCliInvocationName } from "../cli-args.js";
 
 // 所有 dev-anywhere 文件路径的集中定义
@@ -211,8 +212,17 @@ export const HISTORY_METADATA_PATH = PROFILE_PATHS.historyMetadataPath;
 export const PREVIEWS_PATH = PROFILE_PATHS.previewsPath;
 export const HOOK_REGISTRY_PATH = PROFILE_PATHS.hookRegistryPath;
 export const PREVIEW_RUN_DIR = PROFILE_PATHS.previewRunDir;
-export const PREVIEW_WORKER_SOCK = PROFILE_PATHS.previewWorkerSock;
-export const PREVIEW_WORKER_LOCK = PROFILE_PATHS.previewWorkerLock;
+// The old macOS worker hosts the retired simulator backend as well as live Web tunnels.
+// Other platforms keep their existing worker, including across this release.
+export const LEGACY_PREVIEW_WORKER_SOCK = PROFILE_PATHS.previewWorkerSock;
+export const LEGACY_PREVIEW_WORKER_LOCK = PROFILE_PATHS.previewWorkerLock;
+export const PREVIEW_WORKER_SOCK = supportsManagedIdbCompanion()
+  ? localIpcEndpointPath(`${RUN_DIR}/preview2.sock`)
+  : LEGACY_PREVIEW_WORKER_SOCK;
+export const PREVIEW_WORKER_LOCK = supportsManagedIdbCompanion()
+  ? `${RUN_DIR}/preview2.lock`
+  : LEGACY_PREVIEW_WORKER_LOCK;
+export const DEVICE_PREVIEW_HANDOFF_PATH = `${STATE_DIR}/device-preview-handoff.json`;
 
 // 会话数据
 export const DATA_DIR = PROFILE_PATHS.dataDir;

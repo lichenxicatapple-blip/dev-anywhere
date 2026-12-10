@@ -10,6 +10,9 @@ import {
   setLocalIpcEndpointPermissions,
 } from "./common/local-ipc-endpoint.js";
 import {
+  DEVICE_PREVIEW_HANDOFF_PATH,
+  LEGACY_PREVIEW_WORKER_LOCK,
+  LEGACY_PREVIEW_WORKER_SOCK,
   PREVIEW_WORKER_LOCK,
   PREVIEW_WORKER_SOCK,
   PREVIEWS_PATH,
@@ -31,6 +34,10 @@ import {
 } from "./ipc/preview-worker-protocol.js";
 import { cleanupStalePreviewRuntimes } from "./serve/preview/stale-preview-runtime.js";
 import { PreviewRuntime } from "./serve/preview/preview-runtime.js";
+import {
+  DevicePreviewHandoffStore,
+  LegacyPreviewWorker,
+} from "./serve/preview/legacy-preview-worker.js";
 
 async function main(): Promise<void> {
   ensureProfileWorkspace();
@@ -45,8 +52,6 @@ async function main(): Promise<void> {
   }
   prepareLocalIpcEndpoint(PREVIEW_WORKER_SOCK);
   removeLocalIpcEndpoint(PREVIEW_WORKER_SOCK);
-  await cleanupStalePreviewRuntimes(PREVIEW_RUN_DIR);
-
   let current: Socket | null = null;
   let stopping = false;
   let pendingCommands = 0;
@@ -57,15 +62,53 @@ async function main(): Promise<void> {
       message: RelayControlSchema.parse(JSON.parse(raw)),
     });
   };
+  const send = (raw: string): void => {
+    if (current?.writable) sendToSocket(current, raw);
+  };
+  const store = new DevicePreviewHandoffStore(DEVICE_PREVIEW_HANDOFF_PATH);
+  let startupFailure: Error | undefined;
+  let listening = false;
+  const legacy =
+    PREVIEW_WORKER_SOCK !== LEGACY_PREVIEW_WORKER_SOCK
+      ? new LegacyPreviewWorker({
+          endpoint: LEGACY_PREVIEW_WORKER_SOCK,
+          lockPath: LEGACY_PREVIEW_WORKER_LOCK,
+          profile: PROFILE_NAME,
+          sendWebEvent: send,
+          onFailure: (error) => {
+            startupFailure = error;
+            if (listening && !stopping) {
+              serviceLogger.warn(
+                { error: error.message },
+                "Reattaching to previous preview worker",
+              );
+              store.checkpoint(runtime.device.list().previews);
+              void stop();
+            }
+          },
+        })
+      : undefined;
   const runtime = new PreviewRuntime({
     web: { persistPath: PREVIEWS_PATH, runtimeRoot: PREVIEW_RUN_DIR },
-    send: (raw) => {
-      if (current?.writable) sendToSocket(current, raw);
-    },
+    send,
+    webHandoff: legacy,
+    persistRestoredDevices: legacy ? (summaries) => store.save(summaries) : undefined,
   });
+  if (legacy) {
+    runtime.device.restorePreviews(store.read());
+    if (await legacy.attach()) {
+      await legacy.transferDevices((previews) => {
+        runtime.device.restorePreviews(previews);
+        store.checkpoint(runtime.device.list().previews);
+      });
+    }
+  }
+  if (startupFailure) throw startupFailure;
+  if (!legacy?.active) await cleanupStalePreviewRuntimes(PREVIEW_RUN_DIR);
   const stop = async (): Promise<void> => {
     if (stopping) return;
     stopping = true;
+    legacy?.close();
     for (const socket of sockets) socket.destroy();
     await runtime.shutdown();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -178,6 +221,11 @@ async function main(): Promise<void> {
       resolve();
     });
   });
+  listening = true;
+  if (startupFailure) {
+    await stop();
+    return;
+  }
   setLocalIpcEndpointPermissions(PREVIEW_WORKER_SOCK);
   // A client can disappear between spawning and attaching; an unused runtime must not linger.
   setTimeout(stopIfIdle, 5_000).unref();

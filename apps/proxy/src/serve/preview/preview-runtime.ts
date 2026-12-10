@@ -1,5 +1,9 @@
 import type { Socket } from "node:net";
-import { encodeDevicePreviewH264HttpPacket, serializeControl } from "@dev-anywhere/shared";
+import {
+  encodeDevicePreviewH264HttpPacket,
+  serializeControl,
+  type DevicePreviewSummary,
+} from "@dev-anywhere/shared";
 import type {
   PreviewWorkerRelay,
   PreviewWorkerMessage,
@@ -17,39 +21,48 @@ type WebOptions = ConstructorParameters<typeof PreviewManager>[0];
 
 /** Owns resources, not the Serve connection. Detaching must never close a web tunnel. */
 export class PreviewRuntime {
-  readonly web: PreviewManager;
+  private localWeb?: PreviewManager;
+  private readonly createWeb: () => PreviewManager;
   readonly device: DevicePreviewManager;
   private readonly router: PreviewControlRouter;
   private stream?: DevicePreviewStreamConnection;
   private relay?: PreviewWorkerRelay;
 
-  constructor(options: {
-    web: Omit<WebOptions, "onEvent">;
-    backend?: DevicePreviewBackend;
-    send: (message: string) => void;
-  }) {
+  constructor(
+    private readonly options: {
+      web: Omit<WebOptions, "onEvent">;
+      backend?: DevicePreviewBackend;
+      send: (message: string) => void;
+      webHandoff?: {
+        readonly active: boolean;
+        forward(request: PreviewControlRequest): Promise<string | undefined>;
+      };
+      persistRestoredDevices?: (summaries: DevicePreviewSummary[]) => void;
+    },
+  ) {
     const send = options.send;
-    this.web = new PreviewManager({
-      ...options.web,
-      onEvent: (event) =>
-        send(
-          serializeControl(
-            event.type === "state"
-              ? {
-                  type: "preview_state_event",
-                  epoch: event.epoch,
-                  revision: event.revision,
-                  preview: event.preview,
-                }
-              : {
-                  type: "preview_removed_event",
-                  epoch: event.epoch,
-                  revision: event.revision,
-                  previewId: event.previewId,
-                },
+    this.createWeb = () =>
+      new PreviewManager({
+        ...options.web,
+        onEvent: (event) =>
+          send(
+            serializeControl(
+              event.type === "state"
+                ? {
+                    type: "preview_state_event",
+                    epoch: event.epoch,
+                    revision: event.revision,
+                    preview: event.preview,
+                  }
+                : {
+                    type: "preview_removed_event",
+                    epoch: event.epoch,
+                    revision: event.revision,
+                    previewId: event.previewId,
+                  },
+            ),
           ),
-        ),
-    });
+      });
     this.device = new DevicePreviewManager({
       backend: options.backend ?? new DefaultDevicePreviewBackend(),
       streamTransport: {
@@ -64,7 +77,8 @@ export class PreviewRuntime {
         sendComplete: (payload) =>
           send(serializeControl({ type: "device_preview_stream_complete", ...payload })),
       },
-      onEvent: (event) =>
+      onEvent: (event) => {
+        options.persistRestoredDevices?.(this.device.list().previews);
         send(
           serializeControl(
             event.type === "state"
@@ -81,13 +95,18 @@ export class PreviewRuntime {
                   previewId: event.previewId,
                 },
           ),
-        ),
+        );
+      },
     });
     this.router = new PreviewControlRouter({
       relaySend: send,
-      previewManager: this.web,
+      previewManager: () => this.web,
       devicePreviewManager: this.device,
     });
+  }
+
+  get web(): PreviewManager {
+    return (this.localWeb ??= this.createWeb());
   }
 
   attachDirectMedia(
@@ -179,10 +198,18 @@ export class PreviewRuntime {
       handle: (message) => {
         const receivedGeneration = generation;
         const receivedRouter = router;
-        return Promise.resolve().then(() => {
-          if (isCurrent() && generation === receivedGeneration) {
-            return receivedRouter?.handle(message);
+        return Promise.resolve().then(async () => {
+          if (!isCurrent() || generation !== receivedGeneration || !receivedRouter) return;
+          const legacy = this.options.webHandoff;
+          if (legacy?.active && message.type.startsWith("preview_")) {
+            const result = await legacy.forward(message);
+            if (!isCurrent() || generation !== receivedGeneration) return;
+            if (result !== undefined) {
+              reply(result);
+              return;
+            }
           }
+          await receivedRouter.handle(message);
         });
       },
     };
@@ -195,11 +222,15 @@ export class PreviewRuntime {
   }
 
   get empty(): boolean {
-    return this.web.list().previews.length === 0 && this.device.list().previews.length === 0;
+    return (
+      !this.options.webHandoff?.active &&
+      this.web.list().previews.length === 0 &&
+      this.device.list().previews.length === 0
+    );
   }
 
   async shutdown(): Promise<void> {
     this.stream?.close();
-    await Promise.all([this.web.shutdown(), this.device.shutdown()]);
+    await Promise.all([this.localWeb?.shutdown(), this.device.shutdown()]);
   }
 }

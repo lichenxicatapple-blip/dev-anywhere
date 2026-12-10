@@ -1,13 +1,15 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readdir, realpath, rename, rm } from "node:fs/promises";
-import { release } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { findExecutableCandidates, isExecutableFile } from "../../common/executable.js";
 import { acquireFileLock } from "../../common/file-lock.js";
 import { APP_DIR } from "../../common/paths.js";
+
+import { supportsManagedIdbCompanion } from "../../common/ios-preview-host.js";
+export { supportsManagedIdbCompanion } from "../../common/ios-preview-host.js";
 
 export const IDB_COMPANION_VERSION = "1.8.0";
 const FILENAME = "idb-companion.macos-arm64.tar.gz";
@@ -18,23 +20,6 @@ const BINARY_SHA256 = "7ef994b685f2b675a00b8c3ed7390db4e73fb526aedd36e3cfba3cae4
 const run = promisify(execFile);
 const cacheRoot = join(APP_DIR, "cache", "idb-companion");
 let verifiedPathDirectory: string | undefined;
-
-export function supportsManagedIdbCompanion(): boolean {
-  if (process.platform !== "darwin" || Number.parseInt(release(), 10) < 24) return false;
-  if (process.arch === "arm64") return true;
-  // A Proxy running x86 Node through Rosetta can still launch an arm64 companion.
-  try {
-    return (
-      execFileSync("/usr/sbin/sysctl", ["-n", "hw.optional.arm64"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        timeout: 1_000,
-      }).trim() === "1"
-    );
-  } catch {
-    return false;
-  }
-}
 
 async function sha256(path: string): Promise<string> {
   const hash = createHash("sha256");

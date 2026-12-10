@@ -269,6 +269,14 @@ export class DevicePreviewManager {
     return this.createOnce(targetId, customName).then(cloneSummary);
   }
 
+  /** Restore resource identities only. The first viewer rediscovers the live target and starts capture. */
+  restorePreviews(summaries: readonly DevicePreviewSummary[]): void {
+    this.assertRunning();
+    for (const summary of summaries) {
+      this.previews.set(summary.previewId, { summary: cloneSummary(summary) });
+    }
+  }
+
   private async createOnce(
     targetId: string,
     customName: string | undefined,

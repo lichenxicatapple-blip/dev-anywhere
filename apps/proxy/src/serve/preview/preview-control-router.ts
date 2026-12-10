@@ -8,23 +8,31 @@ import { PreviewOperationJournal } from "./preview-operation-journal.js";
 
 /** Both preview kinds share one command journal and one process lifetime. */
 export class PreviewControlRouter {
-  private readonly web: RelayPreviewHandlers;
+  private webHandlers?: RelayPreviewHandlers;
   private readonly device: RelayDevicePreviewHandlers;
 
   constructor(
     private readonly options: {
       relaySend: RelaySend;
-      previewManager: PreviewManager;
+      previewManager: PreviewManager | (() => PreviewManager);
       devicePreviewManager: DevicePreviewManager;
     },
     private readonly journal = new PreviewOperationJournal(),
   ) {
-    this.web = new RelayPreviewHandlers({ ...options, operationJournal: this.journal });
     this.device = new RelayDevicePreviewHandlers({
       relaySend: options.relaySend,
       manager: options.devicePreviewManager,
       operationJournal: this.journal,
     });
+  }
+
+  private get web(): RelayPreviewHandlers {
+    const manager = this.options.previewManager;
+    return (this.webHandlers ??= new RelayPreviewHandlers({
+      relaySend: this.options.relaySend,
+      previewManager: typeof manager === "function" ? manager() : manager,
+      operationJournal: this.journal,
+    }));
   }
 
   bindReply(relaySend: RelaySend): PreviewControlRouter {
