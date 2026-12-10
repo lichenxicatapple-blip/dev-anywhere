@@ -130,7 +130,7 @@ test.describe("L4 mobile / @ file picker attach", () => {
         // This spec protects picker state and the relay payload. Native touch hit-testing
         // is covered by the dedicated Android touch specs; avoid mouse coordinates that
         // Android CDP maps against the layout viewport while the IME moves the visual one.
-        await fileEntry.evaluate((entry: HTMLElement) => entry.click());
+        await fileEntry.dispatchEvent("click");
 
         // picker 关闭 + input 内容包含 entry 名 (具体格式可能是 "@src" 或 "@<full path>",
         // 这里只 lock 包含关系).
@@ -145,7 +145,7 @@ test.describe("L4 mobile / @ file picker attach", () => {
         // 发送, 验证 user_input 经 fakeRelay 收到包含 path token 的文本.
         const send = emuPage.locator('[data-slot="send-button"][data-variant="send"]');
         await expect(send).toBeEnabled({ timeout: 15_000 });
-        await send.evaluate((button: HTMLButtonElement) => button.click());
+        await send.dispatchEvent("click");
         await expect
           .poll(
             async () =>
