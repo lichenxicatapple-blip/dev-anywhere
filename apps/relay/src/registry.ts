@@ -284,6 +284,12 @@ export class RelayRegistry {
     return this.clientBindings.get(clientId);
   }
 
+  getClientForBinding(scope: { proxyId: string; bindingId: string }): WebSocket | undefined {
+    for (const [clientId, binding] of this.clientBindings) {
+      if (binding.ws && this.isCurrentClientBinding(clientId, binding.ws, scope)) return binding.ws;
+    }
+  }
+
   isCurrentClientBinding(
     clientId: string | undefined,
     ws: WebSocket,

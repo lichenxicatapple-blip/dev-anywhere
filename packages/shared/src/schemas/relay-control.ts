@@ -152,12 +152,18 @@ export const CommandEntrySchema = z.object({
 });
 export type CommandEntry = z.infer<typeof CommandEntrySchema>;
 
-export const HistorySessionSchema = z.object({
+const HistorySessionIdentityShape = {
   id: z.string(),
+  provider: z.enum(providerValues),
+};
+
+export type HistorySessionIdentity = Pick<HistorySession, "provider" | "id">;
+
+export const HistorySessionSchema = z.object({
+  ...HistorySessionIdentityShape,
   title: z.string(),
   projectDir: z.string(),
   updatedAt: z.number(),
-  provider: z.enum(providerValues),
   preferredMode: z.enum(sessionModeValues).optional(),
 });
 export type HistorySession = z.infer<typeof HistorySessionSchema>;
@@ -1567,6 +1573,36 @@ const relayControlDefinitions = [
       ...RequestErrorShape,
       success: z.boolean(),
       sessions: z.array(HistorySessionSchema),
+    },
+    "proxy_to_client",
+  ),
+  control(
+    "session_history_trash_request",
+    {
+      ...RequiredRequestIdShape,
+      scope: PreviewScopeSchema,
+      sessions: z
+        .array(
+          z.object({
+            ...HistorySessionIdentityShape,
+            id: z.string().regex(/^[A-Za-z0-9_-]+$/),
+          }),
+        )
+        .min(1),
+    },
+    "client_to_proxy",
+  ),
+  control(
+    "session_history_trash_response",
+    {
+      ...RequiredRequestIdShape,
+      scope: PreviewScopeSchema,
+      results: z.array(
+        z.object({
+          ...HistorySessionIdentityShape,
+          error: z.string().optional(),
+        }),
+      ),
     },
     "proxy_to_client",
   ),

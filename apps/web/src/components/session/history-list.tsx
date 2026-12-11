@@ -9,6 +9,7 @@ import { useNavigate } from "react-router";
 import {
   Check,
   ChevronRight,
+  ListChecks,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -32,6 +33,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { useSessionStore } from "@/stores/session-store";
+import { useAppStore } from "@/stores/app-store";
 import { useFileStore } from "@/stores/file-store";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { toast } from "@/components/toast";
@@ -44,10 +46,12 @@ import {
   type SessionProvider,
 } from "@/lib/session-provider";
 import { useMediaQuery } from "@/hooks/use-media-query";
+import { AgentProviderIcon } from "./agent-provider-icon";
 import { SessionSectionHeading } from "./session-section-heading";
 import { HistoryRow } from "./history-row";
 import { BypassPermissionWarning } from "./bypass-permission-warning";
 import { loadSessionHistory } from "@/services/session-history-loader";
+import { samePreviewScope, type PreviewScope } from "@/services/preview-scope";
 
 interface HistoryListProps {
   now?: number;
@@ -56,10 +60,14 @@ interface HistoryListProps {
 type RestoreMode = "pty" | "json";
 type RestorePermissionMode = "default" | "auto" | "acceptEdits" | "plan" | "bypassPermissions";
 
+const historyKey = (session: Pick<HistorySession, "id" | "provider">) =>
+  `${session.provider}:${session.id}`;
+
 export function HistoryList({ now }: HistoryListProps) {
   const homePath = useFileStore((s) => s.homePath);
   const historySessions = useSessionStore((s) => s.historySessions);
   const historyLoadStatus = useSessionStore((s) => s.historyLoadStatus);
+  const proxyId = useAppStore((s) => s.selectedProxyId);
   const [resumingId, setResumingId] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<HistorySession | null>(null);
   const [restoreMode, setRestoreMode] = useState<RestoreMode>("json");
@@ -69,7 +77,21 @@ export function HistoryList({ now }: HistoryListProps) {
   const [sectionExpanded, setSectionExpanded] = useState(false);
   const [collapsedProviders, setCollapsedProviders] = useState<Set<SessionProvider>>(new Set());
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const [selection, setSelection] = useState<{ scope: PreviewScope; keys: Set<string> } | null>(
+    null,
+  );
+  const [trashTarget, setTrashTarget] = useState<{
+    scope: PreviewScope;
+    sessions: HistorySession[];
+    errors?: Map<string, string>;
+  } | null>(null);
+  const [trashing, setTrashing] = useState(false);
   const navigate = useNavigate();
+
+  useEffect(() => {
+    setSelection(null);
+    setTrashTarget(null);
+  }, [proxyId]);
 
   const providerGroups = useMemo(() => {
     const providerMap = new Map<
@@ -179,6 +201,105 @@ export function HistoryList({ now }: HistoryListProps) {
     });
   }
 
+  function toggleSelection(h: HistorySession) {
+    setSelection((current) => {
+      if (!current) return null;
+      const keys = new Set(current.keys);
+      const key = historyKey(h);
+      if (keys.has(key)) keys.delete(key);
+      else keys.add(key);
+      return { ...current, keys };
+    });
+  }
+
+  function toggleSelectionMode() {
+    if (selection) {
+      setSelection(null);
+      return;
+    }
+    const scope = relayClientRef?.getPreviewScope();
+    if (!scope) {
+      toast.error("请先连接开发机");
+      return;
+    }
+    setSectionExpanded(true);
+    setSelection({ scope, keys: new Set() });
+  }
+
+  function openTrashDialog(sessions: HistorySession[], scope = relayClientRef?.getPreviewScope()) {
+    if (!scope) {
+      toast.error("请先连接开发机");
+      return;
+    }
+    setTrashTarget({ scope, sessions });
+  }
+
+  async function handleTrash() {
+    if (!trashTarget || trashing) return;
+    const relay = relayClientRef;
+    if (!relay) {
+      toast.error("请先连接开发机");
+      return;
+    }
+    const { scope, sessions } = trashTarget;
+    const isCurrent = () => {
+      const current = relay.getPreviewScope();
+      return (
+        relay === relayClientRef &&
+        current !== null &&
+        samePreviewScope(current, scope) &&
+        useAppStore.getState().selectedProxyId === scope.proxyId
+      );
+    };
+    setTrashing(true);
+    try {
+      const results = await relay.trashSessionHistory(
+        scope,
+        sessions.map(({ id, provider }) => ({ id, provider })),
+      );
+      if (!isCurrent()) return;
+      const byKey = new Map(results.map((result) => [historyKey(result), result]));
+      const errors = new Map<string, string>();
+      const deleted = new Set<string>();
+      for (const session of sessions) {
+        const key = historyKey(session);
+        const result = byKey.get(key);
+        if (result && !result.error) deleted.add(key);
+        else errors.set(key, result?.error ?? "未收到删除结果，请刷新会话列表确认");
+      }
+      if (deleted.size > 0) {
+        const store = useSessionStore.getState();
+        store.setHistorySessions(
+          store.historySessions.filter((session) => !deleted.has(historyKey(session))),
+        );
+        setSelection(
+          (current) =>
+            current && {
+              ...current,
+              keys: new Set([...current.keys].filter((key) => !deleted.has(key))),
+            },
+        );
+        toast.success(
+          sessions.length === 1 ? "已移入回收站" : `已将 ${deleted.size} 条会话移入回收站`,
+        );
+      }
+      if (errors.size > 0) {
+        setTrashTarget({
+          scope,
+          sessions: sessions.filter((session) => errors.has(historyKey(session))),
+          errors,
+        });
+      } else {
+        setTrashTarget(null);
+        setSelection(null);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTrashing(false);
+    }
+  }
+
   function toggleGroup(provider: SessionProvider, dir: string) {
     const key = historyProjectGroupKey(provider, dir);
     setExpandedGroups((prev) => {
@@ -199,6 +320,9 @@ export function HistoryList({ now }: HistoryListProps) {
   }
 
   const hasHistory = historySessions.length > 0;
+  const selected = selection
+    ? historySessions.filter((session) => selection.keys.has(historyKey(session)))
+    : [];
   const historyLoading = historyLoadStatus === "loading";
   const restoreModes = restoreTarget
     ? availableRestoreModes(historySessionProvider(restoreTarget))
@@ -212,26 +336,44 @@ export function HistoryList({ now }: HistoryListProps) {
         expanded={sectionExpanded}
         onToggle={() => setSectionExpanded((expanded) => !expanded)}
         action={
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label="刷新全部会话"
-            aria-busy={historyLoading}
-            title={historyLoading ? "正在加载" : "刷新"}
-            onClick={handleRefresh}
-            disabled={historyLoading}
-            data-slot="history-refresh"
-            className="size-11 md:size-8"
-          >
-            <RefreshCw
-              className={cn(
-                "size-3.5",
-                historyLoading && "animate-spin motion-reduce:animate-none",
-              )}
-              aria-hidden="true"
-            />
-          </Button>
+          <div className="flex items-center">
+            {hasHistory && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={selection ? "取消批量删除" : "批量删除"}
+                aria-pressed={selection !== null}
+                title={selection ? "取消批量删除" : "批量删除"}
+                onClick={toggleSelectionMode}
+                disabled={trashing || historyLoading || resumingId !== null}
+                data-slot="history-select"
+                className="size-11 md:size-8"
+              >
+                <ListChecks aria-hidden="true" />
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="刷新全部会话"
+              aria-busy={historyLoading}
+              title={historyLoading ? "正在加载" : "刷新"}
+              onClick={handleRefresh}
+              disabled={historyLoading || trashing}
+              data-slot="history-refresh"
+              className="size-11 md:size-8"
+            >
+              <RefreshCw
+                className={cn(
+                  "size-3.5",
+                  historyLoading && "animate-spin motion-reduce:animate-none",
+                )}
+                aria-hidden="true"
+              />
+            </Button>
+          </div>
         }
       />
       {!hasHistory && historyLoading && (
@@ -280,6 +422,36 @@ export function HistoryList({ now }: HistoryListProps) {
           暂无会话记录
         </div>
       )}
+      {hasHistory && sectionExpanded && selection && (
+        <div className="flex items-center justify-between gap-2 px-4 py-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={trashing}
+            onClick={() =>
+              setSelection({
+                scope: selection.scope,
+                keys: new Set(
+                  selected.length === historySessions.length ? [] : historySessions.map(historyKey),
+                ),
+              })
+            }
+          >
+            {selected.length === historySessions.length ? "取消全选" : "全选"}
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            disabled={!selected.length || trashing}
+            onClick={() => openTrashDialog(selected, selection.scope)}
+            data-slot="history-trash-selected"
+          >
+            {selected.length ? `删除所选（${selected.length}）` : "删除所选"}
+          </Button>
+        </div>
+      )}
       {hasHistory && sectionExpanded && (
         <ul role="list" className="flex flex-col">
           {providerGroups.map((providerGroup) => {
@@ -298,6 +470,7 @@ export function HistoryList({ now }: HistoryListProps) {
                     "hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
                   )}
                 >
+                  <AgentProviderIcon provider={providerGroup.provider} />
                   <span className="font-mono">{providerLabel(providerGroup.provider)}</span>
                   <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
                   <span className="tabular-nums">{providerGroup.sessions.length}</span>
@@ -349,12 +522,17 @@ export function HistoryList({ now }: HistoryListProps) {
                             <ul role="list" className="flex flex-col">
                               {g.sessions.map((h) => (
                                 <HistoryRow
-                                  key={h.id}
+                                  key={historyKey(h)}
                                   session={h}
                                   now={now}
-                                  disabled={resumingId !== null}
+                                  disabled={resumingId !== null || trashing}
                                   loading={resumingId === h.id}
                                   onClick={() => openRestoreDialog(h)}
+                                  onDelete={() => openTrashDialog([h])}
+                                  selected={selection?.keys.has(historyKey(h))}
+                                  onSelectionChange={
+                                    selection ? () => toggleSelection(h) : undefined
+                                  }
                                   modeTag={h.preferredMode}
                                 />
                               ))}
@@ -370,6 +548,59 @@ export function HistoryList({ now }: HistoryListProps) {
           })}
         </ul>
       )}
+      <Dialog
+        open={trashTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !trashing) setTrashTarget(null);
+        }}
+      >
+        <DialogContent data-slot="history-trash-dialog">
+          <DialogHeader>
+            <DialogTitle>
+              {trashTarget?.errors
+                ? "未能删除以下会话"
+                : trashTarget?.sessions.length === 1
+                  ? "删除会话？"
+                  : `删除 ${trashTarget?.sessions.length ?? 0} 条会话？`}
+            </DialogTitle>
+            <DialogDescription>删除会将 Agent 的本机历史移入开发机的系统回收站。</DialogDescription>
+          </DialogHeader>
+          {trashTarget?.errors ? (
+            <ul className="max-h-48 space-y-2 overflow-y-auto text-sm" role="list">
+              {trashTarget.sessions.map((session) => (
+                <li key={historyKey(session)}>
+                  <span className="block truncate">{session.title}</span>
+                  <span className="text-muted-foreground">
+                    {trashTarget.errors?.get(historyKey(session))}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            trashTarget?.sessions.length === 1 && (
+              <p className="truncate text-sm">{trashTarget.sessions[0]?.title}</p>
+            )
+          )}
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={trashing}
+              onClick={() => setTrashTarget(null)}
+            >
+              {trashTarget?.errors ? "关闭" : "取消"}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={trashing}
+              onClick={() => void handleTrash()}
+            >
+              {trashing ? "正在删除..." : trashTarget?.errors ? "重试" : "移入回收站"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <HistoryRestoreDialog
         session={restoreTarget}
         open={restoreTarget !== null}

@@ -1053,6 +1053,31 @@ export function handleClientConnection(
         return;
       }
 
+      if (msg.type === "session_history_trash_request") {
+        if (!validatePreviewScope(clientWs, registry, msg.requestId, msg.scope)) return;
+        const proxyWs = registry.getProxy(msg.scope.proxyId);
+        if (proxyWs?.readyState !== WebSocket.OPEN) {
+          clientWs.send(
+            JSON.stringify({
+              type: "relay_error",
+              requestId: msg.requestId,
+              code: RelayErrorCode.PROXY_OFFLINE,
+              message: "开发机不在线",
+            }),
+          );
+          return;
+        }
+        const guard = () =>
+          registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope) &&
+          registry.getProxy(msg.scope.proxyId) === proxyWs &&
+          proxyWs.readyState === WebSocket.OPEN;
+        const request = serializeControl(msg);
+        if (chaos)
+          chaos.send(proxyWs, request, { direction: "client_to_proxy", type: msg.type, guard });
+        else if (guard()) proxyWs.send(request);
+        return;
+      }
+
       if (isWebPreviewRequestMessage(msg)) {
         if (!validatePreviewScope(clientWs, registry, msg.requestId, msg.scope)) {
           return;

@@ -69,33 +69,36 @@ describe("SessionRow", () => {
   );
 
   it.each([
-    { state: "idle", label: "空闲", color: "success" },
-    { state: "working", label: "工作中", color: "working" },
-  ] as const)("preserves the agent $state status and color", ({ state, label, color }) => {
-    render(
-      <SessionRow
-        session={{
-          sessionId: "agent-1",
-          kind: "agent",
-          mode: "pty",
-          provider: "codex",
-          state,
-          cwd: "/Users/dev/project",
-          ptyOwner: "proxy-hosted",
-          lastActive: 1,
-        }}
-        selected={false}
-        onClick={vi.fn()}
-      />,
-    );
+    { provider: "antigravity", name: "agy", state: "idle", label: "空闲", color: "success" },
+    { provider: "codex", name: "Codex", state: "working", label: "工作中", color: "working" },
+  ] as const)(
+    "shows $name with the agent $state status and color",
+    ({ provider, name, state, label, color }) => {
+      render(
+        <SessionRow
+          session={{
+            sessionId: "agent-1",
+            kind: "agent",
+            mode: "pty",
+            provider,
+            state,
+            cwd: "/Users/dev/project",
+            ptyOwner: "proxy-hosted",
+            lastActive: 1,
+          }}
+          selected={false}
+          onClick={vi.fn()}
+        />,
+      );
 
-    expect(screen.getByRole("status", { name: `会话状态：${label}` }).className).toContain(
-      `bg-[var(--color-status-${color})]`,
-    );
-    expect(screen.getByText(label).className).toContain(`text-[var(--color-status-${color})]`);
-    expect(screen.getByText("Codex")).toBeTruthy();
-    expect(screen.getAllByText("·")).toHaveLength(3);
-  });
+      expect(screen.getByRole("status", { name: `会话状态：${label}` }).className).toContain(
+        `bg-[var(--color-status-${color})]`,
+      );
+      expect(screen.getByText(label).className).toContain(`text-[var(--color-status-${color})]`);
+      expect(screen.getByText(name)).toBeTruthy();
+      expect(screen.getAllByText("·")).toHaveLength(3);
+    },
+  );
 
   it("renders sidebar menu items as text-only and marks remote disconnect as destructive", async () => {
     render(

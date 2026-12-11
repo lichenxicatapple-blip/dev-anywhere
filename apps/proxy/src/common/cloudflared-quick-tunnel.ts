@@ -12,6 +12,7 @@ const SIGNAL_SCAN_TAIL_CHARS = 256;
 const TRY_CLOUDFLARE_URL_PATTERN = /https:\/\/[a-z0-9-]+\.trycloudflare\.com\b/i;
 const TRY_CLOUDFLARE_OUTPUT_PATTERN = /(?:https:\/\/)?[a-z0-9-]+\.trycloudflare\.com\b/gi;
 const REGISTERED_CONNECTION_MARKER = "Registered tunnel connection";
+const PROVISIONING_STATUS_PATTERN = /quick tunnel provisioning failed with status (\d{3})\b/i;
 
 interface CloudflaredQuickTunnelOptions {
   cloudflaredBin: string;
@@ -34,6 +35,12 @@ export interface CloudflaredQuickTunnel {
   publicReady: Promise<string>;
   getOutput: () => string;
   stop: () => Promise<void>;
+}
+
+export class QuickTunnelProvisioningError extends Error {
+  constructor(readonly status: number) {
+    super(`Cloudflare Quick Tunnel provisioning returned HTTP ${status}`);
+  }
 }
 
 export function extractTryCloudflareUrl(output: string): string | null {
@@ -193,8 +200,16 @@ export function startCloudflaredQuickTunnel(
     publicUrlSignal.reject(failure);
     connectionSignal.reject(failure);
   });
-  child.once("exit", (code, signal) => {
-    readinessAbort.abort();
+  child.once("exit", () => readinessAbort.abort());
+  // A failed provisioning request can still deliver its final stderr after exit.
+  child.once("close", (code, signal) => {
+    const status = output.match(PROVISIONING_STATUS_PATTERN)?.[1];
+    if (status) {
+      const failure = new QuickTunnelProvisioningError(Number(status));
+      publicUrlSignal.reject(failure);
+      connectionSignal.reject(failure);
+      return;
+    }
     publicUrlSignal.reject(
       new Error(
         `cloudflared exited before providing a tunnel URL (code=${code}, signal=${signal})`,

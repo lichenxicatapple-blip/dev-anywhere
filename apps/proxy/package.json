@@ -66,14 +66,15 @@
     "pino": "^10.3.1",
     "protobufjs": "^7.5.5",
     "sharp": "^0.34.5",
+    "trash": "^10.1.1",
     "ws": "^8.20.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
     "@dev-anywhere/shared": "workspace:*",
-    "@xterm/addon-unicode-graphemes": "0.4.0",
     "@types/node": "^25.5.2",
     "@types/ws": "^8.18.1",
+    "@xterm/addon-unicode-graphemes": "0.4.0",
     "https-proxy-agent": "^7.0.6",
     "vitest": "^4.1.2"
   },

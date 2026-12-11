@@ -2,11 +2,20 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { createSession, requestSessionHistory, navigateMock, toastError } = vi.hoisted(() => ({
+const {
+  createSession,
+  requestSessionHistory,
+  navigateMock,
+  toastError,
+  getPreviewScope,
+  trashSessionHistory,
+} = vi.hoisted(() => ({
   createSession: vi.fn(),
   requestSessionHistory: vi.fn(),
   navigateMock: vi.fn(),
   toastError: vi.fn(),
+  getPreviewScope: vi.fn(),
+  trashSessionHistory: vi.fn(),
 }));
 
 vi.mock("react-router", async () => {
@@ -21,12 +30,15 @@ vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: {
     createSession,
     requestSessionHistory,
+    getPreviewScope,
+    trashSessionHistory,
   },
 }));
 
 vi.mock("@/components/toast", () => ({
   toast: {
     error: toastError,
+    success: vi.fn(),
   },
 }));
 
@@ -88,6 +100,8 @@ describe("HistoryList", () => {
     toastError.mockClear();
     requestSessionHistory.mockReset();
     requestSessionHistory.mockResolvedValue([]);
+    getPreviewScope.mockReturnValue({ proxyId: "proxy-1", bindingId: "binding-1" });
+    trashSessionHistory.mockReset();
   });
 
   afterEach(async () => {
@@ -98,6 +112,73 @@ describe("HistoryList", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
+  it("allows cancelling a single delete from the history row menu", async () => {
+    const { container } = renderHistoryList([
+      {
+        id: "codex-1",
+        title: "需要保留的会话",
+        projectDir: "/Users/dev/project",
+        updatedAt: 1,
+        provider: "codex",
+      },
+    ]);
+    expandHistory(container);
+    const menu = screen.getByRole("button", { name: "会话操作：需要保留的会话" });
+    menu.focus();
+    fireEvent.keyDown(menu, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
+    expect(await screen.findByRole("dialog", { name: "删除会话？" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(trashSessionHistory).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "恢复会话：需要保留的会话" })).toBeVisible();
+  });
+
+  it("requires confirmation and keeps failed sessions after a batch move to the trash", async () => {
+    const { container } = renderHistoryList([
+      {
+        id: "same-id",
+        title: "Codex 记录",
+        projectDir: "/Users/dev/project",
+        updatedAt: 1,
+        provider: "codex",
+      },
+      {
+        id: "same-id",
+        title: "Claude 记录",
+        projectDir: "/Users/dev/project",
+        updatedAt: 2,
+        provider: "claude",
+      },
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "批量删除" }));
+    const group = container.querySelector<HTMLButtonElement>('[data-slot="history-group-header"]');
+    if (!group) throw new Error("Missing project group");
+    fireEvent.click(group);
+    const checkbox = screen.getByRole("checkbox", { name: /选择会话/ });
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "全选" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除所选（2）" }));
+    expect(trashSessionHistory).not.toHaveBeenCalled();
+    trashSessionHistory.mockResolvedValue([
+      { provider: "codex", id: "same-id" },
+      { provider: "claude", id: "same-id", error: "会话正在使用，请关闭后重试" },
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "移入回收站" }));
+    await screen.findByText("会话正在使用，请关闭后重试");
+    expect(trashSessionHistory).toHaveBeenCalledWith(
+      { proxyId: "proxy-1", bindingId: "binding-1" },
+      [
+        { id: "same-id", provider: "codex" },
+        { id: "same-id", provider: "claude" },
+      ],
+    );
+    expect(useSessionStore.getState().historySessions.map(({ provider }) => provider)).toEqual([
+      "claude",
+    ]);
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
   it("groups the same project directory with or without a trailing slash", () => {
     const { container } = renderHistoryList([
       {
@@ -105,7 +186,7 @@ describe("HistoryList", () => {
         title: "无尾斜杠",
         projectDir: "/Users/dev/project",
         updatedAt: Date.now(),
-        provider: "claude",
+        provider: "antigravity",
         preferredMode: "json",
       },
       {
@@ -113,7 +194,7 @@ describe("HistoryList", () => {
         title: "有尾斜杠",
         projectDir: "/Users/dev/project/",
         updatedAt: Date.now() - 1,
-        provider: "claude",
+        provider: "antigravity",
         preferredMode: "json",
       },
     ]);
@@ -124,6 +205,7 @@ describe("HistoryList", () => {
     if (!sectionHeader) throw new Error("missing history section header");
     fireEvent.click(sectionHeader);
 
+    expect(screen.getByRole("button", { name: "Antigravity 2" })).toBeInTheDocument();
     const groupHeaders = Array.from(
       container.querySelectorAll<HTMLElement>('[data-slot="history-group-header"]'),
     );

@@ -599,6 +599,19 @@ export function handleProxyConnection(
         );
         return;
       }
+      if (result.message.type === "session_history_trash_response") {
+        const { scope, type } = result.message;
+        if (scope.proxyId !== proxyWs.proxyId || !isCurrentProxySocket(proxyWs, registry)) return;
+        const clientWs = registry.getClientForBinding(scope);
+        if (clientWs?.readyState !== WebSocket.OPEN) return;
+        const guard = () =>
+          registry.getClientForBinding(scope) === clientWs &&
+          isCurrentProxySocket(proxyWs, registry) &&
+          clientWs.readyState === WebSocket.OPEN;
+        if (chaos) chaos.send(clientWs, raw, { direction: "proxy_to_client", type, guard });
+        else if (guard()) clientWs.send(raw);
+        return;
+      }
       if (result.message.type === "session_history_response") {
         if (!proxyWs.proxyId) {
           rejectNotRegistered(proxyWs);

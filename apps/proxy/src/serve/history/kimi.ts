@@ -58,7 +58,10 @@ function conversationContent(record: Record<string, unknown>): unknown {
 }
 
 /** Only session state plus that session's main-agent wire can establish Kimi history. */
-export async function scanKimiHistory(root: string): Promise<NativeHistorySession[]> {
+export async function scanKimiHistory(
+  root: string,
+  selectedIds?: ReadonlySet<string>,
+): Promise<NativeHistorySession[]> {
   const result: NativeHistorySession[] = [];
   try {
     if (!(await lstat(root)).isDirectory()) return result;
@@ -68,6 +71,7 @@ export async function scanKimiHistory(root: string): Promise<NativeHistorySessio
   for (const path of await collectFilesNamed(root, "state.json")) {
     // Native layout: sessions/<workspace>/<session>/state.json, never agents/<id>/state.json.
     if (relative(root, path).split(sep).length !== 3) continue;
+    if (selectedIds && !selectedIds.has(basename(dirname(path)))) continue;
     try {
       const info = await lstat(path);
       if (!info.isFile()) continue;
@@ -87,6 +91,7 @@ export async function scanKimiHistory(root: string): Promise<NativeHistorySessio
       const session: NativeHistorySession = {
         provider: "kimi",
         id: state.id,
+        ...(selectedIds ? { sourcePath: directory } : {}),
         updatedAt,
         kind: "main",
         hasConversation: false,

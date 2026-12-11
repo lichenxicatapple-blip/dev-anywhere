@@ -232,6 +232,7 @@ export type {
   FileTreeGroup,
   CommandEntry,
   HistorySession,
+  HistorySessionIdentity,
   SessionHistoryMessage,
   RelayControlMessage,
   RelayControlType,

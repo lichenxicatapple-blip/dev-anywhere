@@ -264,6 +264,48 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(page.locator('[data-slot="sidebar-session-list"]')).toBeVisible();
   });
 
+  test("会话分组标题显示各家 Agent 标识", async ({ page }) => {
+    await page.emulateMedia({ colorScheme: "dark" });
+    const sid = page.locator('[data-slot="sidebar-session-list"]');
+    const activeCodex = sid.getByRole("button", { name: "Codex 1", exact: true });
+    await expect(activeCodex.locator('[data-slot="agent-provider-icon"]')).toBeVisible();
+    await sid.locator('[data-slot="active-section-header"]').click();
+
+    const providers = [
+      ["claude", "Claude Code"],
+      ["codex", "Codex"],
+      ["kimi", "Kimi Code"],
+      ["cursor", "Cursor"],
+      ["antigravity", "Antigravity"],
+      ["grok", "Grok Build"],
+    ] as const;
+    await page.evaluate((providers) => {
+      window.__ccTest?.session.setHistorySessions(
+        providers.map(([provider, label]) => ({
+          id: `hist-${provider}`,
+          title: label,
+          projectDir: "/home/dev/workspace",
+          updatedAt: Date.now(),
+          provider,
+        })),
+      );
+    }, providers);
+
+    await sid.locator('[data-slot="history-section-header"]').click();
+    const headings = sid.locator('[data-slot="history-provider-header"]');
+    const iconSources = new Set<string>();
+    for (const [, label] of providers) {
+      const icon = headings
+        .and(sid.getByRole("button", { name: `${label} 1`, exact: true }))
+        .locator('[data-slot="agent-provider-icon"]');
+      await expect(icon).toBeInViewport();
+      await expect(icon).toHaveAttribute("aria-hidden", "true");
+      await expect(icon).toHaveCSS("mask-image", /^url\(/);
+      iconSources.add(await icon.evaluate((element) => getComputedStyle(element).maskImage));
+    }
+    expect(iconSources.size).toBe(providers.length);
+  });
+
   test("设置菜单进入版本页后展示 Web 和 Relay 版本", async ({ page }) => {
     await page.route("**/health", async (route) => {
       await route.fulfill({

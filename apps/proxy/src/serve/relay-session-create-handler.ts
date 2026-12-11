@@ -176,7 +176,7 @@ export class RelaySessionCreateHandler {
     }
   }
 
-  onSessionCreate(msg: SessionCreateMessage): void {
+  onSessionCreate(msg: SessionCreateMessage): void | Promise<void> {
     if (msg.kind === "terminal") {
       void this.createShellTerminalSession(msg);
       return;
@@ -367,8 +367,7 @@ export class RelaySessionCreateHandler {
     const sessionCwd = cwd.trim();
 
     if (mode === "pty") {
-      void this.createHostedPtySession(msg, sessionCwd, provider, permissionMode);
-      return;
+      return this.createHostedPtySession(msg, sessionCwd, provider, permissionMode);
     }
 
     // Proxy 把 provider delta 聚合为版本化全文快照。Claude 开启 partial stream 后，
@@ -399,7 +398,7 @@ export class RelaySessionCreateHandler {
 
     const controller = new AbortController();
     this.pendingJsonCreates.set(pendingId, { controller });
-    void waitForJsonWorkerStartup({
+    return waitForJsonWorkerStartup({
       workerRegistry: this.deps.workerRegistry,
       sessionId: pendingId,
       socketPath: sessionPaths(pendingId).workerSock,

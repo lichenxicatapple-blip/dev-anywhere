@@ -710,6 +710,42 @@ describe("Message routing integration", () => {
     });
   });
 
+  it("rejects stale history trash requests and routes results only to the requesting binding", async () => {
+    const { proxy, clientA, clientB } = await setupTwoClientsBoundToOneProxy();
+    const selected = waitForMessage(clientA);
+    clientA.send(JSON.stringify({ type: "proxy_select", proxyId: "p1" }));
+    const { bindingId } = JSON.parse(await selected);
+    const request = {
+      type: "session_history_trash_request",
+      requestId: "history-trash",
+      sessions: [{ provider: "codex", id: "thread-id" }],
+    };
+    const scope = { proxyId: "p1", bindingId };
+    const rejected = waitForMessage(clientA);
+    clientA.send(JSON.stringify({ ...request, scope: { ...scope, bindingId: "stale" } }));
+    expect(JSON.parse(await rejected)).toMatchObject({
+      type: "relay_error",
+      requestId: "history-trash",
+    });
+
+    const upstream = waitForMessage(proxy);
+    clientA.send(JSON.stringify({ ...request, scope }));
+    expect(JSON.parse(await upstream)).toEqual({ ...request, scope });
+    const otherMessages: string[] = [];
+    clientB.on("message", (data) => otherMessages.push(data.toString()));
+    const delivered = waitForMessage(clientA);
+    const response = {
+      type: "session_history_trash_response",
+      requestId: request.requestId,
+      scope,
+      results: request.sessions,
+    };
+    proxy.send(JSON.stringify(response));
+    expect(JSON.parse(await delivered)).toEqual(response);
+    await settle();
+    expect(otherMessages.some((data) => JSON.parse(data).type === response.type)).toBe(false);
+  });
+
   it("fans concurrent session history requests into one upstream response and preserves client IDs", async () => {
     const { proxy, clientA, clientB } = await setupTwoClientsBoundToOneProxy();
     const receivedByA: Array<{ type?: string; requestId?: string; sessions?: unknown[] }> = [];

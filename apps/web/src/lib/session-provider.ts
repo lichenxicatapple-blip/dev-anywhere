@@ -7,7 +7,7 @@ export const PROVIDER_LABEL: Readonly<Record<SessionProvider, string>> = {
   codex: "Codex",
   kimi: "Kimi Code",
   cursor: "Cursor",
-  antigravity: "agy",
+  antigravity: "Antigravity",
   grok: "Grok Build",
 };
 

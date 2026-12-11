@@ -23,6 +23,8 @@ import type { AgentStatusRegistry } from "./agent-status-registry.js";
 import { terminateSessionByOwnership } from "./session-termination.js";
 import { RelayInputHandlers } from "./relay-input-handlers.js";
 import { RelayHistoryHandlers } from "./relay-history-handlers.js";
+import { trashSessionHistory } from "./history/trash.js";
+import { nativeSessionKey } from "./history/types.js";
 import { RelayPermissionHandlers } from "./relay-permission-handlers.js";
 import { RelayResourceHandlers } from "./relay-resource-handlers.js";
 import { RelaySessionCreateHandler } from "./relay-session-create-handler.js";
@@ -81,6 +83,7 @@ interface RelayRouterDeps {
 // 按 type 分发入站 Relay 消息到独立 handler；不符合当前协议的消息直接拒绝。
 export class RelayRouter {
   private readonly historyHandlers: RelayHistoryHandlers;
+  private readonly historyOperations = new Set<string>();
   private readonly inputHandlers: RelayInputHandlers;
   private readonly permissionHandlers: RelayPermissionHandlers;
   private readonly resourceHandlers: RelayResourceHandlers;
@@ -277,7 +280,7 @@ export class RelayRouter {
         this.resourceHandlers.onDirCreateRequest(msg);
         return;
       case "session_create":
-        this.sessionCreateHandler.onSessionCreate(msg);
+        this.onSessionCreate(msg);
         return;
       case "session_messages_request":
         this.historyHandlers.onSessionMessagesRequest(msg);
@@ -303,6 +306,9 @@ export class RelayRouter {
       case "session_history_request":
         this.deps.controlHandlers.handleSessionHistoryRequest({ requestId: msg.requestId });
         return;
+      case "session_history_trash_request":
+        void this.onSessionHistoryTrash(msg);
+        return;
       case "session_list_request":
         this.onSessionList();
         return;
@@ -321,6 +327,89 @@ export class RelayRouter {
       default:
         // proxy_to_client 方向的 control 消息由 client/relay 处理，这里直接忽略。
         return;
+    }
+  }
+
+  private onSessionCreate(msg: ControlMessage<"session_create">): void {
+    if (msg.kind !== "agent" || !msg.resumeSessionId) {
+      void this.sessionCreateHandler.onSessionCreate(msg);
+      return;
+    }
+    const key = nativeSessionKey({ provider: msg.provider, id: msg.resumeSessionId });
+    if (this.historyOperations.has(key)) {
+      this.deps.relaySend(
+        serializeControl({
+          type: "session_create_response",
+          requestId: msg.requestId,
+          success: false,
+          errorCode: ControlErrorCode.UNKNOWN,
+          error: "该历史会话正在处理，请稍后重试",
+        }),
+      );
+      return;
+    }
+    this.historyOperations.add(key);
+    try {
+      const restoring = this.sessionCreateHandler.onSessionCreate(msg);
+      if (!restoring) {
+        this.historyOperations.delete(key);
+        return;
+      }
+      void restoring
+        .catch((error: unknown) => serviceLogger.warn({ error }, "Could not restore session"))
+        .finally(() => this.historyOperations.delete(key));
+    } catch (error) {
+      this.historyOperations.delete(key);
+      throw error;
+    }
+  }
+
+  private async onSessionHistoryTrash(msg: ControlMessage<"session_history_trash_request">) {
+    const selected = new Map(msg.sessions.map((session) => [nativeSessionKey(session), session]));
+    const available = new Map([...selected].filter(([key]) => !this.historyOperations.has(key)));
+    const busy = [...selected]
+      .filter(([key]) => !available.has(key))
+      .map(([, session]) => ({
+        ...session,
+        error: "该历史会话正在处理，请稍后重试",
+      }));
+    for (const key of available.keys()) this.historyOperations.add(key);
+    try {
+      const results = await trashSessionHistory(
+        [...available.values()],
+        this.deps.getProviderEnv(),
+        ({ provider, id }) =>
+          this.deps.sessionManager
+            .listSessions()
+            .some(
+              (session) =>
+                session.provider === provider &&
+                (session.historySessionId === id || session.claudeSessionId === id),
+            ),
+      );
+      this.deps.relaySend(
+        serializeControl({
+          type: "session_history_trash_response",
+          requestId: msg.requestId,
+          scope: msg.scope,
+          results: [...results, ...busy],
+        }),
+      );
+    } catch (error) {
+      serviceLogger.warn({ error }, "Session history trash request failed");
+      this.deps.relaySend(
+        serializeControl({
+          type: "session_history_trash_response",
+          requestId: msg.requestId,
+          scope: msg.scope,
+          results: [...selected.values()].map((session) => ({
+            ...session,
+            error: "未能确认删除结果，请刷新会话列表",
+          })),
+        }),
+      );
+    } finally {
+      for (const key of available.keys()) this.historyOperations.delete(key);
     }
   }
 

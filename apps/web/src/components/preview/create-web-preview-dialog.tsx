@@ -66,10 +66,9 @@ const TUNNEL_PROVIDER_META: Record<
   cpolar: { label: "Cpolar", executable: "cpolar" },
 };
 
-function loadTunnelProviderPreference(): TunnelProvider {
-  return readStorageValue("local", STORAGE_KEYS.webPreviewTunnelProvider) === "cpolar"
-    ? "cpolar"
-    : "cloudflare";
+function loadTunnelProviderPreference(): TunnelProvider | null {
+  const provider = readStorageValue("local", STORAGE_KEYS.webPreviewTunnelProvider);
+  return provider === "cpolar" || provider === "cloudflare" ? provider : null;
 }
 
 function executableStatusForProvider(
@@ -113,9 +112,10 @@ function resetInspection(): InspectionState {
 
 export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewDialogProps) {
   const [name, setName] = useState("");
-  const [tunnelProvider, setTunnelProvider] = useState<TunnelProvider>(
+  const [preferredTunnelProvider, setPreferredTunnelProvider] = useState<TunnelProvider | null>(
     loadTunnelProviderPreference,
   );
+  const tunnelProvider = preferredTunnelProvider ?? "cloudflare";
   const [sourceKind, setSourceKind] = useState<PreviewSourceKind>("local");
   const [localUrl, setLocalUrl] = useState("");
   const [staticPath, setStaticPath] = useState("");
@@ -126,8 +126,7 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
   const inspectionAbortRef = useRef<AbortController | null>(null);
   const pendingCreateRef = useRef<{ sourceKey: string; operationId: string } | null>(null);
   const activeCreateOperationIdRef = useRef<string | null>(null);
-  const tunnelProviderRef = useRef(tunnelProvider);
-  tunnelProviderRef.current = tunnelProvider;
+  const providerPreferenceRef = useRef(preferredTunnelProvider);
   const latestOpenRef = useRef(open);
   latestOpenRef.current = open;
   const isDesktop = useMediaQuery("(min-width: 768px)");
@@ -141,8 +140,8 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
     : null;
 
   const selectTunnelProvider = useCallback((provider: TunnelProvider): void => {
-    tunnelProviderRef.current = provider;
-    setTunnelProvider(provider);
+    providerPreferenceRef.current = provider;
+    setPreferredTunnelProvider(provider);
     writeStorageValue("local", STORAGE_KEYS.webPreviewTunnelProvider, provider);
   }, []);
 
@@ -178,14 +177,13 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
         if (!result || abort.signal.aborted || !latestOpenRef.current) {
           return;
         }
-        if (!result.success) return;
-        const selected = tunnelProviderRef.current;
-        const fallback: TunnelProvider = selected === "cloudflare" ? "cpolar" : "cloudflare";
+        // A manual refresh updates availability, and a chosen provider survives later probes.
+        if (!result.success || refreshPath || providerPreferenceRef.current !== null) return;
         if (
-          !providerAvailable(result.capability, selected) &&
-          providerAvailable(result.capability, fallback)
+          !providerAvailable(result.capability, "cloudflare") &&
+          providerAvailable(result.capability, "cpolar")
         ) {
-          selectTunnelProvider(fallback);
+          selectTunnelProvider("cpolar");
         }
       } catch {
         // Capability failures are already reflected by the controller-owned store state.

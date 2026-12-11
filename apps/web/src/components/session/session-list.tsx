@@ -35,6 +35,7 @@ import { EmptyState } from "@/components/shell/empty-state";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, TerminalShell, TerminalShellOption } from "@dev-anywhere/shared";
 import { compareProvider, providerLabel, type SessionProvider } from "@/lib/session-provider";
+import { AgentProviderIcon } from "./agent-provider-icon";
 import { SessionRow } from "./session-row";
 import { SessionSectionHeading } from "./session-section-heading";
 import { TerminalShellIcon } from "./terminal-shell-icon";
@@ -262,6 +263,7 @@ export function SessionList({ layout }: SessionListProps) {
                 "text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
               )}
             >
+              <AgentProviderIcon provider={group.provider} />
               <span className="font-mono">{providerLabel(group.provider)}</span>
               <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
               <span className="tabular-nums">{group.sessions.length}</span>

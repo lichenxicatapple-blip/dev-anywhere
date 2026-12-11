@@ -50,7 +50,10 @@ function readContent(value: unknown): { hasConversation: boolean; title?: string
 }
 
 /** Claude's project encoding is a storage key, not a reversible working-directory path. */
-export async function scanClaudeHistory(root: string): Promise<NativeHistorySession[]> {
+export async function scanClaudeHistory(
+  root: string,
+  selectedIds?: ReadonlySet<string>,
+): Promise<NativeHistorySession[]> {
   const result: NativeHistorySession[] = [];
   let projects;
   try {
@@ -72,6 +75,7 @@ export async function scanClaudeHistory(root: string): Promise<NativeHistorySess
       if (!file.isFile() || !file.name.endsWith(".jsonl")) continue;
       const id = file.name.slice(0, -6);
       if (!SAFE_SESSION_ID_PATTERN.test(id)) continue;
+      if (selectedIds && !selectedIds.has(id)) continue;
       const path = join(directory, file.name);
       try {
         const info = await lstat(path);
@@ -79,6 +83,7 @@ export async function scanClaudeHistory(root: string): Promise<NativeHistorySess
         const session: NativeHistorySession = {
           provider: "claude",
           id,
+          ...(selectedIds ? { sourcePath: path } : {}),
           updatedAt: info.mtimeMs,
           kind: "unknown",
           hasConversation: false,

@@ -8,7 +8,10 @@ import {
 } from "@dev-anywhere/shared";
 import { nanoid } from "nanoid";
 import type { CloudflaredQuickTunnel } from "../../common/cloudflared-quick-tunnel.js";
-import { startCloudflaredQuickTunnel } from "../../common/cloudflared-quick-tunnel.js";
+import {
+  QuickTunnelProvisioningError,
+  startCloudflaredQuickTunnel,
+} from "../../common/cloudflared-quick-tunnel.js";
 import type { CpolarQuickTunnel } from "../../common/cpolar-quick-tunnel.js";
 import { cpolarFailureMessage, startCpolarQuickTunnel } from "../../common/cpolar-quick-tunnel.js";
 import { serviceLogger } from "../../common/logger.js";
@@ -120,8 +123,11 @@ function publicFailureMessage(error: unknown, provider: TunnelProvider, output =
     const actionable = cpolarFailureMessage(output);
     if (actionable) return actionable;
     if (/not found|未找到/i.test(message)) return "未找到 Cpolar";
-  } else if (/not found|未找到/i.test(message)) {
-    return "未找到 Cloudflare Tunnel";
+  } else {
+    if (error instanceof QuickTunnelProvisioningError && error.status === 429) {
+      return "Cloudflare 暂时限制了预览链接申请，请稍后重试";
+    }
+    if (/not found|未找到/i.test(message)) return "未找到 Cloudflare Tunnel";
   }
   if (/cancelled/i.test(message)) return "预览创建已取消";
   return "无法创建临时预览链接";
@@ -552,6 +558,8 @@ export class PreviewManager {
       runtime.tunnel = tunnel;
       tunnel.child.once("exit", (code, signal) => {
         if (runtime.expectedTunnelStop || !this.isCurrentRuntime(record, runtime)) return;
+        // During Cloudflare startup, publicReady owns the failure after stderr closes.
+        if (runtime.provider === "cloudflare" && record.summary.state === "starting") return;
         void this.onUnexpectedTunnelExit(record, runtime, code, signal);
       });
       if (Number.isSafeInteger(tunnel.child.pid) && (tunnel.child.pid ?? 0) > 1) {

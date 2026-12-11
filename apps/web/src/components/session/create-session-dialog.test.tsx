@@ -215,7 +215,7 @@ describe("CreateSessionDialog", () => {
       "Codex",
       "Kimi Code",
       "Cursor",
-      "agy",
+      "Antigravity",
       "Grok Build",
     ]);
   });

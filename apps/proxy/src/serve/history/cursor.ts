@@ -278,7 +278,10 @@ async function latestExistingFileTime(paths: string[], fallback: number): Promis
 }
 
 /** ACP chat transcripts live at ~/.cursor/acp-sessions/<id>/{meta.json,store.db}. */
-export async function scanCursorHistory(root: string): Promise<NativeHistorySession[]> {
+export async function scanCursorHistory(
+  root: string,
+  selectedIds?: ReadonlySet<string>,
+): Promise<NativeHistorySession[]> {
   const result: NativeHistorySession[] = [];
   let entries;
   try {
@@ -289,6 +292,7 @@ export async function scanCursorHistory(root: string): Promise<NativeHistorySess
 
   for (const entry of entries) {
     if (!entry.isDirectory() || !SAFE_SESSION_ID_PATTERN.test(entry.name)) continue;
+    if (selectedIds && !selectedIds.has(entry.name)) continue;
     const directory = join(root, entry.name);
     try {
       const metaPath = join(directory, META_FILE);
@@ -319,6 +323,7 @@ export async function scanCursorHistory(root: string): Promise<NativeHistorySess
       result.push({
         provider: "cursor",
         id: entry.name,
+        ...(selectedIds ? { sourcePath: directory } : {}),
         projectDir: meta.cwd,
         updatedAt,
         kind: "main",

@@ -21,6 +21,7 @@ import type {
   FileSystemRoot,
   FileTreeGroup,
   HistorySession,
+  HistorySessionIdentity,
   MessageEnvelope,
   ProviderId,
   PreviewSummary,
@@ -1665,6 +1666,30 @@ export class RelayClient {
       if (!resp.success) throw new Error(resp.error ?? "读取历史会话失败");
       return resp.sessions;
     });
+  }
+
+  trashSessionHistory(
+    scope: PreviewScope,
+    sessions: HistorySessionIdentity[],
+  ): Promise<Array<HistorySessionIdentity & { error?: string }>> {
+    const requestId = nextRequestId("session-history-trash");
+    return this.waitForMessage(
+      (msg): msg is Extract<RelayControlMessage, { type: "session_history_trash_response" }> =>
+        msg.type === "session_history_trash_response" &&
+        msg.requestId === requestId &&
+        samePreviewScope(msg.scope, scope),
+      () => {
+        if (!this.previewScope || !samePreviewScope(this.previewScope, scope)) {
+          throw new Error("请重新选择开发机");
+        }
+        return this.ws.send(
+          JSON.stringify({ type: "session_history_trash_request", requestId, scope, sessions }),
+        );
+      },
+      "未收到删除结果，请刷新会话列表确认",
+      120_000,
+      requestId,
+    ).then((resp) => resp.results);
   }
 
   requestSessionMessages(

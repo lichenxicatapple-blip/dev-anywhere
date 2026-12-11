@@ -57,5 +57,11 @@ PowerShell and Command Prompt icons come from
 Copyright (c) Microsoft Corporation. All rights reserved.
 See [microsoft-terminal-MIT.txt](./microsoft-terminal-MIT.txt).
 
+## Agent brand icons
+
+The Claude Code, Codex, Kimi, Cursor, Antigravity, and Grok icons come from
+[Lobe Icons](https://github.com/lobehub/lobe-icons/tree/7b99c6da401e58a966f9f6f3373b000be01b14ba/packages/static-svg/icons).
+See [lobe-icons-MIT.txt](./lobe-icons-MIT.txt).
+
 These licenses apply to their respective components. DEV Anywhere's own source
 code remains available under the MIT license.

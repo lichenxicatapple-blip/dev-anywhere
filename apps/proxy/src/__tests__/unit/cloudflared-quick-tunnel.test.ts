@@ -248,6 +248,7 @@ describe("shared cloudflared Quick Tunnel child management", () => {
     });
     exitedChild.stderr.write("diagnostic from cloudflared");
     exitedChild.child.emit("exit", 1, null);
+    exitedChild.child.emit("close", 1, null);
     await expect(exited.publicUrl).rejects.toThrow("exited before providing a tunnel URL");
     await expect(exited.connectionReady).rejects.toThrow(
       "exited before registering a tunnel connection",

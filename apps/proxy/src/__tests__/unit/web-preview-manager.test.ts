@@ -3,9 +3,13 @@ import { mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ControlErrorCode } from "@dev-anywhere/shared";
-import type { CloudflaredQuickTunnel } from "#src/common/cloudflared-quick-tunnel.js";
+import {
+  startCloudflaredQuickTunnel,
+  type CloudflaredQuickTunnel,
+} from "#src/common/cloudflared-quick-tunnel.js";
 import type { CpolarQuickTunnel } from "#src/common/cpolar-quick-tunnel.js";
 import type { CloudflaredLocator } from "#src/serve/preview/cloudflared-locator.js";
 import type { CpolarLocator } from "#src/serve/preview/cpolar-locator.js";
@@ -383,6 +387,42 @@ describe("PreviewManager protocol invariants", () => {
         previewId: created.previewId,
         state: "ready",
         publicUrl: "https://quiet-river-42.trycloudflare.com/index.html",
+      }),
+    );
+    await manager.shutdown();
+  });
+
+  it("reports Cloudflare rate limiting when cloudflared exits before assigning a URL", async () => {
+    const root = await staticFixture();
+    const child = fakeChild();
+    const stderr = new PassThrough();
+    Object.assign(child, { stderr });
+    const startTunnel: typeof startCloudflaredQuickTunnel = (args) =>
+      startCloudflaredQuickTunnel({ ...args, spawn: vi.fn(() => child) as never });
+    const manager = new PreviewManager({
+      ...managerOptions(new MemoryStore()),
+      runtimeRoot: root,
+      startTunnel: vi.fn(startTunnel),
+    });
+
+    await manager.create(
+      "rate-limited",
+      { kind: "static", path: root, entryPath: "index.html" },
+      "cloudflare",
+    );
+    await vi.waitFor(() => expect(child.listenerCount("exit")).toBeGreaterThan(0));
+    Object.assign(child, { exitCode: 1 });
+    child.emit("exit", 1, null);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    stderr.end(
+      "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed",
+    );
+    child.emit("close", 1, null);
+
+    await vi.waitFor(() =>
+      expect(manager.list().previews[0]).toMatchObject({
+        state: "failed",
+        error: "Cloudflare 暂时限制了预览链接申请，请稍后重试",
       }),
     );
     await manager.shutdown();

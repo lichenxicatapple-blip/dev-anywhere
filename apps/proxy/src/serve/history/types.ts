@@ -9,6 +9,7 @@ export interface NativeHistorySession {
   updatedAt: number;
   kind: "main" | "internal" | "unknown";
   hasConversation: boolean;
+  sourcePath?: string;
 }
 
 export interface SessionHistoryEntry {

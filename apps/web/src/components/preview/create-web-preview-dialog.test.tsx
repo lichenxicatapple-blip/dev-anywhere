@@ -393,16 +393,16 @@ describe("CreateWebPreviewDialog", () => {
     expect(selectWebPreviews(usePreviewStore.getState())).toEqual([]);
   });
 
-  it("restores the last provider selection from storage", async () => {
+  it("preserves the saved provider on open when only another provider is available", async () => {
     localStorage.setItem(STORAGE_KEYS.webPreviewTunnelProvider, "cpolar");
-    requestWebPreviewCapability.mockImplementation(resolveCapability(bothProvidersAvailable));
     const { baseElement } = render(<CreateWebPreviewDialog open onOpenChange={vi.fn()} />);
 
-    await waitForCapability(baseElement, "ready");
+    await waitForCapability(baseElement, "missing");
     expect(getSlot(baseElement, "web-preview-tunnel-provider-field")).toHaveAttribute(
       "data-provider",
       "cpolar",
     );
+    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("cpolar");
   });
 
   it("automatically selects the available provider when the preferred one is missing", async () => {
@@ -443,6 +443,35 @@ describe("CreateWebPreviewDialog", () => {
     );
     expect(getSlot(baseElement, "create-web-preview-submit")).toBeDisabled();
     expect(createWebPreview).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the selected Cpolar without switching to an available Cloudflare", async () => {
+    const { baseElement, getByRole } = render(
+      <CreateWebPreviewDialog open onOpenChange={vi.fn()} />,
+    );
+    await waitForCapability(baseElement, "ready");
+
+    fireEvent.click(getSlot(baseElement, "web-preview-tunnel-provider-select"));
+    fireEvent.click(getByRole("option", { name: "Cpolar" }));
+    await waitForCapability(baseElement, "missing");
+
+    await act(async () => {
+      fireEvent.click(getSlot(baseElement, "web-preview-capability-retry"));
+    });
+    expect(requestWebPreviewCapability).toHaveBeenLastCalledWith(scopeState.current, true, {
+      signal: expect.any(AbortSignal),
+    });
+    expect(getSlot(baseElement, "web-preview-capability-status")).toHaveTextContent(
+      "未找到 Cpolar",
+    );
+    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("cpolar");
+
+    requestWebPreviewCapability.mockImplementation(resolveCapability(bothProvidersAvailable));
+    fireEvent.click(getSlot(baseElement, "web-preview-capability-retry"));
+    await waitForCapability(baseElement, "ready");
+    expect(getSlot(baseElement, "web-preview-capability-status")).toHaveTextContent(
+      "Cpolar 已安装",
+    );
   });
 
   it("navigates into a folder and inspects it only after choosing the current folder", async () => {
