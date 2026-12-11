@@ -78,6 +78,7 @@ const availableAgentCli = {
     suggestions: ["/usr/local/bin/agent", "/home/dev/.local/bin/agent"],
   },
   antigravity: { available: false, notReported: true },
+  grok: { available: true, command: "/home/dev/.local/bin/grok" },
 };
 
 const sessionCreatePermissionCases = [
@@ -110,6 +111,9 @@ const sessionCreatePermissionCases = [
   ["Cursor", "json", "cursor", "命令审批", "default"],
   ["Cursor", "json", "cursor", "只读规划", "plan"],
   ["Cursor", "json", "cursor", "跳过全部审批", "bypassPermissions"],
+  ["Grok Build", "pty", "grok", "计划模式", "plan"],
+  ["Grok Build", "json", "grok", "按需审批", "default"],
+  ["Grok Build", "json", "grok", "自动批准工具", "bypassPermissions"],
 ] as const;
 
 type TestViewport = "desktop" | "mobile";
@@ -148,7 +152,9 @@ function renderDialog() {
   return render(dialogElement());
 }
 
-function selectAgentCli(label: "Claude Code" | "Codex" | "Kimi Code" | "Cursor"): void {
+function selectAgentCli(
+  label: "Claude Code" | "Codex" | "Kimi Code" | "Cursor" | "Grok Build",
+): void {
   fireEvent.click(screen.getByRole("combobox", { name: "Agent CLI" }));
   fireEvent.click(screen.getByRole("option", { name: label }));
 }
@@ -210,6 +216,7 @@ describe("CreateSessionDialog", () => {
       "Kimi Code",
       "Cursor",
       "agy",
+      "Grok Build",
     ]);
   });
 
@@ -540,10 +547,8 @@ describe("CreateSessionDialog", () => {
       if (mode === "json") {
         fireEvent.click(getByRole("button", { name: /聊天模式/ }));
       }
-      if (provider !== "claude") {
-        selectAgentCli(
-          provider === "codex" ? "Codex" : provider === "kimi" ? "Kimi Code" : "Cursor",
-        );
+      if (providerLabel !== "Claude") {
+        selectAgentCli(providerLabel);
       }
       fireEvent.click(getByRole("combobox", { name: "权限模式" }));
       fireEvent.click(getByRole("option", { name: permissionLabel }));
@@ -551,7 +556,7 @@ describe("CreateSessionDialog", () => {
 
       if (permissionMode === "bypassPermissions") {
         expect(createSession, caseLabel).not.toHaveBeenCalled();
-        getByRole("heading", { name: "跳过全部审批？" });
+        getByRole("heading", { name: provider === "grok" ? "自动批准工具？" : "跳过全部审批？" });
         fireEvent.click(getByRole("button", { name: "确认" }));
       }
 
@@ -889,6 +894,7 @@ describe("CreateSessionDialog", () => {
         kimi: { available: true, command: "/usr/local/bin/kimi" },
         cursor: { available: true, command: "/usr/local/bin/agent" },
         antigravity: { available: false, notReported: true },
+        grok: { available: false, notReported: true },
       },
     });
 
@@ -912,6 +918,7 @@ describe("CreateSessionDialog", () => {
         kimi: { available: true, command: "/usr/local/bin/kimi" },
         cursor: { available: true, command: "/usr/local/bin/agent" },
         antigravity: { available: false, notReported: true },
+        grok: { available: false, notReported: true },
       },
     });
     updateAgentCliPath.mockResolvedValueOnce({

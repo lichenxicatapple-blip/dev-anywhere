@@ -153,7 +153,8 @@ dev-anywhere serve status
     "claudeBin": "/absolute/path/to/claude",
     "codexBin": "/absolute/path/to/codex",
     "kimiBin": "/absolute/path/to/kimi",
-    "cursorBin": "/absolute/path/to/agent"
+    "cursorBin": "/absolute/path/to/agent",
+    "grokBin": "/absolute/path/to/grok"
   }
 }
 ```
@@ -163,6 +164,8 @@ dev-anywhere serve status
 Kimi Code 同时支持终端与 ACP 聊天会话。可以运行 `dev-anywhere kimi ...` 接管原生终端，也可以在 Web 中新建终端或聊天会话；ACP 聊天支持流式输出、工具调用与审批、取消当前回合和恢复历史会话。
 
 Cursor CLI 同时支持终端与 ACP 聊天会话。可以运行 `dev-anywhere cursor ...` 或 `dev-anywhere agent ...` 接管原生终端，也可以在 Web 中新建终端或聊天会话；ACP 聊天支持流式输出、工具调用与审批、提问、计划批准、取消当前回合和恢复历史会话。未登录时请先在本机运行 Cursor CLI 的 `agent login`，或设置 `CURSOR_API_KEY` / `CURSOR_AUTH_TOKEN`。
+
+Grok Build 支持 `dev-anywhere grok ...`、Web 终端和 ACP 聊天。请用运行 Proxy 的系统账号登录 `grok`。需要指定可执行文件时，可设置 `agentCli.grokBin` 或通过 `GROK_BIN` 临时覆盖。
 
 ### 可选：登录后自动启动
 

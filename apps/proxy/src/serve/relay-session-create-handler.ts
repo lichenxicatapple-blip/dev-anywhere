@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
@@ -37,6 +38,7 @@ import {
   resolveCursorAcpMode,
   resolveCursorPermissionFlags,
 } from "../providers/cursor.js";
+import { GrokPermissionModeUnsupportedError, resolveGrokAcpMode } from "../providers/grok.js";
 import {
   buildKimiTerminalArgs,
   KimiPermissionModeUnsupportedError,
@@ -187,7 +189,10 @@ export class RelaySessionCreateHandler {
     const resumeSessionId = msg.resumeSessionId;
 
     if (
-      (provider === "kimi" || provider === "cursor" || provider === "antigravity") &&
+      (provider === "kimi" ||
+        provider === "cursor" ||
+        provider === "antigravity" ||
+        provider === "grok") &&
       resumeSessionId
     ) {
       const existing = this.deps.sessionManager
@@ -321,11 +326,17 @@ export class RelaySessionCreateHandler {
       }
     }
 
-    if (provider === "antigravity") {
+    if (provider === "antigravity" || provider === "grok") {
       try {
-        resolveAntigravityAcpMode(permissionMode);
+        if (provider === "antigravity") resolveAntigravityAcpMode(permissionMode);
+        else resolveGrokAcpMode(permissionMode);
       } catch (err) {
-        if (!(err instanceof AntigravityPermissionModeUnsupportedError)) throw err;
+        if (
+          !(err instanceof AntigravityPermissionModeUnsupportedError) &&
+          !(err instanceof GrokPermissionModeUnsupportedError)
+        ) {
+          throw err;
+        }
         this.deps.relaySend(
           serializeControl({
             type: "session_create_response",
@@ -518,14 +529,22 @@ export class RelaySessionCreateHandler {
         provider: options.provider,
       }),
     );
-    if (options.resumeSessionId && options.provider !== "antigravity") {
+    if (
+      options.resumeSessionId &&
+      options.provider !== "antigravity" &&
+      options.provider !== "grok"
+    ) {
       this.pushHistoryMessages(session.id, options.resumeSessionId);
     }
     serviceLogger.info(
       { sessionId: session.id, cwd: options.sessionCwd },
       "JSON session created via relay",
     );
-    if (options.provider !== "kimi" && options.provider !== "antigravity") {
+    if (
+      options.provider !== "kimi" &&
+      options.provider !== "antigravity" &&
+      options.provider !== "grok"
+    ) {
       this.deps.controlHandlers.pushCommandList(session.id, options.sessionCwd);
     }
     this.deps.broadcastSessionSync();
@@ -606,6 +625,8 @@ export class RelaySessionCreateHandler {
     permissionMode?: string,
   ): Promise<void> {
     const resumeSessionId = msg.resumeSessionId;
+    const newGrokSessionId = provider === "grok" && !resumeSessionId ? randomUUID() : undefined;
+    const nativeSessionId = resumeSessionId ?? newGrokSessionId;
     const pendingId = nanoid();
     const requestedName = normalizeSessionName(msg.name);
     const name = requestedName ?? tildify(cwd);
@@ -624,9 +645,14 @@ export class RelaySessionCreateHandler {
         provider,
         cwd,
         name,
-        args: buildHostedPtyArgs(provider, resumeSessionId),
-        permissionMode: provider === "antigravity" ? (permissionMode ?? "default") : permissionMode,
-        nativeSessionId: resumeSessionId,
+        args: newGrokSessionId
+          ? ["--session-id", newGrokSessionId]
+          : buildHostedPtyArgs(provider, resumeSessionId),
+        permissionMode:
+          provider === "antigravity" || provider === "grok"
+            ? (permissionMode ?? "default")
+            : permissionMode,
+        nativeSessionId,
         hook,
         env: this.deps.getProviderEnv(),
         ...geometry,
@@ -668,6 +694,7 @@ export class RelaySessionCreateHandler {
           kimiBin: providerEnv.KIMI_BIN,
           cursorBin: providerEnv.CURSOR_BIN,
           agyBin: providerEnv.AGY_BIN,
+          grokBin: providerEnv.GROK_BIN,
           path: providerEnv.PATH,
         },
         "Hosted PTY session create failed",
@@ -675,11 +702,11 @@ export class RelaySessionCreateHandler {
       return;
     }
 
-    if (resumeSessionId) {
+    if (nativeSessionId) {
       if (provider === "claude") {
-        this.deps.sessionManager.setClaudeSessionId(session.id, resumeSessionId);
+        this.deps.sessionManager.setClaudeSessionId(session.id, nativeSessionId);
       } else {
-        this.deps.sessionManager.setHistorySessionId(session.id, resumeSessionId);
+        this.deps.sessionManager.setHistorySessionId(session.id, nativeSessionId);
       }
     }
     this.deps.relaySend(

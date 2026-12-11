@@ -8,10 +8,11 @@ const AGENT_CLI_INVOCATION_NAMES = new Set([
   "agent",
   "antigravity",
   "agy",
+  "grok",
 ]);
 
 export function providerFromCliName(name: string | undefined): ProviderId | undefined {
-  if (name === "claude" || name === "codex" || name === "kimi") return name;
+  if (name === "claude" || name === "codex" || name === "kimi" || name === "grok") return name;
   if (name === "antigravity" || name === "agy") return "antigravity";
   if (name === "cursor" || name === "agent") return "cursor";
   return undefined;
@@ -54,7 +55,7 @@ export function extractAgentInvocation(args: string[]): { provider: ProviderId; 
   const provider = providerFromCliName(agent);
   if (!provider) {
     throw new Error(
-      'Missing Agent CLI. Use "dev-anywhere claude ...", "dev-anywhere codex ...", "dev-anywhere kimi ...", "dev-anywhere cursor ...", or "dev-anywhere agy ...".',
+      'Missing Agent CLI. Use "dev-anywhere claude ...", "dev-anywhere codex ...", "dev-anywhere kimi ...", "dev-anywhere cursor ...", "dev-anywhere agy ...", or "dev-anywhere grok ...".',
     );
   }
   return { provider, args: providerArgs };

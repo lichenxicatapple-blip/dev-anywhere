@@ -136,6 +136,7 @@ describe("RelayControlSchema round-trip stability", () => {
           available: true,
           command: "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe",
         },
+        grok: { available: false },
       },
       terminalShells: [
         { id: "powershell", label: "PowerShell 7" },

@@ -12,14 +12,17 @@ describe("provider availability", () => {
       const codexBin = join(root, "codex");
       const kimiBin = join(root, "kimi");
       const cursorBin = join(root, "agent");
+      const grokBin = join(root, "grok");
       writeFileSync(claudeBin, "#!/bin/sh\n");
       writeFileSync(codexBin, "#!/bin/sh\n");
       writeFileSync(kimiBin, "#!/bin/sh\n");
       writeFileSync(cursorBin, "#!/bin/sh\n");
+      writeFileSync(grokBin, "#!/bin/sh\n");
       chmodSync(claudeBin, 0o755);
       chmodSync(codexBin, 0o755);
       chmodSync(kimiBin, 0o755);
       chmodSync(cursorBin, 0o755);
+      chmodSync(grokBin, 0o755);
       const status = detectAgentCliStatus({
         HOME: root,
         LOCALAPPDATA: root,
@@ -27,6 +30,7 @@ describe("provider availability", () => {
         CODEX_BIN: codexBin,
         KIMI_BIN: kimiBin,
         CURSOR_BIN: cursorBin,
+        GROK_BIN: grokBin,
       });
 
       expect(status).toEqual({
@@ -39,6 +43,7 @@ describe("provider availability", () => {
         kimi: { available: true, command: kimiBin, suggestions: [kimiBin] },
         cursor: { available: true, command: cursorBin, suggestions: [cursorBin] },
         antigravity: { available: false, error: expect.stringContaining("agy") },
+        grok: { available: true, command: grokBin, suggestions: [grokBin] },
       });
     } finally {
       rmSync(root, { recursive: true, force: true });

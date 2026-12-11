@@ -3,6 +3,7 @@ import { spawnCommand } from "../common/command-launch.js";
 import { terminateOwnedProcessTree } from "../common/process-termination.js";
 import { LineBuffer } from "../ipc/line-buffer.js";
 import { ANTIGRAVITY_PROVIDER, resolveAntigravityAcpMode } from "./antigravity.js";
+import { GROK_PROVIDER, resolveGrokAcpMode } from "./grok.js";
 import { KIMI_PROVIDER, resolveKimiAcpMode } from "./kimi.js";
 import type { ProviderAdapter } from "./types.js";
 import { PROXY_VERSION } from "../version.js";
@@ -42,8 +43,14 @@ export interface AcpPromptResult {
   [key: string]: unknown;
 }
 
+export type StandardAcpProvider = "kimi" | "antigravity" | "grok";
+
+export function isStandardAcpProvider(provider: string): provider is StandardAcpProvider {
+  return provider === "kimi" || provider === "antigravity" || provider === "grok";
+}
+
 export interface AcpSessionOptions {
-  provider?: "kimi" | "antigravity";
+  provider?: StandardAcpProvider;
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   workDir?: string;
@@ -93,6 +100,16 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_CANCEL_ACKNOWLEDGE_TIMEOUT_MS = 2_000;
 const STDERR_TAIL_LIMIT = 8_192;
 const CANCELLED_RESPONSE_TOMBSTONE_LIMIT = 128;
+
+const ACP_PROVIDERS = {
+  kimi: { adapter: KIMI_PROVIDER, label: "Kimi ACP", resolveMode: resolveKimiAcpMode },
+  antigravity: {
+    adapter: ANTIGRAVITY_PROVIDER,
+    label: "Antigravity ACP",
+    resolveMode: resolveAntigravityAcpMode,
+  },
+  grok: { adapter: GROK_PROVIDER, label: "Grok Build ACP", resolveMode: resolveGrokAcpMode },
+};
 
 const denyPermission = (): AcpPermissionDecision => ({
   behavior: "deny",
@@ -258,13 +275,11 @@ export class AcpSession {
     this.workDir = options.cwd ?? options.workDir ?? process.cwd();
     this.env = options.env ?? process.env;
     this.resumeSessionId = options.resumeSessionId;
-    const antigravity = options.provider === "antigravity";
-    this.provider = antigravity ? ANTIGRAVITY_PROVIDER : KIMI_PROVIDER;
-    this.label = antigravity ? "Antigravity ACP" : "Kimi ACP";
+    const { adapter, label, resolveMode } = ACP_PROVIDERS[options.provider ?? "kimi"];
+    this.provider = adapter;
+    this.label = label;
     this.permissionMode = options.permissionMode;
-    this.acpMode = antigravity
-      ? resolveAntigravityAcpMode(options.permissionMode)
-      : resolveKimiAcpMode(options.permissionMode);
+    this.acpMode = resolveMode(options.permissionMode);
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.promptTimeoutMs = options.promptTimeoutMs ?? 0;
     this.cancelAcknowledgeTimeoutMs =

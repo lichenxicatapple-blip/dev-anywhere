@@ -32,7 +32,7 @@ export class RelayHistoryHandlers {
       readSessionHistoryPageForSession(session, {
         before,
         limit,
-        ...(session.provider === "antigravity"
+        ...(session.provider === "antigravity" || session.provider === "grok"
           ? { cwd: session.cwd, providerEnv: this.deps.getProviderEnv?.() }
           : {}),
       })

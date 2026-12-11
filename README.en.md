@@ -24,13 +24,22 @@
 
 ## What it is
 
-DEV Anywhere lets you use Claude Code, Codex, Kimi Code, Cursor CLI, Antigravity CLI, and Shell on your development machine remotely from a computer, phone, or tablet. In the Web interface, you can chat with coding agents, interact with terminals, handle tool approvals, transfer files, preview web apps, and operate iOS Simulators and Android Emulators already running on the development machine.
+DEV Anywhere lets you work on your development machine from a browser on your computer, phone, or tablet. Chat with a coding agent, use the terminal, respond to tool approvals, and transfer files. You can also preview a local web app or interact with a running iOS Simulator or Android Emulator.
 
-To continue a locally started Claude Code, Codex, Kimi Code, Cursor CLI, or Antigravity CLI session from the browser, add `dev-anywhere` before the original command. Once started, you can work in your local terminal as usual or use the DEV Anywhere Web interface anytime, anywhere to continue your work or create a new coding agent session.
+Start a session in the browser, or prefix your local agent command with `dev-anywhere` to use the same session from your terminal and the browser.
 
 > **Why build this?**
 >
 > After stepping away from the computer, I still wanted to keep vibe coding through the coding agent on my development machine. I wanted to check coding agent progress over a meal 🍜, handle an approval from the toilet 🚽, and even use voice interaction 🎙️ to hear results and give instructions while driving with driver assistance. Being able to AI code from anywhere is why I started this project.
+
+### Supported agents
+
+- Claude Code
+- Codex
+- Kimi Code
+- Cursor CLI
+- Antigravity CLI
+- Grok Build
 
 ## Quick start
 
@@ -45,7 +54,7 @@ node --version
 npm --version
 ```
 
-Install and sign in to the coding agent you want to use: Claude Code, Codex, Kimi Code, Cursor CLI, or Antigravity CLI. You can skip this step if you only need Shell sessions.
+Install and sign in to the [coding agent](#supported-agents) you want to use. For [Grok Build](https://docs.grok.com/build/overview), run `grok login`. You can skip this step if you only need Shell sessions.
 
 ### 1. Install DEV Anywhere
 
@@ -156,30 +165,12 @@ If a coding agent is installed but reported as not found, enter or browse for it
 
 #### Start from a terminal on the development machine
 
-Add `dev-anywhere` before the original command to start a session. For example, write `claude --permission-mode plan` as `dev-anywhere claude --permission-mode plan`, keeping the original arguments.
+With a VPS Relay, prefix your usual CLI command with `dev-anywhere`, as in `dev-anywhere claude --permission-mode plan`. For Cursor CLI, use `dev-anywhere agent` or `dev-anywhere cursor`.
 
-**With a VPS Relay deployment**
-
-```bash
-dev-anywhere claude
-dev-anywhere codex
-dev-anywhere kimi
-dev-anywhere cursor
-dev-anywhere agy
-```
-
-You can also launch Cursor CLI with `dev-anywhere agent ...`.
-
-**With Quick Tunnel**
-
-Keep `dev-anywhere tunnel` running and use another terminal:
+With Quick Tunnel, keep `dev-anywhere tunnel` running. In another terminal, add `--profile quick-tunnel` to the launch command.
 
 ```bash
-dev-anywhere --profile quick-tunnel claude
-dev-anywhere --profile quick-tunnel codex
-dev-anywhere --profile quick-tunnel kimi
-dev-anywhere --profile quick-tunnel cursor
-dev-anywhere --profile quick-tunnel agy
+dev-anywhere --profile quick-tunnel grok
 ```
 
 Once the session starts, you can keep working in your local terminal or open the DEV Anywhere Web interface and select that session from the session list to continue your work.
@@ -295,7 +286,7 @@ Sessions need to be online and connected to the same Relay server. You get a del
 
 The **terminal view** preserves the CLI interface and keyboard controls for users comfortable with a terminal. The **chat view** presents responses, tool calls, and approvals as messages that are easier to read and operate by touch.
 
-Claude Code, Codex, Kimi Code, Cursor CLI, and Antigravity CLI all support both views. Chat in Kimi Code, Cursor CLI, and Antigravity CLI uses ACP for streaming replies, tool approvals, cancellation, and session resumption. Cursor chat also supports questions, plan approval, and todo lists.
+All [supported agents](#supported-agents) offer both views. Chat sessions that use ACP support streaming replies, tool approvals, cancellation, and resumption. Cursor chat also supports questions, plan approval, and todo lists.
 
 ![DEV Anywhere terminal and chat views](./docs/assets/readme-session-modes.gif)
 
@@ -365,7 +356,7 @@ flowchart LR
   subgraph machine["Development machine"]
     direction TB
     proxy["Proxy<br/>sessions · terminals · files"]
-    agent["Claude Code / Codex / Kimi Code / Cursor CLI / Antigravity CLI"]
+    agent["Coding agent"]
     shell["Shell"]
     local["Repositories · CLI configuration · local permissions"]
 

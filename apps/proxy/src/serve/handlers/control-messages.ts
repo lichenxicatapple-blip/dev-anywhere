@@ -394,7 +394,10 @@ export function createControlMessageHandlers(
       for (const session of activeSessions) {
         const resources = sessionResources.get(session.id);
         const workDir = resources?.fileTreeWorkDir;
-        if (session.provider === "kimi" && resources?.providerCommands) {
+        if (
+          (session.provider === "kimi" || session.provider === "grok") &&
+          resources?.providerCommands
+        ) {
           send(
             serializeControl({
               type: "command_list_push",
@@ -405,7 +408,7 @@ export function createControlMessageHandlers(
         }
         if (workDir) {
           try {
-            if (session.provider !== "kimi") {
+            if (session.provider !== "kimi" && session.provider !== "grok") {
               const commands = await discoverCommands(workDir);
               send(
                 serializeControl({

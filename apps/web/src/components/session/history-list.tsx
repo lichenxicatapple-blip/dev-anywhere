@@ -459,15 +459,15 @@ function HistoryRestoreDialog({
   const isKimi = provider === "kimi";
   const isCursor = provider === "cursor";
   const isAntigravity = provider === "antigravity";
+  const isGrok = provider === "grok";
+  const bypassTitle = isGrok ? "自动批准工具？" : "跳过全部审批？";
 
   useEffect(() => {
     if (!open) setConfirmingBypass(false);
   }, [open]);
 
   const controls = confirmingBypass ? (
-    <BypassPermissionWarning
-      providerLabel={session ? providerLabel(historySessionProvider(session)) : "Agent"}
-    />
+    <BypassPermissionWarning provider={provider} />
   ) : (
     <div className="grid min-w-0 gap-4">
       <div className="grid min-w-0 gap-2">
@@ -508,7 +508,9 @@ function HistoryRestoreDialog({
                       ? mode === "pty"
                         ? "CLI 默认"
                         : "按需审批"
-                      : "严格审批"
+                      : isGrok
+                        ? "按需审批"
+                        : "严格审批"
               }
               description={
                 isKimi
@@ -519,14 +521,18 @@ function HistoryRestoreDialog({
                       ? mode === "pty"
                         ? "使用开发机上 Antigravity CLI 的审批设置。"
                         : "需要权限时在网页中请求确认。"
-                      : "所有需要权限的操作都要确认。"
+                      : isGrok
+                        ? mode === "pty"
+                          ? "Grok Build 在终端中请求必要的确认。"
+                          : "需要权限时在网页中请求确认。"
+                        : "所有需要权限的操作都要确认。"
               }
               disabled={submitting}
               onClick={() => onPermissionModeChange("default")}
             />
           )}
           {/* Cursor 聊天模式不提供“智能自动”，原因见 CURSOR_CHAT_PERMISSION_MODE_OPTIONS */}
-          {!(isCursor && mode === "json") && (
+          {!isGrok && !(isCursor && mode === "json") && (
             <PermissionChoiceButton
               checked={permissionMode === "auto"}
               label={
@@ -554,22 +560,26 @@ function HistoryRestoreDialog({
               onClick={() => onPermissionModeChange("acceptEdits")}
             />
           )}
-          {(isKimi || isCursor || isAntigravity) && (
+          {(isKimi || isCursor || isAntigravity || isGrok) && (
             <PermissionChoiceButton
               checked={permissionMode === "plan"}
-              label="只读规划"
-              description={"Agent 以只读方式制定计划。"}
+              label={isGrok ? "计划模式" : "只读规划"}
+              description={
+                isGrok ? "Grok Build 先制定计划，并限制代码编辑。" : "Agent 以只读方式制定计划。"
+              }
               disabled={submitting}
               onClick={() => onPermissionModeChange("plan")}
             />
           )}
           <PermissionChoiceButton
             checked={permissionMode === "bypassPermissions"}
-            label={isKimi ? "全自动" : "跳过全部审批"}
+            label={isKimi ? "全自动" : isGrok ? "自动批准工具" : "跳过全部审批"}
             description={
               isKimi
                 ? "危险模式，Kimi Code 将全自动执行。"
-                : "危险模式，会跳过工具审批和部分沙箱保护。"
+                : isGrok
+                  ? "Grok Build 将自动批准工具调用。"
+                  : "危险模式，会跳过工具审批和部分沙箱保护。"
             }
             destructive
             disabled={submitting}
@@ -620,7 +630,7 @@ function HistoryRestoreDialog({
           data-slot="history-restore-dialog"
         >
           <SheetHeader className="min-w-0 shrink-0 px-4 pb-2 pt-4 text-left">
-            <SheetTitle>{confirmingBypass ? "跳过全部审批？" : "恢复会话"}</SheetTitle>
+            <SheetTitle>{confirmingBypass ? bypassTitle : "恢复会话"}</SheetTitle>
             <SheetDescription className="min-w-0 truncate pr-10" title={session?.title}>
               {session?.title ?? ""}
             </SheetDescription>
@@ -649,7 +659,7 @@ function HistoryRestoreDialog({
         data-slot="history-restore-dialog"
       >
         <DialogHeader className="min-w-0">
-          <DialogTitle>{confirmingBypass ? "跳过全部审批？" : "恢复会话"}</DialogTitle>
+          <DialogTitle>{confirmingBypass ? bypassTitle : "恢复会话"}</DialogTitle>
           <DialogDescription className="min-w-0 truncate pr-10 sm:pr-0" title={session?.title}>
             {session?.title ?? ""}
           </DialogDescription>

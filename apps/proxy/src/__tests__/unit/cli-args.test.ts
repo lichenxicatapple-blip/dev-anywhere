@@ -49,6 +49,14 @@ describe("CLI args", () => {
       "agent",
       "--yolo",
     ]);
+    expect(
+      extractAgentInvocation(
+        stripProxyProfileArgs(["--profile", "local", "grok", "agent", "stdio"]),
+      ),
+    ).toEqual({
+      provider: "grok",
+      args: ["agent", "stdio"],
+    });
   });
 
   it("does not strip provider-owned profile flags", () => {

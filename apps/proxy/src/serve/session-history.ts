@@ -8,8 +8,9 @@ import {
   type SessionHistoryMessage,
 } from "@dev-anywhere/shared";
 import { collectJsonlFiles, collectFilesNamed } from "./history/files.js";
-import { readAntigravityMessages } from "./history/antigravity.js";
+import { readAntigravityMessages } from "./history/acp.js";
 import { readCursorConversationRecords } from "./history/cursor.js";
+import { readGrokHistoryMessages } from "./history/grok.js";
 import { claudeProjectsDir, codexSessionsDir, kimiSessionsDir } from "./history/paths.js";
 import { readCodexSessionId } from "./history/codex.js";
 import {
@@ -139,8 +140,7 @@ async function findCodexSessionFile(codexSessionId: string): Promise<string | nu
 }
 
 async function findSessionFile(sessionId: string, provider?: ProviderId): Promise<string | null> {
-  // Cursor ACP transcripts are SQLite blobs, not JSONL. Readers branch before findSessionFile.
-  if (provider === "cursor" || provider === "antigravity") return null;
+  if (provider === "cursor" || provider === "antigravity" || provider === "grok") return null;
   if (provider === "claude") return findClaudeSessionFile(sessionId);
   if (provider === "codex") return findCodexSessionFile(sessionId);
   if (provider === "kimi") return findKimiSessionFile(sessionId);
@@ -1211,6 +1211,10 @@ export async function readSessionMessagesPage(
   provider?: ProviderId,
 ): Promise<SessionMessagesPage> {
   if (provider === "cursor") return readCursorSessionMessagesPage(sessionId, options);
+  if (provider === "grok") {
+    const messages = await readGrokHistoryMessages(sessionId, options.providerEnv ?? process.env);
+    return pageIndexedHistoryMessages(messages, options);
+  }
   if (provider === "antigravity" && options.cwd) {
     const messages = await readAntigravityMessages(
       sessionId,

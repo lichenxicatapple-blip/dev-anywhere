@@ -110,6 +110,10 @@ const agentPresets: Record<SessionProvider, PtyShortcutPreset> = {
     menu: [shiftTab, ctrlR, ctrlD, ctrlT, ctrlS],
     mobile: [shiftTab, ctrlR, "clear", ctrlD],
   },
+  grok: {
+    menu: [ctrlT, home, end, del],
+    mobile: [home, end, "clear", ctrlT],
+  },
 };
 
 const emacsShell: PtyShortcutPreset = {

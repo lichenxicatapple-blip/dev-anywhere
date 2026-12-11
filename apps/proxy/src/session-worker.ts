@@ -20,6 +20,7 @@ import {
 import {
   AcpSession,
   AcpRpcError,
+  isStandardAcpProvider,
   type AcpPermissionDecision,
   type AcpPermissionOption,
 } from "./providers/acp-session.js";
@@ -135,7 +136,7 @@ interface WorkerApprovalDecision {
 }
 
 function isAcpProvider(value: ProviderId): boolean {
-  return value === "kimi" || value === "cursor" || value === "antigravity";
+  return value === "cursor" || isStandardAcpProvider(value);
 }
 
 function isAcpCommandEvent(
@@ -145,6 +146,7 @@ function isAcpCommandEvent(
     msg.type !== "worker_event" ||
     (msg.event.type !== "kimi_acp" &&
       msg.event.type !== "cursor_acp" &&
+      msg.event.type !== "grok_acp" &&
       msg.event.type !== "antigravity_acp")
   ) {
     return false;
@@ -272,7 +274,7 @@ function handleAcpEvent(
   params: Record<string, unknown>,
 ): void {
   handleProviderEvent({
-    type: provider === "antigravity" ? "antigravity_acp" : "kimi_acp",
+    type: `${provider}_acp`,
     method,
     params,
   });
@@ -398,7 +400,7 @@ const session =
         },
         onExit: handleProviderExit,
       })
-    : provider === "kimi" || provider === "antigravity"
+    : isStandardAcpProvider(provider)
       ? new AcpSession({
           provider,
           cwd: workerCwd,
@@ -643,7 +645,7 @@ server.listen(sockPath, () => {
         console.error(`[worker] Codex app-server failed to initialize: ${diagnostic}`);
         void session.stop(0).finally(() => handleProviderExit(1));
       });
-  } else if ((provider === "kimi" || provider === "antigravity") && session instanceof AcpSession) {
+  } else if (isStandardAcpProvider(provider) && session instanceof AcpSession) {
     void session
       .waitUntilReady()
       .then((nativeSessionId) => {

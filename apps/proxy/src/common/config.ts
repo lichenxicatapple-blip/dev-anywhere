@@ -24,6 +24,7 @@ export interface ProxyConfig {
   kimiBin?: string;
   cursorBin?: string;
   agyBin?: string;
+  grokBin?: string;
   agentCliSuggestions: Record<ProviderId, string[]>;
   sources: {
     relayName: "cli" | "profile" | "env";
@@ -35,6 +36,7 @@ export interface ProxyConfig {
     kimiBin: "env" | "file" | "none";
     cursorBin: "env" | "file" | "none";
     agyBin: "env" | "file" | "none";
+    grokBin: "env" | "file" | "none";
   };
 }
 
@@ -61,11 +63,13 @@ const AgentCliSchema = z
     kimiBin: z.string().optional(),
     cursorBin: z.string().optional(),
     agyBin: z.string().optional(),
+    grokBin: z.string().optional(),
     claudeBinHistory: z.array(z.string()).optional(),
     codexBinHistory: z.array(z.string()).optional(),
     kimiBinHistory: z.array(z.string()).optional(),
     cursorBinHistory: z.array(z.string()).optional(),
     agyBinHistory: z.array(z.string()).optional(),
+    grokBinHistory: z.array(z.string()).optional(),
   })
   .strict();
 
@@ -111,13 +115,14 @@ function readConfigFile(): ProxyConfigFile {
   return parsed.data;
 }
 
-type AgentCliField = "claudeBin" | "codexBin" | "kimiBin" | "cursorBin" | "agyBin";
+type AgentCliField = "claudeBin" | "codexBin" | "kimiBin" | "cursorBin" | "agyBin" | "grokBin";
 type AgentCliHistoryField =
   | "claudeBinHistory"
   | "codexBinHistory"
   | "kimiBinHistory"
   | "cursorBinHistory"
-  | "agyBinHistory";
+  | "agyBinHistory"
+  | "grokBinHistory";
 
 const AGENT_CLI_FIELDS: Record<ProviderId, AgentCliField> = {
   claude: "claudeBin",
@@ -125,6 +130,7 @@ const AGENT_CLI_FIELDS: Record<ProviderId, AgentCliField> = {
   kimi: "kimiBin",
   cursor: "cursorBin",
   antigravity: "agyBin",
+  grok: "grokBin",
 };
 
 const AGENT_CLI_HISTORY_FIELDS: Record<ProviderId, AgentCliHistoryField> = {
@@ -133,9 +139,10 @@ const AGENT_CLI_HISTORY_FIELDS: Record<ProviderId, AgentCliHistoryField> = {
   kimi: "kimiBinHistory",
   cursor: "cursorBinHistory",
   antigravity: "agyBinHistory",
+  grok: "grokBinHistory",
 };
 
-function agentCliField(provider: ProviderId): AgentCliField {
+export function agentCliField(provider: ProviderId): AgentCliField {
   return AGENT_CLI_FIELDS[provider];
 }
 
@@ -216,6 +223,7 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
   const kimiBin = env.kimiBin ?? agentCli.kimiBin;
   const cursorBin = env.cursorBin ?? agentCli.cursorBin;
   const agyBin = env.agyBin ?? agentCli.agyBin;
+  const grokBin = env.grokBin ?? agentCli.grokBin;
   const config: ProxyConfig = {
     profileName: PROFILE_NAME,
     // 自动升级是 daemon 的默认维护策略；用户可在 config.json 显式设 false 关闭。
@@ -229,6 +237,7 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
     kimiBin,
     cursorBin,
     agyBin,
+    grokBin,
     agentCliSuggestions: {
       claude: uniqueAbsolutePaths([
         env.claudeBin,
@@ -255,6 +264,11 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
         agentCli.agyBin,
         ...(agentCli.agyBinHistory ?? []),
       ]),
+      grok: uniqueAbsolutePaths([
+        env.grokBin,
+        agentCli.grokBin,
+        ...(agentCli.grokBinHistory ?? []),
+      ]),
     },
     sources: {
       relayName: resolved.relayNameSource,
@@ -266,6 +280,7 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
       kimiBin: env.kimiBin ? "env" : agentCli.kimiBin ? "file" : "none",
       cursorBin: env.cursorBin ? "env" : agentCli.cursorBin ? "file" : "none",
       agyBin: env.agyBin ? "env" : agentCli.agyBin ? "file" : "none",
+      grokBin: env.grokBin ? "env" : agentCli.grokBin ? "file" : "none",
     },
   };
 
@@ -285,6 +300,7 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
       kimiBinSource: config.sources.kimiBin,
       cursorBinSource: config.sources.cursorBin,
       agyBinSource: config.sources.agyBin,
+      grokBinSource: config.sources.grokBin,
     },
     "Config loaded",
   );
@@ -303,6 +319,7 @@ export function buildProviderEnv(
     ...(config.kimiBin ? { KIMI_BIN: config.kimiBin } : {}),
     ...(config.cursorBin ? { CURSOR_BIN: config.cursorBin } : {}),
     ...(config.agyBin ? { AGY_BIN: config.agyBin } : {}),
+    ...(config.grokBin ? { GROK_BIN: config.grokBin } : {}),
   };
 }
 

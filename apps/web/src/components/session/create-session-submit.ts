@@ -54,6 +54,12 @@ export const CURSOR_CHAT_PERMISSION_MODE_OPTIONS = CURSOR_PERMISSION_MODE_OPTION
   (option) => option.value !== "auto",
 );
 
+export const GROK_PERMISSION_MODE_OPTIONS: Array<{ value: PermissionMode; label: string }> = [
+  { value: "default", label: "按需审批" },
+  { value: "plan", label: "计划模式" },
+  { value: "bypassPermissions", label: "自动批准工具" },
+];
+
 export function antigravityPermissionOptions(mode: SessionMode) {
   return PERMISSION_MODE_OPTIONS.map((option) =>
     option.value === "default"
@@ -161,6 +167,11 @@ export function normalizePermissionModeForProvider(
     const options =
       mode === "json" ? CURSOR_CHAT_PERMISSION_MODE_OPTIONS : CURSOR_PERMISSION_MODE_OPTIONS;
     return options.some((option) => option.value === permissionMode) ? permissionMode : "default";
+  }
+  if (provider === "grok") {
+    return GROK_PERMISSION_MODE_OPTIONS.some((option) => option.value === permissionMode)
+      ? permissionMode
+      : "default";
   }
   return permissionMode;
 }

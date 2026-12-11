@@ -22,7 +22,7 @@ import {
   ensureProfileWorkspace,
   sessionPaths,
 } from "./common/paths.js";
-import { buildProviderEnv, loadConfig } from "./common/config.js";
+import { agentCliField, buildProviderEnv, loadConfig } from "./common/config.js";
 import {
   serializeIpc,
   TERMINAL_IPC_PROTOCOL_VERSION,
@@ -70,17 +70,6 @@ import {
   removeLocalIpcEndpoint,
   setLocalIpcEndpointPermissions,
 } from "./common/local-ipc-endpoint.js";
-
-const AGENT_CLI_PATH_FIELDS: Record<
-  ProviderId,
-  "claudeBin" | "codexBin" | "kimiBin" | "cursorBin" | "agyBin"
-> = {
-  claude: "claudeBin",
-  codex: "codexBin",
-  kimi: "kimiBin",
-  cursor: "cursorBin",
-  antigravity: "agyBin",
-};
 
 function resolveInterruptedApprovals(
   permissionBroker: PermissionBroker,
@@ -232,7 +221,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   const getAgentCliSuggestions = (): Partial<Record<ProviderId, string[]>> =>
     proxyConfig.agentCliSuggestions;
   const setAgentCliPath = (provider: ProviderId, path: string): void => {
-    const field = AGENT_CLI_PATH_FIELDS[provider];
+    const field = agentCliField(provider);
     const existing = proxyConfig.agentCliSuggestions[provider] ?? [];
     proxyConfig = {
       ...proxyConfig,

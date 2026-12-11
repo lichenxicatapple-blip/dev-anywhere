@@ -1000,6 +1000,7 @@ describe("RelayClient request handling", () => {
       kimi: { available: false, error: "kimi not found" },
       cursor: { available: false, error: "cursor not found" },
       antigravity: { available: true, command: "/home/dev/.local/bin/agy" },
+      grok: { available: true, command: "/home/dev/.local/bin/grok" },
     };
 
     ws.emit({
@@ -1053,6 +1054,7 @@ describe("RelayClient request handling", () => {
       kimi: { available: true, command: "/usr/local/bin/kimi" },
       cursor: { available: true, command: "/usr/local/bin/agent" },
       antigravity: { available: true, command: "/home/dev/.local/bin/agy" },
+      grok: { available: true, command: "/home/dev/.local/bin/grok" },
     };
 
     ws.emit({
@@ -1075,6 +1077,7 @@ describe("RelayClient request handling", () => {
       kimi: { available: true, command: "/home/dev/.local/bin/kimi" },
       cursor: { available: true, command: "/home/dev/.local/bin/agent" },
       antigravity: { available: true, command: "/home/dev/.local/bin/agy" },
+      grok: { available: true, command: "/home/dev/.local/bin/grok" },
     };
 
     expect(JSON.parse(ws.sent[0] ?? "{}")).toMatchObject({

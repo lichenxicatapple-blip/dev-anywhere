@@ -8,6 +8,7 @@ export const PROVIDER_LABEL: Readonly<Record<SessionProvider, string>> = {
   kimi: "Kimi Code",
   cursor: "Cursor",
   antigravity: "agy",
+  grok: "Grok Build",
 };
 
 const PROVIDER_ORDER = providerValues;

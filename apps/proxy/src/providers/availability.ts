@@ -3,6 +3,7 @@ import { findAntigravityCandidates, resolveAntigravityCommand } from "./antigrav
 import { resolveClaudePtyCommand } from "./claude.js";
 import { resolveCodexCommand } from "./codex.js";
 import { resolveCursorCommand } from "./cursor.js";
+import { findGrokCandidates, resolveGrokCommand } from "./grok.js";
 import { resolveKimiCommand } from "./kimi.js";
 import { findExecutableCandidates } from "./path-resolver.js";
 import type { ProviderId } from "./types.js";
@@ -20,16 +21,18 @@ const PROVIDER_BIN_NAMES: Record<ProviderId, readonly string[]> = {
   kimi: ["kimi"],
   cursor: ["agent", "cursor-agent"],
   antigravity: ["agy"],
+  grok: ["grok"],
 };
 const PROVIDER_ENV_NAME: Record<
   ProviderId,
-  "CLAUDE_BIN" | "CODEX_BIN" | "KIMI_BIN" | "CURSOR_BIN" | "AGY_BIN"
+  "CLAUDE_BIN" | "CODEX_BIN" | "KIMI_BIN" | "CURSOR_BIN" | "AGY_BIN" | "GROK_BIN"
 > = {
   claude: "CLAUDE_BIN",
   codex: "CODEX_BIN",
   kimi: "KIMI_BIN",
   cursor: "CURSOR_BIN",
   antigravity: "AGY_BIN",
+  grok: "GROK_BIN",
 };
 
 function errorMessage(err: unknown): string {
@@ -50,12 +53,13 @@ function uniqueSuggestions(paths: Array<string | undefined>): string[] {
 
 function discoverProviderCandidates(provider: ProviderId, env: NodeJS.ProcessEnv): string[] {
   const envPath = environmentValue(env, PROVIDER_ENV_NAME[provider]);
-  return uniqueSuggestions([
-    envPath,
-    ...(provider === "antigravity"
+  const candidates =
+    provider === "antigravity"
       ? findAntigravityCandidates(env)
-      : PROVIDER_BIN_NAMES[provider].flatMap((name) => findExecutableCandidates(name, env))),
-  ]);
+      : provider === "grok"
+        ? findGrokCandidates(env)
+        : PROVIDER_BIN_NAMES[provider].flatMap((name) => findExecutableCandidates(name, env));
+  return uniqueSuggestions([envPath, ...candidates]);
 }
 
 function attachSuggestions(
@@ -107,6 +111,10 @@ export function detectAgentCliStatus(
     cursor: detect(
       () => resolveCursorCommand(env),
       [...discoverProviderCandidates("cursor", env), ...(options.suggestions?.cursor ?? [])],
+    ),
+    grok: detect(
+      () => resolveGrokCommand(env),
+      [...discoverProviderCandidates("grok", env), ...(options.suggestions?.grok ?? [])],
     ),
   };
 }

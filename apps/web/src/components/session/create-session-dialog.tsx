@@ -31,6 +31,7 @@ import { BypassPermissionWarning } from "./bypass-permission-warning";
 import {
   CODEX_PERMISSION_MODE_OPTIONS,
   CURSOR_CHAT_PERMISSION_MODE_OPTIONS,
+  GROK_PERMISSION_MODE_OPTIONS,
   CURSOR_PERMISSION_MODE_OPTIONS,
   KIMI_PERMISSION_MODE_OPTIONS,
   normalizePermissionModeForProvider,
@@ -169,7 +170,9 @@ function CreateSessionForm({
             : CURSOR_PERMISSION_MODE_OPTIONS
           : provider === "antigravity"
             ? antigravityPermissionOptions(mode)
-            : PERMISSION_MODE_OPTIONS;
+            : provider === "grok"
+              ? GROK_PERMISSION_MODE_OPTIONS
+              : PERMISSION_MODE_OPTIONS;
   const chatModeSupported = providerSupportsChatMode(provider);
   const selectedStatus = providerStatus(provider, agentCli);
   const cliPathChanged =
@@ -290,9 +293,10 @@ function CreateSessionForm({
     normalizePermissionMode(provider, nextMode);
   }
 
+  const bypassTitle = provider === "grok" ? "自动批准工具？" : "跳过全部审批？";
   const form = confirmingBypass ? (
     <div className="grid min-w-0 gap-5" data-slot="bypass-permission-confirmation">
-      <BypassPermissionWarning providerLabel={PROVIDER_LABEL[provider]} />
+      <BypassPermissionWarning provider={provider} />
       <DialogFooter>
         <Button
           type="button"
@@ -464,7 +468,7 @@ function CreateSessionForm({
           focusSurfaceOnOpen
         >
           <SheetHeader className="px-0 pb-1 pt-0 text-left">
-            <SheetTitle>{confirmingBypass ? "跳过全部审批？" : "新建会话"}</SheetTitle>
+            <SheetTitle>{confirmingBypass ? bypassTitle : "新建会话"}</SheetTitle>
           </SheetHeader>
           {form}
         </SheetContent>
@@ -480,7 +484,7 @@ function CreateSessionForm({
         focusSurfaceOnOpen
       >
         <DialogHeader>
-          <DialogTitle>{confirmingBypass ? "跳过全部审批？" : "新建会话"}</DialogTitle>
+          <DialogTitle>{confirmingBypass ? bypassTitle : "新建会话"}</DialogTitle>
         </DialogHeader>
         {form}
       </DialogContent>

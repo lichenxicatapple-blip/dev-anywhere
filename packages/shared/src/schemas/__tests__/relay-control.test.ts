@@ -1155,6 +1155,11 @@ describe("RelayControlSchema", () => {
           error: "开发机未上报该 Agent 的状态，暂不可用",
           notReported: true,
         },
+        grok: {
+          available: false,
+          error: "开发机未上报该 Agent 的状态，暂不可用",
+          notReported: true,
+        },
       },
     });
 
@@ -1275,6 +1280,11 @@ describe("RelayControlSchema", () => {
         kimi: { available: true, command: "/usr/local/bin/kimi" },
         cursor: { available: true, command: "/usr/local/bin/agent" },
         antigravity: {
+          available: false,
+          error: "开发机未上报该 Agent 的状态，暂不可用",
+          notReported: true,
+        },
+        grok: {
           available: false,
           error: "开发机未上报该 Agent 的状态，暂不可用",
           notReported: true,

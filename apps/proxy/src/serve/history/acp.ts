@@ -5,11 +5,14 @@ import { serviceLogger } from "../../common/logger.js";
 import { asRecord } from "./files.js";
 import { SAFE_SESSION_ID_PATTERN, type NativeHistorySession } from "./types.js";
 
-export async function scanAntigravityHistory(
+type AcpHistoryProvider = "antigravity" | "grok";
+
+export async function scanAcpHistory(
+  provider: AcpHistoryProvider,
   env: NodeJS.ProcessEnv,
 ): Promise<NativeHistorySession[]> {
   const client = new AcpSession({
-    provider: "antigravity",
+    provider,
     cwd: homedir(),
     env,
     // agy may spend several seconds opening its credential store on a cold start.
@@ -23,7 +26,7 @@ export async function scanAntigravityHistory(
       const updatedAt = typeof session.updatedAt === "string" ? Date.parse(session.updatedAt) : 0;
       return [
         {
-          provider: "antigravity",
+          provider,
           id: session.sessionId,
           projectDir: session.cwd,
           title: typeof session.title === "string" ? session.title : undefined,
@@ -35,7 +38,7 @@ export async function scanAntigravityHistory(
     });
   } catch (error) {
     if (!(error instanceof AcpRpcError && error.code === -32000)) {
-      serviceLogger.debug({ error: String(error) }, "Antigravity history unavailable");
+      serviceLogger.debug({ provider, error: String(error) }, "ACP history unavailable");
     }
     return [];
   }

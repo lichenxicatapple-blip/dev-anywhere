@@ -198,12 +198,9 @@ export function handleTerminalConnection(
                   });
             const { session } = claim;
             const hook =
-              msg.kind === "terminal" ||
-              provider === "kimi" ||
-              provider === "cursor" ||
-              provider === "antigravity"
-                ? undefined
-                : createHookContext(session.id, provider);
+              msg.kind === "agent" && (provider === "claude" || provider === "codex")
+                ? createHookContext(session.id, provider)
+                : undefined;
             acceptedRegistration = { sessionId: session.id, pid: msg.pid };
             terminalClaims.set(session.id, socket);
             socket.write(

@@ -11,6 +11,7 @@ const unavailableAgentCli = {
   kimi: { available: false },
   cursor: { available: false },
   antigravity: { available: false, notReported: true },
+  grok: { available: false, notReported: true },
 };
 
 function command(name: string): CommandEntry {

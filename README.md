@@ -24,13 +24,22 @@
 
 ## 这是什么
 
-DEV Anywhere 让你在电脑、手机或平板上远程使用开发机上的 Claude Code、Codex、Kimi Code、Cursor CLI、Antigravity CLI 和 Shell。打开 Web 界面，就能与 coding agent 对话、操作终端、处理工具审批和传输文件，也能预览网页、操控开发机上已启动的 iOS Simulator 与 Android Emulator。
+DEV Anywhere 让你用电脑、手机或平板的浏览器继续开发机上的工作。你可以和 coding agent 对话、操作终端、处理工具审批、传输文件，也可以预览本地网页，或操控开发机上已启动的 iOS Simulator 和 Android Emulator。
 
-想让本地启动的 Claude Code、Codex、Kimi Code、Cursor CLI 或 Antigravity CLI 随时能在浏览器中继续操作，只需在原命令前加上 `dev-anywhere`。启动后，你既可以在本地终端中照常操作，也可以随时随地在 DEV Anywhere 的 Web 界面里继续手头的开发工作，或创建新的 coding agent 会话。
+你可以直接在浏览器里新建会话，也可以在本地 Agent 命令前加上 `dev-anywhere`，让同一个会话既能在终端里用，也能在浏览器里接着操作。
 
 > **为什么做这个？**
 >
 > 离开电脑后，我还是想通过开发机上的 coding agent 继续 vibe coding。我想在吃饭时 🍜 看看 coding agent 干到哪了，坐在马桶上 🚽 顺手处理一次审批；甚至在开车使用辅助驾驶时，也能通过语音交互 🎙️ 听取结果、下达指令。能在任意位置进行 AI coding，就是我开发这个项目的初心。
+
+### 支持的 Agent
+
+- Claude Code
+- Codex
+- Kimi Code
+- Cursor CLI
+- Antigravity CLI
+- Grok Build
 
 ## 快速开始
 
@@ -45,7 +54,7 @@ node --version
 npm --version
 ```
 
-在开发机上安装并登录你要使用的 coding agent：Claude Code、Codex、Kimi Code、Cursor CLI 或 Antigravity CLI。只使用 Shell 时可以跳过这一步。
+在开发机上安装并登录你要使用的 [coding agent](#支持的-agent)。例如，可以运行 `grok login` 登录 [Grok Build](https://docs.grok.com/build/overview)。只使用 Shell 时可以跳过这一步。
 
 ### 1. 安装 DEV Anywhere
 
@@ -156,30 +165,12 @@ dev-anywhere serve status
 
 #### 从开发机的终端启动
 
-在原命令前加上 `dev-anywhere` 即可启动会话。例如，将 `claude --permission-mode plan` 写成 `dev-anywhere claude --permission-mode plan`，原有参数照常传入。
+使用 VPS Relay 时，在原命令前加上 `dev-anywhere`。原有参数照常传入，例如 `dev-anywhere claude --permission-mode plan`。Cursor CLI 可以用 `dev-anywhere agent` 或 `dev-anywhere cursor` 启动。
 
-**使用 VPS Relay 部署时**
-
-```bash
-dev-anywhere claude
-dev-anywhere codex
-dev-anywhere kimi
-dev-anywhere cursor
-dev-anywhere agy
-```
-
-Cursor CLI 也可以使用 `dev-anywhere agent ...` 启动。
-
-**使用 Quick Tunnel 时**
-
-保持 `dev-anywhere tunnel` 运行，并在另一个终端执行：
+使用 Quick Tunnel 时，保持 `dev-anywhere tunnel` 运行，并在另一个终端为启动命令加上 `--profile quick-tunnel`。
 
 ```bash
-dev-anywhere --profile quick-tunnel claude
-dev-anywhere --profile quick-tunnel codex
-dev-anywhere --profile quick-tunnel kimi
-dev-anywhere --profile quick-tunnel cursor
-dev-anywhere --profile quick-tunnel agy
+dev-anywhere --profile quick-tunnel grok
 ```
 
 启动后，你可以继续在本地终端操作，也可以打开 DEV Anywhere 的 Web 界面，在会话列表中选择刚启动的会话，继续手头的开发工作。
@@ -295,7 +286,7 @@ dev-anywhere serve status
 
 **终端视图**保留 CLI 的界面和键盘操作，适合熟悉终端的用户。**聊天视图**将回复、工具调用和审批整理成消息，方便阅读和触摸操作。
 
-Claude Code、Codex、Kimi Code、Cursor CLI 和 Antigravity CLI 都支持这两种视图。Kimi Code、Cursor CLI 和 Antigravity CLI 的聊天模式使用 ACP，支持流式回复、工具审批、取消当前回复和恢复会话。Cursor 的聊天模式也支持提问、计划确认和待办列表。
+[支持的 Agent](#支持的-agent) 都提供这两种视图。使用 ACP 的聊天会话支持流式回复、工具审批、取消当前回复和恢复会话。Cursor 的聊天模式也支持提问、计划确认和待办列表。
 
 ![DEV Anywhere 的终端与聊天视图](./docs/assets/readme-session-modes.gif)
 
@@ -365,7 +356,7 @@ flowchart LR
   subgraph machine["开发机"]
     direction TB
     proxy["Proxy<br/>会话 · 终端 · 文件"]
-    agent["Claude Code / Codex / Kimi Code / Cursor CLI / Antigravity CLI"]
+    agent["Coding agent"]
     shell["Shell"]
     local["代码仓库 · CLI 配置 · 本地权限"]
 

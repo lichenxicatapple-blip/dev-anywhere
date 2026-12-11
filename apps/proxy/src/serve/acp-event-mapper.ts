@@ -4,6 +4,7 @@ import {
   type CommandEntry,
   type MessageEnvelope,
 } from "@dev-anywhere/shared";
+import type { StandardAcpProvider } from "../providers/acp-session.js";
 
 type MappedAcpEvent =
   | { kind: "assistant_text"; text: string }
@@ -31,16 +32,23 @@ interface AcpToolState {
 
 const KNOWN_IGNORED_UPDATES = new Set([
   "config_option_update",
+  "background_tasks",
   "current_mode_update",
   "plan",
   "plan_removed",
   "plan_update",
   "session_info_update",
+  "turn_completed",
   "usage_update",
   // Live prompt input is already echoed by RelayInputHandlers. ACP may echo it back too.
   "user_message_chunk",
 ]);
 const COMPLETED_TOOL_ID_LIMIT = 512;
+const ACP_LABELS: Record<StandardAcpProvider, string> = {
+  kimi: "Kimi",
+  antigravity: "Antigravity",
+  grok: "Grok Build",
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -177,10 +185,10 @@ export class AcpEventMapper {
   private readonly toolsBySession = new Map<string, Map<string, AcpToolState>>();
   private readonly completedToolIdsBySession = new Map<string, Set<string>>();
 
-  constructor(private readonly provider: "kimi" | "antigravity" = "kimi") {}
+  constructor(private readonly provider: StandardAcpProvider = "kimi") {}
 
   private get label(): string {
-    return this.provider === "kimi" ? "Kimi" : "Antigravity";
+    return ACP_LABELS[this.provider];
   }
 
   clearSession(sessionId: string): void {

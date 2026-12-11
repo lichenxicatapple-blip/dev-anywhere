@@ -157,8 +157,11 @@ export class WorkerRegistry {
   private readyWaiters = new Map<string, Set<ReadyWaiter>>();
   private pendingNativeSessions = new Map<string, NativeSessionRef>();
   private assistantSnapshots = new Map<string, AssistantSnapshotState>();
-  private readonly kimiAcpEventMapper = new AcpEventMapper();
-  private readonly antigravityAcpEventMapper = new AcpEventMapper("antigravity");
+  private readonly acpEventMappers = new Map<unknown, AcpEventMapper>([
+    ["kimi_acp", new AcpEventMapper()],
+    ["antigravity_acp", new AcpEventMapper("antigravity")],
+    ["grok_acp", new AcpEventMapper("grok")],
+  ]);
   private readonly cursorAcpEventMapper = new CursorAcpEventMapper();
   /** 用户点停止后到下一轮开始前，丢弃 Cursor 晚到的旧回答，避免接进下一轮。 */
   private interruptedCursorSessions = new Set<string>();
@@ -565,8 +568,7 @@ export class WorkerRegistry {
     this.readySessions.delete(sessionId);
     this.pendingNativeSessions.delete(sessionId);
     this.assistantSnapshots.delete(sessionId);
-    this.kimiAcpEventMapper.clearSession(sessionId);
-    this.antigravityAcpEventMapper.clearSession(sessionId);
+    for (const mapper of this.acpEventMappers.values()) mapper.clearSession(sessionId);
     this.cursorAcpEventMapper.clearSession(sessionId);
     this.interruptedCursorSessions.delete(sessionId);
     this.rejectReadyWaiters(
@@ -583,8 +585,7 @@ export class WorkerRegistry {
     this.readySessions.delete(sessionId);
     this.pendingNativeSessions.delete(sessionId);
     this.assistantSnapshots.delete(sessionId);
-    this.kimiAcpEventMapper.clearSession(sessionId);
-    this.antigravityAcpEventMapper.clearSession(sessionId);
+    for (const mapper of this.acpEventMappers.values()) mapper.clearSession(sessionId);
     this.cursorAcpEventMapper.clearSession(sessionId);
     this.interruptedCursorSessions.delete(sessionId);
     this.startupFailures.delete(sessionId);
@@ -615,8 +616,7 @@ export class WorkerRegistry {
     this.readySessions.clear();
     this.pendingNativeSessions.clear();
     this.assistantSnapshots.clear();
-    this.kimiAcpEventMapper.clear();
-    this.antigravityAcpEventMapper.clear();
+    for (const mapper of this.acpEventMappers.values()) mapper.clear();
     this.cursorAcpEventMapper.clear();
     this.interruptedCursorSessions.clear();
     this.startupFailures.clear();
@@ -682,8 +682,7 @@ export class WorkerRegistry {
         break;
 
       case "worker_interrupted": {
-        this.kimiAcpEventMapper.finishTurn(sessionId);
-        this.antigravityAcpEventMapper.finishTurn(sessionId);
+        for (const mapper of this.acpEventMappers.values()) mapper.finishTurn(sessionId);
         this.cursorAcpEventMapper.finishTurn(sessionId);
         // 保留已显示的文字但封口，下一轮会用新的 turnId，不会拼进这条消息。
         this.completeAssistantSnapshot(
@@ -908,8 +907,7 @@ export class WorkerRegistry {
     this.readySessions.delete(sessionId);
     this.pendingNativeSessions.delete(sessionId);
     this.assistantSnapshots.delete(sessionId);
-    this.kimiAcpEventMapper.clearSession(sessionId);
-    this.antigravityAcpEventMapper.clearSession(sessionId);
+    for (const mapper of this.acpEventMappers.values()) mapper.clearSession(sessionId);
     this.cursorAcpEventMapper.clearSession(sessionId);
     this.interruptedCursorSessions.delete(sessionId);
     if (child) this.startupFailures.set(sessionId, error);
@@ -1032,8 +1030,9 @@ export class WorkerRegistry {
   // schema 未识别的 event/block 以 warn 暴露，作为 Claude CLI 协议变化的 runtime canary。
   private forwardEvent(sessionId: string, seq: number, event: Record<string, unknown>): void {
     const relay = this.deps.relayConnection;
-    if (event.type === "kimi_acp" || event.type === "antigravity_acp") {
-      this.forwardAcpEvent(sessionId, seq, event);
+    const acpMapper = this.acpEventMappers.get(event.type);
+    if (acpMapper) {
+      this.forwardAcpEvent(sessionId, seq, event, acpMapper);
       return;
     }
     if (event.type === "cursor_acp") {
@@ -1150,11 +1149,14 @@ export class WorkerRegistry {
     if (forwardedActivity) this.deps.touchSessionActivity?.(sessionId);
   }
 
-  private forwardAcpEvent(sessionId: string, seq: number, event: Record<string, unknown>): void {
+  private forwardAcpEvent(
+    sessionId: string,
+    seq: number,
+    event: Record<string, unknown>,
+    mapper: AcpEventMapper,
+  ): void {
     const relay = this.deps.relayConnection;
     let forwardedActivity = false;
-    const mapper =
-      event.type === "antigravity_acp" ? this.antigravityAcpEventMapper : this.kimiAcpEventMapper;
     for (const mapped of mapper.map(sessionId, seq, event)) {
       if (mapped.kind === "assistant_text") {
         this.appendAssistantSnapshot(sessionId, seq, mapped.text);

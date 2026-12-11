@@ -54,6 +54,7 @@ import {
   CLAUDE_PROVIDER,
   CODEX_PROVIDER,
   CURSOR_PROVIDER,
+  GROK_PROVIDER,
   KIMI_PROVIDER,
   type ProviderAdapter,
   type ProviderHookContext,
@@ -77,6 +78,7 @@ const PROVIDERS: Record<ProviderId, ProviderAdapter> = {
   kimi: KIMI_PROVIDER,
   cursor: CURSOR_PROVIDER,
   antigravity: ANTIGRAVITY_PROVIDER,
+  grok: GROK_PROVIDER,
 };
 
 class TerminalSession {

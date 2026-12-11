@@ -100,7 +100,7 @@ function notReportedAgentCli(): AgentCliAvailability {
 }
 
 /**
- * 四个 Agent 条目在协议里都是可选的：Relay 和网页先于开发机 Proxy 升级时，
+ * Agent 条目在协议里都是可选的：Relay 和网页先于开发机 Proxy 升级时，
  * 旧 Proxy 不会上报新增的 Agent。缺失项补成“未上报，暂不可用”，不连累其他 Agent。
  * 已上报的条目仍按 AgentCliAvailabilitySchema 严格校验。以后新增 Agent 也沿用这套规则。
  */
@@ -111,6 +111,7 @@ export const AgentCliStatusSchema = z
     kimi: AgentCliAvailabilitySchema.optional(),
     cursor: AgentCliAvailabilitySchema.optional(),
     antigravity: AgentCliAvailabilitySchema.optional(),
+    grok: AgentCliAvailabilitySchema.optional(),
   })
   .transform((status) => ({
     claude: status.claude ?? notReportedAgentCli(),
@@ -118,6 +119,7 @@ export const AgentCliStatusSchema = z
     kimi: status.kimi ?? notReportedAgentCli(),
     cursor: status.cursor ?? notReportedAgentCli(),
     antigravity: status.antigravity ?? notReportedAgentCli(),
+    grok: status.grok ?? notReportedAgentCli(),
   }));
 export type AgentCliStatus = z.infer<typeof AgentCliStatusSchema>;
 
