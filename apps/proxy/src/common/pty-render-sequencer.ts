@@ -5,6 +5,22 @@ import { attachPtyDefaultColorResponder } from "./pty-default-color-responder.js
 
 const { Terminal: HeadlessTerminal } = pkg;
 
+function serializeMouseEncoding(terminal: InstanceType<typeof HeadlessTerminal>): string {
+  // SerializeAddon 0.14 preserves mouse tracking, but xterm 6 only exposes the
+  // negotiated coordinate encoding on its internal mouse service.
+  const { _core } = terminal as typeof terminal & {
+    _core?: { coreMouseService?: { activeEncoding?: string } };
+  };
+  switch (_core?.coreMouseService?.activeEncoding) {
+    case "SGR":
+      return "\x1b[?1006h";
+    case "SGR_PIXELS":
+      return "\x1b[?1016h";
+    default:
+      return "";
+  }
+}
+
 export interface PtySnapshot {
   cols: number;
   rows: number;
@@ -88,7 +104,7 @@ export class PtyRenderSequencer {
       onSnapshot({
         cols: this.terminal.cols,
         rows: this.terminal.rows,
-        data: this.serializeAddon.serialize(),
+        data: this.serializeAddon.serialize() + serializeMouseEncoding(this.terminal),
         outputSeq,
       });
     });

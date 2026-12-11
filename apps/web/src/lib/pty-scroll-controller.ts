@@ -1964,12 +1964,25 @@ export function attachPtyScrollController(
   }
 
   const onWheel = (event: WheelEvent): void => {
-    // Keep xterm from scrolling its inner viewport as well. The outer browser scroller owns
-    // both axes; writing scrollTop for each wheel races Safari's asynchronous scroll updates.
+    // Keep browser zoom and previously cancelled gestures out of both terminal input and history.
+    if (event.ctrlKey || event.defaultPrevented) {
+      event.stopPropagation();
+      return;
+    }
+    const { mouseTrackingMode } = term.modes;
+    if (
+      event.deltaY !== 0 &&
+      (mouseTrackingMode === "vt200" ||
+        mouseTrackingMode === "drag" ||
+        mouseTrackingMode === "any") &&
+      event.target instanceof Node &&
+      term.element?.contains(event.target)
+    ) {
+      // Let xterm encode the wheel at the pointed cell for the running application.
+      return;
+    }
+    // Only the outer browser scroller should move when reviewing terminal history.
     event.stopPropagation();
-    // Ctrl+wheel is a browser zoom gesture. An already cancelled event cannot scroll either.
-    // Neither should pause output following or replace an existing review anchor.
-    if (event.ctrlKey || event.defaultPrevented) return;
     if (hasHorizontalOverflow() && event.deltaX !== 0) {
       markHorizontalUserInput(`site=wheel deltaX=${event.deltaX}`);
     }

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { expectPtyTerminalMounted, setupPtyChat } from "../pty-fixture";
+import { expectPtyTerminalMounted, readRawPtyInput, setupPtyChat } from "../pty-fixture";
 import {
   ptyTerminal,
   readPtyDebugSnapshot,
@@ -280,6 +280,72 @@ test("mixed native wheel keeps horizontal review through later remote cursor mov
   const afterOutput = await readPtyDebugSnapshot(page);
   expect(afterOutput?.container.scrollLeft).toBeCloseTo(step.targetLeft, 0);
   expect(afterOutput?.intent.horizontal).toBe(true);
+});
+
+test("a mouse-tracking shell TUI receives wheel reports at the pointed cells", async ({ page }) => {
+  const sessionId = "pty-shell-mouse-wheel";
+  await setupPtyChat(page, {
+    sessionId,
+    sessionKind: "terminal",
+    provider: "claude",
+    ptyOwner: "proxy-hosted",
+    cols: 80,
+    rows: 24,
+    snapshotData: "$ ",
+  });
+  await expectPtyTerminalMounted(page);
+
+  // Enter the same alternate screen and mouse modes that a running Textual app requests.
+  await sendPtyOutput(
+    page,
+    "\x1b[?1049h\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h" +
+      Array.from({ length: 24 }, (_, i) => `\x1b[${i + 1};1Hpane row ${i + 1}`).join(""),
+  );
+  await expect
+    .poll(() =>
+      page.evaluate(
+        (sid) => window.__ccTestPtyTerminals?.get(sid)?.modes.mouseTrackingMode,
+        sessionId,
+      ),
+    )
+    .toBe("any");
+  const screen = page.locator('[data-slot="pty-host"] .xterm-screen');
+  const scroll = await readPtyScrollMetrics(page);
+  for (const [column, row, delta, button] of [
+    [3, 4, -120, 64],
+    [24, 6, 120, 65],
+  ]) {
+    const point = await screen.evaluate(
+      (element, { sid, column, row }) => {
+        const term = window.__ccTestPtyTerminals!.get(sid)!;
+        const rect = element.getBoundingClientRect();
+        const point = {
+          x: rect.x + ((column - 0.5) * rect.width) / term.cols,
+          y: rect.y + ((row - 0.5) * rect.height) / term.rows,
+        };
+        return { ...point, hit: element.contains(document.elementFromPoint(point.x, point.y)) };
+      },
+      { sid: sessionId, column, row },
+    );
+    expect(point.hit, `wheel at ${JSON.stringify(point)} must hit the live xterm grid`).toBe(true);
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.wheel(0, delta);
+    await expect.poll(() => readRawPtyInput(page)).toContain(`\x1b[<${button};${column};${row}M`);
+    expect((await readPtyScrollMetrics(page)).scrollTop).toBe(scroll.scrollTop);
+  }
+
+  await sendPtyOutput(
+    page,
+    "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1000l\x1b[?1049l" + "shell history\r\n".repeat(120),
+  );
+  await expect.poll(async () => (await readPtyScrollMetrics(page)).scrollTop).toBeGreaterThan(120);
+  const inputBefore = await readRawPtyInput(page);
+  const before = await readPtyScrollMetrics(page);
+  await page.mouse.wheel(0, -120);
+  await expect
+    .poll(async () => (await readPtyScrollMetrics(page)).scrollTop)
+    .toBeLessThan(before.scrollTop);
+  expect(await readRawPtyInput(page)).toBe(inputBefore);
 });
 
 test("ordinary browser wheel still scrolls once and returns to live following", async ({

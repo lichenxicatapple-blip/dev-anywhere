@@ -1,3 +1,4 @@
+import xterm from "@xterm/headless";
 import { describe, expect, it, vi } from "vitest";
 import { PtyRenderSequencer, type PtySnapshot } from "#src/common/pty-render-sequencer.js";
 
@@ -8,6 +9,42 @@ function snapshot(sequencer: PtyRenderSequencer): Promise<PtySnapshot> {
 }
 
 describe("PtyRenderSequencer", () => {
+  it("restores the negotiated mouse encoding at each snapshot boundary", async () => {
+    const sequencer = new PtyRenderSequencer({ cols: 80, rows: 24 });
+    const replay = new xterm.Terminal({ allowProposedApi: true });
+    const reports: string[] = [];
+    replay.onData((data) => reports.push(data));
+
+    try {
+      // Textual requests cell coordinates. Fragment the last sequence as a PTY can.
+      sequencer.write("\x1b[?1049h\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?10");
+      sequencer.write("06h");
+      const sgr = snapshot(sequencer);
+      sequencer.write("\x1b[?1016h");
+      const pixels = snapshot(sequencer);
+      sequencer.write("\x1b[?1016l");
+      const legacy = snapshot(sequencer);
+
+      for (const [frame, cellStatus, pixelStatus] of [
+        [sgr, 1, 2],
+        [pixels, 2, 1],
+        [legacy, 2, 2],
+      ] as const) {
+        const { data } = await frame;
+        replay.reset();
+        reports.length = 0;
+        // Query the replayed terminal with DECRQM. Status 1 means set, 2 means reset.
+        await new Promise<void>((done) => replay.write(data + "\x1b[?1006$p\x1b[?1016$p", done));
+        expect(replay.buffer.active.type).toBe("alternate");
+        expect(replay.modes.mouseTrackingMode).toBe("any");
+        expect(reports).toEqual([`\x1b[?1006;${cellStatus}$y`, `\x1b[?1016;${pixelStatus}$y`]);
+      }
+    } finally {
+      replay.dispose();
+      sequencer.dispose();
+    }
+  });
+
   it("preserves a terminal file link and its display label across snapshots", async () => {
     const sequencer = new PtyRenderSequencer({ cols: 80, rows: 24 });
     const start = "\x1b]8;;file:///tmp/visual%20checks/first-coarse.png\x1b\\";

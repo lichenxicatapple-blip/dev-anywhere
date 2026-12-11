@@ -945,6 +945,31 @@ describe("attachPtyScrollController", () => {
       return { container, host, controller, ...fixture };
     }
 
+    it.each([
+      ["vt200", "grid", { deltaY: -120 }, true],
+      ["drag", "grid", { deltaY: 120 }, true],
+      ["any", "grid", { deltaX: 10, deltaY: 120 }, true],
+      ["x10", "grid", { deltaY: -120 }, false],
+      ["none", "grid", { deltaY: -120 }, false],
+      ["any", "margin", { deltaY: -120 }, false],
+      ["any", "grid", { deltaX: 120 }, false],
+      ["any", "grid", { deltaY: -120, ctrlKey: true }, false],
+    ] as const)("routes a %s wheel over the %s (%o) to xterm: %s", (mode, area, init, pass) => {
+      const { container, host, terminal, controller } = setupNativeWheel();
+      container.append(host);
+      const xterm = host.querySelector<HTMLElement>(".xterm")!;
+      Object.defineProperty(terminal, "element", { value: xterm });
+      Object.defineProperty(terminal.modes, "mouseTrackingMode", { value: mode });
+      const target = area === "grid" ? xterm : host;
+      const onWheel = vi.fn();
+      target.addEventListener("wheel", onWheel);
+
+      target.dispatchEvent(new WheelEvent("wheel", { ...init, bubbles: true, cancelable: true }));
+
+      expect(onWheel).toHaveBeenCalledTimes(pass ? 1 : 0);
+      controller.dispose();
+    });
+
     it.each([false, true])(
       "leaves pixel movement to the browser without attempting cancellation (cancelable=%s)",
       (cancelable) => {
