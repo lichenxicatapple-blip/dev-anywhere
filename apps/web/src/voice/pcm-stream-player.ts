@@ -51,6 +51,7 @@ interface PcmStreamPlayerOptions {
 }
 
 export class PcmStreamPlayer {
+  private readonly sources = new Set<AudioBufferSourceNode>();
   private nextStartTime = 0;
   private activityEndToken = 0;
   private readonly timelineTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -100,9 +101,11 @@ export class PcmStreamPlayer {
       durationMs: buffer.duration * 1000,
     });
     if (typeof source.addEventListener === "function") {
+      this.sources.add(source);
       source.addEventListener(
         "ended",
         () => {
+          this.sources.delete(source);
           this.emitPlaybackEvent("source-ended", {
             bytes: chunk.byteLength,
             durationMs: buffer.duration * 1000,
@@ -115,6 +118,8 @@ export class PcmStreamPlayer {
   }
 
   stop(): void {
+    for (const source of this.sources) source.stop();
+    this.sources.clear();
     this.nextStartTime = this.context.currentTime;
     this.activityEndToken += 1;
     for (const timer of this.timelineTimers) {

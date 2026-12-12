@@ -80,9 +80,11 @@ assert_contains "$nginx" "server_name dev-anywhere.example.com;"
 assert_contains "$nginx" "listen 443 ssl http2;"
 assert_not_contains "$nginx" "http2 on;"
 assert_contains "$nginx" "ssl_certificate /etc/letsencrypt/live/relay/fullchain.pem;"
-assert_contains "$nginx" "location ~ ^/(proxy|proxy-stream|proxy-files|client|voice/asr|voice/tts)$"
+assert_contains "$nginx" "location ~ ^/(proxy|proxy-stream|proxy-files|client|voice/asr|voice/speaker|voice/tts)$"
 assert_contains "$nginx" 'proxy_set_header Upgrade $http_upgrade;'
 assert_contains "$nginx" "proxy_pass http://127.0.0.1:3100;"
+assert_contains "$nginx" "location ^~ /voice/reference/ {"
+assert_contains "$nginx" "access_log off;"
 assert_contains "$nginx" "location ^~ /api/remote-uploads/"
 assert_contains "$nginx" $'location ^~ /api/remote-uploads/ {\n        client_max_body_size 0;'
 assert_contains "$nginx" "proxy_request_buffering off;"

@@ -62,6 +62,34 @@ describe("VoicePilotStatus", () => {
     });
   });
 
+  it("distinguishes initialization from listening and requires opt-in to continue without the lock", () => {
+    const store = useVoicePilotStore.getState();
+    store.enable("s1", true);
+    store.setSpeaker("s1", "initializing");
+    const view = render(
+      <TooltipProvider>
+        <VoicePilotStatus sessionId="s1" />
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("正在验证声纹")).toBeVisible();
+    expect(screen.queryByText("聆听")).toBeNull();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    view.unmount();
+    store.setSpeaker("s1", "failed");
+    store.setPhase("s1", "suspended");
+    render(
+      <TooltipProvider>
+        <VoicePilotStatus sessionId="s1" />
+      </TooltipProvider>,
+    );
+    expect(useVoicePilotStore.getState().bySessionId.s1?.speaker).toBe("failed");
+    fireEvent.click(screen.getByRole("button", { name: "本次关闭声纹锁定" }));
+    expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
+      speaker: "off",
+      resumeRequestSeq: 1,
+    });
+  });
+
   it("shows concrete error text instead of repeating the error chip", () => {
     useVoicePilotStore.getState().enable("s1");
     useVoicePilotStore.getState().setError("s1", "语音识别连接不可用");

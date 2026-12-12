@@ -236,4 +236,32 @@ describe("VoiceAsrTransport", () => {
     await expect(pending).rejects.toThrow("provider unavailable");
     expect(onAttemptError).not.toHaveBeenCalled();
   });
+
+  it("recovers when the last audio stalls before stop can be sent", async () => {
+    const socket = new FakeWebSocket();
+    const onAttemptError = vi.fn();
+    const transport = new VoiceAsrTransport({
+      url: "ws://relay.test/voice/asr",
+      createSocket: () => socket as unknown as WebSocket,
+      completionTimeoutMs: 500,
+      inFlightWindowBytes: 2,
+      onPartial: vi.fn(),
+      onFinal: vi.fn(),
+      onAttemptError,
+      onTransportError: vi.fn(),
+    });
+    const attempt = await startReadyAttempt(transport, socket);
+    vi.useFakeTimers();
+    try {
+      attempt.send(Uint8Array.of(1, 2));
+      attempt.send(Uint8Array.of(3, 4));
+      attempt.finish();
+      expect(attempt.snapshot().stopSent).toBe(false);
+      await vi.advanceTimersByTimeAsync(501);
+      expect(onAttemptError).toHaveBeenCalledTimes(1);
+      expect(socket.readyState).toBe(FakeWebSocket.CLOSED);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

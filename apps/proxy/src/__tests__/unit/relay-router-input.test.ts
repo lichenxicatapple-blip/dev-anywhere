@@ -16,7 +16,6 @@ import type { RemoteFileUploadManager } from "#src/serve/remote-file-upload.js";
 import type { DevicePreviewManager } from "#src/serve/device-preview/device-preview-manager.js";
 import type { PreviewManager } from "#src/serve/preview/preview-manager.js";
 import type { SessionManager } from "#src/serve/session-manager.js";
-import type { VoiceSummaryRunner } from "#src/serve/voice-summary-handler.js";
 import type { HookProviderId, ProviderHookContext } from "#src/providers/index.js";
 import { getTerminalShellFamily, resolveTerminalShell } from "#src/common/terminal-shell.js";
 import { sessionPaths, tildify } from "#src/common/paths.js";
@@ -78,7 +77,6 @@ function createRouter(options: {
   terminalWorkerStart?: (options: unknown) => number;
   sessionManager?: SessionManager;
   broadcastSessionList?: () => void;
-  voiceSummaryRunner?: VoiceSummaryRunner;
   remoteFileUploadManager?: ReturnType<typeof createRemoteFileUploadManagerFake>;
   findCodexActiveWriter?: (threadId: string) => { pid: number } | null;
   findClosestAncestorPid?: (processPid: number, candidatePids: readonly number[]) => number | null;
@@ -181,7 +179,6 @@ function createRouter(options: {
     remoteFileStreamManager: createRemoteFileStreamManagerFake(),
     remoteFileUploadManager: options.remoteFileUploadManager ?? createRemoteFileUploadManagerFake(),
     terminalSubscriptionBacklog: new TerminalSubscriptionBacklog(),
-    voiceSummaryRunner: options.voiceSummaryRunner,
     findCodexActiveWriter: options.findCodexActiveWriter,
     findClosestAncestorPid: options.findClosestAncestorPid,
     previewRuntime:
@@ -709,6 +706,36 @@ describe("RelayRouter input routing", () => {
     });
     expect(jsonObserver.onTurnStart).toHaveBeenCalledWith("s1", { compacting: true });
     expect(relay.sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  it("adds hands-free guidance only to voice worker input and echoes only the transcript", () => {
+    const workerSend = vi.fn<(_sessionId: string, message: { content: string }) => boolean>(
+      () => true,
+    );
+    const relay = createRelayConnectionFake();
+    const router = createRouter({ mode: "json", workerSend, relayConnection: relay });
+    const input = {
+      type: "user_input",
+      sessionId: "s1",
+      seq: 1,
+      timestamp: 1700000000000,
+      source: "client",
+      version: "1.0",
+      payload: { text: "检查一下项目", messageId: "s1-voice-user-1700000000000" },
+    };
+    router.handle(input);
+    expect(workerSend).toHaveBeenCalledTimes(1);
+    const content = workerSend.mock.calls[0]![1].content;
+    expect(content).toContain("不方便看屏幕");
+    expect(content).toContain("不要输出代码");
+    expect(content).toContain("仅适用于本轮");
+    expect(content.endsWith(input.payload.text)).toBe(true);
+    expect(relay.envelopes[0]).toMatchObject({ payload: input.payload });
+    router.handle({ ...input, seq: 2, payload: { text: "现在给我代码", messageId: "s1-user-2" } });
+    expect(workerSend).toHaveBeenLastCalledWith("s1", {
+      type: "worker_input",
+      content: "现在给我代码",
+    });
   });
 
   it("keeps JSON sessions on batch user_input", () => {
@@ -1893,39 +1920,6 @@ describe("RelayRouter input routing", () => {
       sessionId: "s1",
       success: true,
       name: "Release checklist",
-    });
-  });
-
-  it("routes voice summary requests to the proxy-side summary runner", async () => {
-    const relaySend = vi.fn();
-    const voiceSummaryRunner: VoiceSummaryRunner = vi.fn(async () => "已总结代码变更和下一步。");
-    const router = createRouter({
-      mode: "json",
-      relaySend,
-      voiceSummaryRunner,
-    });
-
-    router.handle({
-      type: "voice_summary_request",
-      requestId: "voice-summary-1",
-      sessionId: "s1",
-      messageId: "m1",
-      reason: "code",
-      text: "```ts\nconst ok = true;\n```",
-    });
-
-    await vi.waitFor(() => expect(relaySend).toHaveBeenCalledTimes(1));
-    expect(voiceSummaryRunner).toHaveBeenCalledWith(
-      expect.objectContaining({ cwd: testCwd, timeoutMs: 12_000 }),
-    );
-    const msg = RelayControlSchema.parse(JSON.parse(relaySend.mock.calls[0][0]));
-    expect(msg).toMatchObject({
-      type: "voice_summary_response",
-      requestId: "voice-summary-1",
-      sessionId: "s1",
-      messageId: "m1",
-      success: true,
-      summary: "已总结代码变更和下一步。",
     });
   });
 

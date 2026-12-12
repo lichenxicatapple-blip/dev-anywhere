@@ -970,7 +970,16 @@ describe("ChatHeader PTY upload menu", () => {
 
     const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(document.activeElement).toBe(dialog));
-    expect(screen.getByText("开启后会持续聆听并保持屏幕常亮，停止后自动恢复。")).not.toBeNull();
+    const speakerLock = screen.getByRole("switch", { name: "声纹锁定" });
+    expect(speakerLock).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(speakerLock);
+    expect(speakerLock).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText(/请独自朗读/)).toBeVisible();
+    expect(screen.getByText(/接下来请听我的声音/)).toBeVisible();
+    fireEvent.click(speakerLock);
+    expect(
+      screen.getByText(/开启后会持续聆听并保持屏幕常亮.*关闭时会单独发一条消息/),
+    ).not.toBeNull();
     expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "开启 Voice Pilot" }));

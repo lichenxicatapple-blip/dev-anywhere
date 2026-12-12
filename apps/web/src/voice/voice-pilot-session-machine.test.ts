@@ -88,12 +88,6 @@ describe("VoicePilotSessionMachine", () => {
     });
   });
 
-  it("hydrates into summarizing phase for tests", () => {
-    const machine = createVoicePilotSessionMachine();
-    machine.hydrateReadyForTest("summarizing");
-    expect(machine.getPhase()).toBe("summarizing");
-  });
-
   it("suspends any active phase and requires an explicit resume", () => {
     const machine = createVoicePilotSessionMachine();
     machine.hydrateReadyForTest("listening");
@@ -126,7 +120,6 @@ describe("VoicePilotSessionMachine", () => {
     "listening",
     "submitting",
     "waiting",
-    "summarizing",
     "speaking",
     "approval",
     "error",
@@ -228,48 +221,6 @@ describe("VoicePilotSessionMachine", () => {
         { type: "denyTool", requestId: "toolu_1" },
         { type: "playCue", cue: "user-end" },
       ],
-    });
-  });
-
-  it("enters summarizing on summaryRequested from waiting", () => {
-    const machine = createVoicePilotSessionMachine();
-    machine.hydrateReadyForTest("waiting");
-
-    expect(
-      machine.send({
-        type: "summaryRequested",
-        text: "原始长文本",
-        messageId: "m-1",
-        reason: "code",
-      }),
-    ).toEqual({
-      phase: "summarizing",
-      effects: [
-        { type: "stopCapture" },
-        { type: "requestSummary", text: "原始长文本", messageId: "m-1", reason: "code" },
-      ],
-    });
-  });
-
-  it("speaks the summary text after summaryReady", () => {
-    const machine = createVoicePilotSessionMachine();
-    machine.hydrateReadyForTest("summarizing");
-
-    expect(machine.send({ type: "summaryReady", text: "短摘要", messageId: "m-1" })).toEqual({
-      phase: "speaking",
-      effects: [{ type: "speakText", text: "短摘要", messageId: "m-1" }],
-    });
-  });
-
-  it("speaks the fallback text on summaryFailed", () => {
-    const machine = createVoicePilotSessionMachine();
-    machine.hydrateReadyForTest("summarizing");
-
-    expect(
-      machine.send({ type: "summaryFailed", fallbackText: "回退文本", messageId: "m-1" }),
-    ).toEqual({
-      phase: "speaking",
-      effects: [{ type: "speakText", text: "回退文本", messageId: "m-1" }],
     });
   });
 

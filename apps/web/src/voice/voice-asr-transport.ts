@@ -236,7 +236,8 @@ export class VoiceAsrTransport {
         this.trace("attempt-ready", { attemptId: message.attemptId });
         this.pump(state);
         return;
-      case "audio_ack":
+      case "audio_ack": {
+        const before = state.acknowledgedBytes;
         state.acknowledgedBytes = Math.max(
           state.acknowledgedBytes,
           Math.min(message.encodedBytes, state.sentBytes),
@@ -244,7 +245,10 @@ export class VoiceAsrTransport {
         state.acknowledgedPcmBytes = Math.max(state.acknowledgedPcmBytes, message.pcmBytes);
         state.acknowledgedChunks = Math.max(state.acknowledgedChunks, message.chunks);
         this.pump(state);
+        if (!state.stopSent && state.acknowledgedBytes > before)
+          this.refreshCompletionTimeout(state);
         return;
+      }
       case "partial":
         this.options.onPartial(message.text, message.attemptId);
         this.refreshCompletionTimeout(state);
@@ -282,6 +286,8 @@ export class VoiceAsrTransport {
     if (this.activeAttempt !== state || state.terminal || state.finishRequested) return;
     state.finishRequested = true;
     this.pump(state);
+    // The last audio may still be waiting for an ACK before stop can be sent.
+    if (!state.stopSent) this.refreshCompletionTimeout(state);
   }
 
   private abort(state: ActiveAttempt): void {
@@ -329,12 +335,7 @@ export class VoiceAsrTransport {
   }
 
   private refreshCompletionTimeout(state: ActiveAttempt): void {
-    if (
-      this.activeAttempt !== state ||
-      state.terminal ||
-      !state.finishRequested ||
-      !state.stopSent
-    ) {
+    if (this.activeAttempt !== state || state.terminal || !state.finishRequested) {
       return;
     }
     if (state.completionTimeoutId !== null) {
@@ -343,6 +344,12 @@ export class VoiceAsrTransport {
     state.completionTimeoutId = window.setTimeout(() => {
       if (this.activeAttempt !== state || state.terminal) return;
       this.trace("attempt-completion-timeout", { ...this.snapshot(state) });
+      if (!state.stopSent) {
+        // The stream is blocked. Close it so the next attempt opens a fresh socket.
+        this.socket?.close();
+        this.failAttempt(state, "语音识别音频传输超时");
+        return;
+      }
       this.completeAttempt(state, "timeout");
     }, this.options.completionTimeoutMs);
   }

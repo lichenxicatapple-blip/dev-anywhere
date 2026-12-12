@@ -274,7 +274,7 @@ server {
 
     client_max_body_size 20m;
 
-    location ~ ^/(proxy|proxy-stream|proxy-files|client|voice/asr|voice/tts)$ {
+    location ~ ^/(proxy|proxy-stream|proxy-files|client|voice/asr|voice/speaker|voice/tts)$ {
         proxy_pass http://127.0.0.1:$relay_port;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
@@ -286,6 +286,14 @@ server {
         proxy_read_timeout 86400s;
         proxy_send_timeout 86400s;
         proxy_buffering off;
+    }
+
+    location ^~ /voice/reference/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:$relay_port;
+        proxy_set_header Host \$host;
+        proxy_buffering off;
+        proxy_cache off;
     }
 
     location ^~ /api/remote-uploads/ {

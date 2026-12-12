@@ -50,6 +50,24 @@ describe("PcmStreamPlayer", () => {
     expect(resume).toHaveBeenCalledTimes(1);
   });
 
+  it("stops scheduled and playing chunks when the session ends", async () => {
+    const { PcmStreamPlayer } = await import("./pcm-stream-player");
+    const stop = vi.fn();
+    const ctx = {
+      currentTime: 0,
+      state: "running",
+      destination: {},
+      createBuffer: () => ({ duration: 1, getChannelData: () => new Float32Array(1000) }),
+      createBufferSource: () => ({ connect() {}, start() {}, stop, addEventListener() {} }),
+    } as unknown as AudioContext;
+    const player = new PcmStreamPlayer(ctx, 1000);
+    player.enqueue(new Uint8Array(2000));
+    player.enqueue(new Uint8Array(2000));
+    player.stop();
+    player.stop();
+    expect(stop).toHaveBeenCalledTimes(2);
+  });
+
   it("returns the queued playback time including already scheduled audio", async () => {
     const { PcmStreamPlayer } = await import("./pcm-stream-player");
     const starts: number[] = [];

@@ -110,7 +110,7 @@ async function installFakeVoiceRuntime(page: Page): Promise<void> {
     Object.defineProperty(window, "__ccTestVoiceActivityClassifierFactory", {
       configurable: true,
       value: async () => ({
-        process: () => true,
+        process: (pcm: Uint8Array) => pcm.some((byte) => byte !== 0),
         reset() {},
         destroy() {},
       }),
@@ -134,7 +134,11 @@ async function installFakeVoiceRuntime(page: Page): Promise<void> {
   });
 }
 
-async function openJsonVoicePilot(page: Page, sessionId = "test-sess"): Promise<void> {
+async function openJsonVoicePilot(
+  page: Page,
+  sessionId = "test-sess",
+  lock = false,
+): Promise<void> {
   await installFakeVoiceRuntime(page);
   await installFakeRelay(page);
   await page.goto(`${mobileBaseUrl}/#/chat/${sessionId}?mode=json`);
@@ -146,6 +150,10 @@ async function openJsonVoicePilot(page: Page, sessionId = "test-sess"): Promise<
   const confirmDialog = page.locator('[data-slot="voice-pilot-wake-lock-dialog"]');
   await expect(confirmDialog).toBeVisible();
   await expect(confirmDialog).toContainText("开启后会持续聆听并保持屏幕常亮");
+  const speakerSwitch = confirmDialog.getByRole("switch", { name: "声纹锁定" });
+  if ((await speakerSwitch.getAttribute("aria-checked")) !== String(lock))
+    await speakerSwitch.click();
+  if (lock) await confirmDialog.getByRole("checkbox").check();
   await confirmDialog.getByRole("button", { name: "开启 Voice Pilot" }).click();
   await waitForCaptureReady(page);
 }
@@ -249,12 +257,82 @@ async function emitRecognizedSpeech(page: Page, text: string): Promise<number> {
   await emitSyntheticSpeech(page);
   await waitForAsrAttempt(page, previousStartCount);
   return page.evaluate((utterance) => {
-    return window.__devAnywhereE2E?.voice.emitAsrFinal(utterance) ?? 0;
+    const delivered = window.__devAnywhereE2E?.voice.emitAsrFinal(utterance) ?? 0;
+    window.__devVoiceRuntimeE2E?.emitMicSamples(Array(16_000).fill(0));
+    return delivered;
   }, text);
 }
 
 test.describe("L4 mobile / Voice Pilot", () => {
   test.setTimeout(90_000);
+  test("speaker lock sends only a confirmed command and can forget a saved recording", async ({
+    emuPage,
+  }) => {
+    const id = "voice-input-sess";
+    await openJsonVoicePilot(emuPage, id, true);
+    const panel = emuPage.locator('[data-slot="voice-pilot-status"]');
+    await expect(panel).toContainText("请独自朗读");
+    await emuPage.evaluate(() => {
+      const original = window.WebSocket;
+      class SpeakerSocket {
+        static OPEN = 1;
+        readyState = 1;
+        bufferedAmount = 0;
+        onopen?: () => void;
+        onmessage?: (e: { data: string }) => void;
+        registered = false;
+        ignored = false;
+        constructor(url: string) {
+          if (new URL(url).pathname !== "/voice/speaker")
+            return new original(url) as unknown as SpeakerSocket;
+          queueMicrotask(() => this.onopen?.());
+        }
+        send(data: ArrayBuffer | string) {
+          const emit = (m: object) =>
+            queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(m) }));
+          if (!this.registered && data instanceof ArrayBuffer && data.byteLength >= 96000) {
+            this.registered = true;
+            emit({ type: "ready" });
+          } else if (data === "end") {
+            emit(this.ignored ? { type: "final", text: "请检查项目状态" } : { type: "ignored" });
+            this.ignored = true;
+          }
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+      window.WebSocket = SpeakerSocket as unknown as typeof WebSocket;
+    });
+    const play = async (frames: number) =>
+      emuPage.evaluate((n) => {
+        window.__devVoiceRuntimeE2E!.emitMicSamples(
+          Array(n * 320)
+            .fill(0.4)
+            .concat(Array(16000).fill(0)),
+        );
+      }, frames);
+    await play(165);
+    await expect(panel).toContainText("声纹已锁定");
+    await emuPage.waitForTimeout(550);
+    await play(35);
+    await expect(panel).toContainText("已忽略环境音");
+    expect((await voicePilotDiagnostics(emuPage, id)).userInputs).toBe(0);
+    await play(35);
+    await waitForVoiceUserInput(emuPage, id, 1);
+    expect(await emuPage.evaluate(() => window.__devAnywhereE2E!.voice.asrSent.length)).toBe(0);
+    await panel.locator('[data-slot="voice-pilot-stop"]').click();
+    await expect(panel).toBeHidden();
+    await emuPage.getByRole("button", { name: "会话操作" }).click();
+    await emuPage.locator('[data-slot="chat-menu-voice-pilot-item"]').click();
+    const dialog = emuPage.locator('[data-slot="voice-pilot-wake-lock-dialog"]');
+    await dialog.getByRole("button", { name: "重新录入" }).click();
+    await expect(dialog).toContainText("验证成功才会替换原录音");
+    await dialog.getByRole("button", { name: "沿用原录音" }).click();
+    await dialog.getByRole("button", { name: "删除录音" }).click();
+    await dialog.getByRole("button", { name: "确认删除本机录音" }).click();
+    await expect(dialog).toContainText("已删除本机录音");
+  });
 
   test("recognized speech sends JSON input without clearing the typed draft", async ({
     emuPage,
@@ -287,6 +365,26 @@ test.describe("L4 mobile / Voice Pilot", () => {
       )
       .toBe("请检查项目状态");
     await expect(input).toHaveValue("手动草稿");
+  });
+
+  test("sends no activation turn and a separate notice when the user exits by voice", async ({
+    emuPage,
+  }) => {
+    const session = "voice-input-sess";
+    await openJsonVoicePilot(emuPage, session);
+    expect(
+      (await sentFakeRelayMessages(emuPage)).filter((item) => item.type === "user_input"),
+    ).toHaveLength(0);
+    await emitRecognizedSpeech(emuPage, "退出语音助手");
+    await expect(emuPage.locator('[data-slot="voice-pilot-status"]')).toBeHidden();
+    await waitForVoiceUserInput(emuPage, session, 1);
+    const inputs = (await sentFakeRelayMessages(emuPage)).filter(
+      (item) => item.type === "user_input",
+    );
+    expect(inputs[0]?.payload).toMatchObject({
+      text: expect.stringContaining("已经关闭"),
+      messageId: expect.stringContaining("-voice-close-"),
+    });
   });
 
   test("resumes mobile audio capture and streams microphone PCM to ASR", async ({ emuPage }) => {
@@ -326,6 +424,26 @@ test.describe("L4 mobile / Voice Pilot", () => {
         ),
       )
       .toBeGreaterThan(18);
+  });
+
+  test("recovers from a rejected reply and accepts another voice turn", async ({ emuPage }) => {
+    const session = "voice-recovery-sess";
+    await openJsonVoicePilot(emuPage, session);
+    await emitRecognizedSpeech(emuPage, "查一下订单。先不要修改。");
+    await waitForVoiceUserInput(emuPage, session, 1);
+    const sent = await sentFakeRelayMessages(emuPage);
+    expect(sent.find((item) => item.type === "user_input")?.payload).toMatchObject({
+      text: "查一下订单。先不要修改。",
+    });
+    await expect
+      .poll(() => emuPage.evaluate(() => window.__devAnywhereE2E?.voice.ttsSent.length))
+      .toBeGreaterThan(0);
+    await emuPage.evaluate(() => {
+      window.__devAnywhereE2E?.voice.emitTtsError("HTTP 400 InvalidParameter");
+    });
+    await waitForCaptureReady(emuPage);
+    await emitRecognizedSpeech(emuPage, "继续查询");
+    await waitForVoiceUserInput(emuPage, session, 2);
   });
 
   test("keeps listening after a spoken reply and captures a second utterance", async ({
@@ -387,9 +505,11 @@ test.describe("L4 mobile / Voice Pilot", () => {
       )
       .toBe(true);
 
-    const secondDelivered = await emuPage.evaluate(
-      () => window.__devAnywhereE2E?.voice.emitAsrFinal("第二轮请求") ?? 0,
-    );
+    const secondDelivered = await emuPage.evaluate(() => {
+      const delivered = window.__devAnywhereE2E?.voice.emitAsrFinal("第二轮请求") ?? 0;
+      window.__devVoiceRuntimeE2E?.emitMicSamples(Array(16_000).fill(0));
+      return delivered;
+    });
     expect(secondDelivered).toBeGreaterThan(0);
     await waitForVoiceUserInput(emuPage, "voice-second-turn-sess", 2);
   });

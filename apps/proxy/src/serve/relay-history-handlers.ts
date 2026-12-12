@@ -6,6 +6,7 @@ import {
 import { serviceLogger } from "../common/logger.js";
 import type { PermissionBroker } from "./permission-broker.js";
 import type { RelaySend } from "./relay-router-types.js";
+import { VOICE_TURN_PREFIX } from "./voice-turn-context.js";
 import { readSessionMessagesPage } from "./session-history.js";
 import type { SessionManager } from "./session-manager.js";
 import type { WorkerRegistry } from "./worker-registry.js";
@@ -43,7 +44,11 @@ export class RelayHistoryHandlers {
               requestId,
               sessionId: sid,
               ...(before !== undefined ? { before } : {}),
-              messages: page.messages,
+              messages: page.messages.map((message) =>
+                message.role === "user" && message.text.startsWith(VOICE_TURN_PREFIX)
+                  ? { ...message, text: message.text.slice(VOICE_TURN_PREFIX.length) }
+                  : message,
+              ),
               hasMore: page.hasMore,
               ...(page.nextBefore !== undefined ? { nextBefore: page.nextBefore } : {}),
             }),

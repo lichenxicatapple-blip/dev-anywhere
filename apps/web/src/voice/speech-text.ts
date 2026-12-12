@@ -92,3 +92,38 @@ export function prepareSpeechText(text: string): string {
     .replace(/^[，\s]+|[，\s]+$/gu, "")
     .trim();
 }
+
+// Snapshots are cumulative. Keep the unfinished sentence (including unfinished
+// Markdown) on screen until it is safe to read or the reply is finalized.
+export function speakableReply(source: string, partial: boolean): string {
+  const lines: string[] = [];
+  let fence = "";
+  for (const line of source.split(/\r?\n/u)) {
+    const marker = /^\s*([`~]{3,})/u.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+      continue;
+    }
+    if (marker) {
+      fence = marker;
+      continue;
+    }
+    if (
+      /^\s*(?:\||(?:diff --git |@@ |\+\+\+ |--- |\$ )|(?:ERROR|WARN|INFO|DEBUG)\b|\[\d{2}:\d{2}:\d{2}\]|Traceback \(|at .+:\d+:\d+|[+-][^\s+-])/u.test(
+        line,
+      ) ||
+      /\|.*\|/u.test(line) ||
+      /^ {4}\S/u.test(line)
+    )
+      continue;
+    // Incomplete inline code is hidden too.
+    lines.push(line.replace(/`+[^`]*(?:`+|$)/gu, ""));
+  }
+  const clean = prepareSpeechText(lines.join("\n")).replace(/([。！？!?])，/gu, "$1");
+  if (!partial) return clean;
+  let end = 0;
+  for (const match of clean.matchAll(/(?:[。！？!?]+|\.(?=\s|$))[”’」』"]*/gu)) {
+    end = match.index + match[0].length;
+  }
+  return clean.slice(0, end);
+}

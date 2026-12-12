@@ -185,7 +185,6 @@ describe("RelayControlSchema", () => {
     expect(isClientToProxyRelayControlType("session_resources_request")).toBe(true);
     expect(isClientToProxyRelayControlType("session_rename")).toBe(true);
     expect(isClientToProxyRelayControlType("session_list_request")).toBe(true);
-    expect(isClientToProxyRelayControlType("voice_summary_request")).toBe(true);
     expect(isClientToProxyRelayControlType("agent_status")).toBe(false);
     expect(isClientToProxyRelayControlType("permission_decision_result")).toBe(false);
     expect(isClientToProxyRelayControlType("voice_config_request")).toBe(false);
@@ -466,42 +465,6 @@ describe("RelayControlSchema", () => {
         },
       }),
     ).toThrow();
-  });
-
-  it("parses voice summary request and response controls", () => {
-    expect(
-      RelayControlSchema.parse({
-        type: "voice_summary_request",
-        requestId: "voice-summary-1",
-        sessionId: "sess-1",
-        messageId: "msg-1",
-        text: "```ts\nconst x = 1;\n```",
-        reason: "code",
-      }),
-    ).toMatchObject({
-      type: "voice_summary_request",
-      requestId: "voice-summary-1",
-      sessionId: "sess-1",
-      reason: "code",
-    });
-
-    expect(
-      RelayControlSchema.parse({
-        type: "voice_summary_response",
-        requestId: "voice-summary-1",
-        sessionId: "sess-1",
-        messageId: "msg-1",
-        success: true,
-        summary: "下面是摘要：这段代码定义了一个变量。",
-      }),
-    ).toMatchObject({
-      type: "voice_summary_response",
-      requestId: "voice-summary-1",
-      success: true,
-    });
-
-    expect(isClientToProxyRelayControlType("voice_summary_request")).toBe(true);
-    expect(isProxyToClientRelayControlType("voice_summary_response")).toBe(true);
   });
 
   it("parses session rename request and response with requestId correlation", () => {

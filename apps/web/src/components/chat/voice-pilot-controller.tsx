@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
   encodePcm16ToMuLaw,
+  voicePilotMessageId,
   MESSAGE_ENVELOPE_VERSION,
-  type VoiceSummaryReason,
 } from "@dev-anywhere/shared";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { getRelayClientToken } from "@/lib/relay-client-token";
@@ -13,8 +13,8 @@ import {
   type ChatMessage,
   type ToolApprovalRequest,
 } from "@/stores/chat-store";
+import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
-import { fallbackSpeechSummary } from "@/voice/fallback-summary";
 import {
   voiceAudioSession,
   type VoiceAudioSessionLease,
@@ -27,14 +27,15 @@ import {
   resolveVoiceSpeechSource,
   type VoiceSpeechCapture,
 } from "@/voice/speech-capture";
+import { SpeakerLock } from "@/voice/speaker-lock";
 import { SpeechInputPipeline } from "@/voice/speech-input-pipeline";
 import {
   VoiceAsrTransport,
   type VoiceAsrAttemptCompletionReason,
 } from "@/voice/voice-asr-transport";
 import { voicePlaybackContext } from "@/voice/voice-playback-context";
-import { decideSpeechPolicy } from "@/voice/speech-policy";
-import { prepareSpeechText } from "@/voice/speech-text";
+import { speakOnDevice } from "@/voice/local-speech";
+import { prepareSpeechText, speakableReply } from "@/voice/speech-text";
 import { describeToolApprovalForSpeech } from "@/voice/tool-approval-speech";
 import { routeVoiceText, type VoiceCommand } from "@/voice/voice-command-router";
 import { isVoicePilotAgentBusy } from "@/voice/voice-pilot-agent-state";
@@ -66,6 +67,8 @@ const WAVEFORM_BINS_PER_PCM_CHUNK = 8;
 // Keep enough audio to cover local VAD confirmation and provider startup.
 const SPEECH_PRE_ROLL_MS = 1200;
 const MU_LAW_BYTES_PER_SECOND = ASR_SAMPLE_RATE;
+const VOICE_CLOSE_NOTICE =
+  "Voice Pilot 已经关闭。请恢复正常的文字交流，不再沿用之前的语音回复要求。这条通知只需简短确认。";
 const APPROVAL_DECISION_HINT = "当前正在等待审批，请说允许、始终允许或拒绝。";
 const DYNAMIC_APPROVAL_DECISION_HINT = "当前审批包含多个选项，请在页面审批卡中选择。";
 const QUESTION_DECISION_HINT = "当前有问题需要回答，请在页面卡片中作答。";
@@ -77,6 +80,7 @@ declare global {
 }
 
 interface TtsClientStats {
+  retried: boolean;
   requestId: string;
   requestedAt: number;
   startedAt: number | null;
@@ -107,6 +111,7 @@ function toVoiceTraceDetails(
 type SpeechQueueItem =
   | {
       kind: "assistant";
+      replay: string;
       key: string;
       text: string;
       messageId: string;
@@ -144,7 +149,7 @@ function browserAudioSessionType(): string | null {
   );
 }
 
-function toVoiceWsUrl(path: "/voice/asr" | "/voice/tts"): string {
+function toVoiceWsUrl(path: "/voice/asr" | "/voice/tts" | "/voice/speaker"): string {
   const base = new URL(path, window.location.origin);
   base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
   const token = getRelayClientToken();
@@ -214,19 +219,12 @@ function renderTurnBufferText(
   return draft || partial;
 }
 
-function approvalSummarySource(approval: ToolApprovalRequest): string {
-  return [
-    `toolName: ${approval.toolName}`,
-    `input: ${JSON.stringify(approval.input, null, 2)}`,
-  ].join("\n");
-}
-
 function approvalPromptText(
-  summary: string,
+  description: string,
   queue?: { position: number; total: number },
   useApprovalCard = false,
 ): string {
-  const trimmed = summary.trim().replace(/[。.!?！？\s]+$/u, "");
+  const trimmed = description.trim().replace(/[。.!?！？\s]+$/u, "");
   const body = `需要审批：${trimmed || "有一个工具操作正在等待审批"}`;
   const decisionHint = useApprovalCard
     ? "请在页面审批卡中选择一个选项。"
@@ -299,7 +297,10 @@ export function VoicePilotController({
   const wakeLock = useScreenWakeLockScope(voicePilotWakeLockScopeKey(sessionId));
   const asrTransportRef = useRef<VoiceAsrTransport | null>(null);
   const ttsRef = useRef<WebSocket | null>(null);
+  const localSpeechRef = useRef<AbortController | null>(null);
   const captureRef = useRef<VoiceSpeechCapture | null>(null);
+  const setupGenerationRef = useRef(0);
+  const speakerLockRef = useRef<SpeakerLock | null>(null);
   const speechInputRef = useRef<SpeechInputPipeline | null>(null);
   const asrAttemptIdRef = useRef<string | null>(null);
   const listeningStartRef = useRef<{ generation: number; promise: Promise<void> } | null>(null);
@@ -313,6 +314,7 @@ export function VoicePilotController({
   const agentBusyRef = useRef(agentBusy);
   const pendingSpeechRef = useRef<string[]>([]);
   const speechQueueRef = useRef<SpeechQueueItem[]>([]);
+  const bufferedSpeechRef = useRef<SpeechQueueItem | null>(null);
   const activeSpeechRef = useRef<SpeechQueueItem | null>(null);
   const turnBufferRef = useRef<VoiceTurnBuffer | null>(null);
   const configuredTurnIdleMsRef = useRef(turnIdleMs);
@@ -330,7 +332,6 @@ export function VoicePilotController({
   const sessionMachineRef = useRef<VoicePilotSessionMachine | null>(null);
   const awaitingTurnCompletionRef = useRef(false);
   const observedTurnCompletionVersionRef = useRef(turnCompletionVersion);
-  const pendingAssistantSpeechPreparationsRef = useRef(new Set<symbol>());
   const lastResumeRequestSeqRef = useRef(pilot.resumeRequestSeq);
   agentBusyRef.current = agentBusy;
 
@@ -384,6 +385,44 @@ export function VoicePilotController({
     return sessionMachineRef.current;
   }
 
+  const sendVoiceInput = useEventCallback((text: string, messageId: string): boolean => {
+    return (
+      relayClientRef?.sendEnvelope({
+        type: "user_input",
+        sessionId,
+        payload: { text, messageId },
+        seq: 0,
+        timestamp: Date.now(),
+        source: "client",
+        version: MESSAGE_ENVELOPE_VERSION,
+      }) ?? false
+    );
+  });
+
+  // A close notice is its own turn. Never inject it into active work or an approval.
+  // Suspend, transient errors and unmounts do not request this notification.
+  const connected = useAppStore((state) => state.connected);
+  useEffect(() => {
+    if (enabled || !pilot.closeNoticePending || agentBusy || firstPendingApproval(pendingApprovals))
+      return;
+    const store = useVoicePilotStore.getState();
+    if (!store.bySessionId[sessionId]?.closeNoticePending) return;
+    const messageId = `${sessionId}-voice-close-${Date.now()}`;
+    if (sendVoiceInput(VOICE_CLOSE_NOTICE, messageId)) {
+      store.markCloseNotified(sessionId);
+      traceVoice("runtime", "agent-notified-of-close", { details: { messageId } });
+    }
+  }, [
+    agentBusy,
+    connected,
+    enabled,
+    pendingApprovals,
+    pilot.closeNoticePending,
+    sendVoiceInput,
+    sessionId,
+    traceVoice,
+  ]);
+
   async function dispatchEffects(effects: VoicePilotEffect[]): Promise<void> {
     for (const effect of effects) {
       switch (effect.type) {
@@ -435,21 +474,11 @@ export function VoicePilotController({
           break;
         }
         case "submitText": {
-          const relay = relayClientRef;
-          if (!relay) {
-            useVoicePilotStore.getState().setError(sessionId, "开发机连接不可用");
+          if (!sendVoiceInput(effect.text, effect.messageId)) {
+            await sendMachineEvent({ type: "agentSubmitFailed", error: "开发机连接不可用" });
             break;
           }
           awaitingTurnCompletionRef.current = true;
-          relay.sendEnvelope({
-            type: "user_input",
-            sessionId,
-            payload: { text: effect.text, messageId: effect.messageId },
-            seq: 0,
-            timestamp: Date.now(),
-            source: "client",
-            version: MESSAGE_ENVELOPE_VERSION,
-          });
           traceVoice("runtime", "user-text-submitted", {
             details: { chars: effect.text.length, messageId: effect.messageId },
           });
@@ -471,9 +500,6 @@ export function VoicePilotController({
             payload: { toolId: effect.requestId },
           });
           break;
-        case "requestSummary":
-          void runSummaryRequest(effect.text, effect.messageId, effect.reason);
-          break;
         case "cleanup":
           cleanupRuntime();
           break;
@@ -492,54 +518,12 @@ export function VoicePilotController({
     }
   }
 
-  async function runSummaryRequest(
-    text: string,
-    messageId: string,
-    reason: VoiceSummaryReason,
-  ): Promise<void> {
-    const relay = relayClientRef;
-    const fallbackText = fallbackSpeechSummary(reason);
-    if (!relay) {
-      await sendMachineEvent({ type: "summaryFailed", fallbackText, messageId });
-      return;
-    }
-    try {
-      const result = await relay.requestVoiceSummary(sessionId, messageId, text, reason);
-      if (result.success && result.summary?.trim()) {
-        const summaryText = `下面是摘要：${result.summary.trim()}`;
-        await sendMachineEvent({ type: "summaryReady", text: summaryText, messageId });
-        return;
-      }
-    } catch {
-      // Fall through to fallback summary.
-    }
-    await sendMachineEvent({ type: "summaryFailed", fallbackText, messageId });
-  }
-
-  async function requestApprovalSummary(approval: ToolApprovalRequest): Promise<string> {
-    const fallback = describeToolApprovalForSpeech(approval);
-    const relay = relayClientRef;
-    if (!relay) return fallback;
-    try {
-      const result = await relay.requestVoiceSummary(
-        sessionId,
-        approval.requestId,
-        approvalSummarySource(approval),
-        "approval",
-      );
-      if (result.success && result.summary?.trim()) return result.summary.trim();
-    } catch {
-      // Fall through to the deterministic local approval description.
-    }
-    return fallback;
-  }
-
   function queueLatestVisibleAssistantBeforeApproval(): void {
     const lastAssistant = [...messagesRef.current]
       .reverse()
       .find((message) => message.role === "assistant" && message.text.trim());
     if (!lastAssistant) return;
-    speakAssistantMessage(lastAssistant);
+    speakAssistantMessage(lastAssistant, true);
   }
 
   const scheduleApprovalSpeech = useEventCallback((approval: ToolApprovalRequest): void => {
@@ -547,25 +531,14 @@ export function VoicePilotController({
     if (scheduledApprovalRequestIdsRef.current.has(approval.requestId)) return;
     scheduledApprovalRequestIdsRef.current.add(approval.requestId);
     queueLatestVisibleAssistantBeforeApproval();
-    void (async () => {
-      try {
-        const summary = await requestApprovalSummary(approval);
-        if (!voicePilotEnabled()) return;
-        const currentApproval = firstPendingApproval(approvalsRef.current);
-        if (currentApproval?.requestId !== approval.requestId) return;
-        enqueueApprovalText(
-          approval,
-          approvalPromptText(
-            summary,
-            approvalQueueContext(approvalsRef.current, approval.requestId),
-            hasDynamicApprovalOptions(approval),
-          ),
-        );
-      } catch (err) {
-        scheduledApprovalRequestIdsRef.current.delete(approval.requestId);
-        useVoicePilotStore.getState().setError(sessionId, errorMessage(err, "审批播报失败"));
-      }
-    })();
+    enqueueApprovalText(
+      approval,
+      approvalPromptText(
+        describeToolApprovalForSpeech(approval),
+        approvalQueueContext(approvalsRef.current, approval.requestId),
+        hasDynamicApprovalOptions(approval),
+      ),
+    );
   });
 
   const sendMachineEvent = useEventCallback(async (event: VoicePilotEvent): Promise<void> => {
@@ -617,11 +590,7 @@ export function VoicePilotController({
   });
 
   function hasQueuedOrActiveSpeech(): boolean {
-    return (
-      pendingAssistantSpeechPreparationsRef.current.size > 0 ||
-      Boolean(activeSpeechRef.current) ||
-      speechQueueRef.current.length > 0
-    );
+    return Boolean(activeSpeechRef.current) || speechQueueRef.current.length > 0;
   }
 
   const syncCapturePhaseWithAgentState = useEventCallback((): void => {
@@ -663,6 +632,11 @@ export function VoicePilotController({
 
   async function loadConfigAndConnectRuntime(): Promise<void> {
     if (!voicePilotEnabled()) return;
+    const generation = ++setupGenerationRef.current;
+    const current = () =>
+      generation === setupGenerationRef.current &&
+      voicePilotEnabled() &&
+      currentPilotPhase() === "starting";
     const relay = relayClientRef;
     if (!relay) {
       await sendMachineEvent({ type: "providerError", error: "开发机连接不可用" });
@@ -670,7 +644,7 @@ export function VoicePilotController({
     }
     try {
       const result = await relay.requestVoiceConfig();
-      if (!voicePilotEnabled()) return;
+      if (!current()) return;
       if (!result.config?.configured) {
         await sendMachineEvent({ type: "providerError", error: "请先在设置里配置 Voice Pilot。" });
         return;
@@ -679,11 +653,39 @@ export function VoicePilotController({
         result.config.turnIdleSeconds,
         turnIdleMs,
       );
+      const store = useVoicePilotStore.getState();
+      if (store.bySessionId[sessionId]?.speaker === "off") {
+        speakerLockRef.current?.dispose();
+        speakerLockRef.current = null;
+      } else if (!speakerLockRef.current) {
+        const lock = new SpeakerLock({
+          url: toVoiceWsUrl("/voice/speaker"),
+          state: (state) => store.setSpeaker(sessionId, state),
+          cue: (ok) => playEarcon(ok ? "listening-start" : "playback-interrupted"),
+          checking: (checking) => turnBufferRef.current?.setCheckingSpeaker(checking),
+          interrupted: () => {
+            turnBufferRef.current?.cancel();
+            discardVoicePartialBubble();
+            void playEarcon("playback-interrupted").catch(() => undefined);
+          },
+          final: (text) => {
+            if (voicePilotEnabled() && acceptsAsrInput() && !captureMuted())
+              handleFinalAsrText(text);
+          },
+          failed: () => {
+            void playEarcon("playback-interrupted").catch(() => undefined);
+            void sendMachineEvent({ type: "suspendRequested" });
+          },
+        });
+        speakerLockRef.current = lock;
+        await lock.load();
+        if (!current()) return;
+      }
       await sendMachineEvent({ type: "configReady" });
       if (!voicePilotEnabled() || currentPilotPhase() !== "starting") return;
       ensureVoiceRuntime();
     } catch (err) {
-      if (!voicePilotEnabled()) return;
+      if (!current()) return;
       await sendMachineEvent({
         type: "providerError",
         error: errorMessage(err, "读取语音设置失败"),
@@ -711,6 +713,8 @@ export function VoicePilotController({
       const speechInput = speechInputRef.current;
       speechInputRef.current = null;
       speechInput?.cancel();
+      speakerLockRef.current?.pause();
+      turnBufferRef.current?.setCheckingSpeaker(false);
       if (attemptId) {
         traceVoice("capture", "stopped", {
           attemptId,
@@ -815,7 +819,7 @@ export function VoicePilotController({
       return;
     }
     if (!voicePartialIdRef.current) {
-      voicePartialIdRef.current = `${sessionId}-voice-user-${Date.now()}`;
+      voicePartialIdRef.current = voicePilotMessageId(sessionId, Date.now());
     }
     useChatStore.getState().upsertUserMessage(sessionId, {
       id: voicePartialIdRef.current,
@@ -860,6 +864,10 @@ export function VoicePilotController({
       setAudioSessionMode("capture");
       playbackRefreshRequiredRef.current = true;
 
+      if (store.bySessionId[sessionId]?.speaker !== "off" && !speakerLockRef.current) {
+        throw new Error("声纹检查尚未就绪");
+      }
+
       const speechInput = new SpeechInputPipeline({
         preRollBytes: Math.ceil((SPEECH_PRE_ROLL_MS * MU_LAW_BYTES_PER_SECOND) / 1000),
         openStream: async () => {
@@ -867,6 +875,7 @@ export function VoicePilotController({
             throw new Error("语音识别已取消");
           }
           const attemptId = `${sessionId}-asr-${Date.now()}-${generation}`;
+          turnBufferRef.current?.startRecognition();
           asrAttemptIdRef.current = attemptId;
           traceVoice("asr", "speech-attempt-starting", { attemptId });
           const attempt = await transport.startAttempt({
@@ -887,15 +896,18 @@ export function VoicePilotController({
             attemptId: asrAttemptIdRef.current,
             details: { error: errorMessage(error, "语音识别失败") },
           });
-          reportProviderError(errorMessage(error, "语音识别失败"));
+          if (asrAttemptIdRef.current) {
+            handleAsrAttemptError(errorMessage(error, "语音识别失败"), asrAttemptIdRef.current);
+          }
         },
       });
       speechInputRef.current = speechInput;
 
+      const speakerGate = speakerLockRef.current;
       const source = resolveVoiceSpeechSource();
       const capture = await createSpeechCapture({
         source,
-        onFrame: ({ pcm, activityLevel }) => {
+        onFrame: ({ pcm, activityLevel, speechProbability }) => {
           if (captureGenerationRef.current !== generation || !acceptsAsrInput()) return;
           if (captureMuted()) {
             useVoicePilotStore.getState().setActivityLevel(sessionId, 0);
@@ -907,20 +919,26 @@ export function VoicePilotController({
             sessionId,
             int16PcmEnvelope(pcm, WAVEFORM_BINS_PER_PCM_CHUNK),
           );
-          speechInput.pushFrame(encodePcm16ToMuLaw(pcm));
+          if (speechProbability > 0.5) turnBufferRef.current?.noteVoiceFrame();
+          if (speakerGate) speakerGate.frame({ pcm, activityLevel, speechProbability });
+          else speechInput.pushFrame(encodePcm16ToMuLaw(pcm));
         },
         onSpeechStart: () => {
+          if (captureGenerationRef.current !== generation || !acceptsAsrInput()) return;
           traceVoice("capture", "speech-start", {
             details: { ...speechInput.snapshot() },
           });
-          speechInput.speechStarted();
+          if (speakerGate) speakerGate.start();
+          else speechInput.speechStarted();
         },
         onSpeechEnd: () => {
+          if (captureGenerationRef.current !== generation || !acceptsAsrInput()) return;
           traceVoice("capture", "speech-end", {
             attemptId: asrAttemptIdRef.current,
             details: { ...speechInput.snapshot() },
           });
-          speechInput.speechFinished();
+          if (speakerGate) speakerGate.end();
+          else speechInput.speechFinished();
         },
       });
       if (captureGenerationRef.current !== generation || !shouldCaptureNow()) {
@@ -934,7 +952,7 @@ export function VoicePilotController({
         details: { source: capture.source, sampleRate: ASR_SAMPLE_RATE },
       });
 
-      if (playStartCue) {
+      if (playStartCue && (!speakerGate?.hasSample || speakerGate.ready)) {
         await preparePlayback();
         await playEarcon("listening-start");
       }
@@ -951,6 +969,7 @@ export function VoicePilotController({
         playbackRefreshRequiredRef.current = true;
       }
       await capture.start();
+      if (captureGenerationRef.current === generation) speakerGate?.resume();
       traceVoice("capture", "listening", {
         details: { source: capture.source },
       });
@@ -1022,8 +1041,12 @@ export function VoicePilotController({
   const cleanupRuntime = useCallback(
     (resetMachine = true) => {
       traceVoice("runtime", "cleanup-started");
+      setupGenerationRef.current++;
       const captureShutdown = stopCapture();
+      if (!resetMachine) speakerLockRef.current?.suspend();
       turnBufferRef.current?.dispose();
+      localSpeechRef.current?.abort();
+      localSpeechRef.current = null;
       playerRef.current?.stop();
       captureMutedUntilRef.current = 0;
       ttsPlaybackEndAtRef.current = 0;
@@ -1037,24 +1060,31 @@ export function VoicePilotController({
       playerRef.current = null;
       pendingSpeechRef.current = [];
       speechQueueRef.current = [];
+      bufferedSpeechRef.current = null;
       activeSpeechRef.current = null;
       activeTtsRequestIdRef.current = null;
       ttsStatsRef.current.clear();
       scheduledApprovalRequestIdsRef.current.clear();
       awaitingTurnCompletionRef.current = false;
-      pendingAssistantSpeechPreparationsRef.current.clear();
       discardVoicePartialBubble();
-      if (resetMachine) sessionMachineRef.current = null;
+      if (resetMachine) {
+        speakerLockRef.current?.dispose();
+        speakerLockRef.current = null;
+        sessionMachineRef.current = null;
+      }
       void captureShutdown.finally(releaseAudioSession);
       traceVoice("runtime", "cleanup-finished");
     },
     [discardVoicePartialBubble, releaseAudioSession, stopCapture, traceVoice],
   );
 
+  const ttsSequence = useRef(0);
   const sendSpeechNow = useCallback(
-    (socket: WebSocket, text: string) => {
-      const requestId = `${sessionId}-tts-${Date.now()}`;
+    (socket: WebSocket, text: string, retried = false) => {
+      const requestId = `${sessionId}-tts-${Date.now()}-${++ttsSequence.current}`;
+      activeTtsRequestIdRef.current = requestId;
       ttsStatsRef.current.set(requestId, {
+        retried,
         requestId,
         requestedAt: performance.now(),
         startedAt: null,
@@ -1089,12 +1119,35 @@ export function VoicePilotController({
     }
   }, [preparePlayback, sendSpeechNow, voicePilotEnabled]);
 
+  // A following sentence may arrive before the synthesis finishes, or while
+  // its final samples are still playing. Start it in either case, with no cue.
+  function continueBufferedSpeech(): boolean {
+    const active = bufferedSpeechRef.current;
+    const next = speechQueueRef.current[0];
+    const socket = ttsRef.current;
+    if (
+      active?.kind !== "assistant" ||
+      !active.messageId ||
+      active !== activeSpeechRef.current ||
+      next?.kind !== "assistant" ||
+      next.messageId !== active.messageId ||
+      socket?.readyState !== WebSocket.OPEN
+    )
+      return false;
+    bufferedSpeechRef.current = null;
+    speechQueueRef.current.shift();
+    activeSpeechRef.current = next;
+    useVoicePilotStore.getState().setLastSpokenText(sessionId, next.replay);
+    sendSpeechNow(socket, next.text);
+    return true;
+  }
+
   function enqueueSpeechItem(item: SpeechQueueItem): void {
     if (!voicePilotEnabled()) return;
     if (activeSpeechRef.current?.key === item.key) return;
     if (speechQueueRef.current.some((queued) => queued.key === item.key)) return;
     speechQueueRef.current.push(item);
-    void drainSpeechQueue();
+    if (!continueBufferedSpeech()) void drainSpeechQueue();
   }
 
   async function drainSpeechQueue(): Promise<void> {
@@ -1118,7 +1171,9 @@ export function VoicePilotController({
         }
         useVoicePilotStore.getState().setApproval(sessionId, next.requestId);
       }
-      useVoicePilotStore.getState().setLastSpokenText(sessionId, next.text);
+      useVoicePilotStore
+        .getState()
+        .setLastSpokenText(sessionId, next.kind === "assistant" ? next.replay : next.text);
       await sendMachineEvent({
         type: "assistantTextReady",
         text: next.text,
@@ -1130,21 +1185,29 @@ export function VoicePilotController({
     }
   }
 
-  const enqueueAssistantText = useEventCallback((text: string, messageId = ""): void => {
-    const spokenText = prepareSpeechText(text);
-    if (!spokenText) return;
-    traceVoice("runtime", "assistant-text-queued", {
-      details: {
-        chars: spokenText.length,
-        sourceChars: text.trim().length,
-        messageId: messageId || null,
-      },
-    });
-    const key = messageId
-      ? `assistant:${messageId}:${speechTextFingerprint(spokenText)}`
-      : `assistant:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-    enqueueSpeechItem({ kind: "assistant", key, text: spokenText, messageId });
-  });
+  const enqueueAssistantText = useEventCallback(
+    (text: string, messageId = "", replay?: string): void => {
+      const spokenText = replay ? text : prepareSpeechText(text);
+      if (!/[\p{L}\p{N}]/u.test(spokenText)) return;
+      traceVoice("runtime", "assistant-text-queued", {
+        details: {
+          chars: spokenText.length,
+          sourceChars: text.trim().length,
+          messageId: messageId || null,
+        },
+      });
+      const key = messageId
+        ? `assistant:${messageId}:${speechTextFingerprint(spokenText)}`
+        : `assistant:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+      enqueueSpeechItem({
+        kind: "assistant",
+        key: replay ? key + ":" + replay.length : key,
+        text: spokenText,
+        replay: replay ?? spokenText,
+        messageId,
+      });
+    },
+  );
 
   function enqueueApprovalText(approval: ToolApprovalRequest, text: string): void {
     const spokenText = prepareSpeechText(text);
@@ -1168,7 +1231,7 @@ export function VoicePilotController({
   const commitRecognizedInput = useCallback(
     (text: string) => {
       const now = Date.now();
-      const messageId = voicePartialIdRef.current ?? `${sessionId}-voice-user-${now}`;
+      const messageId = voicePartialIdRef.current ?? voicePilotMessageId(sessionId, now);
       voicePartialIdRef.current = null;
       useChatStore.getState().upsertUserMessage(sessionId, {
         id: messageId,
@@ -1284,42 +1347,44 @@ export function VoicePilotController({
     [sendMachineEvent],
   );
 
-  const handleAsrAttemptError = useEventCallback((error: string, attemptId: string): void => {
-    const preservedRecognizedText = turnBufferRef.current?.flushNow() ?? false;
-    traceVoice("asr", "attempt-error", {
-      attemptId,
-      details: { error, preservedRecognizedText },
-    });
-    if (!preservedRecognizedText) reportProviderError(error);
-  });
-
   const handleAsrAttemptComplete = useEventCallback(
-    (attemptId: string, reason: VoiceAsrAttemptCompletionReason): void => {
+    (attemptId: string, reason: VoiceAsrAttemptCompletionReason | "error"): void => {
       traceVoice("asr", "attempt-complete", {
         attemptId,
         details: { reason },
       });
       if (!acceptsAsrInput() || asrAttemptIdRef.current !== attemptId) return;
-      const bufferedText = turnBufferRef.current?.getSnapshot();
-      if (bufferedText?.draft || bufferedText?.partial) return;
-
+      // A VAD segment may end well before the user's turn. Rearming can synchronously
+      // start a queued continuation, which takes ownership of the next attempt ID.
+      asrAttemptIdRef.current = null;
+      // Approval requires a final transcript and a normally closed attempt.
+      if (
+        currentPilotPhase() === "approval" &&
+        (reason !== "closed" || turnBufferRef.current?.getSnapshot().partial)
+      ) {
+        turnBufferRef.current?.cancel();
+        discardVoicePartialBubble();
+      }
+      turnBufferRef.current?.finishRecognition();
+      const hasDraft = turnBufferRef.current?.getSnapshot().hasDraft;
       if (speechInputRef.current?.rearm()) {
-        asrAttemptIdRef.current = null;
-        traceVoice("capture", "rearmed-after-empty-attempt", {
+        traceVoice("capture", hasDraft ? "rearmed-after-segment" : "rearmed-after-empty-attempt", {
           attemptId,
           details: { reason },
         });
         return;
       }
 
-      traceVoice("capture", "restarting-after-empty-attempt", {
+      traceVoice("capture", "restarting-after-attempt", {
         attemptId,
         details: { reason },
       });
+      const transport = asrTransportRef.current;
       void stopCapture()
         .then(() => {
-          if (!voicePilotEnabled() || !shouldCaptureNow()) return;
-          return beginListening(false);
+          if (transport !== asrTransportRef.current || !voicePilotEnabled() || !shouldCaptureNow())
+            return;
+          return beginListening(reason === "error");
         })
         .catch((error: unknown) => {
           if (!voicePilotEnabled()) return;
@@ -1327,6 +1392,16 @@ export function VoicePilotController({
         });
     },
   );
+
+  const handleAsrAttemptError = useEventCallback((error: string, attemptId: string): void => {
+    if (asrAttemptIdRef.current !== attemptId || !acceptsAsrInput()) return;
+    traceVoice("asr", "attempt-error", { attemptId, details: { error } });
+    if (/not.configured|invalid.api.key|unauthorized|HTTP (401|403)/i.test(error)) {
+      reportProviderError(error);
+      return;
+    }
+    handleAsrAttemptComplete(attemptId, "error");
+  });
 
   function ensureVoiceRuntime(): void {
     if (turnBufferRef.current || asrTransportRef.current || ttsRef.current || playerRef.current) {
@@ -1344,7 +1419,7 @@ export function VoicePilotController({
     const asrTransport = new VoiceAsrTransport({
       url: toVoiceWsUrl("/voice/asr"),
       onPartial: (text, attemptId) => {
-        if (!acceptsAsrInput()) return;
+        if (!acceptsAsrInput() || asrAttemptIdRef.current !== attemptId) return;
         traceVoice("asr", "partial-received", {
           attemptId,
           details: { chars: text.length },
@@ -1357,7 +1432,7 @@ export function VoicePilotController({
           attemptId,
           details: { chars: text.length },
         });
-        if (!acceptsAsrInput()) return;
+        if (!acceptsAsrInput() || asrAttemptIdRef.current !== attemptId) return;
         handleFinalAsrText(text);
       },
       onAttemptError: (error, attemptId) => {
@@ -1371,7 +1446,8 @@ export function VoicePilotController({
           attemptId: asrAttemptIdRef.current,
           details: { error },
         });
-        reportProviderError(error);
+        // startAttempt reconnects on demand. An idle socket closing must not end the session.
+        if (currentPilotPhase() === "starting") reportProviderError(error);
       },
       onTrace: (event, details) => {
         traceVoice("asr", event, {
@@ -1380,10 +1456,7 @@ export function VoicePilotController({
         });
       },
     });
-    const tts = new WebSocket(toVoiceWsUrl("/voice/tts"));
-    tts.binaryType = "arraybuffer";
     asrTransportRef.current = asrTransport;
-    ttsRef.current = tts;
     const player = new PcmStreamPlayer(voicePlaybackContext.get(), TTS_SAMPLE_RATE, {
       onActivityLevel: (level) => {
         if (playerRef.current !== player) return;
@@ -1414,8 +1487,9 @@ export function VoicePilotController({
       },
     });
     playerRef.current = player;
-    void asrTransport
-      .connect()
+    // The cloud lock owns a separate authenticated socket. Never stream its audio
+    // through the ordinary recognizer, even if registration or reconnect fails.
+    void (speakerLockRef.current ? Promise.resolve() : asrTransport.connect())
       .then(() => {
         if (asrTransportRef.current !== asrTransport || !voicePilotEnabled()) return;
         traceVoice("asr", "websocket-open");
@@ -1425,8 +1499,90 @@ export function VoicePilotController({
         if (asrTransportRef.current !== asrTransport || !voicePilotEnabled()) return;
         reportProviderError(errorMessage(error, "语音识别连接不可用"));
       });
+    connectTts(player);
+    traceVoice("runtime", "created", {
+      details: { playbackContextState: player.snapshot().contextState },
+    });
+  }
+
+  async function completePlayback(player: PcmStreamPlayer, interrupted: boolean): Promise<void> {
+    const item = activeSpeechRef.current;
+    const queuedPlaybackMs = Math.max(0, ttsPlaybackEndAtRef.current - performance.now());
+    if (queuedPlaybackMs > 0) {
+      await sleep(queuedPlaybackMs);
+    }
+    if (playerRef.current !== player || !voicePilotEnabled() || activeSpeechRef.current !== item)
+      return;
+    bufferedSpeechRef.current = null;
+    ttsPlaybackEndAtRef.current = 0;
+    const store = useVoicePilotStore.getState();
+    store.setActivityLevel(sessionId, 0);
+    store.clearWaveform(sessionId);
+    await sendMachineEvent({ type: "ttsFinished", interrupted });
+    if (playerRef.current !== player || !voicePilotEnabled()) return;
+    activeSpeechRef.current = null;
+    if (speechQueueRef.current.length > 0) {
+      await drainSpeechQueue();
+      return;
+    }
+    await sendMachineEvent({ type: "assistantEndCueDone" });
+    syncCapturePhaseWithAgentState();
+  }
+
+  function connectTts(player: PcmStreamPlayer, failures = 0): void {
+    const tts = new WebSocket(toVoiceWsUrl("/voice/tts"));
+    tts.binaryType = "arraybuffer";
+    ttsRef.current = tts;
+
+    function finishPlayback(interrupted = false): void {
+      const id = activeTtsRequestIdRef.current;
+      if (id) ttsStatsRef.current.delete(id);
+      activeTtsRequestIdRef.current = null;
+      if (!interrupted) {
+        bufferedSpeechRef.current = activeSpeechRef.current;
+        if (continueBufferedSpeech()) return;
+      }
+      void completePlayback(player, interrupted).catch((err: unknown) => {
+        if (playerRef.current === player)
+          reportProviderError(errorMessage(err, "语音播报状态更新失败"));
+      });
+    }
+
+    function recoverPlayback(retryable: boolean): void {
+      const id = activeTtsRequestIdRef.current;
+      const item = activeSpeechRef.current;
+      if (!id || !item) return;
+      const stats = ttsStatsRef.current.get(id);
+      activeTtsRequestIdRef.current = null;
+      ttsStatsRef.current.delete(id);
+      // Do not play the beginning twice when audio already reached the speaker.
+      if (stats?.pcmBytes) {
+        finishPlayback(true);
+        return;
+      }
+      void (async () => {
+        if (retryable && !stats?.retried) {
+          await sleep(500);
+          if (activeSpeechRef.current !== item || !voicePilotEnabled()) return;
+          if (tts.readyState === WebSocket.OPEN && ttsRef.current === tts) {
+            sendSpeechNow(tts, item.text, true);
+            return;
+          }
+        }
+        const controller = new AbortController();
+        localSpeechRef.current = controller;
+        const played = await speakOnDevice(item.text, controller.signal);
+        if (controller.signal.aborted || activeSpeechRef.current !== item) return;
+        localSpeechRef.current = null;
+        traceVoice("tts", "local-fallback", { requestId: id, details: { played } });
+        finishPlayback(!played);
+      })();
+    }
+
     tts.addEventListener("message", (event) => {
+      if (ttsRef.current !== tts || !voicePilotEnabled()) return;
       if (event.data instanceof ArrayBuffer) {
+        if (!activeTtsRequestIdRef.current) return;
         const chunk = new Uint8Array(event.data);
         const requestId = activeTtsRequestIdRef.current;
         const stats = requestId ? ttsStatsRef.current.get(requestId) : null;
@@ -1458,8 +1614,8 @@ export function VoicePilotController({
       const msg = parseSocketMessage(event.data);
       if (!msg) return;
       if (msg.type === "started") {
-        const requestId = msg.requestId ?? null;
-        activeTtsRequestIdRef.current = requestId;
+        const requestId = msg.requestId ?? activeTtsRequestIdRef.current;
+        if (!requestId || requestId !== activeTtsRequestIdRef.current) return;
         const stats = requestId ? ttsStatsRef.current.get(requestId) : null;
         if (stats) stats.startedAt = performance.now();
         traceVoice("tts", "provider-started", {
@@ -1470,6 +1626,8 @@ export function VoicePilotController({
       }
       if (msg.type === "finished") {
         const requestId = msg.requestId ?? activeTtsRequestIdRef.current;
+        if (activeSpeechRef.current && (!requestId || requestId !== activeTtsRequestIdRef.current))
+          return;
         const stats = requestId ? ttsStatsRef.current.get(requestId) : null;
         traceVoice("tts", "provider-finished", {
           requestId,
@@ -1480,33 +1638,7 @@ export function VoicePilotController({
             ...player.snapshot(),
           },
         });
-        void (async () => {
-          const queuedPlaybackMs = Math.max(0, ttsPlaybackEndAtRef.current - performance.now());
-          if (queuedPlaybackMs > 0) {
-            await sleep(queuedPlaybackMs);
-          }
-          ttsPlaybackEndAtRef.current = 0;
-          const store = useVoicePilotStore.getState();
-          store.setActivityLevel(sessionId, 0);
-          store.clearWaveform(sessionId);
-          await sendMachineEvent({ type: "ttsFinished" });
-          if (requestId) ttsStatsRef.current.delete(requestId);
-          if (activeTtsRequestIdRef.current === requestId) {
-            activeTtsRequestIdRef.current = null;
-          }
-          activeSpeechRef.current = null;
-          if (!useVoicePilotStore.getState().bySessionId[sessionId]?.enabled) return;
-          if (speechQueueRef.current.length > 0) {
-            await drainSpeechQueue();
-            return;
-          }
-          await sendMachineEvent({ type: "assistantEndCueDone" });
-          syncCapturePhaseWithAgentState();
-        })().catch((err: unknown) => {
-          useVoicePilotStore
-            .getState()
-            .setError(sessionId, errorMessage(err, "语音播报状态更新失败"));
-        });
+        finishPlayback();
       }
       if (msg.type === "error") {
         traceVoice("tts", "provider-error", {
@@ -1517,7 +1649,13 @@ export function VoicePilotController({
             ...player.snapshot(),
           },
         });
-        reportProviderError(msg.error ?? "语音播报失败");
+        if (msg.requestId && msg.requestId !== activeTtsRequestIdRef.current) return;
+        if (msg.errorCode === "not_configured") {
+          reportProviderError("请先在设置里配置 Voice Pilot。");
+          return;
+        }
+        const retryable = !/InvalidParameter|HTTP 4(?!29)\d\d/i.test(msg.error ?? "");
+        recoverPlayback(retryable);
       }
       // `closed` is a provider-socket lifecycle notification. Bailian may close the
       // upstream TTS socket normally after a finished request; active failures are
@@ -1530,17 +1668,25 @@ export function VoicePilotController({
         requestId: activeTtsRequestIdRef.current,
         details: { code: event.code, reason: event.reason, wasClean: event.wasClean },
       });
-      reportProviderError("语音播报连接已断开");
+      if (activeTtsRequestIdRef.current) recoverPlayback(false);
+      if (failures >= 3) {
+        reportProviderError("语音播报连接已断开");
+        return;
+      }
+      void sleep(500 * 2 ** failures).then(() => {
+        if (ttsRef.current === tts && voicePilotEnabled()) connectTts(player, failures + 1);
+      });
     });
     tts.addEventListener("error", () => {
       if (ttsRef.current !== tts || !voicePilotEnabled()) return;
       traceVoice("tts", "websocket-error", {
         requestId: activeTtsRequestIdRef.current,
       });
-      reportProviderError("语音播报连接不可用");
+      // The following close event owns reconnection.
     });
     tts.addEventListener("open", () => {
       if (ttsRef.current !== tts || currentPilotPhase() === "suspended") return;
+      failures = 0;
       traceVoice("tts", "websocket-open");
       void sendMachineEvent({ type: "ttsReady" }).catch((err: unknown) => {
         useVoicePilotStore.getState().setError(sessionId, errorMessage(err, "语音播报连接不可用"));
@@ -1550,57 +1696,28 @@ export function VoicePilotController({
         useVoicePilotStore.getState().setError(sessionId, errorMessage(err, "准备语音播报失败"));
       });
     });
-    traceVoice("runtime", "created", {
-      details: { playbackContextState: player.snapshot().contextState },
-    });
   }
 
-  const speakAssistantMessage = useCallback(
-    (message: ChatMessage): boolean => {
-      const text = message.text.trim();
-      if (!text) return false;
-      const lastSpoken = spokenAssistantTextByIdRef.current.get(message.id);
-      if (lastSpoken === text) return false;
-      spokenAssistantTextByIdRef.current.set(message.id, text);
-      const policy = decideSpeechPolicy(text);
-      if (policy.mode === "direct") {
-        enqueueAssistantText(text, message.id);
-        return true;
-      }
-      const fallbackText = fallbackSpeechSummary(policy.reason);
-      const preparationToken = Symbol(message.id);
-      pendingAssistantSpeechPreparationsRef.current.add(preparationToken);
-      void (async () => {
-        try {
-          const relay = relayClientRef;
-          if (!relay) {
-            enqueueAssistantText(fallbackText, message.id);
-            return;
-          }
-          try {
-            const result = await relay.requestVoiceSummary(
-              sessionId,
-              message.id,
-              text,
-              policy.reason,
-            );
-            if (result.success && result.summary?.trim()) {
-              enqueueAssistantText(`下面是摘要：${result.summary.trim()}`, message.id);
-              return;
-            }
-          } catch {
-            // Fall through to deterministic local fallback.
-          }
-          enqueueAssistantText(fallbackText, message.id);
-        } finally {
-          pendingAssistantSpeechPreparationsRef.current.delete(preparationToken);
-          syncCapturePhaseWithAgentState();
-        }
-      })();
-      return true;
-    },
-    [enqueueAssistantText, sessionId, syncCapturePhaseWithAgentState],
-  );
+  const speakAssistantMessage = useEventCallback((message: ChatMessage, flush = false) => {
+    const spoken = spokenAssistantTextByIdRef.current;
+    const previous = spoken.get(message.id) ?? "";
+    const text = speakableReply(message.text, message.isPartial && !flush);
+    if (!text || text === previous) return;
+    // A shorter snapshot can be a correction still in flight. Never replay a
+    // prefix that the user has already heard.
+    if (previous.startsWith(text) && !flush && message.isPartial) return;
+    const delta = text.startsWith(previous) ? text.slice(previous.length).trim() : text;
+    if (!text.startsWith(previous) && message.isPartial && !flush) return;
+    spoken.set(message.id, text);
+    if (!/[\p{L}\p{N}]/u.test(delta)) return;
+    const queued = speechQueueRef.current.at(-1);
+    if (queued?.kind === "assistant" && queued.messageId === message.id) {
+      queued.text += delta;
+      queued.replay = text;
+      return;
+    }
+    enqueueAssistantText(delta, message.id, text);
+  });
 
   useEffect(() => {
     if (!enabled) {
@@ -1620,6 +1737,14 @@ export function VoicePilotController({
     });
 
     return () => {
+      const store = useVoicePilotStore.getState();
+      const previous = store.bySessionId[sessionId];
+      if (
+        previous?.enabled &&
+        ["loading", "initializing", "retrying", "failed"].includes(previous.speaker)
+      ) {
+        store.disable(sessionId);
+      }
       cleanupRuntime();
       void wakeLock.disable().catch(() => undefined);
     };
@@ -1682,17 +1807,25 @@ export function VoicePilotController({
     }
     const lastAssistant = [...messages]
       .reverse()
-      .find((message) => message.role === "assistant" && !message.isPartial);
+      .find((message) => message.role === "assistant" && message.text.trim());
     if (!assistantHistoryPrimedRef.current) {
       if (lastAssistant?.text.trim()) {
-        spokenAssistantTextByIdRef.current.set(lastAssistant.id, lastAssistant.text.trim());
+        spokenAssistantTextByIdRef.current.set(
+          lastAssistant.id,
+          speakableReply(lastAssistant.text, lastAssistant.isPartial),
+        );
       }
       assistantHistoryPrimedRef.current = true;
       return;
     }
-    if (!lastAssistant || lastAssistant.isPartial) return;
+    if (
+      !lastAssistant ||
+      currentPilotPhase() === "suspended" ||
+      (pilot.speaker !== "off" && !asrTransportRef.current)
+    )
+      return;
     speakAssistantMessage(lastAssistant);
-  }, [enabled, messages, speakAssistantMessage]);
+  }, [enabled, messages, speakAssistantMessage, currentPilotPhase, pilot.speaker, pilot.phase]);
 
   useEffect(() => {
     if (!enabled) {
@@ -1708,7 +1841,7 @@ export function VoicePilotController({
   }, [enabled, syncCapturePhaseWithAgentState, turnCompletionVersion]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || pilot.phase === "suspended" || pilot.phase === "starting") return;
     const approval = firstPendingApproval(pendingApprovals);
     if (!approval) {
       spokenApprovalRequestIdRef.current = null;

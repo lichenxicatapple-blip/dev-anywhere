@@ -79,7 +79,6 @@ export {
   VoiceCapabilitiesSchema,
   VoiceOptionSchema,
   VoiceProviderConfigSchema,
-  VoiceSummaryReasonSchema,
   createBundledBailianVoiceCapabilities,
   QWEN_TTS_PLUS,
   QWEN_TTS_DEFAULT_VOICE,
@@ -95,7 +94,6 @@ export type {
   VoiceConfigUpdate,
   VoiceOption,
   VoiceProviderConfig,
-  VoiceSummaryReason,
 } from "./schemas/voice.js";
 export { PreviewScopeSchema } from "./schemas/preview-scope.js";
 export type { PreviewScope } from "./schemas/preview-scope.js";
@@ -336,6 +334,7 @@ export type {
   DevicePreviewH264Packet,
 } from "./device-preview-frame.js";
 
+export { voicePilotMessageId, isVoicePilotMessage } from "./voice-pilot-message.js";
 export { decodeMuLawToPcm16, encodePcm16ToMuLaw } from "./voice-audio-codec.js";
 
 // FSM helper (createFSM / defineFSM)

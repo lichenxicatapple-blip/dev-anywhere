@@ -1,3 +1,4 @@
+import type { SpeakerState } from "./speaker-lock";
 import { create } from "zustand";
 import { devtools } from "zustand/middleware";
 import { VOICE_WAVEFORM_BIN_CAPACITY, type PcmWaveformBin } from "./pcm-waveform";
@@ -9,13 +10,14 @@ export type VoicePilotPhase =
   | "listening"
   | "submitting"
   | "waiting"
-  | "summarizing"
   | "speaking"
   | "approval"
   | "error";
 
 export interface VoicePilotState {
   enabled: boolean;
+  closeNoticePending: boolean;
+  speaker: SpeakerState;
   phase: VoicePilotPhase;
   error: string | null;
   lastSpokenText: string;
@@ -27,8 +29,10 @@ export interface VoicePilotState {
 
 interface VoicePilotStoreState {
   bySessionId: Record<string, VoicePilotState>;
-  enable: (sessionId: string) => void;
+  enable: (sessionId: string, speakerLock?: boolean) => void;
+  setSpeaker: (sessionId: string, speaker: SpeakerState) => void;
   disable: (sessionId: string) => void;
+  markCloseNotified: (sessionId: string) => void;
   requestResume: (sessionId: string) => void;
   setPhase: (sessionId: string, phase: VoicePilotPhase) => void;
   setError: (sessionId: string, error: string) => void;
@@ -43,6 +47,8 @@ interface VoicePilotStoreState {
 
 export const DEFAULT_VOICE_PILOT_STATE: VoicePilotState = {
   enabled: false,
+  closeNoticePending: false,
+  speaker: "off",
   phase: "idle",
   error: null,
   lastSpokenText: "",
@@ -76,11 +82,13 @@ export const useVoicePilotStore = create<VoicePilotStoreState>()(
     (set) => ({
       bySessionId: {},
 
-      enable: (sessionId) =>
+      enable: (sessionId, speakerLock = false) =>
         set((state) =>
           ensureSession(state, sessionId, (current) => ({
             ...current,
             enabled: true,
+            speaker: speakerLock ? "loading" : "off",
+            closeNoticePending: false,
             phase: "starting",
             error: null,
             waveform: [],
@@ -92,12 +100,30 @@ export const useVoicePilotStore = create<VoicePilotStoreState>()(
           ensureSession(state, sessionId, (current) => ({
             ...current,
             enabled: false,
+            speaker: "off",
+            closeNoticePending:
+              current.closeNoticePending ||
+              (current.enabled &&
+                current.phase !== "starting" &&
+                !["failed", "loading", "initializing", "retrying"].includes(current.speaker)),
             phase: "idle",
             error: null,
             approvalRequestId: null,
             activityLevel: 0,
             waveform: [],
           })),
+        ),
+
+      setSpeaker: (sessionId, speaker) =>
+        set((state) =>
+          ensureSession(state, sessionId, (current) =>
+            current.enabled ? { ...current, speaker } : current,
+          ),
+        ),
+
+      markCloseNotified: (sessionId) =>
+        set((state) =>
+          ensureSession(state, sessionId, (current) => ({ ...current, closeNoticePending: false })),
         ),
 
       requestResume: (sessionId) =>

@@ -1,4 +1,8 @@
-export type VoicePilotEarcon = "listening-start" | "user-end" | "assistant-end";
+export type VoicePilotEarcon =
+  | "listening-start"
+  | "user-end"
+  | "assistant-end"
+  | "playback-interrupted";
 
 interface VoicePilotEarconPcm {
   pcm: Uint8Array;
@@ -84,7 +88,13 @@ export function createVoicePilotEarcon(
   const pcm =
     kind === "assistant-end"
       ? createTonePcm(sampleRate, ASSISTANT_END_TONE)
-      : createListeningBoundaryPcm(kind, sampleRate);
+      : kind === "playback-interrupted"
+        ? concatPcm([
+            createTonePcm(sampleRate, { frequency: 440, durationMs: 100, gain: 0.13 }),
+            createSilencePcm(sampleRate, 40),
+            createTonePcm(sampleRate, { frequency: 330, durationMs: 150, gain: 0.13 }),
+          ])
+        : createListeningBoundaryPcm(kind, sampleRate);
 
   return {
     pcm,

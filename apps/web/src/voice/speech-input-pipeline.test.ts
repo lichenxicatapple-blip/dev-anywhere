@@ -130,4 +130,49 @@ describe("SpeechInputPipeline", () => {
       speechEnded: false,
     });
   });
+
+  it("keeps a full short continuation while the previous attempt is draining", async () => {
+    const first = streamSpies();
+    const next = streamSpies();
+    const openStream = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(next);
+    const pipeline = new SpeechInputPipeline({ preRollBytes: 2, openStream, onError: vi.fn() });
+    pipeline.speechStarted();
+    await Promise.resolve();
+    pipeline.speechFinished();
+    pipeline.pushFrame(Uint8Array.of(0));
+    pipeline.pushFrame(Uint8Array.of(1, 2));
+    pipeline.speechStarted();
+    pipeline.pushFrame(Uint8Array.of(3, 4));
+    pipeline.pushFrame(Uint8Array.of(5, 6));
+    pipeline.speechFinished();
+    expect(openStream).toHaveBeenCalledTimes(1);
+    pipeline.rearm();
+    await Promise.resolve();
+    expect(next.send.mock.calls.map(([chunk]) => [...chunk])).toEqual([
+      [1, 2],
+      [3, 4],
+      [5, 6],
+    ]);
+    expect(next.finish).toHaveBeenCalledOnce();
+  });
+
+  it("does not stop an opening attempt if speech resumes before it is ready", async () => {
+    const opening = deferred<SpeechAudioStream>();
+    const stream = streamSpies();
+    const pipeline = new SpeechInputPipeline({
+      preRollBytes: 2,
+      openStream: () => opening.promise,
+      onError: vi.fn(),
+    });
+    pipeline.speechStarted();
+    pipeline.speechFinished();
+    pipeline.speechStarted();
+    opening.resolve(stream);
+    await Promise.resolve();
+    expect(stream.finish).not.toHaveBeenCalled();
+    pipeline.pushFrame(Uint8Array.of(1, 2));
+    pipeline.speechFinished();
+    expect(stream.send).toHaveBeenCalledWith(Uint8Array.of(1, 2));
+    expect(stream.finish).toHaveBeenCalledOnce();
+  });
 });

@@ -1,3 +1,4 @@
+import { createStreamingTtsClient } from "./bailian-streaming-tts.js";
 import {
   createBailianAsrClient,
   type BailianAsrClient,
@@ -62,7 +63,11 @@ export function createBailianVoiceProvider(
       });
     },
     createTtsClient(config, clientOptions) {
-      return ttsClientFactory({
+      const create =
+        options.ttsClientFactory ??
+        ((params: BailianTtsConfig) =>
+          createStreamingTtsClient(params, { baseUrl: options.ttsBaseUrl }));
+      return create({
         apiKey: requireApiKey(config),
         region: config.region,
         model: config.ttsModel,

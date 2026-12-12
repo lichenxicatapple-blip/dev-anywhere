@@ -2,6 +2,7 @@
 import {
   ArrowLeft,
   Columns3,
+  Fingerprint,
   ImageIcon,
   Keyboard,
   Lightbulb,
@@ -61,6 +62,7 @@ import { DEFAULT_VOICE_PILOT_STATE, useVoicePilotStore } from "@/voice/voice-pil
 import { voiceAudioSession, type VoiceAudioSessionLease } from "@/voice/browser-audio-session";
 import { voicePlaybackContext } from "@/voice/voice-playback-context";
 import { recordVoicePilotDiagnostic } from "@/voice/voice-pilot-diagnostics";
+import { SpeakerOptions } from "./speaker-options";
 import { voicePilotWakeLockScopeKey } from "@/voice/voice-pilot-wake-lock";
 import { resolveVoiceSpeechSource } from "@/voice/speech-capture";
 import { getUploadPickerPolicy } from "@/lib/upload-picker-policy";
@@ -226,6 +228,8 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
   const voicePilot = useVoicePilotStore(
     (s) => s.bySessionId[sessionId] ?? DEFAULT_VOICE_PILOT_STATE,
   );
+  const speakerLock = useAppStore((s) => s.voiceSpeakerLock);
+  const setSpeakerLock = useAppStore((s) => s.setVoiceSpeakerLock);
   const enableVoicePilot = useVoicePilotStore((s) => s.enable);
   const disableVoicePilot = useVoicePilotStore((s) => s.disable);
   const hasLockedName = Boolean(session?.nameLocked && session?.name);
@@ -340,7 +344,7 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
       const speechSourceReady =
         speechSource.kind === "microphone" ? ensureMicrophoneReady() : Promise.resolve();
       await Promise.all([wakeLockReady, playbackReady, speechSourceReady]);
-      enableVoicePilot(sessionId);
+      enableVoicePilot(sessionId, speakerLock);
       wakeLockHandedOff = true;
       setVoicePilotConfirmOpen(false);
     } catch (err) {
@@ -878,10 +882,50 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
           data-slot="voice-pilot-wake-lock-dialog"
           focusSurfaceOnOpen
         >
-          <DialogHeader>
+          <DialogHeader className="text-left">
             <DialogTitle>开启 Voice Pilot？</DialogTitle>
-            <DialogDescription>开启后会持续聆听并保持屏幕常亮，停止后自动恢复。</DialogDescription>
+            <DialogDescription>
+              开启后会持续聆听并保持屏幕常亮。每轮语音都会请 Agent
+              简短回答、省略代码。关闭时会单独发一条消息，恢复文字交流。
+            </DialogDescription>
           </DialogHeader>
+          <div className="space-y-1.5 border-y border-border py-3 text-sm">
+            <button
+              type="button"
+              role="switch"
+              aria-label="声纹锁定"
+              aria-checked={speakerLock}
+              disabled={voicePilotStarting}
+              onClick={() => setSpeakerLock(!speakerLock)}
+              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-md text-left font-medium focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="flex items-center gap-2">
+                <Fingerprint className="size-5" aria-hidden="true" />
+                声纹锁定
+              </span>
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "relative h-6 w-11 rounded-full transition-colors",
+                  speakerLock ? "bg-primary" : "bg-muted-foreground/40",
+                )}
+              >
+                <span
+                  className={cn(
+                    "absolute top-1 left-1 size-4 rounded-full bg-background shadow-sm transition-transform",
+                    speakerLock && "translate-x-5",
+                  )}
+                />
+              </span>
+            </button>
+            {speakerLock ? (
+              <SpeakerOptions />
+            ) : (
+              <p className="text-xs leading-5 text-muted-foreground">
+                使用百炼实时说话人增强，减少旁人和导航播报的干扰。
+              </p>
+            )}
+          </div>
           <DialogFooter>
             <Button
               type="button"

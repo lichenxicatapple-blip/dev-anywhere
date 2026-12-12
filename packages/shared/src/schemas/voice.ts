@@ -110,16 +110,3 @@ export function createBundledBailianVoiceCapabilities(fetchedAt?: number): Voice
     ...(typeof fetchedAt === "number" ? { fetchedAt } : {}),
   };
 }
-
-export const VoiceSummaryReasonSchema = z.enum([
-  "code",
-  "table",
-  "diff",
-  "log",
-  "stack_trace",
-  "long_list",
-  "long_text",
-  "mixed",
-  "approval",
-]);
-export type VoiceSummaryReason = z.infer<typeof VoiceSummaryReasonSchema>;

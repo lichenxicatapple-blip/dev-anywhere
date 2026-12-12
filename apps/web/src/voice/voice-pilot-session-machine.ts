@@ -1,4 +1,5 @@
-import { createFSM, type VoiceSummaryReason } from "@dev-anywhere/shared";
+import { createFSM } from "@dev-anywhere/shared";
+import type { VoicePilotEarcon } from "./voice-pilot-earcon";
 import type { VoicePilotPhase } from "./voice-pilot-store";
 
 export type VoicePilotEffect =
@@ -10,11 +11,10 @@ export type VoicePilotEffect =
   | { type: "stopCapture" }
   | { type: "appendFinalToTurnBuffer"; text: string }
   | { type: "cancelTurnBuffer" }
-  | { type: "playCue"; cue: "listening-start" | "user-end" | "assistant-end" }
+  | { type: "playCue"; cue: VoicePilotEarcon }
   | { type: "submitText"; text: string; messageId: string }
   | { type: "speakText"; text: string; messageId: string }
   | { type: "speakStatic"; text: string }
-  | { type: "requestSummary"; text: string; messageId: string; reason: VoiceSummaryReason }
   | { type: "approveTool"; requestId: string; whitelistTool: boolean }
   | { type: "denyTool"; requestId: string }
   | { type: "cleanup" }
@@ -37,10 +37,7 @@ export type VoicePilotEvent =
   | { type: "userTextRecognized"; text: string; messageId: string }
   | { type: "agentSubmitFailed"; error: string }
   | { type: "assistantTextReady"; text: string; messageId: string }
-  | { type: "summaryRequested"; text: string; messageId: string; reason: VoiceSummaryReason }
-  | { type: "summaryReady"; text: string; messageId: string }
-  | { type: "summaryFailed"; fallbackText: string; messageId: string }
-  | { type: "ttsFinished" }
+  | { type: "ttsFinished"; interrupted?: boolean }
   | { type: "assistantEndCueDone" }
   | { type: "agentBecameBusy" }
   | { type: "agentBecameIdle" }
@@ -63,21 +60,11 @@ interface Readiness {
 
 const VOICE_PILOT_TRANSITIONS: Record<VoicePilotPhase, readonly VoicePilotPhase[]> = {
   idle: ["starting"],
-  starting: ["suspended", "listening", "speaking", "summarizing", "error", "idle"],
+  starting: ["suspended", "listening", "speaking", "error", "idle"],
   suspended: ["starting", "idle"],
-  listening: [
-    "suspended",
-    "submitting",
-    "waiting",
-    "speaking",
-    "summarizing",
-    "approval",
-    "error",
-    "idle",
-  ],
+  listening: ["suspended", "submitting", "waiting", "speaking", "approval", "error", "idle"],
   submitting: ["suspended", "waiting", "speaking", "approval", "error", "idle"],
-  waiting: ["suspended", "listening", "speaking", "summarizing", "approval", "error", "idle"],
-  summarizing: ["suspended", "speaking", "approval", "error", "idle"],
+  waiting: ["suspended", "listening", "speaking", "approval", "error", "idle"],
   speaking: ["suspended", "waiting", "listening", "approval", "error", "idle"],
   approval: ["suspended", "waiting", "speaking", "error", "idle"],
   error: ["suspended", "idle"],
@@ -226,7 +213,9 @@ export function createVoicePilotSessionMachine(): VoicePilotSessionMachine {
       }
 
       if (event.type === "ttsFinished" && fsm.isIn(["speaking", "approval"])) {
-        return result([{ type: "playCue", cue: "assistant-end" }]);
+        return result([
+          { type: "playCue", cue: event.interrupted ? "playback-interrupted" : "assistant-end" },
+        ]);
       }
 
       if (event.type === "assistantEndCueDone" && fsm.is("speaking")) {
@@ -250,7 +239,7 @@ export function createVoicePilotSessionMachine(): VoicePilotSessionMachine {
 
       if (
         event.type === "approvalArrived" &&
-        fsm.isIn(["listening", "submitting", "waiting", "speaking", "summarizing"])
+        fsm.isIn(["listening", "submitting", "waiting", "speaking"])
       ) {
         transitionTo("approval");
         return result([{ type: "stopCapture" }, { type: "cancelTurnBuffer" }]);
@@ -275,31 +264,6 @@ export function createVoicePilotSessionMachine(): VoicePilotSessionMachine {
         ]);
       }
 
-      if (event.type === "summaryRequested" && fsm.isIn(["waiting", "listening", "starting"])) {
-        transitionTo("summarizing");
-        return result([
-          { type: "stopCapture" },
-          {
-            type: "requestSummary",
-            text: event.text,
-            messageId: event.messageId,
-            reason: event.reason,
-          },
-        ]);
-      }
-
-      if (event.type === "summaryReady" && fsm.is("summarizing")) {
-        transitionTo("speaking");
-        return result([{ type: "speakText", text: event.text, messageId: event.messageId }]);
-      }
-
-      if (event.type === "summaryFailed" && fsm.is("summarizing")) {
-        transitionTo("speaking");
-        return result([
-          { type: "speakText", text: event.fallbackText, messageId: event.messageId },
-        ]);
-      }
-
       if (event.type === "userTextRecognized" && fsm.is("submitting")) {
         transitionTo("waiting");
         return result([{ type: "submitText", text: event.text, messageId: event.messageId }]);
@@ -314,7 +278,7 @@ export function createVoicePilotSessionMachine(): VoicePilotSessionMachine {
 
       if (
         event.type === "assistantTextReady" &&
-        fsm.isIn(["starting", "listening", "submitting", "summarizing"])
+        fsm.isIn(["starting", "listening", "submitting", "speaking"])
       ) {
         transitionTo("speaking");
         return result([

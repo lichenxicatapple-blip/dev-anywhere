@@ -321,6 +321,20 @@ describe("SettingsDialog", () => {
     );
   });
 
+  it("stores the speaker lock setting locally without saving the provider configuration", async () => {
+    render(<SettingsDialog open onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
+    const toggle = await screen.findByRole("switch", { name: "声纹锁定" });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(localStorage.getItem("dev_anywhere_voiceSpeakerLock")).toBe("1");
+    expect(useAppStore.getState().voiceSpeakerLock).toBe(true);
+    expect(updateVoiceConfig).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    expect(localStorage.getItem("dev_anywhere_voiceSpeakerLock")).toBe("0");
+  });
+
   it("shows the Voice Pilot settings entry with a subtitle", () => {
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
 
@@ -692,6 +706,7 @@ describe("SettingsDialog", () => {
     expect(await screen.findByText("已保存")).not.toBeNull();
     expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
     expect(screen.getByLabelText("阿里云百炼 API Key")).toHaveValue("");
+    expect(screen.getByLabelText("阿里云百炼 API Key")).toHaveAttribute("placeholder", "••••••••");
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
@@ -886,26 +901,17 @@ describe("SettingsDialog", () => {
     expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
   });
 
-  it("keeps the API key input empty and requires confirmation and save to clear", async () => {
-    requestVoiceConfig.mockResolvedValueOnce({
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanhuan-live",
-        turnIdleSeconds: 3,
-      },
-    });
+  it("masks a saved API key only as a placeholder and requires confirmation and save to clear", async () => {
+    const { config } = await requestVoiceConfig();
+    requestVoiceConfig.mockResolvedValueOnce({ config: { ...config, configured: true } });
+    updateVoiceConfig.mockResolvedValueOnce({ success: true, config });
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
 
     fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
-    await waitFor(() => expect(requestVoiceConfig).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(requestVoiceCapabilities).toHaveBeenCalled());
-
-    expect(screen.getByLabelText("阿里云百炼 API Key")).not.toHaveAttribute("placeholder");
-    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    expect(await screen.findByText("已保存在 Relay")).toBeInTheDocument();
+    const keyInput = screen.getByLabelText("阿里云百炼 API Key");
+    expect(keyInput).toHaveValue("");
+    expect(keyInput).toHaveAttribute("placeholder", "••••••••");
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
     expect(screen.getByRole("alertdialog", { name: "清空百炼 API Key？" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
@@ -913,8 +919,10 @@ describe("SettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
     fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
     expect(screen.getByText("待清空")).toBeInTheDocument();
+    expect(keyInput).not.toHaveAttribute("placeholder");
     fireEvent.click(screen.getByRole("button", { name: "撤销" }));
     expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    expect(keyInput).toHaveAttribute("placeholder", "••••••••");
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
     fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
     expect(screen.getByText("点击「保存」后清空密钥。")).toBeInTheDocument();
@@ -934,6 +942,8 @@ describe("SettingsDialog", () => {
         await vi.advanceTimersByTimeAsync(300);
       });
       expect(requestVoiceCapabilities).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("未设置")).toBeInTheDocument();
+      expect(keyInput).not.toHaveAttribute("placeholder");
     } finally {
       vi.useRealTimers();
     }

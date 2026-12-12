@@ -34,7 +34,6 @@ import type {
   VoiceConfigUpdate,
   VoiceCapabilities,
   VoiceProviderConfig,
-  VoiceSummaryReason,
   WebPreviewCapability,
   WebPreviewSourceInput,
 } from "@dev-anywhere/shared";
@@ -55,7 +54,6 @@ import { transferFile } from "@/lib/file-transfer-routes";
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 // Shutting down can require rediscovery, the native command, and confirmation of disconnect.
 const SIMULATOR_SHUTDOWN_TIMEOUT_MS = 60_000;
-const VOICE_SUMMARY_REQUEST_TIMEOUT_MS = 20_000;
 const LATENCY_PROBE_TIMEOUT_MS = 3_000;
 
 export type InboundMessage = MessageEnvelope | RelayControlMessage;
@@ -166,13 +164,6 @@ type VoiceCapabilitiesResponse = Extract<
 >;
 type VoiceCapabilitiesResult = {
   capabilities?: VoiceCapabilities;
-} & RequestError;
-type VoiceSummaryResponse = Extract<RelayControlMessage, { type: "voice_summary_response" }>;
-type VoiceSummaryResult = {
-  sessionId: string;
-  messageId: string;
-  success: boolean;
-  summary?: string;
 } & RequestError;
 export type LatencyProbeResult = {
   success: boolean;
@@ -1563,44 +1554,6 @@ export class RelayClient {
       requestId,
     ).then((resp) => ({
       capabilities: resp.capabilities,
-      error: resp.error,
-      errorCode: resp.errorCode,
-    }));
-  }
-
-  requestVoiceSummary(
-    sessionId: string,
-    messageId: string,
-    text: string,
-    reason: VoiceSummaryReason,
-    timeoutMs = VOICE_SUMMARY_REQUEST_TIMEOUT_MS,
-  ): Promise<VoiceSummaryResult> {
-    const requestId = nextRequestId("voice-summary");
-    return this.waitForMessage(
-      (msg): msg is VoiceSummaryResponse =>
-        msg.type === "voice_summary_response" &&
-        msg.requestId === requestId &&
-        msg.sessionId === sessionId &&
-        msg.messageId === messageId,
-      () =>
-        this.ws.send(
-          JSON.stringify({
-            type: "voice_summary_request",
-            requestId,
-            sessionId,
-            messageId,
-            text,
-            reason,
-          }),
-        ),
-      "生成语音摘要超时",
-      timeoutMs,
-      requestId,
-    ).then((resp) => ({
-      sessionId: resp.sessionId,
-      messageId: resp.messageId,
-      success: resp.success,
-      summary: resp.summary,
       error: resp.error,
       errorCode: resp.errorCode,
     }));

@@ -30,7 +30,6 @@ import { RelayResourceHandlers } from "./relay-resource-handlers.js";
 import { RelaySessionCreateHandler } from "./relay-session-create-handler.js";
 import type { RelaySend } from "./relay-router-types.js";
 import type { TerminalWorkerSpawner } from "./terminal-worker-spawner.js";
-import { VoiceSummaryHandler, type VoiceSummaryRunner } from "./voice-summary-handler.js";
 import type { RemoteFileUploadManager } from "./remote-file-upload.js";
 import type { RemoteFileStreamManager } from "./remote-file-stream.js";
 import type { CloudflareFileTunnel } from "./cloudflare-file-tunnel.js";
@@ -74,7 +73,6 @@ interface RelayRouterDeps {
   relayFileChannel?: RelayFileChannel;
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
   agentDelegation?: AgentDelegation;
-  voiceSummaryRunner?: VoiceSummaryRunner;
   findCodexActiveWriter?: (threadId: string, env?: NodeJS.ProcessEnv) => CodexActiveWriter | null;
   findClosestAncestorPid?: (processPid: number, candidatePids: readonly number[]) => number | null;
   previewRuntime: { handle(message: PreviewControlRequest): void | Promise<void> };
@@ -88,7 +86,6 @@ export class RelayRouter {
   private readonly permissionHandlers: RelayPermissionHandlers;
   private readonly resourceHandlers: RelayResourceHandlers;
   private readonly sessionCreateHandler: RelaySessionCreateHandler;
-  private readonly voiceSummaryHandler: VoiceSummaryHandler;
 
   constructor(private deps: RelayRouterDeps) {
     this.historyHandlers = new RelayHistoryHandlers({
@@ -136,12 +133,6 @@ export class RelayRouter {
       broadcastSessionList: deps.broadcastSessionList,
       findCodexActiveWriter: deps.findCodexActiveWriter,
       findClosestAncestorPid: deps.findClosestAncestorPid,
-    });
-    this.voiceSummaryHandler = new VoiceSummaryHandler({
-      relaySend: deps.relaySend,
-      sessionManager: deps.sessionManager,
-      getProviderEnv: deps.getProviderEnv,
-      runner: deps.voiceSummaryRunner,
     });
   }
 
@@ -317,9 +308,6 @@ export class RelayRouter {
         return;
       case "session_subscribe":
         this.onSessionSubscribe(msg);
-        return;
-      case "voice_summary_request":
-        void this.voiceSummaryHandler.onVoiceSummaryRequest(msg);
         return;
       case "terminal_resize_request":
         this.onTerminalResizeRequest(msg);

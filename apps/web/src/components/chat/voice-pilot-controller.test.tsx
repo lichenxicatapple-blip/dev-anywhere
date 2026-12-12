@@ -6,7 +6,6 @@ const {
   sendEnvelope,
   sendControl,
   requestVoiceConfig,
-  requestVoiceSummary,
   wakeEnable,
   wakeDisable,
   playerEnqueue,
@@ -30,7 +29,6 @@ const {
     sendEnvelope: vi.fn(),
     sendControl: vi.fn(),
     requestVoiceConfig: vi.fn(),
-    requestVoiceSummary: vi.fn(),
     wakeEnable: vi.fn(),
     wakeDisable: vi.fn(),
     playerEnqueue: vi.fn(),
@@ -60,7 +58,6 @@ const {
 vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: {
     requestVoiceConfig,
-    requestVoiceSummary,
     sendEnvelope,
     sendControl,
   },
@@ -233,6 +230,14 @@ function emitMicSpeechChunk(callIndex = createSpeechCapture.mock.calls.length - 
   speechCaptureCallbacks(callIndex).onSpeechStart();
 }
 
+async function finishMicSpeech(text: string): Promise<void> {
+  const asr = asrSocket();
+  speechCaptureCallbacks().onSpeechEnd();
+  await waitFor(() => expect(socketControlTypes(asr).at(-1)).toBe("stop"));
+  asr.emitJson({ type: "final", text });
+  asr.emitJson({ type: "closed", code: 1000, reason: "done" });
+}
+
 function speechCaptureResult(stop = vi.fn().mockResolvedValue(undefined)) {
   return {
     source: "microphone" as const,
@@ -260,6 +265,7 @@ import {
   clearVoicePilotDiagnostics,
   getVoicePilotDiagnostics,
 } from "@/voice/voice-pilot-diagnostics";
+import { useAppStore } from "@/stores/app-store";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 
 describe("VoicePilotController", () => {
@@ -290,7 +296,6 @@ describe("VoicePilotController", () => {
         ttsVoice: "longanlingxin_v3.1",
       },
     });
-    requestVoiceSummary.mockReset();
     wakeEnable.mockReset();
     wakeEnable.mockResolvedValue(undefined);
     wakeDisable.mockReset();
@@ -317,6 +322,7 @@ describe("VoicePilotController", () => {
     });
     clearVoicePilotDiagnostics();
     useVoicePilotStore.getState().resetAll();
+    useAppStore.setState({ voiceSpeakerLock: false });
     useChatStore.setState({ bySessionId: { s1: { ...EMPTY_SLICE, inputDraft: "typed draft" } } });
     useSessionStore.setState({
       sessions: [
@@ -338,6 +344,40 @@ describe("VoicePilotController", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it("sends exactly one separate close notice without touching the typed draft", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    ttsSocket().open();
+    await waitForListeningReady();
+    expect(sendEnvelope).not.toHaveBeenCalled();
+    act(() => useVoicePilotStore.getState().disable("s1"));
+    act(() => useVoicePilotStore.getState().disable("s1"));
+    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
+    const notice = sendEnvelope.mock.calls[0]?.[0];
+    expect(notice).toMatchObject({ type: "user_input", sessionId: "s1", source: "client" });
+    expect(notice.payload.messageId).toMatch(/^s1-voice-close-/);
+    expect(notice.payload.text).toContain("已经关闭");
+    expect(notice.payload.text).toContain("恢复正常");
+    expect(useChatStore.getState().bySessionId.s1?.inputDraft).toBe("typed draft");
+  });
+
+  it("waits for a busy agent to finish before sending a close notice", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    ttsSocket().open();
+    await waitForListeningReady();
+    act(() => useSessionStore.getState().updateSessionState("s1", "working"));
+    act(() => useVoicePilotStore.getState().disable("s1"));
+    expect(sendEnvelope).not.toHaveBeenCalled();
+    act(() => useSessionStore.getState().updateSessionState("s1", "idle"));
+    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
+    expect(sendEnvelope.mock.calls[0]?.[0].payload.text).toContain("已经关闭");
   });
 
   it("opens ASR/TTS sockets and enables wake lock when Voice Pilot starts", async () => {
@@ -424,6 +464,7 @@ describe("VoicePilotController", () => {
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
     );
+    expect(sendEnvelope).not.toHaveBeenCalled();
   });
 
   it("does not create voice sockets when config returns after the page was hidden", async () => {
@@ -534,6 +575,73 @@ describe("VoicePilotController", () => {
     await waitFor(() => expect(socketControlTypes(asr)).toEqual(["start", "stop", "start"]));
   });
 
+  it.each(["before", "after"])("keeps resumed speech %s the previous ASR closes", async (when) => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" turnIdleMs={3000} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const asr = asrSocket();
+    asr.open();
+    ttsSocket().open();
+    await waitForListeningReady();
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      emitMicSpeechChunk(0);
+      await vi.advanceTimersByTimeAsync(50);
+      speechCaptureCallbacks(0).onSpeechEnd();
+      expect(socketControlTypes(asr)).toEqual(["start", "stop"]);
+      asr.emitJson({ type: "partial", text: "查一下订单" });
+      if (when === "before") emitMicSpeechChunk(0);
+      await vi.advanceTimersByTimeAsync(400);
+      asr.emitJson({ type: "final", text: "查一下订单。" });
+      asr.emitJson({ type: "closed", code: 1000, reason: "done" });
+      if (when === "after") {
+        await vi.advanceTimersByTimeAsync(2500);
+        emitMicSpeechChunk(0);
+      }
+      await vi.advanceTimersByTimeAsync(3200);
+      expect(sendEnvelope).not.toHaveBeenCalled();
+      expect(socketControlTypes(asr)).toEqual(["start", "stop", "start"]);
+      expect(asr.sent.filter((item) => item instanceof Uint8Array)).toHaveLength(2);
+      speechCaptureCallbacks(0).onSpeechEnd();
+      asr.emitJson({ type: "final", text: "先别改代码。" });
+      asr.emitJson({ type: "closed", code: 1000, reason: "done" });
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(sendEnvelope).toHaveBeenCalledTimes(1);
+      expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({
+        payload: { text: "查一下订单。\n先别改代码。" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for a late transcript after stop instead of submitting the partial", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" turnIdleMs={3000} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const asr = asrSocket();
+    asr.open();
+    ttsSocket().open();
+    await waitForListeningReady();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      emitMicSpeechChunk(0);
+      await vi.advanceTimersByTimeAsync(50);
+      asr.emitJson({ type: "partial", text: "帮我改" });
+      speechCaptureCallbacks(0).onSpeechEnd();
+      await vi.advanceTimersByTimeAsync(3200);
+      expect(sendEnvelope).not.toHaveBeenCalled();
+      asr.emitJson({ type: "final", text: "帮我改文档。" });
+      asr.emitJson({ type: "closed", code: 1000, reason: "done" });
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(sendEnvelope).toHaveBeenCalledTimes(1);
+      expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({ payload: { text: "帮我改文档。" } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("drives the Voice Pilot activity meter from microphone and speech PCM", async () => {
     useVoicePilotStore.getState().enable("s1");
 
@@ -581,7 +689,7 @@ describe("VoicePilotController", () => {
     expect(useVoicePilotStore.getState().bySessionId.s1?.waveform.length).toBeGreaterThan(0);
   });
 
-  it("stops microphone capture when the ASR provider reports an error", async () => {
+  it("returns to listening after a transient ASR failure without user interaction", async () => {
     const stopCapture = vi.fn();
     createSpeechCapture.mockResolvedValueOnce(speechCaptureResult(stopCapture));
     useVoicePilotStore.getState().enable("s1");
@@ -596,18 +704,20 @@ describe("VoicePilotController", () => {
     emitMicSpeechChunk();
     asrSocket().emitJson({ type: "error", error: "ASR disconnected" });
 
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "error",
-        error: "ASR disconnected",
-      }),
-    );
+    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2), { timeout: 2000 });
     expect(stopCapture).toHaveBeenCalledTimes(1);
+    expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
+      phase: "listening",
+      error: null,
+    });
+    emitMicSpeechChunk();
+    await finishMicSpeech("继续检查");
+    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
   });
 
-  it("submits Provider text already recognized before an active ASR attempt fails", async () => {
+  it("preserves recognized text through a transient error and still waits for idle", async () => {
     useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={10_000} />);
+    render(<VoicePilotController sessionId="s1" turnIdleMs={400} />);
 
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     const asr = asrSocket();
@@ -619,6 +729,7 @@ describe("VoicePilotController", () => {
     asr.emitJson({ type: "partial", text: "请检查项目状态" });
     asr.emitJson({ type: "error", error: "ASR disconnected" });
 
+    expect(sendEnvelope).not.toHaveBeenCalled();
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({
       type: "user_input",
@@ -673,7 +784,7 @@ describe("VoicePilotController", () => {
     tts.open();
     await waitForListeningReady();
     emitMicSpeechChunk();
-    asr.emitJson({ type: "final", text: "第一轮" });
+    await finishMicSpeech("第一轮");
 
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(firstStop).toHaveBeenCalledTimes(1);
@@ -690,7 +801,7 @@ describe("VoicePilotController", () => {
       ).toBe(true),
     );
 
-    tts.emitJson({ type: "finished", requestId: "reply-1" });
+    tts.emitJson({ type: "finished" });
 
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
@@ -723,7 +834,7 @@ describe("VoicePilotController", () => {
     tts.open();
     await waitForListeningReady();
     emitMicSpeechChunk();
-    asr.emitJson({ type: "final", text: "查一下项目状态" });
+    await finishMicSpeech("查一下项目状态");
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(useSessionStore.getState().sessions[0]?.state).toBe("working");
 
@@ -736,7 +847,7 @@ describe("VoicePilotController", () => {
       expect(speaks[0]?.text).toBe("我先检查一下。");
     });
 
-    tts.emitJson({ type: "finished", requestId: "reply-1" });
+    tts.emitJson({ type: "finished" });
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting"),
     );
@@ -811,7 +922,7 @@ describe("VoicePilotController", () => {
     ttsSocket().open();
     await waitForListeningReady();
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "请实现语音助手" });
+    await finishMicSpeech("请实现语音助手");
 
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(sendEnvelope.mock.calls[0][0]).toMatchObject({
@@ -833,7 +944,7 @@ describe("VoicePilotController", () => {
     ttsSocket().open();
     await waitForListeningReady();
     emitMicSpeechChunk();
-    asr.emitJson({ type: "final", text: "嗯。" });
+    await finishMicSpeech("嗯。");
 
     expect(sendEnvelope).not.toHaveBeenCalled();
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
@@ -854,7 +965,7 @@ describe("VoicePilotController", () => {
     await waitForListeningReady();
 
     speechCaptureCallbacks().onSpeechStart();
-    asrSocket().emitJson({ type: "final", text: "请继续" });
+    await finishMicSpeech("请继续");
 
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({
@@ -871,7 +982,7 @@ describe("VoicePilotController", () => {
     ttsSocket().open();
     await waitForListeningReady();
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "执行下一步" });
+    await finishMicSpeech("执行下一步");
 
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(playerEnqueue).toHaveBeenCalled();
@@ -900,7 +1011,7 @@ describe("VoicePilotController", () => {
     voicePlaybackContextReactivate.mockClear();
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "执行下一步" });
+    await finishMicSpeech("执行下一步");
     await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
 
     expect(voicePlaybackContextReactivate).not.toHaveBeenCalled();
@@ -996,7 +1107,7 @@ describe("VoicePilotController", () => {
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
   });
 
-  it("surfaces active TTS provider errors instead of remaining in speaking", async () => {
+  it("retries a transient TTS failure once without resubmitting user input", async () => {
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1021,12 +1132,91 @@ describe("VoicePilotController", () => {
       error: "Voice TTS provider closed before finishing",
     });
 
+    await waitFor(() => expect(socketControlTypes(ttsSocket())).toEqual(["speak", "speak"]), {
+      timeout: 2000,
+    });
+    ttsSocket().emitJson({ type: "finished" });
+    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
+    expect(useVoicePilotStore.getState().bySessionId.s1?.error).toBeNull();
+    expect(sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  it("skips punctuation, preserves short words and recovers after TTS rejects one character", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    ttsSocket().open();
+    await waitForListeningReady();
+    act(() => {
+      useChatStore.getState().appendAssistantText("s1", "。");
+      useChatStore.getState().markTurnComplete("s1");
+    });
+    expect(socketControlTypes(ttsSocket())).toEqual([]);
+    act(() => {
+      useChatStore.getState().appendAssistantText("s1", "好");
+      useChatStore.getState().markTurnComplete("s1");
+    });
+    await waitFor(() => expect(socketControlTypes(ttsSocket())).toEqual(["speak"]));
+    ttsSocket().emitJson({ type: "error", error: "Qwen 语音合成失败 HTTP 400 InvalidParameter" });
+    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "error",
-        error: "Voice TTS provider closed before finishing",
+        phase: "listening",
+        error: null,
+        lastSpokenText: "好",
       }),
     );
+    expect(socketControlTypes(ttsSocket())).toEqual(["speak"]);
+    expect(sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  it("does not duplicate played audio and never repeats a failed user request", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    const tts = ttsSocket();
+    tts.open();
+    await waitForListeningReady();
+    act(() => {
+      useChatStore.getState().appendAssistantText("s1", "查到了两条订单。");
+      useChatStore.getState().markTurnComplete("s1");
+    });
+    await waitFor(() => expect(socketControlTypes(tts)).toEqual(["speak"]));
+    tts.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1, 2]).buffer }));
+    tts.emitJson({ type: "error", errorCode: "provider_closed" });
+    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
+    expect(
+      getVoicePilotDiagnostics().some(
+        (entry) =>
+          entry.event === "earcon-starting" && entry.details?.kind === "playback-interrupted",
+      ),
+    ).toBe(true);
+    expect(socketControlTypes(tts)).toEqual(["speak"]);
+    expect(sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  it("reconnects an idle playback socket without interrupting the microphone", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    const old = ttsSocket();
+    old.open();
+    await waitForListeningReady();
+    old.close();
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(3));
+    const fresh = FakeWebSocket.instances[2]!;
+    fresh.open();
+    old.emitJson({ type: "error", error: "late error" });
+    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
+    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening");
+    act(() => {
+      useChatStore.getState().appendAssistantText("s1", "可以继续。");
+      useChatStore.getState().markTurnComplete("s1");
+    });
+    await waitFor(() => expect(socketControlTypes(fresh)).toEqual(["speak"]));
   });
 
   it("ignores idle TTS provider close notifications after finished speech", async () => {
@@ -1154,80 +1344,66 @@ describe("VoicePilotController", () => {
     });
   });
 
-  it("asks the proxy for a speech summary before speaking code-heavy replies", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "summary-message",
-      success: true,
-      summary: "已经给出实现方案，重点检查新增文件。",
-    });
+  it("requests the next sentence while the previous audio is still playing", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    const tts = ttsSocket();
+    tts.open();
+    await waitForListeningReady();
+    act(() => useChatStore.getState().appendAssistantText("s1", "这里有两件事。"));
+    await waitFor(() => expect(tts.sent).toHaveLength(1));
+    playerEnqueue.mockReturnValueOnce(2000);
+    tts.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1, 2, 3, 4]).buffer }));
+    tts.emitJson({ type: "finished" });
+    act(() => useChatStore.getState().appendAssistantText("s1", "先说第一件。"));
+    await waitFor(() => expect(tts.sent).toHaveLength(2), { timeout: 300 });
+    expect(JSON.parse(String(tts.sent[1])).text).toBe("先说第一件。");
+    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts a complete sentence before message completion and never reads it twice", async () => {
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     asrSocket().open();
     ttsSocket().open();
-
-    const codeText = "```ts\nconst ok = true;\n```";
-    useChatStore.getState().appendAssistantText("s1", codeText);
-    useChatStore.getState().markTurnComplete("s1");
-
-    await waitFor(() => {
-      expect(requestVoiceSummary).toHaveBeenCalledWith("s1", expect.any(String), codeText, "code");
-    });
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            type: "speak",
-            text: "下面是摘要：已经给出实现方案，重点检查新增文件。",
-          }),
-        ]),
-      );
-    });
+    await waitForListeningReady();
+    const speech = () => ttsSocket().sent.map((item) => JSON.parse(String(item)).text);
+    act(() => useChatStore.getState().appendAssistantText("s1", "先看结果。接下来"));
+    await waitFor(() => expect(speech()).toEqual(["先看结果。"]));
+    act(() => useChatStore.getState().appendAssistantText("s1", "继续检查。"));
+    act(() => useChatStore.getState().markTurnComplete("s1"));
+    await flushMicrotasks();
+    ttsSocket().emitJson({ type: "finished" });
+    await waitFor(() => expect(speech()).toEqual(["先看结果。", "接下来继续检查。"]));
+    expect(useVoicePilotStore.getState().bySessionId.s1?.lastSpokenText).toBe(
+      "先看结果。接下来继续检查。",
+    );
   });
 
-  it("uses deterministic fallback speech when proxy summary fails", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "summary-message",
-      success: false,
-      error: "timeout",
-    });
+  it("keeps original prose around code and tables without a summary request", async () => {
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     asrSocket().open();
     ttsSocket().open();
-
-    const tableText = "| 文件 | 状态 |\n| --- | --- |\n| a.ts | ok |";
-    useChatStore.getState().appendAssistantText("s1", tableText);
-    useChatStore.getState().markTurnComplete("s1");
-
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            type: "speak",
-            text: expect.stringContaining("这条回复包含表格"),
-          }),
-        ]),
-      );
+    await waitForListeningReady();
+    act(() => {
+      useChatStore
+        .getState()
+        .appendAssistantText(
+          "s1",
+          "修好了。\n~~~js\nthrow Error()\n~~~\n|a|b|\n|---|---|\n|1|2|\n请试试。",
+        );
+      useChatStore.getState().markTurnComplete("s1");
     });
+    await waitFor(() => expect(ttsSocket().sent).toHaveLength(1));
+    expect(JSON.parse(String(ttsSocket().sent[0])).text).toBe("修好了。请试试。");
   });
 
-  it("summarizes pending approval details once and asks for short approval commands", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要查看 Claude 项目记忆目录的前 50 行。",
-    });
+  it("describes pending approval details locally once and asks for short approval commands", async () => {
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1242,15 +1418,6 @@ describe("VoicePilotController", () => {
       status: "pending",
     });
 
-    await waitFor(() =>
-      expect(requestVoiceSummary).toHaveBeenCalledWith(
-        "s1",
-        "toolu_1",
-        expect.stringContaining("pnpm test"),
-        "approval",
-      ),
-    );
-
     await waitFor(() => {
       expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
         phase: "approval",
@@ -1263,7 +1430,7 @@ describe("VoicePilotController", () => {
         expect.arrayContaining([
           expect.objectContaining({
             type: "speak",
-            text: "需要审批：需要查看 Claude 项目记忆目录的前 50 行。请说允许、始终允许或拒绝。",
+            text: "需要审批：工具 Bash 请求执行命令。请说允许、始终允许或拒绝。",
           }),
         ]),
       );
@@ -1275,7 +1442,7 @@ describe("VoicePilotController", () => {
       ).toBe(false);
     });
 
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
 
     await waitFor(() => {
       expect(createSpeechCapture).toHaveBeenCalledTimes(2);
@@ -1287,19 +1454,6 @@ describe("VoicePilotController", () => {
   });
 
   it("announces multiple pending approvals one at a time with queue context", async () => {
-    requestVoiceSummary
-      .mockResolvedValueOnce({
-        sessionId: "s1",
-        messageId: "toolu_1",
-        success: true,
-        summary: "需要搜索近年操作系统论文。",
-      })
-      .mockResolvedValueOnce({
-        sessionId: "s1",
-        messageId: "toolu_2",
-        success: true,
-        summary: "需要读取项目配置文件。",
-      });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1327,72 +1481,27 @@ describe("VoicePilotController", () => {
         .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
         .filter((item) => item?.type === "speak");
       expect(speaks[0]?.text).toBe(
-        "有 2 个工具审批待处理。第 1 个，共 2 个。需要审批：需要搜索近年操作系统论文。请说允许、始终允许或拒绝。",
+        "有 2 个工具审批待处理。第 1 个，共 2 个。需要审批：工具 WebSearch 请求搜索：recent operating systems papers。请说允许、始终允许或拒绝。",
       );
     });
 
     act(() => {
       useChatStore.getState().updateApprovalStatus("s1", "toolu_1", "approved");
     });
-    await waitFor(() =>
-      expect(requestVoiceSummary).toHaveBeenCalledWith(
-        "s1",
-        "toolu_2",
-        expect.stringContaining("/tmp/package.json"),
-        "approval",
-      ),
-    );
 
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
 
     await waitFor(() => {
       const speaks = ttsSocket()
         .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
         .filter((item) => item?.type === "speak");
       expect(speaks.map((item) => item.text)).toContain(
-        "需要审批：需要读取项目配置文件。请说允许、始终允许或拒绝。",
+        "需要审批：工具 Read 请求操作 tmp/package.json。请说允许、始终允许或拒绝。",
       );
     });
   });
 
-  it("enters approval immediately even while the spoken approval summary is still pending", async () => {
-    requestVoiceSummary.mockReturnValueOnce(new Promise(() => undefined));
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    act(() => {
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_1",
-        toolName: "Bash",
-        input: { command: "pnpm test" },
-        status: "pending",
-      });
-    });
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "approval",
-        approvalRequestId: "toolu_1",
-      }),
-    );
-    expect(
-      ttsSocket()
-        .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .some((item) => item?.type === "speak" && String(item.text).includes("需要审批")),
-    ).toBe(false);
-  });
-
   it("speaks newly visible assistant text before announcing a simultaneous approval", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要搜索最近几年操作系统顶会论文，最多返回十条结果。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1420,33 +1529,19 @@ describe("VoicePilotController", () => {
       expect(speaks).toHaveLength(1);
     });
 
-    ttsSocket().emitJson({ type: "finished", requestId: "assistant-text" });
+    ttsSocket().emitJson({ type: "finished" });
 
-    await waitFor(() =>
-      expect(requestVoiceSummary).toHaveBeenCalledWith(
-        "s1",
-        "toolu_1",
-        expect.stringContaining("SOSP 2025 accepted papers"),
-        "approval",
-      ),
-    );
     await waitFor(() => {
       const speaks = ttsSocket()
         .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
         .filter((item) => item?.type === "speak");
       expect(speaks[1]?.text).toBe(
-        "需要审批：需要搜索最近几年操作系统顶会论文，最多返回十条结果。请说允许、始终允许或拒绝。",
+        "需要审批：工具 mcpserperwebsearch 请求搜索：SOSP 2025 accepted papers operating systems，最多返回 10 条。请说允许、始终允许或拒绝。",
       );
     });
   });
 
   it("speaks in-progress assistant text before announcing approval when Claude requests a tool before Stop", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要用 WebSearch 搜索近年操作系统论文和研究方向。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1473,22 +1568,14 @@ describe("VoicePilotController", () => {
       expect(speaks).toHaveLength(1);
     });
 
-    ttsSocket().emitJson({ type: "finished", requestId: "assistant-text" });
+    ttsSocket().emitJson({ type: "finished" });
 
-    await waitFor(() =>
-      expect(requestVoiceSummary).toHaveBeenCalledWith(
-        "s1",
-        "toolu_1",
-        expect.stringContaining("recent operating systems papers"),
-        "approval",
-      ),
-    );
     await waitFor(() => {
       const speaks = ttsSocket()
         .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
         .filter((item) => item?.type === "speak");
       expect(speaks[1]?.text).toBe(
-        "需要审批：需要用 WebSearch 搜索近年操作系统论文和研究方向。请说允许、始终允许或拒绝。",
+        "需要审批：工具 WebSearch 请求搜索：recent operating systems papers research directions。请说允许、始终允许或拒绝。",
       );
     });
 
@@ -1501,17 +1588,11 @@ describe("VoicePilotController", () => {
       .filter((item) => item?.type === "speak");
     expect(speaks.map((item) => item.text)).toEqual([
       assistantText,
-      "需要审批：需要用 WebSearch 搜索近年操作系统论文和研究方向。请说允许、始终允许或拒绝。",
+      "需要审批：工具 WebSearch 请求搜索：recent operating systems papers research directions。请说允许、始终允许或拒绝。",
     ]);
   });
 
   it("approves pending tools with the short approval voice command after the prompt finishes", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要运行项目测试。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1529,7 +1610,8 @@ describe("VoicePilotController", () => {
     );
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "可以" });
+    // Capture was stopped for the approval prompt. A stale mic callback cannot approve.
+    expect(socketControlTypes(asrSocket())).toEqual([]);
 
     await waitFor(() => expect(sendEnvelope).not.toHaveBeenCalled());
     expect(sendControl).not.toHaveBeenCalled();
@@ -1543,11 +1625,23 @@ describe("VoicePilotController", () => {
         ),
       ).toBe(true),
     );
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
 
+    // An incomplete transcript must not authorize an action.
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "允许" });
+    speechCaptureCallbacks().onSpeechEnd();
+    await waitFor(() => expect(socketControlTypes(asrSocket()).at(-1)).toBe("stop"));
+    asrSocket().emitJson({ type: "partial", text: "允许" });
+    asrSocket().emitJson({ type: "closed", code: 1000, reason: "done" });
+    expect(useChatStore.getState().bySessionId.s1?.messages.some((m) => m.isPartial)).toBe(false);
+    expect(sendControl).not.toHaveBeenCalled();
+
+    emitMicSpeechChunk();
+    await waitFor(() =>
+      expect(socketControlTypes(asrSocket())).toEqual(["start", "stop", "start"]),
+    );
+    await finishMicSpeech("允许");
 
     await waitFor(() =>
       expect(sendControl).toHaveBeenCalledWith({
@@ -1559,12 +1653,6 @@ describe("VoicePilotController", () => {
   });
 
   it("keeps dynamic approval options on the card instead of mapping a voice allow command", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_dynamic",
-      success: true,
-      summary: "需要选择如何继续当前操作。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1592,16 +1680,16 @@ describe("VoicePilotController", () => {
       expect(spoken).toContainEqual(
         expect.objectContaining({
           type: "speak",
-          text: "需要审批：需要选择如何继续当前操作。请在页面审批卡中选择一个选项。",
+          text: "需要审批：工具 AskUserQuestion 请求执行操作。请在页面审批卡中选择一个选项。",
         }),
       );
     });
 
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "允许" });
+    await finishMicSpeech("允许");
 
     await waitFor(() => {
       const spoken = ttsSocket()
@@ -1622,12 +1710,6 @@ describe("VoicePilotController", () => {
   });
 
   it("does not turn a voice allow into an answer for a multi-question Cursor prompt", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_questions",
-      success: true,
-      summary: "需要选择如何继续当前操作。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1666,16 +1748,16 @@ describe("VoicePilotController", () => {
       expect(spoken).toContainEqual(
         expect.objectContaining({
           type: "speak",
-          text: "需要审批：需要选择如何继续当前操作。请在页面审批卡中选择一个选项。",
+          text: "需要审批：工具 AskUserQuestion 请求执行操作。请在页面审批卡中选择一个选项。",
         }),
       );
     });
 
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "允许" });
+    await finishMicSpeech("允许");
 
     await waitFor(() => {
       const spoken = ttsSocket()
@@ -1702,12 +1784,6 @@ describe("VoicePilotController", () => {
       .mockResolvedValueOnce(speechCaptureResult(firstStop))
       .mockResolvedValueOnce(speechCaptureResult(approvalStop))
       .mockResolvedValue(speechCaptureResult());
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要运行项目测试。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1725,11 +1801,11 @@ describe("VoicePilotController", () => {
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
     );
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "拒绝" });
+    await finishMicSpeech("拒绝");
 
     await waitFor(() =>
       expect(sendControl).toHaveBeenCalledWith({
@@ -1758,12 +1834,6 @@ describe("VoicePilotController", () => {
   });
 
   it("always-approves pending tools with the voice command after the prompt finishes", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要写入测试文件。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1779,11 +1849,11 @@ describe("VoicePilotController", () => {
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
     );
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "始终允许" });
+    await finishMicSpeech("始终允许");
 
     await waitFor(() =>
       expect(sendControl).toHaveBeenCalledWith({
@@ -1795,12 +1865,6 @@ describe("VoicePilotController", () => {
   });
 
   it("keeps approval pending and explains the valid responses after unrelated speech", async () => {
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要运行项目测试。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1816,11 +1880,11 @@ describe("VoicePilotController", () => {
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
     );
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "我还没想好" });
+    await finishMicSpeech("我还没想好");
 
     await waitFor(() => {
       const spoken = ttsSocket()
@@ -1849,12 +1913,6 @@ describe("VoicePilotController", () => {
       .mockResolvedValueOnce(speechCaptureResult(firstStop))
       .mockResolvedValueOnce(speechCaptureResult(secondStop))
       .mockResolvedValueOnce(speechCaptureResult(thirdStop));
-    requestVoiceSummary.mockResolvedValueOnce({
-      sessionId: "s1",
-      messageId: "toolu_1",
-      success: true,
-      summary: "需要读取构建配置。",
-    });
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
@@ -1876,7 +1934,7 @@ describe("VoicePilotController", () => {
         approvalRequestId: "toolu_1",
       }),
     );
-    ttsSocket().emitJson({ type: "finished", requestId: "approval-prompt" });
+    ttsSocket().emitJson({ type: "finished" });
     await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
 
     act(() => {
@@ -1947,7 +2005,7 @@ describe("VoicePilotController", () => {
     expect(partialBefore).toBeDefined();
     const partialId = partialBefore!.id;
 
-    asrSocket().emitJson({ type: "final", text: "请检查项目状态" });
+    await finishMicSpeech("请检查项目状态");
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
 
     expect(sendEnvelope.mock.calls[0][0]).toMatchObject({
@@ -1979,7 +2037,7 @@ describe("VoicePilotController", () => {
     await waitForListeningReady();
 
     emitMicSpeechChunk();
-    asr.emitJson({ type: "final", text: "嗯。" });
+    await finishMicSpeech("嗯。");
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting");
 
@@ -2003,7 +2061,7 @@ describe("VoicePilotController", () => {
     await waitForListeningReady();
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "暂停" });
+    await finishMicSpeech("暂停");
 
     await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
     expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({ payload: { text: "暂停" } });
@@ -2021,7 +2079,7 @@ describe("VoicePilotController", () => {
     useVoicePilotStore.getState().setLastSpokenText("s1", "上一条回复");
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "再说一遍" });
+    await finishMicSpeech("再说一遍");
 
     await waitFor(() =>
       expect(
@@ -2056,7 +2114,7 @@ describe("VoicePilotController", () => {
     );
 
     emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "final", text: "请检查项目状态" });
+    await finishMicSpeech("请检查项目状态");
 
     await waitFor(() =>
       expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting"),

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionState, type ControlMessage } from "@dev-anywhere/shared";
 import { PermissionBroker } from "#src/serve/permission-broker.js";
 import { RelayHistoryHandlers } from "#src/serve/relay-history-handlers.js";
+import { VOICE_TURN_PREFIX } from "#src/serve/voice-turn-context.js";
 import { readSessionMessagesPage } from "#src/serve/session-history.js";
 import type { SessionInfo } from "#src/serve/session-manager.js";
 
@@ -120,7 +121,7 @@ describe("RelayHistoryHandlers resumed JSON history", () => {
       if (claudeSessionId === "resume-native") {
         return {
           messages: [
-            { role: "user", text: "旧问题", cursor: "b:100", timestamp: 100 },
+            { role: "user", text: VOICE_TURN_PREFIX + "旧问题", cursor: "b:100", timestamp: 100 },
             { role: "assistant", text: "旧回答", cursor: "b:200", timestamp: 200 },
           ],
           hasMore: true,

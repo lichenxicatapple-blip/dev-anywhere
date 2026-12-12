@@ -1,3 +1,4 @@
+import { SpeakerOptions } from "../chat/speaker-options";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
@@ -12,6 +13,7 @@ import {
   KeyRound,
   LogOut,
   Monitor,
+  Fingerprint,
   RefreshCw,
   Server,
   SunMoon,
@@ -124,6 +126,8 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   const setThemePreference = useAppStore((s) => s.setThemePreference);
   const ptyScrollTraceEnabled = useAppStore((s) => s.ptyScrollTraceEnabled);
   const setPtyScrollTraceEnabled = useAppStore((s) => s.setPtyScrollTraceEnabled);
+  const speakerLock = useAppStore((s) => s.voiceSpeakerLock);
+  const setSpeakerLock = useAppStore((s) => s.setVoiceSpeakerLock);
   const [view, setView] = useState<SettingsView>("menu");
   const [previousOpen, setPreviousOpen] = useState(open);
   const [relayHealth, setRelayHealth] = useState<RelayHealthState>({ kind: "idle" });
@@ -295,7 +299,16 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
         ) : view === "clients" ? (
           <RelayClientsPanel />
         ) : view === "voice" ? (
-          <VoiceSettingsPanel scrollRef={voiceScrollRef} />
+          <VoiceSettingsPanel scrollRef={voiceScrollRef}>
+            <SettingsToggleItem
+              icon={<Fingerprint className="size-4" />}
+              label="声纹锁定"
+              detail="下次开启 Voice Pilot 时使用百炼实时说话人增强。"
+              checked={speakerLock}
+              onCheckedChange={setSpeakerLock}
+            />
+            <SpeakerOptions settings enabled={speakerLock} />
+          </VoiceSettingsPanel>
         ) : (
           <SettingsMainView
             relayTokenSaved={relayTokenSaved}

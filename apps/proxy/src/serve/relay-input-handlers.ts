@@ -3,6 +3,7 @@ import {
   buildMessage,
   MessageEnvelopeSchema,
   isCompactCommandText,
+  isVoicePilotMessage,
   type ControlMessage,
   type Envelope,
   type DelegationResult,
@@ -16,6 +17,8 @@ import type { JsonObserver } from "./json-observer.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 import type { WorkerRegistry } from "./worker-registry.js";
+
+import { VOICE_TURN_PREFIX } from "./voice-turn-context.js";
 
 interface RelayInputHandlersDeps {
   sessionManager: SessionManager;
@@ -48,7 +51,10 @@ export class RelayInputHandlers {
       // 没有 onTurnResult / onChannelBroken 回到 IDLE，session 会卡 WORKING 直到 60s reaper。
       const sent = this.deps.workerRegistry.send(sessionId, {
         type: "worker_input",
-        content: text,
+        content:
+          !isCompactCommand && isVoicePilotMessage(sessionId, msg.payload.messageId)
+            ? VOICE_TURN_PREFIX + text
+            : text,
       });
       if (!sent) {
         serviceLogger.warn({ sessionId }, "Remote input dropped: JSON worker socket not available");

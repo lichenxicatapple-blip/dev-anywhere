@@ -20,7 +20,6 @@ import {
   VoiceCapabilitiesSchema,
   VoiceConfigUpdateSchema,
   VoiceProviderConfigSchema,
-  VoiceSummaryReasonSchema,
   voiceRegionValues,
 } from "./voice.js";
 import { RelayErrorCode } from "../constants/relay-errors.js";
@@ -1814,31 +1813,6 @@ const relayControlDefinitions = [
     {
       sessionId: IdSchema,
       payload: CursorSessionUiSchema,
-    },
-    "proxy_to_client",
-  ),
-
-  // Voice Pilot speech summaries are produced by proxy-side Claude Code so it can read project context.
-  control(
-    "voice_summary_request",
-    {
-      ...RequestIdShape,
-      sessionId: IdSchema,
-      messageId: IdSchema,
-      text: z.string().min(1),
-      reason: VoiceSummaryReasonSchema,
-    },
-    "client_to_proxy",
-  ),
-  control(
-    "voice_summary_response",
-    {
-      ...RequestIdShape,
-      ...RequestErrorShape,
-      sessionId: IdSchema,
-      messageId: IdSchema,
-      success: z.boolean(),
-      summary: z.string().min(1).optional(),
     },
     "proxy_to_client",
   ),

@@ -34,14 +34,17 @@ export class SpeechInputPipeline {
   private pendingBytes = 0;
   private stream: SpeechAudioStream | null = null;
   private speechEnded = false;
+  // The transport accepts a single attempt. Keep recording while it drains the previous one.
+  private continuation: "speaking" | "ended" | null = null;
 
   constructor(options: SpeechInputPipelineOptions) {
     this.options = options;
   }
 
   pushFrame(frame: Uint8Array): void {
-    if (this.state === "armed") {
-      this.appendPreRoll(frame);
+    if (this.state === "armed" || this.state === "complete") {
+      if (this.continuation) this.appendPending(frame);
+      else this.appendPreRoll(frame);
       return;
     }
     if (this.state === "opening") {
@@ -54,10 +57,19 @@ export class SpeechInputPipeline {
   }
 
   speechStarted(): void {
+    if (this.state === "opening") {
+      // No stop was sent yet, so the buffered speech still belongs to this stream.
+      this.speechEnded = false;
+      return;
+    }
+    if (this.state === "complete") {
+      this.continuation = "speaking";
+      return;
+    }
     if (this.state !== "armed") return;
     this.state = "opening";
-    this.pending = this.preRoll;
-    this.pendingBytes = this.preRollBytes;
+    this.pending = this.preRoll.concat(this.pending);
+    this.pendingBytes += this.preRollBytes;
     this.preRoll = [];
     this.preRollBytes = 0;
 
@@ -94,6 +106,7 @@ export class SpeechInputPipeline {
   }
 
   speechFinished(): void {
+    if (this.continuation) this.continuation = "ended";
     if (this.state === "armed" || this.state === "complete" || this.state === "cancelled") return;
     this.speechEnded = true;
     if (this.state === "streaming") {
@@ -107,6 +120,7 @@ export class SpeechInputPipeline {
     if (this.state === "cancelled") return;
     const shouldAbortStream = this.state !== "complete";
     this.state = "cancelled";
+    this.continuation = null;
     this.preRoll = [];
     this.preRollBytes = 0;
     this.pending = [];
@@ -118,12 +132,14 @@ export class SpeechInputPipeline {
   rearm(): boolean {
     if (this.state !== "complete") return false;
     this.state = "armed";
-    this.preRoll = [];
-    this.preRollBytes = 0;
-    this.pending = [];
-    this.pendingBytes = 0;
     this.stream = null;
     this.speechEnded = false;
+    const continuation = this.continuation;
+    this.continuation = null;
+    if (continuation) {
+      this.speechStarted();
+      if (continuation === "ended") this.speechFinished();
+    }
     return true;
   }
 

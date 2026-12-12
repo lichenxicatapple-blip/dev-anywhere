@@ -15,6 +15,7 @@ import { handleProxyConnection } from "./handlers/proxy.js";
 import { handleClientConnection } from "./handlers/client.js";
 import { setupHeartbeat } from "./heartbeat.js";
 import { createRelayChaos, type RelayChaosOptions } from "./chaos.js";
+import { handleSpeaker, speakerSamples } from "./voice/speaker.js";
 import { createVoiceConfigStore } from "./voice/config-store.js";
 import { handleVoiceAsrConnection, type VoiceAsrClientFactory } from "./voice/asr-ws.js";
 import { handleVoiceTtsConnection, type VoiceTtsClientFactory } from "./voice/tts-ws.js";
@@ -166,6 +167,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   }
   const app = express();
   app.disable("x-powered-by");
+  const publishSpeaker = speakerSamples(app);
 
   // 字体优先读持久化目录；Docker 镜像再回退到随包内置字体，避免空 volume 让 Web 字体 404。
   const fontsDir = dataDir ? `${dataDir}/fonts` : `${homedir()}/.dev-anywhere/relay-data/fonts`;
@@ -303,7 +305,12 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       return;
     }
 
-    if (pathname === "/client" || pathname === "/voice/asr" || pathname === "/voice/tts") {
+    if (
+      pathname === "/client" ||
+      pathname === "/voice/asr" ||
+      pathname === "/voice/speaker" ||
+      pathname === "/voice/tts"
+    ) {
       if (clientTokenRequired) {
         const token = url.searchParams.get("token");
         if (token !== clientToken) {
@@ -320,7 +327,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
         clientWss.handleUpgrade(request, socket, head, (ws) => {
           clientWss.emit("connection", ws, request);
         });
-      } else if (pathname === "/voice/asr") {
+      } else if (pathname === "/voice/asr" || pathname === "/voice/speaker") {
         voiceAsrWss.handleUpgrade(request, socket, head, (ws) => {
           voiceAsrWss.emit("connection", ws, request);
         });
@@ -376,7 +383,16 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     );
   });
 
-  voiceAsrWss.on("connection", (ws) => {
+  voiceAsrWss.on("connection", (ws, request) => {
+    if (request.url?.split("?")[0] === "/voice/speaker") {
+      const origin = request.headers.origin;
+      const valid =
+        origin &&
+        /^https:\/\/[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/.test(origin) &&
+        origin === "https://" + request.headers.host;
+      handleSpeaker(ws, valid ? origin : "", voiceConfigStore, voiceProviders, publishSpeaker);
+      return;
+    }
     handleVoiceAsrConnection(ws, voiceConfigStore, logger, voiceProviders);
   });
 

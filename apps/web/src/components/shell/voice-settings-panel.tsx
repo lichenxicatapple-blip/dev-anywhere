@@ -57,7 +57,7 @@ const DEFAULT_CONFIG: VoiceProviderConfig = {
 };
 
 const inputClassName =
-  "min-h-11 min-w-0 rounded-md border border-border bg-input px-3 text-base outline-none transition-colors placeholder:text-muted-foreground/65 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring md:h-9 md:min-h-0 md:text-sm";
+  "min-h-11 min-w-0 rounded-md border border-border bg-input px-3 text-base outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring md:h-9 md:min-h-0 md:text-sm";
 const MIN_TEST_PLAYBACK_MS = 800;
 const MIN_SAVE_PENDING_MS = 300;
 const SAVE_SUCCESS_HOLD_MS = 1600;
@@ -220,7 +220,10 @@ function ChoiceLabel({ label, muted = false }: { label: string; muted?: boolean 
   );
 }
 
-export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivElement> } = {}) {
+export function VoiceSettingsPanel({
+  scrollRef,
+  children,
+}: { scrollRef?: Ref<HTMLDivElement>; children?: ReactNode } = {}) {
   const [config, setConfig] = useState<VoiceProviderConfig>(DEFAULT_CONFIG);
   const [turnIdleSecondsInput, setTurnIdleSecondsInput] = useState(
     String(DEFAULT_CONFIG.turnIdleSeconds),
@@ -330,6 +333,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
     state.kind === "loading" ||
     state.kind === "testing" ||
     state.kind === "playingTest";
+  const hasSavedApiKey = config.configured && !config.apiKeyFromEnv;
   const keyChanged = apiKey.trim() !== (catalogRequest.apiKey ?? "");
   const hideAccountVoices =
     clearApiKey || (keyChanged && (config.configured || Boolean(catalogRequest.apiKey)));
@@ -653,6 +657,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                     name="dev-anywhere-bailian-api-key"
                     autoComplete="off"
                     disabled={!configLoaded || busy}
+                    placeholder={hasSavedApiKey && !clearApiKey ? "••••••••" : undefined}
                     value={apiKey}
                     onChange={(event) => {
                       setApiKey(event.target.value);
@@ -662,7 +667,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                       }
                       setClearApiKey(false);
                     }}
-                    className={`${inputClassName} w-full pl-9`}
+                    className={`${inputClassName} w-full pl-9 placeholder:tracking-wider placeholder:text-foreground/70`}
                   />
                 </div>
                 {clearApiKey ? (
@@ -675,7 +680,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                   >
                     撤销
                   </Button>
-                ) : config.configured && !config.apiKeyFromEnv ? (
+                ) : hasSavedApiKey ? (
                   <ClearCredentialDialog
                     title="清空百炼 API Key？"
                     description="点击「保存」后，此 Relay 上保存的密钥会被删除，所有连接的设备都会受影响。如果服务器没有备用密钥，语音功能将不可用。"
@@ -765,6 +770,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                 className={`${inputClassName} w-full`}
               />
             </FieldBlock>
+            {children}
           </div>
         </div>
       </div>

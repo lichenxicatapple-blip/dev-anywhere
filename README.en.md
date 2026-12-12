@@ -319,11 +319,17 @@ Updating or restarting the Proxy preserves web-preview links, and simulator vide
 
 ### Voice Pilot
 
-When you cannot keep watching the screen, use Voice Pilot to talk with your coding agent. It turns your speech into text, sends it to the agent, and reads replies aloud. You can also approve actions, request a progress summary, or hear the last reply again. Say “exit Voice Pilot” to leave voice mode; keyboard and touch controls remain available throughout.
+When you cannot keep watching the screen, use Voice Pilot to talk with your coding agent. It turns your speech into text, sends it to the agent, and reads replies aloud. You can also approve actions or hear the last reply again. Say “exit Voice Pilot” to leave voice mode. Keyboard and touch controls remain available throughout.
+
+Each spoken turn asks the agent for a short, conversational reply without code. Voice Pilot can synthesize the first complete sentence as it appears, then play audio as it arrives. It reads the original prose and skips code blocks, tables and common log lines. No separate summary is generated. Exiting sends a separate message to resume normal text replies, which can trigger an extra response. Voice Pilot tries to recover automatically from brief recognition or playback errors. If you hear the descending interruption tone, you can ask it to repeat the last reply.
+
+**Speaker lock** is off by default. Enable it in settings or in the start dialog. Read the prompt alone after the rising tone. A second rising tone confirms enrollment. A descending tone means you should try again. If you choose to save the original recording in this browser, Voice Pilot submits it again when you enable speaker lock. Save it only on a private device. You can delete or replace it. A replacement must pass verification before it overwrites the original.
+
+Speaker lock sends the recording and detected speech, including possible background conversations, through your Relay to Bailian. It uses the same API key and incurs model usage charges. Your key needs access to Qwen Audio 3.1 Realtime Flash. Bailian retrieves the sample from a random, short-lived public HTTPS URL served from Relay memory. If reconnection fails, listening pauses. Speaker lock can reduce interference from navigation and other speakers. Short phrases, singing and overlapping speech can still cause errors. Do not rely on it for authentication.
 
 In **Settings → Voice Pilot**, choose the region for your Bailian API key. Voice Pilot uses Qwen Audio 3.1 TTS Plus. Older CosyVoice configurations automatically switch to the Long An Lingxin system voice and retain the key, region, recognition model and pause duration. Enter a key, refresh the voice list, choose a system or personal voice, and test it before saving. Refreshing and testing leave the saved key unchanged.
 
-Personal voices include ready voices created in Bailian or VoiceCloner that match the selected model and are accessible to the key. Clients connected to the same Relay share voice settings. See the [Relay guide](./apps/relay/README.md#voice-pilot) for server keys, workspace URLs and local aliases.
+Personal voices include ready voices created in Bailian or VoiceCloner that match the selected model and are accessible to the key. Clients connected to the same Relay share provider and voice settings. See the [Relay guide](./apps/relay/README.md#voice-pilot) for server keys, workspace URLs and local aliases.
 
 ![A real Voice Pilot interaction](./docs/assets/readme-voice-pilot.gif)
 

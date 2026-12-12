@@ -23,6 +23,9 @@ export class VoiceTurnBuffer {
   private finalSegments: string[] = [];
   private partialText = "";
   private idleTimer: VoiceTurnTimer | null = null;
+  private recognizing = false;
+  private checkingSpeaker = false;
+  private lastVoiceFrameAt = 0;
 
   constructor(options: VoiceTurnBufferOptions) {
     this.idleTimeoutMs = options.idleTimeoutMs;
@@ -30,6 +33,30 @@ export class VoiceTurnBuffer {
     this.setTimeoutFn =
       options.setTimeoutFn ?? ((handler, timeoutMs) => setTimeout(handler, timeoutMs));
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((timer) => clearTimeout(timer));
+  }
+
+  noteVoiceFrame(): void {
+    if (this.idleTimer !== null) this.lastVoiceFrameAt = Date.now();
+  }
+
+  setCheckingSpeaker(checking: boolean): void {
+    if (checking === this.checkingSpeaker) return;
+    this.checkingSpeaker = checking;
+    if (checking) this.clearIdleTimer();
+    else if (this.finalSegments.length) this.restartIdleTimer();
+  }
+
+  startRecognition(): void {
+    this.recognizing = true;
+    this.clearIdleTimer();
+  }
+
+  finishRecognition(): void {
+    // Lock in a partial-only result before the next attempt can overwrite it.
+    if (this.partialText) this.finalSegments.push(this.partialText);
+    this.partialText = "";
+    this.recognizing = false;
+    if (this.finalSegments.length) this.restartIdleTimer();
   }
 
   appendPartial(text: string): void {
@@ -56,12 +83,15 @@ export class VoiceTurnBuffer {
   }
 
   cancel(): void {
+    this.checkingSpeaker = false;
+    this.recognizing = false;
     this.finalSegments = [];
     this.partialText = "";
     this.clearIdleTimer();
   }
 
   flushNow(): boolean {
+    this.recognizing = false;
     this.clearIdleTimer();
     return this.emitIfReady();
   }
@@ -80,7 +110,18 @@ export class VoiceTurnBuffer {
 
   private restartIdleTimer(): void {
     this.clearIdleTimer();
-    this.idleTimer = this.setTimeoutFn(() => this.emitIfReady(), this.idleTimeoutMs);
+    if (this.recognizing || this.checkingSpeaker) return;
+    this.lastVoiceFrameAt = 0;
+    this.idleTimer = this.setTimeoutFn(() => {
+      // VAD needs 200 ms to confirm speech. Do not submit between the first
+      // voiced frame of a continuation and its speech-start event.
+      const remaining = this.lastVoiceFrameAt + 250 - Date.now();
+      if (this.lastVoiceFrameAt && remaining > 0) {
+        this.idleTimer = this.setTimeoutFn(() => this.emitIfReady(), remaining);
+        return;
+      }
+      this.emitIfReady();
+    }, this.idleTimeoutMs);
   }
 
   private clearIdleTimer(): void {

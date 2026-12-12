@@ -10,6 +10,7 @@ export const STORAGE_KEYS = {
   themePreference: "dev_anywhere_theme",
   cloudflareFileTransferEnabled: "dev_anywhere_cloudflareFileTransferEnabled",
   fileTransferThresholdBytes: "dev_anywhere_fileTransferThresholdBytes",
+  voiceSpeakerLock: "dev_anywhere_voiceSpeakerLock",
   latencyMonitorEnabled: "dev_anywhere_latencyMonitorEnabled",
   latencyMonitorPosition: "dev_anywhere_latencyMonitorPosition",
   sessionIdleNotificationsEnabled: "dev_anywhere_sessionIdleNotificationsEnabled",

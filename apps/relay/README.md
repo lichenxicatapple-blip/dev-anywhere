@@ -28,15 +28,16 @@ Open `http://localhost:3100/` to load the bundled Web client.
 
 ## Endpoints
 
-| Path       | Purpose                                     |
-| ---------- | ------------------------------------------- |
-| `/`        | Bundled Web/PWA client and SPA routes       |
-| `/health`  | HTTP GET — health probe                     |
-| `/status`  | HTTP GET — proxy/client counts              |
-| `/api/*`   | HTTP API, remote files, and uploads         |
-| `/proxy`   | WS — proxy daemon connection                |
-| `/client`  | WS — Web/PWA client connection              |
-| `/voice/*` | WS — voice recognition and speech synthesis |
+| Path                                         | Purpose                                             |
+| -------------------------------------------- | --------------------------------------------------- |
+| `/`                                          | Bundled Web/PWA client and SPA routes               |
+| `/health`                                    | HTTP GET — health probe                             |
+| `/status`                                    | HTTP GET — proxy/client counts                      |
+| `/api/*`                                     | HTTP API, remote files, and uploads                 |
+| `/proxy`                                     | WS — proxy daemon connection                        |
+| `/client`                                    | WS — Web/PWA client connection                      |
+| `/voice/asr`, `/voice/tts`, `/voice/speaker` | WS — speech recognition, synthesis and speaker lock |
+| `/voice/reference/<random>.wav`              | GET — temporary speaker recording                   |
 
 ## Environment variables
 
@@ -56,6 +57,10 @@ For the bundled web client, open the app URL, then paste `RELAY_CLIENT_TOKEN` in
 ## Voice Pilot
 
 Set `DASHSCOPE_API_KEY` on the Relay for a server-side Bailian key. A key saved in Voice Pilot takes precedence. Clearing the saved key restores the environment key. The Relay never copies the environment key into `voice-config.json` or returns it to the browser. Voice settings and access to the configured account are shared by clients of this Relay.
+
+Live playback uses the Qwen WebSocket endpoint at `/api-ws/v1/inference` and forwards 24 kHz mono PCM frames to the browser. If streaming is unavailable before the first audio frame, Relay can fall back to HTTP synthesis. Voice previews also use HTTP.
+
+Optional speaker lock uses the same key for phrase verification and Qwen Audio 3.1 Realtime Flash. Forward WebSocket upgrades for `/voice/speaker` with the original Host and Origin. Bailian also needs public HTTPS GET access to `/voice/reference/<random>.wav`. Disable caching and access logs on this route. The random URL grants access to the recording until registration completes, the connection closes or the 25-second lease expires. Relay holds the WAV in memory only. The bundled installer configures both routes. Clients can opt into storing the original recording in browser IndexedDB for reuse.
 
 For Beijing, Qwen synthesis and custom voice discovery use `https://dashscope.aliyuncs.com/api/v1` by default. If your workspace requires a dedicated endpoint, set `DASHSCOPE_TTS_BASE_URL` to `https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api/v1`. Choose a key with access to the same workspace as the voice.
 

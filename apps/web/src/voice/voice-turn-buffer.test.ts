@@ -36,6 +36,24 @@ describe("VoiceTurnBuffer", () => {
     expect(onTurnReady).toHaveBeenCalledWith("嗯。");
   });
 
+  it("holds an earlier final while the next speaker check or its ASR is pending", () => {
+    const onTurnReady = vi.fn();
+    const buffer = new VoiceTurnBuffer({ idleTimeoutMs: 1000, onTurnReady });
+    buffer.startRecognition();
+    buffer.appendFinal("前半句");
+    buffer.setCheckingSpeaker(true);
+    buffer.finishRecognition();
+    vi.advanceTimersByTime(2000);
+    buffer.startRecognition();
+    buffer.setCheckingSpeaker(false);
+    vi.advanceTimersByTime(2000);
+    expect(onTurnReady).not.toHaveBeenCalled();
+    buffer.appendFinal("后半句");
+    buffer.finishRecognition();
+    vi.advanceTimersByTime(1000);
+    expect(onTurnReady).toHaveBeenCalledWith("前半句\n后半句");
+  });
+
   it("joins multiple final segments into one voice turn", () => {
     const onTurnReady = vi.fn();
     const buffer = new VoiceTurnBuffer({ idleTimeoutMs: 3000, onTurnReady });
@@ -115,5 +133,24 @@ describe("VoiceTurnBuffer", () => {
     expect(buffer.flushNow()).toBe(true);
     expect(onTurnReady).toHaveBeenCalledWith("连接断开前已识别的内容");
     expect(buffer.flushNow()).toBe(false);
+  });
+
+  it("waits for VAD to confirm resumed speech at the idle boundary", () => {
+    const onTurnReady = vi.fn();
+    const buffer = new VoiceTurnBuffer({ idleTimeoutMs: 3000, onTurnReady });
+    buffer.startRecognition();
+    buffer.appendPartial("第一句");
+    buffer.finishRecognition();
+    vi.advanceTimersByTime(2950);
+    buffer.noteVoiceFrame();
+    vi.advanceTimersByTime(200);
+    buffer.startRecognition();
+    buffer.appendPartial("最后");
+    vi.advanceTimersByTime(4000);
+    expect(onTurnReady).not.toHaveBeenCalled();
+    buffer.appendFinal("最后一句");
+    buffer.finishRecognition();
+    vi.advanceTimersByTime(3000);
+    expect(onTurnReady).toHaveBeenCalledExactlyOnceWith("第一句\n最后一句");
   });
 });

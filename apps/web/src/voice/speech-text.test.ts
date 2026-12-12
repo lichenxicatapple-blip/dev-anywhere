@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prepareSpeechText } from "./speech-text";
+import { prepareSpeechText, speakableReply } from "./speech-text";
 
 describe("prepareSpeechText", () => {
   it("keeps Markdown link labels without speaking destinations", () => {
@@ -41,5 +41,23 @@ describe("prepareSpeechText", () => {
 
   it("leaves ordinary prose unchanged", () => {
     expect(prepareSpeechText("可以，我来处理。")).toBe("可以，我来处理。");
+  });
+});
+
+describe("speakableReply", () => {
+  it("speaks complete sentences but leaves the unfinished tail for the next snapshot", () => {
+    expect(speakableReply("现在可以了。下一步", true)).toBe("现在可以了。");
+    expect(speakableReply("现在可以了。下一步", false)).toBe("现在可以了。下一步");
+    expect(speakableReply("Version 3.14 works. More", true)).toBe("Version 3.14 works.");
+  });
+  it("never voices a split code fence, raw logs, or an inline command", () => {
+    expect(speakableReply("已处理。\n```js\nthrow Error('不应该播放。');", true)).toBe("已处理。");
+    expect(
+      speakableReply(
+        "已处理。\n```js\nthrow Error()\n```\nERROR: text\n检查 `npm test` 完成。",
+        false,
+      ),
+    ).toBe("已处理。检查 完成。");
+    expect(speakableReply("~~~js\nsecret();\n~~~", false)).toBe("");
   });
 });

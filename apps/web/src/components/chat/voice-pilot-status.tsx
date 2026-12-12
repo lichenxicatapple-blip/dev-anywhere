@@ -1,6 +1,7 @@
-import { Play, X } from "lucide-react";
+import { LoaderCircle, Play, RotateCcw, X } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
+import { SPEAKER_PHRASE } from "@/voice/speaker-lock";
 import { cn } from "@/lib/utils";
 import {
   DEFAULT_VOICE_PILOT_STATE,
@@ -20,7 +21,6 @@ const PHASE_CHIPS: Record<VoicePilotPhase, string> = {
   listening: "聆听",
   submitting: "发送",
   waiting: "等待",
-  summarizing: "摘要",
   speaking: "播报",
   approval: "审批",
   error: "异常",
@@ -33,7 +33,6 @@ const PHASE_TONE: Record<VoicePilotPhase, string> = {
   listening: "live",
   submitting: "active",
   waiting: "active",
-  summarizing: "active",
   speaking: "speak",
   approval: "approval",
   error: "error",
@@ -69,13 +68,43 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
 
   if (!enabled) return null;
 
-  const tone = PHASE_TONE[phase];
+  const failed = pilot.speaker === "failed" && phase === "suspended";
+  const setup = ["loading", "retrying", "initializing"].includes(pilot.speaker);
+  const preparing = setup && phase !== "suspended" && phase !== "error";
+  const tone = failed ? "error" : PHASE_TONE[phase];
   const active = phase !== "error" && phase !== "suspended";
   const wavePath = buildWavePath(pilot.waveform);
+  const enrolling =
+    (pilot.speaker === "enrolling" || pilot.speaker === "too-short") &&
+    (phase === "listening" || phase === "approval");
+  const label = failed
+    ? "准备失败"
+    : preparing
+      ? pilot.speaker === "retrying"
+        ? "正在重连"
+        : pilot.speaker === "loading"
+          ? "正在准备"
+          : "正在验证声纹"
+      : enrolling
+        ? "录入声纹"
+        : PHASE_CHIPS[phase];
   const detailText =
     pilot.error?.trim() ||
-    (phase === "suspended" ? "页面曾进入后台，继续后才会重新使用麦克风。" : null);
-
+    (failed
+      ? "未能连接百炼声纹服务，已暂停聆听。请检查网络和 Relay 的公网 HTTPS 地址后重试。"
+      : phase === "suspended"
+        ? setup
+          ? "准备已暂停。继续后将重新连接百炼。"
+          : "页面曾进入后台，继续后才会重新使用麦克风。"
+        : preparing
+          ? "正在连接百炼。听到上升音后再说话。"
+          : enrolling
+            ? pilot.speaker === "too-short"
+              ? "未听清提示语，请重新朗读。"
+              : "请独自朗读，听到第二次上升音就可以说话了。"
+            : pilot.speaker === "unmatched"
+              ? "已忽略环境音，仍在聆听。"
+              : null);
   return (
     <div
       data-slot="voice-pilot-status"
@@ -95,25 +124,50 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
             data-slot="voice-pilot-live-chip"
             className="dev-voice-pilot-chip rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium leading-none tracking-normal"
           >
-            {PHASE_CHIPS[phase]}
+            {label}
           </span>
+          {preparing && (
+            <LoaderCircle className="ml-auto size-4 motion-safe:animate-spin" aria-hidden="true" />
+          )}
+          {pilot.speaker === "locked" && (
+            <span className="text-xs text-muted-foreground">声纹已锁定</span>
+          )}
         </div>
+        {enrolling && (
+          <p className="mt-2 text-[15px] font-medium leading-6 text-balance">{SPEAKER_PHRASE}</p>
+        )}
         {detailText ? (
           <div className="mt-1 min-w-0 break-words text-xs leading-5 text-muted-foreground">
             {detailText}
           </div>
         ) : null}
         {phase === "suspended" ? (
-          <Button
-            type="button"
-            size="xs"
-            data-slot="voice-pilot-resume"
-            className="mt-2"
-            onClick={() => requestResume(sessionId)}
-          >
-            <Play aria-hidden="true" />
-            继续
-          </Button>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              className="min-h-10"
+              data-slot="voice-pilot-resume"
+              onClick={() => requestResume(sessionId)}
+            >
+              {failed ? <RotateCcw aria-hidden="true" /> : <Play aria-hidden="true" />}
+              {failed ? "重试" : "继续"}
+            </Button>
+            {failed && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-10"
+                onClick={() => {
+                  useVoicePilotStore.getState().setSpeaker(sessionId, "off");
+                  requestResume(sessionId);
+                }}
+              >
+                本次关闭声纹锁定
+              </Button>
+            )}
+          </div>
         ) : null}
       </div>
       <Tooltip>
@@ -124,7 +178,7 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
             size="icon-sm"
             aria-label="停止 Voice Pilot"
             data-slot="voice-pilot-stop"
-            className="dev-voice-pilot-stop absolute right-2 top-2 size-7 rounded-[5px] p-0"
+            className="dev-voice-pilot-stop absolute right-2 top-2 size-7 rounded-md p-0 after:absolute after:-inset-2 after:content-['']"
             onClick={() => disable(sessionId)}
           >
             <X aria-hidden="true" className="size-4" />
@@ -132,31 +186,33 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
         </TooltipTrigger>
         <TooltipContent side="top">停止 Voice Pilot</TooltipContent>
       </Tooltip>
-      <div
-        data-slot="voice-pilot-waveform"
-        data-activity-level={Math.round(level * 100)}
-        data-waveform-bins={pilot.waveform.length}
-        className="dev-voice-waveform mt-2"
-      >
-        <svg
-          aria-hidden="true"
-          data-slot="voice-pilot-waveform-svg"
-          className="dev-voice-waveform-svg"
-          viewBox={`0 0 ${WAVE_VIEWBOX.width} ${WAVE_VIEWBOX.height}`}
-          preserveAspectRatio="none"
-          style={{ width: "calc(100% - 1rem)", height: "calc(100% - 0.7rem)" }}
+      {!preparing && !failed && !(setup && phase === "suspended") && (
+        <div
+          data-slot="voice-pilot-waveform"
+          data-activity-level={Math.round(level * 100)}
+          data-waveform-bins={pilot.waveform.length}
+          className="dev-voice-waveform mt-2"
         >
-          <path
-            className="dev-voice-waveform-baseline"
-            d={`M 0 ${WAVE_VIEWBOX.height / 2} H ${WAVE_VIEWBOX.width}`}
-          />
-          <path
-            data-slot="voice-pilot-waveform-curve"
-            className="dev-voice-waveform-curve"
-            d={wavePath}
-          />
-        </svg>
-      </div>
+          <svg
+            aria-hidden="true"
+            data-slot="voice-pilot-waveform-svg"
+            className="dev-voice-waveform-svg"
+            viewBox={`0 0 ${WAVE_VIEWBOX.width} ${WAVE_VIEWBOX.height}`}
+            preserveAspectRatio="none"
+            style={{ width: "calc(100% - 1rem)", height: "calc(100% - 0.7rem)" }}
+          >
+            <path
+              className="dev-voice-waveform-baseline"
+              d={`M 0 ${WAVE_VIEWBOX.height / 2} H ${WAVE_VIEWBOX.width}`}
+            />
+            <path
+              data-slot="voice-pilot-waveform-curve"
+              className="dev-voice-waveform-curve"
+              d={wavePath}
+            />
+          </svg>
+        </div>
+      )}
     </div>
   );
 }

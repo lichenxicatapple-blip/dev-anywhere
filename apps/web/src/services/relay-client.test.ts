@@ -1294,62 +1294,6 @@ describe("RelayClient request handling", () => {
     });
   });
 
-  it("requests Voice Pilot summaries from the selected proxy", async () => {
-    const { relay, ws } = createClient();
-    const promise = relay.requestVoiceSummary("s1", "msg-1", "```ts\nconst x = 1;\n```", "code");
-    const requestId = sentRequestId(ws);
-
-    ws.emit({
-      type: "voice_summary_response",
-      requestId: "other-request",
-      sessionId: "s1",
-      messageId: "msg-1",
-      success: true,
-      summary: "wrong request",
-    });
-    ws.emit({
-      type: "voice_summary_response",
-      requestId,
-      sessionId: "other-session",
-      messageId: "msg-1",
-      success: true,
-      summary: "wrong session",
-    });
-    ws.emit({
-      type: "voice_summary_response",
-      requestId,
-      sessionId: "s1",
-      messageId: "other-message",
-      success: true,
-      summary: "wrong message",
-    });
-    ws.emit({
-      type: "voice_summary_response",
-      requestId,
-      sessionId: "s1",
-      messageId: "msg-1",
-      success: true,
-      summary: "这段代码把 x 设为 1。",
-    });
-
-    expect(JSON.parse(ws.sent[0] ?? "{}")).toMatchObject({
-      type: "voice_summary_request",
-      requestId,
-      sessionId: "s1",
-      messageId: "msg-1",
-      text: "```ts\nconst x = 1;\n```",
-      reason: "code",
-    });
-    await expect(promise).resolves.toEqual({
-      sessionId: "s1",
-      messageId: "msg-1",
-      success: true,
-      summary: "这段代码把 x 设为 1。",
-      error: undefined,
-      errorCode: undefined,
-    });
-  });
-
   it("waits for matching session history responses", async () => {
     const { relay, ws } = createClient();
     const promise = relay.requestSessionHistory();

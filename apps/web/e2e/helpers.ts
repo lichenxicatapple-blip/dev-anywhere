@@ -78,6 +78,7 @@ declare global {
         activeAsrSocketCount(): number;
         emitAsrFinal(text: string): number;
         emitTtsFinished(): void;
+        emitTtsError(error: string): void;
       };
     };
     __devAnywhereFakeRelayInstalled?: boolean;
@@ -213,6 +214,7 @@ export async function installFakeRelay(
         "d51-sess",
         "voice-input-sess",
         "voice-mic-sess",
+        "voice-recovery-sess",
         "voice-second-turn-sess",
       ].map((sessionId, index) => ({
         sessionId,
@@ -513,6 +515,10 @@ export async function installFakeRelay(
               }
               if (voiceMsg.type === "stop") {
                 voiceAsrActiveSockets.delete(this);
+                const attemptId = voiceAsrAttemptIds.get(this);
+                queueMicrotask(() =>
+                  this.emitJson({ type: "closed", attemptId, code: 1000, reason: "done" }),
+                );
               }
             } catch {
               // Non-control text on the voice ASR socket is still recorded above.
@@ -815,16 +821,6 @@ export async function installFakeRelay(
                 ttsModel: "qwen-audio-3.1-tts-plus",
                 ttsVoice: "longanlingxin_v3.1",
               },
-            });
-            break;
-          case "voice_summary_request":
-            this.emitJson({
-              type: "voice_summary_response",
-              requestId: msg.requestId,
-              sessionId: String(msg.sessionId),
-              messageId: String(msg.messageId),
-              success: true,
-              summary: "代码和表格内容已转换成语音摘要，重点是实现路径和风险。",
             });
             break;
           case "filesystem_roots_request":
@@ -1453,6 +1449,9 @@ export async function installFakeRelay(
             });
           }
           return targets.length;
+        },
+        emitTtsError(error: string) {
+          voiceTtsSocket?.emitJson({ type: "error", error });
         },
         emitTtsFinished() {
           voiceTtsSocket?.emitJson({ type: "finished" });
