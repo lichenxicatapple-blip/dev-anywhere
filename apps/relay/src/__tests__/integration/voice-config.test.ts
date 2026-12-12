@@ -62,14 +62,14 @@ describe("voice config relay controls", () => {
           { value: "qwen3-asr-flash-realtime-dynamic", label: "Dynamic ASR", source: "official" },
         ],
         ttsModels: [
-          { value: "cosyvoice-v3-flash-dynamic", label: "Dynamic TTS", source: "official" },
+          { value: "qwen-audio-3.1-tts-plus-dynamic", label: "Dynamic TTS", source: "official" },
         ],
         ttsVoices: [
           {
             value: "dynamic-voice",
             label: "动态音色 · 女 · 清晰自然",
             gender: "female",
-            model: "cosyvoice-v3-flash-dynamic",
+            model: "qwen-audio-3.1-tts-plus-dynamic",
             source: "official",
           },
         ],
@@ -106,8 +106,8 @@ describe("voice config relay controls", () => {
         configured: false,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 3,
       },
     });
@@ -126,8 +126,8 @@ describe("voice config relay controls", () => {
           apiKey: "sk-secret",
           region: "intl",
           asrModel: "qwen3-asr-flash-realtime-2026-02-10",
-          ttsModel: "cosyvoice-v3-flash",
-          ttsVoice: "longanyang",
+          ttsModel: "qwen-audio-3.1-tts-plus",
+          ttsVoice: "longanlingxin_v3.1",
           turnIdleSeconds: 5,
         },
       }),
@@ -213,20 +213,44 @@ describe("voice config relay controls", () => {
           { value: "qwen3-asr-flash-realtime-dynamic", label: "Dynamic ASR", source: "official" },
         ],
         ttsModels: [
-          { value: "cosyvoice-v3-flash-dynamic", label: "Dynamic TTS", source: "official" },
+          { value: "qwen-audio-3.1-tts-plus-dynamic", label: "Dynamic TTS", source: "official" },
         ],
         ttsVoices: [
           {
             value: "dynamic-voice",
             label: "动态音色 · 女 · 清晰自然",
             gender: "female",
-            model: "cosyvoice-v3-flash-dynamic",
+            model: "qwen-audio-3.1-tts-plus-dynamic",
             source: "official",
           },
         ],
         fetchedAt: 1760000000000,
       },
     });
+  });
+
+  it("refreshes custom voices with a temporary key without saving or echoing it", async () => {
+    const client = await connectClient();
+    const read = voiceCapabilitiesProvider.read;
+    let key: string | undefined;
+    voiceCapabilitiesProvider.read = async (config) => {
+      key = config.apiKey;
+      return read(config);
+    };
+    const pending = waitForMessageType(client, "voice_capabilities_response");
+    client.send(
+      JSON.stringify({
+        type: "voice_capabilities_request",
+        requestId: "refresh",
+        region: "cn",
+        apiKey: "sk-unsaved",
+      }),
+    );
+    expect(await pending).not.toContain("sk-unsaved");
+    expect(key).toBe("sk-unsaved");
+    const after = waitForMessageType(client, "voice_config_response");
+    client.send(JSON.stringify({ type: "voice_config_request", requestId: "check" }));
+    expect(JSON.parse(await after).config.configured).toBe(false);
   });
 
   it("tests a temporary Voice Pilot config without persisting it", async () => {
@@ -250,8 +274,8 @@ describe("voice config relay controls", () => {
           apiKey: "sk-unsaved",
           region: "intl",
           asrModel: "qwen3-asr-flash-realtime",
-          ttsModel: "cosyvoice-v3-plus",
-          ttsVoice: "longanhuan",
+          ttsModel: "qwen-audio-3.1-tts-plus",
+          ttsVoice: "longanhuan_v3.1",
           turnIdleSeconds: 7,
         },
       }),
@@ -269,8 +293,8 @@ describe("voice config relay controls", () => {
         apiKey: "sk-unsaved",
         region: "intl",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-plus",
-        ttsVoice: "longanhuan",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanhuan_v3.1",
         turnIdleSeconds: 7,
       },
     ]);

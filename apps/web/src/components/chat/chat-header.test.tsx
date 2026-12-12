@@ -111,8 +111,8 @@ describe("ChatHeader PTY upload menu", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 3,
       },
     });
@@ -995,8 +995,8 @@ describe("ChatHeader PTY upload menu", () => {
         configured: false,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 3,
       },
     });

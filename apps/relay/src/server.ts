@@ -51,6 +51,8 @@ export interface RelayServerOptions {
   chaos?: RelayChaosOptions;
   fontAssetDir?: string;
   webAssetDir?: string | false;
+  voiceApiKey?: string;
+  voiceTtsBaseUrl?: string;
   voiceDefaults?: {
     region?: "cn" | "intl";
     asrModel?: string;
@@ -129,11 +131,14 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   const voiceConfigStore = createVoiceConfigStore({
     dataDir,
     defaults: options.voiceDefaults,
+    environmentApiKey: options.voiceApiKey,
   });
   const voiceProviders =
     options.voiceProviderRegistry ??
     createVoiceProviderRegistry([
       createBailianVoiceProvider({
+        dataDir,
+        ttsBaseUrl: options.voiceTtsBaseUrl,
         asrClientFactory: options.voiceAsrClientFactory,
         ttsClientFactory: options.voiceTtsClientFactory,
         capabilitiesProvider: options.voiceCapabilitiesProvider,

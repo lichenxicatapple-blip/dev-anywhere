@@ -1094,6 +1094,7 @@ const relayControlDefinitions = [
   control("voice_capabilities_request", {
     ...RequestIdShape,
     region: z.enum(voiceRegionValues).optional(),
+    apiKey: z.string().min(1).optional(),
   }),
   control("voice_capabilities_response", {
     ...RequestIdShape,

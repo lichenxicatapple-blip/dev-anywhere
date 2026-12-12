@@ -12,6 +12,8 @@ services:
       - HEARTBEAT_INTERVAL=30000
       - RELAY_PROXY_TOKEN=${RELAY_PROXY_TOKEN:-}
       - RELAY_CLIENT_TOKEN=${RELAY_CLIENT_TOKEN:-}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      - DASHSCOPE_TTS_BASE_URL=${DASHSCOPE_TTS_BASE_URL:-}
     volumes:
       - relay-data:/data
     ports:

@@ -614,6 +614,29 @@ describe("PTY runtime", () => {
     expect(events.title).not.toHaveBeenCalled();
   });
 
+  it("resumes Codex through the native CLI without selecting a daemon or transport", async () => {
+    const thread = "01a254a5-0180-7652-8489-873e20000001";
+    const args = buildHostedPtyArgs("codex", thread);
+    const { data, events } = createRuntime({
+      kind: "agent",
+      provider: "codex",
+      args,
+      codexDirectory: CodexTerminalDirectory.prepare(args, fixture.root, {
+        HOME: fixture.root,
+        USERPROFILE: fixture.root,
+      }),
+    });
+    const launchArgs = spawnMock.mock.calls.at(-1)?.at(1);
+    expect(launchArgs).toEqual(expect.arrayContaining(["resume", thread]));
+    expect(launchArgs).not.toContain("--remote");
+    expect(launchArgs).not.toContain("--no-daemon");
+    expect(launchArgs).not.toContain("app-server");
+    data("\x1b]0;~/project | 01a254a5-0180-");
+    data("7652-8489-873e2...\x07");
+    await vi.waitFor(() => expect(events.cwd).toHaveBeenCalledWith(join(fixture.root, "project")));
+    expect(events.title).not.toHaveBeenCalled();
+  });
+
   it("recognizes chunked text approval and releases it only on an answer", () => {
     const { runtime, data, events } = createRuntime({
       kind: "agent",

@@ -1,15 +1,12 @@
-import { execFile } from "node:child_process";
 import { on, once } from "node:events";
 import { Agent } from "node:http";
 import { homedir } from "node:os";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { Duplex, Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
-import { promisify } from "node:util";
 import WebSocket from "ws";
 import { resolveCodexCommand } from "../providers/codex.js";
-import { prepareCommandLaunch, spawnCommand } from "./command-launch.js";
-import { findExecutableCandidates } from "./executable.js";
+import { spawnCommand } from "./command-launch.js";
 import { terminalLogger as log } from "./logger.js";
 
 type Request = (method: string, params: object) => Promise<Record<string, unknown>>;
@@ -29,8 +26,22 @@ export function codexTitleThreadPrefix(title: string): string | undefined {
     .toLowerCase();
 }
 
-// Keep CLI subcommands and custom backend/config selections on their original
-// transport. These switches apply to the interactive client or the new thread.
+function directoryFromTitle(title: string, home: string): string | undefined {
+  const separator = title.lastIndexOf(" | ");
+  if (separator <= 0) return;
+  const path = title.slice(0, separator);
+  // Codex truncates long fields. Only use a complete, absolute directory.
+  if (path.includes("...") || path.includes("…") || /[\0\r\n]/.test(path)) return;
+  if (isAbsolute(path)) return path;
+  if (!isAbsolute(home)) return;
+  if (path === "~") return home;
+  if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
+    return join(home, path.slice(2));
+  }
+}
+
+// Only customize the title for local interactive sessions. Leave explicit
+// backends, user config overrides and non-interactive commands alone.
 const valueOptions = new Set([
   "-m",
   "--model",
@@ -74,7 +85,7 @@ const otherCommands = new Set([
   "exec-server",
   "help",
 ]);
-function canAttach(args: string[]): boolean {
+function canObserveTitle(args: string[]): boolean {
   let sawPositional = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -102,8 +113,8 @@ function canAttach(args: string[]): boolean {
   return true;
 }
 
-// Use Codex's own socket discovery on each platform. The proxy speaks WebSocket
-// frames over its stdio. The HTTP upgrade travels only through that child.
+// A shortened directory can be resolved if the CLI chose a shared server.
+// This temporary client only reads thread metadata. It never starts a server.
 async function withServer<T>(
   context: Context,
   work: (request: Request) => Promise<T>,
@@ -157,61 +168,6 @@ async function withServer<T>(
   }
 }
 
-async function ready(context: Context): Promise<boolean> {
-  try {
-    return await withServer(context, async (request) =>
-      Array.isArray((await request("thread/loaded/list", { limit: 1 })).data),
-    );
-  } catch {
-    return false;
-  }
-}
-
-async function ensureServer(context: Context): Promise<boolean> {
-  if (await ready(context)) return true;
-  // Older CLIs and custom launchers must keep their native startup path.
-  const probe = prepareCommandLaunch(
-    context.command,
-    ["--help"],
-    context.env,
-    process.platform,
-    context.cwd,
-  );
-  const { stdout } = await promisify(execFile)(probe.command, probe.args, {
-    cwd: context.cwd,
-    env: probe.env,
-    windowsVerbatimArguments: probe.windowsVerbatimArguments,
-    windowsHide: true,
-    timeout: 2000,
-  });
-  if (!stdout.includes("--no-daemon") || !stdout.includes("unix://")) return false;
-  // The CLI locks its default socket during bind. Concurrent terminals can
-  // race to start it, then attach to the winner. Other clients share its lifetime.
-  // Start outside the opening project so its local config is not a daemon default.
-  const home = homedir();
-  const executable = isAbsolute(context.command)
-    ? context.command
-    : findExecutableCandidates(context.command, context.env, { cwd: context.cwd })[0];
-  if (!executable) return false;
-  const server = spawnCommand(executable, ["app-server", "--listen", "unix://"], {
-    cwd: home,
-    env: { ...context.env, PWD: home },
-    detached: true,
-    stdio: "ignore",
-  });
-  server.on("error", (error) => log.debug({ err: error.message }, "Codex App Server spawn failed"));
-  server.unref();
-  const deadline = Date.now() + 4000;
-  let delay = 50;
-  do {
-    await sleep(delay);
-    if (await ready(context)) return true;
-    // A competing starter may have won the bind but still be initializing.
-    delay = Math.min(delay * 2, 500);
-  } while (Date.now() < deadline);
-  return false;
-}
-
 export async function readCodexTerminalCwd(
   request: Request,
   prefix: string,
@@ -243,47 +199,62 @@ export async function readCodexTerminalCwd(
 }
 
 export class CodexTerminalDirectory {
-  private prefix?: string;
+  private title?: string;
   private lookup?: AbortController;
 
   constructor(
     private readonly readCwd: (prefix: string, signal: AbortSignal) => Promise<string | undefined>,
+    private readonly home = homedir(),
   ) {}
 
-  static async prepare(
+  static prepare(
     args: string[],
     cwd: string,
     env: NodeJS.ProcessEnv,
-  ): Promise<CodexTerminalDirectory | undefined> {
-    if (env.CODEX_EXEC_SERVER_URL || !canAttach(args)) return;
-    try {
-      const context = { command: resolveCodexCommand(env, cwd), env, cwd };
-      if (await ensureServer(context))
-        return new CodexTerminalDirectory((prefix, signal) =>
-          withServer(context, (request) => readCodexTerminalCwd(request, prefix), signal),
-        );
-    } catch (error) {
-      log.debug({ err: String(error) }, "Codex terminal will use its native transport");
-    }
+  ): CodexTerminalDirectory | undefined {
+    if (env.CODEX_EXEC_SERVER_URL || !canObserveTitle(args)) return;
+    return new CodexTerminalDirectory(
+      async (prefix, signal) =>
+        withServer(
+          { command: resolveCodexCommand(env, cwd), env, cwd },
+          (request) => readCodexTerminalCwd(request, prefix),
+          signal,
+        ),
+      (process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir(),
+    );
   }
 
   launchArgs(args: string[]): string[] {
-    return ["--remote", "unix://", "-c", 'tui.terminal_title=["project","session-id"]', ...args];
+    // Let Codex choose its native transport, including whether to use a daemon.
+    return ["-c", 'tui.terminal_title=["current-dir","session-id"]', ...args];
   }
 
   observeTitle(title: string, report: (cwd: string) => void): void {
-    const prefix = codexTitleThreadPrefix(title);
-    if (prefix === this.prefix) return;
-    this.prefix = prefix;
+    if (title === this.title) return;
+    this.title = title;
     this.lookup?.abort();
+    const prefix = codexTitleThreadPrefix(title);
     if (!prefix) return;
+
+    // An embedded session may not have a control socket at all.
+    const directory = directoryFromTitle(title, this.home);
+    if (directory) {
+      report(directory);
+      return;
+    }
     this.lookup = new AbortController();
     const { signal } = this.lookup;
     void (async () => {
       for (const delay of [0, 150, 600]) {
         if (delay) await sleep(delay);
         if (signal.aborted) return;
-        const cwd = await this.readCwd(prefix, signal).catch(() => undefined);
+        // Retry only when the server exists but the new thread isn't loaded yet.
+        let cwd: string | undefined;
+        try {
+          cwd = await this.readCwd(prefix, signal);
+        } catch {
+          return;
+        }
         if (signal.aborted) return;
         if (cwd) {
           report(cwd);

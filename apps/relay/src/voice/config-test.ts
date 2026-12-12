@@ -6,6 +6,7 @@ import {
 } from "./bailian-asr.js";
 import {
   createBailianTtsClient,
+  TTS_TIMEOUT_MS,
   type BailianTtsClient,
   type BailianTtsConfig,
 } from "./bailian-tts.js";
@@ -57,7 +58,6 @@ export function createBailianVoiceConfigTester(
   const ttsClientFactory = options.ttsClientFactory ?? createBailianTtsClient;
   const asrClientFactory = options.asrClientFactory ?? createBailianAsrClient;
   const sampleText = options.sampleText ?? "语音助手测试";
-  const timeoutMs = options.timeoutMs ?? 8000;
 
   return {
     async test(config) {
@@ -67,7 +67,7 @@ export function createBailianVoiceConfigTester(
       const audio = await synthesizeTestAudio({
         config,
         sampleText,
-        timeoutMs,
+        timeoutMs: options.timeoutMs ?? TTS_TIMEOUT_MS,
         clientFactory: ttsClientFactory,
       });
       const recognitionAudio = resampleMonoPcmS16le(
@@ -79,7 +79,7 @@ export function createBailianVoiceConfigTester(
         config,
         audio: recognitionAudio,
         sampleText,
-        timeoutMs,
+        timeoutMs: options.timeoutMs ?? 8000,
         clientFactory: asrClientFactory,
       });
       return { audio, sampleRate: TTS_TEST_SAMPLE_RATE, transcript };

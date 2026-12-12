@@ -1513,7 +1513,7 @@ export class RelayClient {
 
   testVoiceConfig(
     config: VoiceConfigUpdate = {},
-    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    timeoutMs = 70_000,
   ): Promise<VoiceConfigTestResult> {
     const requestId = nextRequestId("voice-config-test");
     return this.waitForMessage(
@@ -1542,7 +1542,7 @@ export class RelayClient {
   }
 
   requestVoiceCapabilities(
-    options: { region?: VoiceProviderConfig["region"] } = {},
+    options: { region?: VoiceProviderConfig["region"]; apiKey?: string } = {},
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Promise<VoiceCapabilitiesResult> {
     const requestId = nextRequestId("voice-capabilities");
@@ -1555,6 +1555,7 @@ export class RelayClient {
             type: "voice_capabilities_request",
             requestId,
             ...(options.region ? { region: options.region } : {}),
+            ...(options.apiKey ? { apiKey: options.apiKey } : {}),
           }),
         ),
       "读取语音能力列表超时",

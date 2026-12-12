@@ -1,16 +1,6 @@
 import { EventEmitter } from "node:events";
-import { nanoid } from "nanoid";
-import { WebSocket } from "ws";
-import { bailianInferenceUrl, type BailianRegion } from "./bailian-endpoints.js";
-
-type SocketOptions = { headers?: Record<string, string> };
-type ProviderSocket = EventEmitter & {
-  readyState: number;
-  send: (data: string | Buffer) => void;
-  close: (code?: number, reason?: string) => void;
-};
-
-type BailianTtsSocketFactory = (url: string, options: SocketOptions) => ProviderSocket;
+import { isQwenPlusVoice, QWEN_TTS_PLUS } from "@dev-anywhere/shared";
+import { bailianTtsBaseUrl, type BailianRegion } from "./bailian-endpoints.js";
 
 export interface BailianTtsConfig {
   apiKey: string;
@@ -30,162 +20,165 @@ export interface BailianTtsClient {
 }
 
 interface BailianTtsClientOptions {
-  socketFactory?: BailianTtsSocketFactory;
-  taskIdFactory?: () => string;
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
 }
 
-const OPEN = 1;
+const MAX_WAV_BYTES = 32 * 1024 * 1024;
+export const TTS_TIMEOUT_MS = 60_000;
 
-function defaultSocketFactory(url: string, options: SocketOptions): ProviderSocket {
-  return new WebSocket(url, options) as ProviderSocket;
+interface SynthesisResponse {
+  code?: string;
+  request_id?: string;
+  output?: { audio?: { url?: string } };
 }
 
-function errorFromPayload(payload: unknown): Error {
-  if (!payload || typeof payload !== "object") return new Error("Bailian TTS error");
-  const record = payload as Record<string, unknown>;
-  const header = record.header && typeof record.header === "object" ? record.header : null;
-  let message = "Bailian TTS error";
-  if (header && typeof (header as Record<string, unknown>).error_message === "string") {
-    message = (header as Record<string, string>).error_message;
-  } else if (typeof record.message === "string") {
-    message = record.message;
+// RIFF may contain metadata and padding before or after the audio.
+function readPcm(wav: Buffer, sampleRate: number): Buffer {
+  if (wav.toString("latin1", 0, 4) !== "RIFF" || wav.toString("latin1", 8, 12) !== "WAVE") {
+    throw new Error("下载内容不是 WAV 音频");
   }
-  return new Error(message);
+  // Qwen Plus can leave both streaming length placeholders in its 44-byte
+  // header. Use the completed download's length only for this exact pair.
+  const riffSize = wav.readUInt32LE(4);
+  const streamingHeader =
+    riffSize === 0x7fffffbf &&
+    wav.length >= 44 &&
+    wav.toString("latin1", 36, 40) === "data" &&
+    wav.readUInt32LE(40) === 0x7fffff9b;
+  const end = streamingHeader ? wav.length : riffSize + 8;
+  if (end > wav.length) throw new Error("WAV 音频不完整");
+
+  let formatFound = false;
+  for (let offset = 12; offset + 8 <= end; ) {
+    const tag = wav.toString("latin1", offset, offset + 4);
+    const start = offset + 8;
+    const size = streamingHeader && offset === 36 ? end - start : wav.readUInt32LE(offset + 4);
+    if (start + size > end) throw new Error("WAV 音频不完整");
+    if (tag === "fmt ") {
+      if (
+        size < 16 ||
+        wav.readUInt16LE(start) !== 1 ||
+        wav.readUInt16LE(start + 2) !== 1 ||
+        wav.readUInt32LE(start + 4) !== sampleRate ||
+        wav.readUInt16LE(start + 14) !== 16
+      ) {
+        throw new Error(`需要 ${sampleRate} Hz 单声道 16 位 PCM WAV 音频`);
+      }
+      formatFound = true;
+    } else if (tag === "data" && formatFound && size > 0 && size % 2 === 0) {
+      return wav.subarray(start, start + size);
+    }
+    offset = start + size + (size % 2);
+  }
+  throw new Error("WAV 缺少有效的 PCM 音频");
 }
 
-function eventFromPayload(payload: unknown): string {
-  if (!payload || typeof payload !== "object") return "";
-  const record = payload as Record<string, unknown>;
-  const header = record.header && typeof record.header === "object" ? record.header : null;
-  const event = header ? (header as Record<string, unknown>).event : undefined;
-  return typeof event === "string" ? event : "";
+async function downloadWav(response: Response): Promise<Buffer> {
+  if (!response.ok || !response.body) throw new Error(`音频下载失败 HTTP ${response.status}`);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_WAV_BYTES) {
+      await reader.cancel();
+      throw new Error("WAV 音频过大");
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, size);
 }
 
-class BailianTtsClientImpl extends EventEmitter implements BailianTtsClient {
-  private socket: ProviderSocket;
-  private isOpen = false;
-  private current: { taskId: string; text: string } | null = null;
+class QwenTtsClient extends EventEmitter implements BailianTtsClient {
+  private current?: AbortController;
+  private closed = false;
 
   constructor(
     private readonly config: BailianTtsConfig,
-    socketFactory: BailianTtsSocketFactory,
-    private readonly taskIdFactory: () => string,
+    private readonly baseUrl?: string,
+    private readonly fetchImpl: typeof fetch = globalThis.fetch,
   ) {
     super();
-    this.socket = socketFactory(bailianInferenceUrl(config.region), {
-      headers: { Authorization: `bearer ${config.apiKey}` },
-    });
-    this.socket.on("open", () => this.handleOpen());
-    this.socket.on("message", (data: unknown, isBinary?: boolean) =>
-      this.handleMessage(data, isBinary),
-    );
-    this.socket.on("error", (err: unknown) =>
-      this.emit("error", err instanceof Error ? err : new Error(String(err))),
-    );
-    this.socket.on("close", (code?: number, reason?: Buffer) =>
-      this.emit("closed", code, reason?.toString("utf8")),
-    );
   }
 
   speak(text: string): void {
-    if (this.current) {
-      throw new Error("Bailian TTS is already speaking");
+    if (this.closed) throw new Error("语音合成已关闭");
+    if (this.current) throw new Error("正在合成语音");
+    if (!text.trim()) throw new Error("待合成文本不能为空");
+    if (this.config.model !== QWEN_TTS_PLUS || !isQwenPlusVoice(this.config.voice)) {
+      throw new Error("Qwen Audio 3.1 TTS Plus 不支持这个音色，请重新选择音色");
     }
-    this.current = { taskId: this.taskIdFactory(), text };
-    if (this.isOpen || this.socket.readyState === OPEN) {
-      this.sendRunTask();
-    }
+
+    this.current = new AbortController();
+    const signal = AbortSignal.any([this.current.signal, AbortSignal.timeout(TTS_TIMEOUT_MS)]);
+    this.emit("started");
+    void this.synthesize(text, signal).then(
+      (audio) => {
+        if (this.closed) return;
+        this.emit("audio", audio);
+        this.current = undefined;
+        if (!this.closed) this.emit("finished");
+      },
+      (error: unknown) => {
+        this.current = undefined;
+        if (this.closed) return;
+        this.emit("error", signal.aborted ? new Error("Qwen 语音合成超时") : error);
+      },
+    );
   }
 
   close(): void {
-    this.socket.close();
+    if (this.closed) return;
+    this.closed = true;
+    this.current?.abort();
+    this.emit("closed");
   }
 
-  private handleOpen(): void {
-    this.isOpen = true;
-    if (this.current) this.sendRunTask();
-  }
-
-  private handleMessage(data: unknown, isBinary = false): void {
-    const text = this.tryDecodeText(data, isBinary);
-    if (!text) {
-      const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-      this.emit("audio", chunk);
-      return;
+  private async synthesize(text: string, signal: AbortSignal): Promise<Buffer> {
+    const { model, voice, sampleRate, region, apiKey } = this.config;
+    const base = bailianTtsBaseUrl(region, this.baseUrl);
+    const response = await this.fetchImpl(`${base}/services/audio/tts/SpeechSynthesizer`, {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        input: { text, voice, format: "wav", sample_rate: sampleRate },
+      }),
+    }).catch(() => {
+      throw new Error("无法连接百炼语音合成服务");
+    });
+    const result = (await response.json().catch(() => null)) as SynthesisResponse | null;
+    const requestId = result?.request_id ? ` (request_id=${result.request_id})` : "";
+    const code = result?.code ? ` ${result.code}` : "";
+    if (!response.ok) {
+      throw new Error(`Qwen 语音合成失败 HTTP ${response.status}${code}${requestId}`);
     }
-    let payload: unknown;
+
+    const url = result?.output?.audio?.url;
+    const audioUrl = typeof url === "string" ? URL.parse(url) : null;
+    // Beijing may sign the OSS path using an HTTP URL. Keep the path and
+    // signature intact and always download over TLS.
+    if (audioUrl?.origin === "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com") {
+      audioUrl.protocol = "https:";
+    }
+    if (!audioUrl || audioUrl.protocol !== "https:" || audioUrl.username || audioUrl.password) {
+      throw new Error(`合成响应缺少 HTTPS 音频地址${code}${requestId}`);
+    }
+    // The signed URL is a separate request. Never send the DashScope key to storage.
+    const audio = await this.fetchImpl(audioUrl.href, { signal, redirect: "error" }).catch(() => {
+      throw new Error("音频下载失败" + requestId);
+    });
     try {
-      payload = JSON.parse(text);
-    } catch {
-      const chunk = Buffer.isBuffer(data) ? data : Buffer.from(text);
-      this.emit("audio", chunk);
-      return;
+      return readPcm(await downloadWav(audio), sampleRate);
+    } catch (error) {
+      if (error instanceof Error) error.message += requestId;
+      throw error;
     }
-
-    const event = eventFromPayload(payload);
-    if (event === "task-started") {
-      this.emit("started");
-      this.sendTextAndFinish();
-      return;
-    }
-    if (event === "task-finished") {
-      this.emit("finished");
-      this.current = null;
-      return;
-    }
-    if (event === "task-failed" || event === "task-error") {
-      this.emit("error", errorFromPayload(payload));
-      this.current = null;
-    }
-  }
-
-  private tryDecodeText(data: unknown, isBinary: boolean): string | null {
-    if (typeof data === "string") return data;
-    if (isBinary) return null;
-    if (Buffer.isBuffer(data)) return data.toString("utf8");
-    return null;
-  }
-
-  private sendRunTask(): void {
-    if (!this.current) return;
-    this.socket.send(
-      JSON.stringify({
-        header: {
-          action: "run-task",
-          task_id: this.current.taskId,
-          streaming: "duplex",
-        },
-        payload: {
-          task_group: "audio",
-          task: "tts",
-          function: "SpeechSynthesizer",
-          model: this.config.model,
-          input: {},
-          parameters: {
-            text_type: "PlainText",
-            voice: this.config.voice,
-            format: "pcm",
-            sample_rate: this.config.sampleRate,
-          },
-        },
-      }),
-    );
-  }
-
-  private sendTextAndFinish(): void {
-    if (!this.current) return;
-    this.socket.send(
-      JSON.stringify({
-        header: { action: "continue-task", task_id: this.current.taskId },
-        payload: { input: { text: this.current.text } },
-      }),
-    );
-    this.socket.send(
-      JSON.stringify({
-        header: { action: "finish-task", task_id: this.current.taskId },
-        payload: { input: {} },
-      }),
-    );
   }
 }
 
@@ -193,9 +186,5 @@ export function createBailianTtsClient(
   config: BailianTtsConfig,
   options: BailianTtsClientOptions = {},
 ): BailianTtsClient {
-  return new BailianTtsClientImpl(
-    config,
-    options.socketFactory ?? defaultSocketFactory,
-    options.taskIdFactory ?? (() => nanoid()),
-  );
+  return new QwenTtsClient(config, options.baseUrl, options.fetchImpl);
 }

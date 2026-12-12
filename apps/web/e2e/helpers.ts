@@ -812,8 +812,8 @@ export async function installFakeRelay(
                 configured: true,
                 region: "cn",
                 asrModel: "paraformer-realtime-v2",
-                ttsModel: "cosyvoice-v3-flash",
-                ttsVoice: "longxiaochun",
+                ttsModel: "qwen-audio-3.1-tts-plus",
+                ttsVoice: "longanlingxin_v3.1",
               },
             });
             break;

@@ -154,8 +154,8 @@ describe("voice websocket endpoints", () => {
           apiKey: "sk-test",
           region: "intl",
           asrModel: "qwen3-asr-flash-realtime",
-          ttsModel: "cosyvoice-v3-flash",
-          ttsVoice: "longanyang",
+          ttsModel: "qwen-audio-3.1-tts-plus",
+          ttsVoice: "longanlingxin_v3.1",
         },
       }),
     );
@@ -331,8 +331,8 @@ describe("voice websocket endpoints", () => {
     expect(lastTtsConfig).toMatchObject({
       apiKey: "sk-test",
       region: "intl",
-      model: "cosyvoice-v3-flash",
-      voice: "longanyang",
+      model: "qwen-audio-3.1-tts-plus",
+      voice: "longanlingxin_v3.1",
       sampleRate: 24000,
     });
     const provider = ttsInstances[0]!;

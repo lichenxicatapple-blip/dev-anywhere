@@ -2,6 +2,7 @@
 // 类型化输出 + 一次性校验，避免 parseInt / 默认值散落在 index.ts 和 chaos.ts。
 import { homedir } from "node:os";
 import { parseRelayChaosFromEnv, type RelayChaosOptions } from "./chaos.js";
+import { bailianTtsBaseUrl } from "./voice/bailian-endpoints.js";
 
 const DEFAULT_DATA_DIR = `${homedir()}/.dev-anywhere/relay-data`;
 const DEFAULT_PORT = 3100;
@@ -21,6 +22,8 @@ interface RelayRuntimeEnv {
   allowedOrigins: string[];
   logLevel: string;
   chaos: RelayChaosOptions;
+  voiceApiKey?: string;
+  voiceTtsBaseUrl?: string;
   voiceDefaults: {
     region?: "cn" | "intl";
     asrModel?: string;
@@ -76,6 +79,8 @@ export function loadRelayRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Relay
       .filter((s) => s.length > 0),
     logLevel: env.LOG_LEVEL ?? "info",
     chaos: parseRelayChaosFromEnv(env),
+    voiceApiKey: nonEmpty(env.DASHSCOPE_API_KEY?.trim()),
+    voiceTtsBaseUrl: bailianTtsBaseUrl("cn", env.DASHSCOPE_TTS_BASE_URL?.trim()),
     voiceDefaults: {
       ...(voiceRegion ? { region: voiceRegion } : {}),
       ...(nonEmpty(env.BAILIAN_ASR_MODEL) ? { asrModel: env.BAILIAN_ASR_MODEL } : {}),

@@ -8,6 +8,7 @@ export const voiceOptionGenderValues = ["male", "female", "unknown"] as const;
 export const VoiceProviderConfigSchema = z.object({
   provider: z.enum(voiceProviderValues),
   configured: z.boolean(),
+  apiKeyFromEnv: z.boolean().optional(),
   region: z.enum(voiceRegionValues),
   asrModel: z.string().min(1),
   ttsModel: z.string().min(1),
@@ -48,6 +49,7 @@ export const VoiceCapabilitiesSchema = z.object({
   asrModels: z.array(VoiceOptionSchema),
   ttsModels: z.array(VoiceOptionSchema),
   ttsVoices: z.array(VoiceOptionSchema),
+  customVoicesUnavailable: z.boolean().optional(),
   fetchedAt: z.number().optional(),
 });
 export type VoiceCapabilities = z.infer<typeof VoiceCapabilitiesSchema>;
@@ -72,127 +74,29 @@ const BUNDLED_BAILIAN_ASR_MODELS: VoiceOption[] = [
   },
 ];
 
-const BUNDLED_BAILIAN_TTS_MODELS: VoiceOption[] = [
-  {
-    value: "cosyvoice-v3-flash",
-    label: "CosyVoice V3 Flash · 系统音色",
-    source: "official",
-  },
-  {
-    value: "cosyvoice-v3-plus",
-    label: "CosyVoice V3 Plus · 系统音色",
-    source: "official",
-  },
-  {
-    value: "cosyvoice-v3.5-flash",
-    label: "CosyVoice V3.5 Flash · 自定义音色",
-    source: "official",
-  },
-  {
-    value: "cosyvoice-v3.5-plus",
-    label: "CosyVoice V3.5 Plus · 自定义音色",
-    source: "official",
-  },
-];
+export const QWEN_TTS_PLUS = "qwen-audio-3.1-tts-plus";
+export const QWEN_TTS_DEFAULT_VOICE = "longanlingxin_v3.1";
 
-const BUNDLED_BAILIAN_TTS_VOICES: VoiceOption[] = [
-  {
-    value: "longanyang",
-    label: "龙安洋 · 男 · 阳光大男孩 · 年龄 20-30",
-    gender: "male",
-    age: "20-30",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longanhuan",
-    label: "龙安欢 · 女 · 欢脱元气 · 年龄 20-30",
-    gender: "female",
-    age: "20-30",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longhuhu_v3",
-    label: "龙呼呼 · 女 · 天真烂漫女童 · 年龄 6-10",
-    gender: "female",
-    age: "6-10",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longpaopao_v3",
-    label: "龙泡泡 · 未知 · 飞天泡泡音 · 年龄 6-15",
-    gender: "unknown",
-    age: "6-15",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longjielidou_v3",
-    label: "龙杰力豆 · 男 · 阳光顽皮 · 年龄 10",
-    gender: "male",
-    age: "10",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longxian_v3",
-    label: "龙仙 · 女 · 豪放可爱 · 年龄 12",
-    gender: "female",
-    age: "12",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longling_v3",
-    label: "龙铃 · 女 · 稚气呆板 · 年龄 10",
-    gender: "female",
-    age: "10",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longjiaxin_v3",
-    label: "龙嘉欣 · 女 · 优雅粤语 · 年龄 30-35",
-    gender: "female",
-    age: "30-35",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longanyue_v3",
-    label: "龙安粤 · 男 · 欢脱粤语 · 年龄 25-35",
-    gender: "male",
-    age: "25-35",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longlaotie_v3",
-    label: "龙老铁 · 男 · 东北直率 · 年龄 25-30",
-    gender: "male",
-    age: "25-30",
-    model: "cosyvoice-v3-flash",
-    source: "official",
-  },
-  {
-    value: "longanyang",
-    label: "龙安洋 · 男 · 阳光大男孩 · 年龄 20-30",
-    gender: "male",
-    age: "20-30",
-    model: "cosyvoice-v3-plus",
-    source: "official",
-  },
-  {
-    value: "longanhuan",
-    label: "龙安欢 · 女 · 欢脱元气 · 年龄 20-30",
-    gender: "female",
-    age: "20-30",
-    model: "cosyvoice-v3-plus",
-    source: "official",
-  },
-];
+// https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list
+const QWEN_PLUS_VOICES: VoiceOption[] = (
+  [
+    { value: QWEN_TTS_DEFAULT_VOICE, label: "龙安灵心 · 女", gender: "female" },
+    { value: "xunanchuan_v3.1", label: "许南川 · 男", gender: "male" },
+    { value: "longanhuan_v3.1", label: "龙安欢 · 女", gender: "female" },
+    { value: "longanfengyue_v3.1", label: "龙安风悦 · 女", gender: "female" },
+  ] as const
+).map((voice) => ({ ...voice, model: QWEN_TTS_PLUS, source: "official" }));
+
+export function isQwenPlusCustomVoice(voice: string): boolean {
+  const prefix = QWEN_TTS_PLUS + "-";
+  return (
+    voice.startsWith(prefix) && /^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+$/.test(voice.slice(prefix.length))
+  );
+}
+
+export function isQwenPlusVoice(voice: string): boolean {
+  return QWEN_PLUS_VOICES.some((option) => option.value === voice) || isQwenPlusCustomVoice(voice);
+}
 
 function cloneVoiceOption(option: VoiceOption): VoiceOption {
   return { ...option };
@@ -201,8 +105,8 @@ function cloneVoiceOption(option: VoiceOption): VoiceOption {
 export function createBundledBailianVoiceCapabilities(fetchedAt?: number): VoiceCapabilities {
   return {
     asrModels: BUNDLED_BAILIAN_ASR_MODELS.map(cloneVoiceOption),
-    ttsModels: BUNDLED_BAILIAN_TTS_MODELS.map(cloneVoiceOption),
-    ttsVoices: BUNDLED_BAILIAN_TTS_VOICES.map(cloneVoiceOption),
+    ttsModels: [{ value: QWEN_TTS_PLUS, label: "Qwen Audio 3.1 TTS Plus", source: "official" }],
+    ttsVoices: QWEN_PLUS_VOICES.map(cloneVoiceOption),
     ...(typeof fetchedAt === "number" ? { fetchedAt } : {}),
   };
 }

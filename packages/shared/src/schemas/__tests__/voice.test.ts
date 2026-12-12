@@ -16,8 +16,8 @@ describe("VoiceProviderConfigSchema", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 5,
       }),
     ).toEqual({
@@ -25,8 +25,8 @@ describe("VoiceProviderConfigSchema", () => {
       configured: true,
       region: "cn",
       asrModel: "qwen3-asr-flash-realtime",
-      ttsModel: "cosyvoice-v3-flash",
-      ttsVoice: "longanyang",
+      ttsModel: "qwen-audio-3.1-tts-plus",
+      ttsVoice: "longanlingxin_v3.1",
       turnIdleSeconds: 5,
     });
   });
@@ -38,8 +38,8 @@ describe("VoiceProviderConfigSchema", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
       }).turnIdleSeconds,
     ).toBe(3);
   });
@@ -54,8 +54,8 @@ describe("VoiceProviderConfigSchema", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         [field]: value,
       }),
     ).toThrow();
@@ -67,8 +67,8 @@ describe("VoiceProviderConfigSchema", () => {
       configured: true,
       region: "cn",
       asrModel: "qwen3-asr-flash-realtime",
-      ttsModel: "cosyvoice-v3-flash",
-      ttsVoice: "longanyang",
+      ttsModel: "qwen-audio-3.1-tts-plus",
+      ttsVoice: "longanlingxin_v3.1",
       turnIdleSeconds: 3,
     };
     expect(VoiceProviderConfigSchema.parse({ ...config, displayName: "Voice" })).toEqual(config);
@@ -101,8 +101,8 @@ describe("VoiceConfigUpdateSchema", () => {
         apiKey: "sk-secret",
         region: "intl",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 5,
       }),
     ).toMatchObject({
@@ -142,16 +142,15 @@ describe("voice constants", () => {
       source: "official",
     });
     expect(capabilities.ttsModels).toContainEqual({
-      value: "cosyvoice-v3-flash",
-      label: "CosyVoice V3 Flash · 系统音色",
+      value: "qwen-audio-3.1-tts-plus",
+      label: "Qwen Audio 3.1 TTS Plus",
       source: "official",
     });
     expect(capabilities.ttsVoices).toContainEqual({
-      value: "longanyang",
-      label: "龙安洋 · 男 · 阳光大男孩 · 年龄 20-30",
-      gender: "male",
-      age: "20-30",
-      model: "cosyvoice-v3-flash",
+      value: "longanlingxin_v3.1",
+      label: "龙安灵心 · 女",
+      gender: "female",
+      model: "qwen-audio-3.1-tts-plus",
       source: "official",
     });
   });

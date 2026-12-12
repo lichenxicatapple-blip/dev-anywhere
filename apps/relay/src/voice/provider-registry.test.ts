@@ -24,8 +24,8 @@ function config(overrides: Partial<StoredVoiceConfig> = {}): StoredVoiceConfig {
     apiKey: "sk-test",
     region: "intl",
     asrModel: "qwen3-asr-flash-realtime",
-    ttsModel: "cosyvoice-v3-plus",
-    ttsVoice: "longanhuan",
+    ttsModel: "qwen-audio-3.1-tts-plus",
+    ttsVoice: "longanhuan_v3.1",
     turnIdleSeconds: 3,
     ...overrides,
   };
@@ -75,8 +75,8 @@ describe("voice provider registry", () => {
       {
         apiKey: "sk-test",
         region: "intl",
-        model: "cosyvoice-v3-plus",
-        voice: "longanhuan",
+        model: "qwen-audio-3.1-tts-plus",
+        voice: "longanhuan_v3.1",
         sampleRate: 24000,
       },
     ]);

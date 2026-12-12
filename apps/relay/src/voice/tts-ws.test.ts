@@ -51,13 +51,13 @@ function createHarness() {
     provider: "aliyun-bailian",
     region: "cn",
     asrModel: "qwen3-asr-flash-realtime",
-    ttsModel: "cosyvoice-v3-flash",
-    ttsVoice: "longanhuan",
+    ttsModel: "qwen-audio-3.1-tts-plus",
+    ttsVoice: "longanhuan_v3.1",
     turnIdleSeconds: 3,
     apiKey: "sk-test",
   };
   const store = {
-    readSecret: () => config,
+    readSecret: () => ({ ...config }),
   } as unknown as VoiceConfigStore;
   const providers = {
     current: () => ({
@@ -83,10 +83,29 @@ function createHarness() {
 
   handleVoiceTtsConnection(ws as unknown as WebSocket, store, logger, providers);
 
-  return { clients, logger, ws };
+  return { clients, config, logger, ws };
 }
 
 describe("handleVoiceTtsConnection", () => {
+  it("applies a new voice on the next request and ignores late events from the old provider", () => {
+    const { clients, config, ws } = createHarness();
+    ws.speak("one", "第一段");
+    clients[0].emit("finished");
+    config.ttsModel = "qwen-audio-3.1-tts-plus";
+    config.ttsVoice = "longanlingxin_v3.1";
+    ws.speak("two", "第二段");
+    expect(clients[0].closed).toBe(true);
+    expect(clients[1].spoken).toEqual(["第二段"]);
+    clients[0].emit("closed", 1000);
+    clients[1].emit("finished");
+    ws.speak("three", "第三段");
+    expect(clients[1].spoken).toEqual(["第二段", "第三段"]);
+    expect(ws.jsonMessages()).toEqual([
+      { type: "finished", requestId: "one" },
+      { type: "finished", requestId: "two" },
+    ]);
+  });
+
   it("logs request metrics when a TTS request finishes", () => {
     const { clients, logger, ws } = createHarness();
 
@@ -104,8 +123,8 @@ describe("handleVoiceTtsConnection", () => {
       expect.objectContaining({
         requestId: "req-1",
         textChars: 5,
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanhuan",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanhuan_v3.1",
       }),
       "Voice TTS request received",
     );

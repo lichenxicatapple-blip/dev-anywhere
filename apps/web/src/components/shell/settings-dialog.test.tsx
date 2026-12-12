@@ -64,6 +64,7 @@ vi.mock("@/voice/pcm-stream-player", () => ({
   },
 }));
 
+import { createBundledBailianVoiceCapabilities } from "@dev-anywhere/shared";
 import { SettingsDialog } from "./settings-dialog";
 import { useAppStore } from "@/stores/app-store";
 
@@ -193,8 +194,8 @@ describe("SettingsDialog", () => {
         ],
         ttsModels: [
           {
-            value: "cosyvoice-v3-flash-live",
-            label: "CosyVoice V3 Flash · 动态",
+            value: "qwen-audio-3.1-tts-plus",
+            label: "Qwen Audio 3.1 TTS Plus · 动态",
             source: "official",
           },
         ],
@@ -204,7 +205,7 @@ describe("SettingsDialog", () => {
             label: "龙安欢 · 女 · 动态元气 · 20-30",
             gender: "female",
             age: "20-30",
-            model: "cosyvoice-v3-flash-live",
+            model: "qwen-audio-3.1-tts-plus",
             source: "official",
           },
           {
@@ -212,7 +213,7 @@ describe("SettingsDialog", () => {
             label: "龙安朗 · 男 · 动态清爽 · 20-25",
             gender: "male",
             age: "20-25",
-            model: "cosyvoice-v3-flash-live",
+            model: "qwen-audio-3.1-tts-plus",
             source: "official",
           },
         ],
@@ -226,7 +227,7 @@ describe("SettingsDialog", () => {
         configured: false,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "cosyvoice-v3-flash-live",
+        ttsModel: "qwen-audio-3.1-tts-plus",
         ttsVoice: "longanhuan-live",
         turnIdleSeconds: 3,
       },
@@ -243,7 +244,7 @@ describe("SettingsDialog", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "cosyvoice-v3-flash-live",
+        ttsModel: "qwen-audio-3.1-tts-plus",
         ttsVoice: "longanlang-live",
         turnIdleSeconds: 6,
       },
@@ -634,11 +635,21 @@ describe("SettingsDialog", () => {
     expect(document.querySelector('[data-slot="relay-token-card"]')).not.toBeNull();
     expect(screen.queryByText("已保存 token")).toBeNull();
     expect(screen.queryByText("未保存")).toBeNull();
+    expect(screen.getByText("已保存在此浏览器")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    expect(screen.getByRole("alertdialog", { name: "清空 Relay Token？" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(localStorage.getItem("dev_anywhere_relayClientToken")).toBe("old-token");
+    expect(sessionStorage.getItem("dev_anywhere_relayClientToken")).toBe("old-token");
+    expect(reconnectRelayClient).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
 
     expect(localStorage.getItem("dev_anywhere_relayClientToken")).toBeNull();
     expect(sessionStorage.getItem("dev_anywhere_relayClientToken")).toBeNull();
     expect(reconnectRelayClient).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
+    expect(screen.getByText("未设置")).toBeInTheDocument();
   });
 
   it("loads and saves Bailian Voice Pilot settings without dismissing the dialog", async () => {
@@ -653,9 +664,13 @@ describe("SettingsDialog", () => {
     await waitFor(() => expect(requestVoiceConfig).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(requestVoiceCapabilities).toHaveBeenCalledWith({ region: "cn" }));
 
+    expect(screen.getByLabelText("阿里云百炼 API Key")).not.toHaveAttribute("placeholder");
+    expect(screen.getByText("未设置")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
     fireEvent.change(screen.getByLabelText("阿里云百炼 API Key"), {
       target: { value: "sk-test" },
     });
+    expect(screen.getByText("待保存")).toBeInTheDocument();
     chooseVoiceSetting("语音音色", "龙安朗 · 男 · 动态清爽 · 年龄 20-25");
     fireEvent.change(screen.getByLabelText("结束停顿时间（秒）"), {
       target: { value: "6" },
@@ -669,12 +684,14 @@ describe("SettingsDialog", () => {
         apiKey: "sk-test",
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "cosyvoice-v3-flash-live",
+        ttsModel: "qwen-audio-3.1-tts-plus",
         ttsVoice: "longanlang-live",
         turnIdleSeconds: 6,
       });
     });
     expect(await screen.findByText("已保存")).not.toBeNull();
+    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    expect(screen.getByLabelText("阿里云百炼 API Key")).toHaveValue("");
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
@@ -797,7 +814,7 @@ describe("SettingsDialog", () => {
         apiKey: "sk-test",
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "cosyvoice-v3-flash-live",
+        ttsModel: "qwen-audio-3.1-tts-plus",
         ttsVoice: "longanlang-live",
         turnIdleSeconds: 3,
       });
@@ -857,14 +874,26 @@ describe("SettingsDialog", () => {
     expect(audioSessionType).toBe("auto");
   });
 
-  it("shows masked API key state and can clear the saved key", async () => {
+  it("distinguishes a server environment key from a saved key without fake input", async () => {
+    const { config } = await requestVoiceConfig();
+    requestVoiceConfig.mockResolvedValueOnce({
+      config: { ...config, configured: true, apiKeyFromEnv: true },
+    });
+    render(<SettingsDialog open onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
+    expect(await screen.findByText("来自环境变量")).toBeInTheDocument();
+    expect(screen.getByLabelText("阿里云百炼 API Key")).not.toHaveAttribute("placeholder");
+    expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
+  });
+
+  it("keeps the API key input empty and requires confirmation and save to clear", async () => {
     requestVoiceConfig.mockResolvedValueOnce({
       config: {
         provider: "aliyun-bailian",
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "cosyvoice-v3-flash-live",
+        ttsModel: "qwen-audio-3.1-tts-plus",
         ttsVoice: "longanhuan-live",
         turnIdleSeconds: 3,
       },
@@ -875,9 +904,21 @@ describe("SettingsDialog", () => {
     await waitFor(() => expect(requestVoiceConfig).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(requestVoiceCapabilities).toHaveBeenCalled());
 
-    expect(screen.getByPlaceholderText("••••••••••••••••")).not.toBeNull();
+    expect(screen.getByLabelText("阿里云百炼 API Key")).not.toHaveAttribute("placeholder");
+    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
-    expect(screen.getByText("保存后会清空已保存的 key")).not.toBeNull();
+    expect(screen.getByRole("alertdialog", { name: "清空百炼 API Key？" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
+    expect(screen.getByText("待清空")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "清空" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
+    expect(screen.getByText("点击「保存」后清空密钥。")).toBeInTheDocument();
+    expect(updateVoiceConfig).not.toHaveBeenCalled();
     vi.useFakeTimers();
     try {
       fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -885,7 +926,7 @@ describe("SettingsDialog", () => {
         clearApiKey: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "cosyvoice-v3-flash-live",
+        ttsModel: "qwen-audio-3.1-tts-plus",
         ttsVoice: "longanhuan-live",
         turnIdleSeconds: 3,
       });
@@ -938,7 +979,7 @@ describe("SettingsDialog", () => {
             configured: true,
             region: "cn",
             asrModel: "qwen3-asr-flash-realtime-live",
-            ttsModel: "cosyvoice-v3-flash-live",
+            ttsModel: "qwen-audio-3.1-tts-plus",
             ttsVoice: "longanhuan-live",
             turnIdleSeconds: 3,
           },
@@ -962,74 +1003,112 @@ describe("SettingsDialog", () => {
 
     expect(document.querySelector("select")).toBeNull();
     expect(screen.getByRole("button", { name: "语音识别模型" })).not.toBeNull();
-    expect(screen.getByRole("button", { name: "语音合成模型" })).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "语音合成模型" })).toBeNull();
     expect(screen.getByRole("button", { name: "语音音色" })).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "语音合成模型" }));
-    expect(screen.getByRole("option", { name: "CosyVoice V3 Flash · 动态" })).not.toBeNull();
+    expect(screen.getByText("Qwen Audio 3.1 TTS Plus · 动态")).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "语音音色" }));
     expect(
       screen.getByRole("option", { name: "龙安欢 · 女 · 动态元气 · 年龄 20-30" }),
     ).not.toBeNull();
-    expect(screen.queryByRole("option", { name: "CosyVoice V3 Flash · 快速合成" })).toBeNull();
   });
 
-  it("prevents selecting TTS models that have no compatible voice", async () => {
+  it("refreshes personal voices before saving and sends the selected ID for both test and playback", async () => {
+    const model = "qwen-audio-3.1-tts-plus";
+    const voice = model + "-demo-abcdef";
+    const config = {
+      provider: "aliyun-bailian",
+      region: "cn",
+      configured: false,
+      asrModel: "qwen3-asr-flash-realtime",
+      ttsModel: model,
+      ttsVoice: "longanlingxin_v3.1",
+      turnIdleSeconds: 3,
+    };
+    requestVoiceConfig.mockResolvedValueOnce({ config });
+    requestVoiceCapabilities.mockResolvedValueOnce({
+      capabilities: createBundledBailianVoiceCapabilities(),
+    });
+    const catalog = createBundledBailianVoiceCapabilities();
+    catalog.ttsVoices.push({ value: voice, model, source: "custom", label: "demo-v1 · 自定义" });
+    requestVoiceCapabilities.mockResolvedValue({ capabilities: catalog });
+    updateVoiceConfig.mockResolvedValueOnce({
+      success: true,
+      config: { ...config, configured: true, ttsVoice: voice },
+    });
+    render(<SettingsDialog open onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
+    await waitFor(() => expect(requestVoiceCapabilities).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("龙安灵心")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("阿里云百炼 API Key"), {
+      target: { value: "sk-unsaved" },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "刷新音色" }));
+    await waitFor(() =>
+      expect(requestVoiceCapabilities).toHaveBeenCalledWith({ region: "cn", apiKey: "sk-unsaved" }),
+    );
+    expect(updateVoiceConfig).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "语音音色" }));
+    expect(await screen.findByText("我的音色")).toBeInTheDocument();
+    expect(screen.getByText("系统音色")).toBeInTheDocument();
+    expect(screen.queryByText("龙安洋")).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: "demo-v1 · 自定义" }));
+    const expected = expect.objectContaining({
+      ttsModel: model,
+      ttsVoice: voice,
+      apiKey: "sk-unsaved",
+    });
+    testVoiceConfig.mockResolvedValueOnce({ success: false, error: "测试结束" });
+    fireEvent.click(screen.getByRole("button", { name: "测试" }));
+    await screen.findByText("测试结束");
+    expect(testVoiceConfig).toHaveBeenCalledWith(expected);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(updateVoiceConfig).toHaveBeenCalledWith(expected);
+    await screen.findByText("已保存");
+    await waitFor(() =>
+      expect(requestVoiceCapabilities).toHaveBeenLastCalledWith({ region: "cn" }),
+    );
+    expect(screen.getByText("demo-v1")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("阿里云百炼 API Key"), {
+      target: { value: "sk-different" },
+    });
+    expect(screen.queryByText("demo-v1")).toBeNull();
+    expect(screen.getByRole("button", { name: "测试" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+    chooseVoiceSetting("语音音色", "许南川 · 男");
+    expect(screen.getByText("许南川")).toBeInTheDocument();
+    expect(screen.queryByText("demo-v1")).toBeNull();
+  });
+
+  it("keeps unavailable custom voices out of the picker after a region change", async () => {
+    const model = "qwen-audio-3.1-tts-plus";
+    const voice = model + "-demo-abcdef";
     requestVoiceConfig.mockResolvedValueOnce({
       config: {
         provider: "aliyun-bailian",
-        configured: false,
         region: "cn",
-        asrModel: "qwen3-asr-flash-realtime-live",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanhuan",
+        configured: true,
+        asrModel: "qwen3-asr-flash-realtime",
+        ttsModel: model,
+        ttsVoice: voice,
         turnIdleSeconds: 3,
       },
     });
-    requestVoiceCapabilities.mockResolvedValueOnce({
-      capabilities: {
-        asrModels: [
-          {
-            value: "qwen3-asr-flash-realtime-live",
-            label: "Qwen3 ASR · 动态实时",
-            source: "official",
-          },
-        ],
-        ttsModels: [
-          {
-            value: "cosyvoice-v3-flash",
-            label: "CosyVoice V3 Flash · 系统音色",
-            source: "official",
-          },
-          {
-            value: "cosyvoice-v3.5-plus",
-            label: "CosyVoice V3.5 Plus · 自定义音色",
-            source: "official",
-          },
-        ],
-        ttsVoices: [
-          {
-            value: "longanhuan",
-            label: "龙安欢 · 女 · 欢脱元气 · 20-30",
-            gender: "female",
-            age: "20-30",
-            model: "cosyvoice-v3-flash",
-            source: "official",
-          },
-        ],
-        fetchedAt: 1760000000000,
-      },
-    });
+    const catalog = createBundledBailianVoiceCapabilities();
+    catalog.ttsVoices.push({ value: voice, model, source: "custom", label: "demo-v1 · 自定义" });
+    requestVoiceCapabilities
+      .mockResolvedValueOnce({ capabilities: catalog })
+      .mockResolvedValueOnce({ capabilities: createBundledBailianVoiceCapabilities() });
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
-
     fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
-    await waitFor(() => expect(requestVoiceCapabilities).toHaveBeenCalled());
-
-    fireEvent.click(screen.getByRole("button", { name: "语音合成模型" }));
-    const unsupportedModel = screen.getByRole("option", {
-      name: "CosyVoice V3.5 Plus · 自定义音色 · 暂无音色",
-    });
-    expect(unsupportedModel).toHaveProperty("disabled", true);
-    expect(screen.getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+    expect(await screen.findByText("demo-v1")).toBeInTheDocument();
+    chooseVoiceSetting("地域", "国际");
+    await waitFor(() =>
+      expect(requestVoiceCapabilities).toHaveBeenLastCalledWith({ region: "intl" }),
+    );
+    expect(screen.getByText("龙安灵心")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "语音音色" }));
+    expect(screen.queryByText("demo-v1")).toBeNull();
+    expect(screen.queryByText("我的音色")).toBeNull();
   });
 
   it("falls back to bundled voice choices when relay capabilities time out", async () => {
@@ -1043,8 +1122,8 @@ describe("SettingsDialog", () => {
         configured: false,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 3,
       },
     });
@@ -1066,17 +1145,13 @@ describe("SettingsDialog", () => {
     });
 
     expect(screen.getByText("Qwen3 ASR Flash Realtime")).not.toBeNull();
-    expect(screen.getByText("CosyVoice V3 Flash")).not.toBeNull();
-    expect(screen.getByText("龙安洋")).not.toBeNull();
+    expect(screen.getByText("Qwen Audio 3.1 TTS Plus")).not.toBeNull();
+    expect(screen.getByText("龙安灵心")).not.toBeNull();
     expect(screen.queryByText("读取语音能力列表超时")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "语音识别模型" }));
     expect(screen.getByRole("option", { name: "Qwen3 ASR Flash Realtime" })).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "语音合成模型" }));
-    expect(screen.getByRole("option", { name: "CosyVoice V3 Flash · 系统音色" })).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "语音音色" }));
-    expect(
-      screen.getByRole("option", { name: "龙安洋 · 男 · 阳光大男孩 · 年龄 20-30" }),
-    ).not.toBeNull();
+    expect(screen.getByRole("option", { name: "龙安灵心 · 女" })).not.toBeNull();
   });
 
   it("keeps save success visible when the post-save capability refresh times out", async () => {

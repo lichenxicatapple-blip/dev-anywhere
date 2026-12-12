@@ -158,6 +158,10 @@ docs/       长期维护的中文文档和 README 媒体资源
 
 ## Agent CLI 兼容处理
 
+本地命令和网页创建、恢复 Codex 终端会话时，连接方式和后台 App Server 的生命周期由 Codex CLI 决定。DEV Anywhere 不会启动常驻的 `codex app-server --listen unix://`、强制添加 `--remote`，也不会更新或重启已有 daemon。用户显式传入的 `--remote`、`--no-daemon` 仍由 CLI 处理。聊天模式继续通过每个会话独立的 `stdio://` 子进程交换消息。
+
+终端通过 Codex 的 `current-dir` 和 `session-id` 标题字段跟踪工作目录。如果目录被截断，Proxy 只尝试通过 `codex app-server proxy` 查询已加载的对应线程。无法确认路径时保留上次已知的目录。排查模型列表差异时，可以用 `codex app-server daemon version` 查看 CLI 和后台服务的版本，并在新终端的 `/model` 中验证可用模型。
+
 通过本地 `dev-anywhere` 命令或网页创建、恢复 Codex 终端会话时，DEV Anywhere 会关闭星芒特效（`tui.whimsy=false`），以避免终端显示问题。直接运行 `codex` 时仍使用用户自己的设置。已有 Codex 进程需要退出并重新启动或恢复会话，才能应用这个设置；刷新网页不会生效。
 
 Codex 的 `Action Required` 标题也用于普通提问，不能用来可靠识别权限审批。为避免误提交普通提问，Codex 终端会话不提供 `Always yes` 自动回车。用户仍可在终端内确认，或在启动会话时选择审批策略。

@@ -321,6 +321,10 @@ dev-anywhere serve status
 
 不方便一直看屏幕时，可以开启 Voice Pilot，用语音与 coding agent 对话。它会把你说的话转成文字发送出去，并朗读 coding agent 的回复。你还可以用语音处理审批、听取进度总结或重听上一条回复；说“退出语音助手”即可退出，期间也可以继续使用键盘和触摸操作。
 
+打开 **设置 → Voice Pilot**，选择与百炼 API Key 一致的地域。语音合成使用 Qwen Audio 3.1 TTS Plus。旧版 CosyVoice 配置会自动切换到系统音色“龙安灵心”，密钥、地域、语音识别模型和停顿时间保持不变。填写密钥后点击 **刷新音色**，可从“系统音色”或“我的音色”选择，点击 **测试** 试听，再保存。刷新和测试都不会保存新密钥。
+
+“我的音色”列出当前密钥可访问、已就绪且匹配合成模型的音色。可复用在百炼或 VoiceCloner 中创建的音色。多台设备连接同一个 Relay 时共享语音设置。服务端密钥、业务空间地址与本地别名配置见 [Relay 说明](./apps/relay/README.md#voice-pilot)。
+
 ![Voice Pilot 真实交互](./docs/assets/readme-voice-pilot.gif)
 
 ### 跨设备访问

@@ -144,7 +144,7 @@ class TerminalSession {
     });
 
     if (this.provider.id === "codex") {
-      this.codexDirectory = await CodexTerminalDirectory.prepare(
+      this.codexDirectory = CodexTerminalDirectory.prepare(
         this.providerArgs,
         this.sessionCwd,
         withSystemHttpProxy(process.env),

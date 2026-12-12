@@ -46,19 +46,32 @@ describe("loadRelayRuntimeEnv", () => {
     expect(env.chaos.delayMs).toBe(50);
   });
 
+  it("accepts a server-only DashScope key and a secure Beijing workspace URL", () => {
+    const env = loadRelayRuntimeEnv({
+      DASHSCOPE_API_KEY: " sk-beijing ",
+      DASHSCOPE_TTS_BASE_URL: "https://workspace.cn-beijing.maas.aliyuncs.com/api/v1/",
+    });
+    expect(env.voiceApiKey).toBe("sk-beijing");
+    expect(env.voiceTtsBaseUrl).toBe("https://workspace.cn-beijing.maas.aliyuncs.com/api/v1");
+    expect(env.voiceDefaults).not.toHaveProperty("apiKey");
+    expect(() =>
+      loadRelayRuntimeEnv({ DASHSCOPE_TTS_BASE_URL: "http://bad.example/api/v1" }),
+    ).toThrow("HTTPS");
+  });
+
   it("reads optional Bailian voice defaults", () => {
     const env = loadRelayRuntimeEnv({
       BAILIAN_REGION: "intl",
       BAILIAN_ASR_MODEL: "qwen3-asr-flash-realtime-2026-02-10",
-      BAILIAN_TTS_MODEL: "cosyvoice-v3-flash",
-      BAILIAN_TTS_VOICE: "longanyang",
+      BAILIAN_TTS_MODEL: "qwen-audio-3.1-tts-plus",
+      BAILIAN_TTS_VOICE: "longanlingxin_v3.1",
     });
 
     expect(env.voiceDefaults).toEqual({
       region: "intl",
       asrModel: "qwen3-asr-flash-realtime-2026-02-10",
-      ttsModel: "cosyvoice-v3-flash",
-      ttsVoice: "longanyang",
+      ttsModel: "qwen-audio-3.1-tts-plus",
+      ttsVoice: "longanlingxin_v3.1",
     });
   });
 });

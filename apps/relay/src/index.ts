@@ -23,6 +23,8 @@ Environment:
   DATA_DIR             Relay persistence directory; empty disables persistence
   LOG_LEVEL            Log level (default: info)
   HEARTBEAT_INTERVAL   Proxy/client heartbeat interval in ms (default: 30000)
+  DASHSCOPE_API_KEY    Default Bailian key for Voice Pilot
+  DASHSCOPE_TTS_BASE_URL  Optional Beijing workspace HTTPS API base ending in /api/v1
 `);
 }
 
@@ -54,6 +56,8 @@ const relay = createRelayServer({
   allowedOrigins: env.allowedOrigins,
   chaos: env.chaos,
   voiceDefaults: env.voiceDefaults,
+  voiceApiKey: env.voiceApiKey,
+  voiceTtsBaseUrl: env.voiceTtsBaseUrl,
 });
 
 relay.httpServer.listen(env.port, () => {

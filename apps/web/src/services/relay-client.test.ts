@@ -1122,8 +1122,8 @@ describe("RelayClient request handling", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 5,
       },
     });
@@ -1138,8 +1138,8 @@ describe("RelayClient request handling", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
         turnIdleSeconds: 5,
       },
       error: undefined,
@@ -1153,8 +1153,8 @@ describe("RelayClient request handling", () => {
       apiKey: "sk-secret",
       region: "cn",
       asrModel: "qwen3-asr-flash-realtime",
-      ttsModel: "cosyvoice-v3-flash",
-      ttsVoice: "longwan",
+      ttsModel: "qwen-audio-3.1-tts-plus",
+      ttsVoice: "xunanchuan_v3.1",
       turnIdleSeconds: 5,
     });
     const requestId = sentRequestId(ws);
@@ -1168,8 +1168,8 @@ describe("RelayClient request handling", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longwan",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "xunanchuan_v3.1",
         turnIdleSeconds: 5,
       },
     });
@@ -1181,8 +1181,8 @@ describe("RelayClient request handling", () => {
         apiKey: "sk-secret",
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longwan",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "xunanchuan_v3.1",
         turnIdleSeconds: 5,
       },
     });
@@ -1193,8 +1193,8 @@ describe("RelayClient request handling", () => {
         configured: true,
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longwan",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "xunanchuan_v3.1",
         turnIdleSeconds: 5,
       },
       error: undefined,
@@ -1257,8 +1257,8 @@ describe("RelayClient request handling", () => {
       apiKey: "sk-secret",
       region: "cn",
       asrModel: "qwen3-asr-flash-realtime",
-      ttsModel: "cosyvoice-v3-flash",
-      ttsVoice: "longanyang",
+      ttsModel: "qwen-audio-3.1-tts-plus",
+      ttsVoice: "longanlingxin_v3.1",
     });
     const requestId = sentRequestId(ws);
 
@@ -1279,8 +1279,8 @@ describe("RelayClient request handling", () => {
         apiKey: "sk-secret",
         region: "cn",
         asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "cosyvoice-v3-flash",
-        ttsVoice: "longanyang",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanlingxin_v3.1",
       },
     });
     await expect(promise).resolves.toEqual({

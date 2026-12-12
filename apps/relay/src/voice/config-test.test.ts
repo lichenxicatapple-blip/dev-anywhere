@@ -42,8 +42,8 @@ function baseConfig(overrides: Partial<StoredVoiceConfig> = {}): StoredVoiceConf
     apiKey: "sk-current",
     region: "cn",
     asrModel: "qwen3-asr-flash-realtime",
-    ttsModel: "cosyvoice-v3-flash",
-    ttsVoice: "longanyang",
+    ttsModel: "qwen-audio-3.1-tts-plus",
+    ttsVoice: "longanlingxin_v3.1",
     turnIdleSeconds: 3,
     ...overrides,
   };
@@ -55,16 +55,16 @@ describe("Voice config tester", () => {
       mergeVoiceConfigForTest(baseConfig(), {
         apiKey: "sk-unsaved",
         region: "intl",
-        ttsModel: "cosyvoice-v3-plus",
-        ttsVoice: "longanhuan",
+        ttsModel: "qwen-audio-3.1-tts-plus",
+        ttsVoice: "longanhuan_v3.1",
       }),
     ).toEqual({
       provider: "aliyun-bailian",
       apiKey: "sk-unsaved",
       region: "intl",
       asrModel: "qwen3-asr-flash-realtime",
-      ttsModel: "cosyvoice-v3-plus",
-      ttsVoice: "longanhuan",
+      ttsModel: "qwen-audio-3.1-tts-plus",
+      ttsVoice: "longanhuan_v3.1",
       turnIdleSeconds: 3,
     });
   });
@@ -128,8 +128,8 @@ describe("Voice config tester", () => {
       {
         apiKey: "sk-unsaved",
         region: "intl",
-        model: "cosyvoice-v3-flash",
-        voice: "longanyang",
+        model: "qwen-audio-3.1-tts-plus",
+        voice: "longanlingxin_v3.1",
         sampleRate: 24000,
       },
     ]);

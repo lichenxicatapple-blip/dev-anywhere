@@ -1,6 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  isQwenPlusVoice,
+  QWEN_TTS_DEFAULT_VOICE,
+  QWEN_TTS_PLUS,
   VoiceConfigUpdateSchema,
   VoiceProviderConfigSchema,
   type VoiceConfigUpdate,
@@ -19,6 +22,7 @@ export interface StoredVoiceConfig {
 
 interface VoiceConfigStoreOptions {
   dataDir?: string;
+  environmentApiKey?: string;
   defaults?: Partial<Omit<StoredVoiceConfig, "provider" | "apiKey">>;
 }
 
@@ -32,15 +36,16 @@ const DEFAULT_STORED_CONFIG: StoredVoiceConfig = {
   provider: "aliyun-bailian",
   region: "cn",
   asrModel: "qwen3-asr-flash-realtime",
-  ttsModel: "cosyvoice-v3-flash",
-  ttsVoice: "longanyang",
+  ttsModel: QWEN_TTS_PLUS,
+  ttsVoice: QWEN_TTS_DEFAULT_VOICE,
   turnIdleSeconds: 3,
 };
 
-function redacted(config: StoredVoiceConfig): VoiceProviderConfig {
+function redacted(config: StoredVoiceConfig, environmentApiKey?: string): VoiceProviderConfig {
   return VoiceProviderConfigSchema.parse({
     provider: config.provider,
-    configured: Boolean(config.apiKey),
+    configured: Boolean(config.apiKey || environmentApiKey),
+    ...(!config.apiKey && environmentApiKey ? { apiKeyFromEnv: true } : {}),
     region: config.region,
     asrModel: config.asrModel,
     ttsModel: config.ttsModel,
@@ -49,11 +54,11 @@ function redacted(config: StoredVoiceConfig): VoiceProviderConfig {
   });
 }
 
-function mergeDefaults(defaults: VoiceConfigStoreOptions["defaults"]): StoredVoiceConfig {
-  return {
-    ...DEFAULT_STORED_CONFIG,
-    ...defaults,
-  };
+// Voice IDs are model-specific. Migrate at read time and persist on the next save.
+function storedVoice(config: Partial<StoredVoiceConfig>, fallback: string): string {
+  if (config.ttsModel && config.ttsModel !== QWEN_TTS_PLUS) return QWEN_TTS_DEFAULT_VOICE;
+  if (typeof config.ttsVoice !== "string") return fallback;
+  return isQwenPlusVoice(config.ttsVoice) ? config.ttsVoice : QWEN_TTS_DEFAULT_VOICE;
 }
 
 function parseStoredConfig(raw: unknown, fallback: StoredVoiceConfig): StoredVoiceConfig {
@@ -71,12 +76,8 @@ function parseStoredConfig(raw: unknown, fallback: StoredVoiceConfig): StoredVoi
     ...(typeof candidate.asrModel === "string" && candidate.asrModel.length > 0
       ? { asrModel: candidate.asrModel }
       : {}),
-    ...(typeof candidate.ttsModel === "string" && candidate.ttsModel.length > 0
-      ? { ttsModel: candidate.ttsModel }
-      : {}),
-    ...(typeof candidate.ttsVoice === "string" && candidate.ttsVoice.length > 0
-      ? { ttsVoice: candidate.ttsVoice }
-      : {}),
+    ttsModel: QWEN_TTS_PLUS,
+    ttsVoice: storedVoice(candidate, fallback.ttsVoice),
     ...(typeof candidate.turnIdleSeconds === "number" &&
     Number.isSafeInteger(candidate.turnIdleSeconds) &&
     candidate.turnIdleSeconds > 0
@@ -86,7 +87,7 @@ function parseStoredConfig(raw: unknown, fallback: StoredVoiceConfig): StoredVoi
 }
 
 export function createVoiceConfigStore(options: VoiceConfigStoreOptions = {}): VoiceConfigStore {
-  const fallback = mergeDefaults(options.defaults);
+  const fallback = parseStoredConfig(options.defaults, DEFAULT_STORED_CONFIG);
   const filePath = options.dataDir ? join(options.dataDir, "voice-config.json") : null;
   let memoryConfig: StoredVoiceConfig = fallback;
 
@@ -111,7 +112,7 @@ export function createVoiceConfigStore(options: VoiceConfigStoreOptions = {}): V
 
   return {
     read() {
-      return redacted(load());
+      return redacted(load(), options.environmentApiKey);
     },
     update(update) {
       const parsed = VoiceConfigUpdateSchema.parse(update);
@@ -127,11 +128,17 @@ export function createVoiceConfigStore(options: VoiceConfigStoreOptions = {}): V
         ...(parsed.ttsVoice ? { ttsVoice: parsed.ttsVoice } : {}),
         ...(parsed.turnIdleSeconds ? { turnIdleSeconds: parsed.turnIdleSeconds } : {}),
       };
+      if (next.ttsModel !== QWEN_TTS_PLUS || !isQwenPlusVoice(next.ttsVoice)) {
+        throw new Error("当前音色不可用，请刷新后重新选择");
+      }
       save(next);
-      return redacted(next);
+      return redacted(next, options.environmentApiKey);
     },
     readSecret() {
-      return load();
+      const config = load();
+      return config.apiKey || !options.environmentApiKey
+        ? config
+        : { ...config, apiKey: options.environmentApiKey };
     },
   };
 }

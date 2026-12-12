@@ -62,7 +62,11 @@ export function handleVoiceConfigControl(
       return true;
     }
 
-    const config = { ...store.readSecret(), ...(msg.region ? { region: msg.region } : {}) };
+    const config = {
+      ...store.readSecret(),
+      ...(msg.region ? { region: msg.region } : {}),
+      ...(msg.apiKey ? { apiKey: msg.apiKey } : {}),
+    };
     let provider;
     try {
       provider = providers.current(config);

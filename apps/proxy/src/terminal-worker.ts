@@ -62,7 +62,7 @@ class TerminalWorker {
     const bootstrap = this.bootstrap;
     const codexDirectory =
       bootstrap.kind === "agent" && bootstrap.provider === "codex"
-        ? await CodexTerminalDirectory.prepare(bootstrap.args, bootstrap.cwd, process.env)
+        ? CodexTerminalDirectory.prepare(bootstrap.args, bootstrap.cwd, process.env)
         : undefined;
     if (this.exiting) return;
     this.setupSocketHandlers(this.socket);

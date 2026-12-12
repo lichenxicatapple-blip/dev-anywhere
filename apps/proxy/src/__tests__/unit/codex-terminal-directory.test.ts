@@ -1,16 +1,72 @@
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   CodexTerminalDirectory,
   codexTitleThreadPrefix,
   readCodexTerminalCwd,
 } from "#src/common/codex-terminal-directory.js";
+import { spawnCommand } from "#src/common/command-launch.js";
+
+vi.mock("#src/common/command-launch.js", () => ({
+  spawnCommand: vi.fn(() => {
+    throw new Error("Unexpected Codex subprocess");
+  }),
+}));
 
 const id = "01a254a5-0180-7652-8489-873e20000001";
 const second = "01a254a5-0180-7652-8489-873e30000002";
 const title = (id: string) => `project | ${id.slice(0, 29)}...`;
 
 describe("Codex terminal directory", () => {
+  it.each([[], ["resume", id], ["fork", id], ["-m", "model", "--", "prompt"]])(
+    "leaves transport selection to Codex without starting or probing a server (case %#)",
+    (...args) => {
+      const observer = CodexTerminalDirectory.prepare(args, process.cwd(), {
+        CODEX_BIN: process.execPath,
+      });
+      expect(spawnCommand).not.toHaveBeenCalled();
+      expect(observer?.launchArgs(args)).toEqual([
+        "-c",
+        'tui.terminal_title=["current-dir","session-id"]',
+        ...args,
+      ]);
+    },
+  );
+
+  it("tracks native /cd from complete title fields without needing a shared server", () => {
+    const home = resolve("home");
+    const read = vi.fn();
+    const report = vi.fn();
+    const observer = new CodexTerminalDirectory(read, home);
+    observer.observeTitle("~/other", report);
+    observer.observeTitle("Working directory changed to: /other", report);
+    expect(report).not.toHaveBeenCalled();
+    observer.observeTitle(`~ | ${id}`, report);
+    observer.observeTitle(`~/my project | ${second.slice(0, 29)}...`, report);
+    observer.observeTitle(`${resolve("other")} | ${second}`, report);
+    expect(report.mock.calls).toEqual([[home], [join(home, "my project")], [resolve("other")]]);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("does not report clipped or incomplete directories when there is no shared server", async () => {
+    const read = vi.fn().mockRejectedValue(new Error("No control socket"));
+    const report = vi.fn();
+    const observer = new CodexTerminalDirectory(read);
+    observer.observeTitle(`~/a-long-folder... | ${id}`, report);
+    await Promise.resolve();
+    expect(read).toHaveBeenCalledWith(id, expect.any(AbortSignal));
+    expect(report).not.toHaveBeenCalled();
+    observer.dispose();
+  });
+
+  it("does not change a custom execution server", () => {
+    expect(
+      CodexTerminalDirectory.prepare([], process.cwd(), {
+        CODEX_EXEC_SERVER_URL: "wss://example.com",
+      }),
+    ).toBeUndefined();
+  });
+
   it("accepts Codex's full and shortened thread fields on terminal titles", () => {
     expect(codexTitleThreadPrefix(title(id))).toBe(id.slice(0, 29));
     expect(codexTitleThreadPrefix(id)).toBe(id);
@@ -78,7 +134,7 @@ describe("Codex terminal directory", () => {
     ["--add-dir", "/extra"],
     ["app-server"],
     ["-c", 'model_provider="other"'],
-  ])("preserves explicit CLI routing and backend options (%s)", async (...args) => {
-    expect(await CodexTerminalDirectory.prepare(args, process.cwd(), {})).toBeUndefined();
+  ])("preserves explicit CLI routing and backend options (%s)", (...args) => {
+    expect(CodexTerminalDirectory.prepare(args, process.cwd(), {})).toBeUndefined();
   });
 });

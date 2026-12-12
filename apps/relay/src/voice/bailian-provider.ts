@@ -17,6 +17,8 @@ import type { StoredVoiceConfig } from "./config-store.js";
 import type { VoiceProviderAdapter } from "./provider.js";
 
 interface BailianVoiceProviderOptions {
+  dataDir?: string;
+  ttsBaseUrl?: string;
   asrClientFactory?: (config: BailianAsrConfig) => BailianAsrClient;
   ttsClientFactory?: (config: BailianTtsConfig) => BailianTtsClient;
   capabilitiesProvider?: VoiceCapabilitiesProvider;
@@ -32,9 +34,15 @@ export function createBailianVoiceProvider(
   options: BailianVoiceProviderOptions = {},
 ): VoiceProviderAdapter {
   const asrClientFactory = options.asrClientFactory ?? createBailianAsrClient;
-  const ttsClientFactory = options.ttsClientFactory ?? createBailianTtsClient;
+  const ttsClientFactory =
+    options.ttsClientFactory ??
+    ((config: BailianTtsConfig) => createBailianTtsClient(config, { baseUrl: options.ttsBaseUrl }));
   const capabilitiesProvider =
-    options.capabilitiesProvider ?? createBailianVoiceCapabilitiesProvider();
+    options.capabilitiesProvider ??
+    createBailianVoiceCapabilitiesProvider({
+      baseUrl: options.ttsBaseUrl,
+      dataDir: options.dataDir,
+    });
   const configTester =
     options.configTester ??
     createBailianVoiceConfigTester({

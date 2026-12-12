@@ -107,8 +107,22 @@ export function handleVoiceTtsConnection(
   let activeStats: ActiveTtsStats | null = null;
 
   function ensureProvider(): { client: VoiceTtsProviderClient; config: StoredVoiceConfig } | null {
-    if (provider && providerConfig) return { client: provider, config: providerConfig };
     const config = store.readSecret();
+    if (provider && providerConfig) {
+      if (
+        config.provider === providerConfig.provider &&
+        config.region === providerConfig.region &&
+        config.apiKey === providerConfig.apiKey &&
+        config.ttsModel === providerConfig.ttsModel &&
+        config.ttsVoice === providerConfig.ttsVoice
+      ) {
+        return { client: provider, config };
+      }
+      const previous = provider;
+      provider = null;
+      providerConfig = null;
+      previous.close();
+    }
     if (!config.apiKey) {
       sendJson(ws, {
         type: "error",
@@ -117,15 +131,18 @@ export function handleVoiceTtsConnection(
       });
       return null;
     }
-    provider = providers.current(config).createTtsClient(config, {
+    const client = providers.current(config).createTtsClient(config, {
       sampleRate: 24000,
     });
+    provider = client;
     providerConfig = config;
-    provider.on("started", () => {
+    client.on("started", () => {
+      if (client !== provider) return;
       if (activeStats) logger.info(statsLogFields(activeStats), "Voice TTS started");
       sendJson(ws, { type: "started", requestId: activeRequestId });
     });
-    provider.on("audio", (chunk) => {
+    client.on("audio", (chunk) => {
+      if (client !== provider) return;
       if (activeStats) {
         if (activeStats.firstAudioAt === null) activeStats.firstAudioAt = nowMs();
         activeStats.audioBytes += chunk.byteLength;
@@ -133,13 +150,15 @@ export function handleVoiceTtsConnection(
       }
       if (ws.readyState === WebSocket.OPEN) ws.send(chunk);
     });
-    provider.on("finished", () => {
+    client.on("finished", () => {
+      if (client !== provider) return;
       if (activeStats) logger.info(statsLogFields(activeStats), "Voice TTS finished");
       sendJson(ws, { type: "finished", requestId: activeRequestId });
       activeRequestId = null;
       activeStats = null;
     });
-    provider.on("error", (error) => {
+    client.on("error", (error) => {
+      if (client !== provider) return;
       if (activeStats) {
         logger.warn(
           { ...statsLogFields(activeStats), err: error },
@@ -154,7 +173,8 @@ export function handleVoiceTtsConnection(
       activeRequestId = null;
       activeStats = null;
     });
-    provider.on("closed", (code, reason) => {
+    client.on("closed", (code, reason) => {
+      if (client !== provider) return;
       if (activeStats) {
         logger.warn(
           { ...statsLogFields(activeStats), code, reason },

@@ -53,6 +53,22 @@ Open `http://localhost:3100/` to load the bundled Web client.
 
 For the bundled web client, open the app URL, then paste `RELAY_CLIENT_TOKEN` in Settings -> Relay Token. The token is stored in browser-local storage and appended to `/client` WebSocket connections.
 
+## Voice Pilot
+
+Set `DASHSCOPE_API_KEY` on the Relay for a server-side Bailian key. A key saved in Voice Pilot takes precedence. Clearing the saved key restores the environment key. The Relay never copies the environment key into `voice-config.json` or returns it to the browser. Voice settings and access to the configured account are shared by clients of this Relay.
+
+For Beijing, Qwen synthesis and custom voice discovery use `https://dashscope.aliyuncs.com/api/v1` by default. If your workspace requires a dedicated endpoint, set `DASHSCOPE_TTS_BASE_URL` to `https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api/v1`. Choose a key with access to the same workspace as the voice.
+
+Voice Pilot lists ready voices for the selected model. To display local VoiceCloner names for Beijing Qwen Audio 3.1 TTS Plus voices, optionally put a JSON object mapping aliases to full voice IDs in `$DATA_DIR/voice-aliases.json` on the Relay.
+
+```json
+{
+  "demo-v1": "qwen-audio-3.1-tts-plus-demo-0123456789abcdef0123456789abcdef"
+}
+```
+
+Without a key, local aliases appear as unverified. When a key is available, refresh the list to match aliases against the account catalog. Only the full ID goes to Bailian.
+
 ## TLS
 
 This package serves the complete application over plain HTTP + WS. For production, put it behind nginx / Caddy / Cloudflare for TLS termination. To install or upgrade the turnkey setup (one Docker container + nginx + certbot), run this as root on a Linux VPS, replacing the public domain/IP:

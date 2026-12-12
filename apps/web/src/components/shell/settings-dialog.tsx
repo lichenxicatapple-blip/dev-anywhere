@@ -25,6 +25,7 @@ import { Button } from "@/components/ui/button";
 import { ExpandablePanel } from "@/components/ui/expandable-panel";
 import { Popover, PopoverArrow, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { toast } from "@/components/toast";
+import { ClearCredentialDialog } from "@/components/shell/clear-credential-dialog";
 import { VoiceSettingsPanel } from "@/components/shell/voice-settings-panel";
 import { reconnectRelayClient, relayClientRef } from "@/hooks/use-relay-setup";
 import {
@@ -290,7 +291,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
             relayMuted={relayHealth.kind === "error"}
           />
         ) : view === "relay-token" ? (
-          <RelayTokenPanel saved={relayTokenSaved} />
+          <RelayTokenPanel />
         ) : view === "clients" ? (
           <RelayClientsPanel />
         ) : view === "voice" ? (
@@ -653,9 +654,10 @@ function SettingsSegmentedItem<TValue extends string>({
   );
 }
 
-function RelayTokenPanel({ saved }: { saved: boolean }) {
+function RelayTokenPanel() {
   const inputId = useId();
   const errorId = useId();
+  const [saved, setSaved] = useState(hasStoredRelayClientToken);
   const [tokenInput, setTokenInput] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -677,6 +679,8 @@ function RelayTokenPanel({ saved }: { saved: boolean }) {
       toast.error(message);
       return;
     }
+    setTokenInput("");
+    setSaved(true);
     setError(null);
     toast.success("Relay Token 已保存，正在重新连接");
     reconnect();
@@ -684,6 +688,14 @@ function RelayTokenPanel({ saved }: { saved: boolean }) {
 
   const clearToken = () => {
     clearRelayClientToken();
+    if (hasStoredRelayClientToken()) {
+      setError("Relay Token 清空失败，请检查浏览器存储权限。");
+      return;
+    }
+    setTokenInput("");
+    setSaved(false);
+    setError(null);
+    toast.success("Relay Token 已清空，正在重新连接");
     reconnect();
   };
 
@@ -697,9 +709,14 @@ function RelayTokenPanel({ saved }: { saved: boolean }) {
       }}
     >
       <div className="rounded-md border border-border bg-card/70 p-3" data-slot="relay-token-card">
-        <label htmlFor={inputId} className="text-sm font-medium text-foreground">
-          Token
-        </label>
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={inputId} className="text-sm font-medium text-foreground">
+            Token
+          </label>
+          <span className="text-xs text-muted-foreground" aria-live="polite">
+            {tokenInput.trim() ? "待保存" : saved ? "已保存在此浏览器" : "未设置"}
+          </span>
+        </div>
         <input
           id={inputId}
           type="password"
@@ -712,7 +729,6 @@ function RelayTokenPanel({ saved }: { saved: boolean }) {
           spellCheck={false}
           aria-describedby={error ? errorId : undefined}
           className="mt-2 h-10 w-full rounded-md border border-border bg-background px-3 font-mono text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/75"
-          placeholder="粘贴 token"
         />
         {error ? (
           <p id={errorId} className="mt-2 text-xs text-destructive">
@@ -722,9 +738,15 @@ function RelayTokenPanel({ saved }: { saved: boolean }) {
       </div>
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
         {saved ? (
-          <Button type="button" variant="outline" onClick={clearToken}>
-            清空
-          </Button>
+          <ClearCredentialDialog
+            title="清空 Relay Token？"
+            description="将删除此浏览器保存的 Token 并立即重连。如果服务器需要认证，你需要重新输入 Token。"
+            onConfirm={clearToken}
+          >
+            <Button type="button" variant="outline">
+              清空
+            </Button>
+          </ClearCredentialDialog>
         ) : null}
         <Button type="submit" disabled={!tokenInput.trim()}>
           保存

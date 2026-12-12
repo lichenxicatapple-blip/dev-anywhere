@@ -321,6 +321,10 @@ Updating or restarting the Proxy preserves web-preview links, and simulator vide
 
 When you cannot keep watching the screen, use Voice Pilot to talk with your coding agent. It turns your speech into text, sends it to the agent, and reads replies aloud. You can also approve actions, request a progress summary, or hear the last reply again. Say “exit Voice Pilot” to leave voice mode; keyboard and touch controls remain available throughout.
 
+In **Settings → Voice Pilot**, choose the region for your Bailian API key. Voice Pilot uses Qwen Audio 3.1 TTS Plus. Older CosyVoice configurations automatically switch to the Long An Lingxin system voice and retain the key, region, recognition model and pause duration. Enter a key, refresh the voice list, choose a system or personal voice, and test it before saving. Refreshing and testing leave the saved key unchanged.
+
+Personal voices include ready voices created in Bailian or VoiceCloner that match the selected model and are accessible to the key. Clients connected to the same Relay share voice settings. See the [Relay guide](./apps/relay/README.md#voice-pilot) for server keys, workspace URLs and local aliases.
+
 ![A real Voice Pilot interaction](./docs/assets/readme-voice-pilot.gif)
 
 ### Access across devices
