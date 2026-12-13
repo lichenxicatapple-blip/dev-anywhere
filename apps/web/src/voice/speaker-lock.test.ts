@@ -18,8 +18,8 @@ class Socket {
     this.onmessage?.({ data: JSON.stringify(data) });
   }
 }
-const profile = vi.hoisted(() => ({ load: vi.fn(), save: vi.fn() }));
-vi.mock("./speaker-profile", () => ({ profileForSession: () => profile }));
+const loadSpeakerSample = vi.hoisted(() => vi.fn());
+vi.mock("./speaker-profile", () => ({ loadSpeakerSample }));
 function speak(lock: SpeakerLock, frames = 19) {
   lock.start();
   for (let i = 0; i < frames; i++)
@@ -30,7 +30,7 @@ async function setup(saved = true) {
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", Socket);
   Socket.sockets = [];
-  profile.load.mockResolvedValue(saved ? new Uint8Array(96000) : undefined);
+  loadSpeakerSample.mockResolvedValue(saved ? new Uint8Array(96000) : undefined);
   const options = {
     url: "wss://relay.example/voice/speaker",
     state: vi.fn(),
@@ -58,26 +58,69 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 describe("speaker lock", () => {
-  it("stores only a verified phrase and never posts enrollment to chat", async () => {
-    const { lock, ready, state, final } = await setup(false);
+  it("can verify a fresh recording in settings and close without starting a chat turn", () => {
+    vi.stubGlobal("WebSocket", Socket);
+    Socket.sockets = [];
+    const verified = vi.fn();
+    const lock = new SpeakerLock({
+      url: "wss://relay.example/voice/speaker",
+      state: vi.fn(),
+      verified,
+      failed: vi.fn(),
+    });
+    lock.resume();
+    speak(lock, 170);
+    const ws = Socket.sockets[0];
+    ws.onopen?.();
+    expect(verified).not.toHaveBeenCalled();
+    ws.message({ type: "ready" });
+    expect(ws.close).toHaveBeenCalledOnce();
+    expect(verified).toHaveBeenCalledOnce();
+    expect(verified.mock.calls[0][0].length).toBe(170 * 640);
+    expect(loadSpeakerSample).not.toHaveBeenCalled();
+    speak(lock, 180);
+    expect(ws.send).toHaveBeenCalledOnce();
+    expect(Socket.sockets).toHaveLength(1);
+  });
+  it("never enrolls a speaker from chat audio if the recording disappears", async () => {
+    const { lock, state, failed, final } = await setup(false);
+    expect(state).toHaveBeenLastCalledWith("failed");
+    expect(failed).toHaveBeenCalledWith("phrase");
+    speak(lock, 165);
+    expect(Socket.sockets).toHaveLength(0);
+    expect(final).not.toHaveBeenCalled();
+    lock.dispose();
+  });
+  it("pauses instead of requesting a new recording when the saved sample is rejected", async () => {
+    const { lock, state, failed, final } = await setup();
+    Socket.sockets[0].message({ type: "error", code: "phrase" });
+    expect(state).toHaveBeenLastCalledWith("failed");
+    expect(failed).toHaveBeenCalledWith("phrase");
+    await vi.advanceTimersByTimeAsync(3000);
+    speak(lock, 165);
+    expect(Socket.sockets).toHaveLength(1);
+    expect(final).not.toHaveBeenCalled();
+    lock.dispose();
+  });
+  it("rejects a short recording in settings without sending it for verification", () => {
+    vi.stubGlobal("WebSocket", Socket);
+    Socket.sockets = [];
+    const state = vi.fn();
+    const lock = new SpeakerLock({
+      url: "wss://relay.example/voice/speaker",
+      state,
+      verified: vi.fn(),
+      failed: vi.fn(),
+    });
+    lock.resume();
     speak(lock);
     expect(state).toHaveBeenLastCalledWith("too-short");
-    await vi.advanceTimersByTimeAsync(0);
-    speak(lock, 165);
-    Socket.sockets[0].message({ type: "error", code: "phrase" });
-    expect(profile.save).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(0);
-    speak(lock, 165);
-    const ws = await ready();
-    expect(ws.send.mock.calls[0][0].byteLength).toBe(165 * 640);
-    expect(profile.save).toHaveBeenCalledOnce();
-    expect(final).not.toHaveBeenCalled();
+    expect(Socket.sockets).toHaveLength(0);
     lock.dispose();
   });
   it("waits for the last utterance and accepts multiple smart turns including a delayed tail", async () => {
     const { lock, ready, checking, final } = await setup();
     const ws = await ready();
-    expect(profile.save).not.toHaveBeenCalled();
     speak(lock);
     speak(lock);
     expect(ws.send.mock.calls.slice(1, 5).map(([b]) => b.byteLength)).toEqual([

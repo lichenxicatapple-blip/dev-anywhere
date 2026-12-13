@@ -222,6 +222,9 @@ importers:
       lucide-react:
         specifier: ^1.8.0
         version: 1.8.0(react@19.2.5)
+      ptmaker-kws-zh-en:
+        specifier: 1.0.1
+        version: 1.0.1
       radix-ui:
         specifier: ^1.4.3
         version: 1.4.3(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
@@ -5269,6 +5272,9 @@ packages:
 
   prr@1.0.1:
     resolution: {integrity: sha512-yPw4Sng1gWghHQWj0B3ZggWUm4qVbPwPFcRG8KyxiU7J2OHFSoEHKS+EZ3fv5l1t9CyCiop6l/ZYeWbrgoQejw==}
+
+  ptmaker-kws-zh-en@1.0.1:
+    resolution: {integrity: sha512-hW8Xj/KG4fXFn3pgmlSbeoVJrsGu9DV+nDMHpTDL0VLnw5cC3ofY6Lfh0b829KZFn5+rMfqxnt6QVXY3no0hog==}
 
   pump@3.0.4:
     resolution: {integrity: sha512-VS7sjc6KR7e1ukRFhQSY5LM2uBWAUPiOPa/A3mkKmiMwSmRFUITt0xuj+/lesgnCv+dPIEYlkzrcyXgquIHMcA==}
@@ -11533,6 +11539,8 @@ snapshots:
 
   prr@1.0.1:
     optional: true
+
+  ptmaker-kws-zh-en@1.0.1: {}
 
   pump@3.0.4:
     dependencies:

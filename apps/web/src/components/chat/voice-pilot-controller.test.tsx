@@ -346,6 +346,144 @@ describe("VoicePilotController", () => {
     vi.unstubAllGlobals();
   });
 
+  it("pauses through the ASR fallback without a local worker and resumes by button", async () => {
+    vi.stubGlobal("Worker", undefined);
+    useVoicePilotStore.getState().enable("s1");
+    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    ttsSocket().open();
+    await waitForListeningReady();
+    emitMicSpeechChunk();
+    await finishMicSpeech("暂停语音助手。");
+    await waitFor(() =>
+      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
+        phase: "standby",
+        wakeStatus: "unavailable",
+        enabled: true,
+      }),
+    );
+    expect(asrSocket().readyState).toBe(FakeWebSocket.CLOSED);
+    expect(ttsSocket().readyState).toBe(FakeWebSocket.CLOSED);
+    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
+    act(() => {
+      useChatStore.getState().appendAssistantText("s1", "这段话不应补播。");
+      useChatStore.getState().markTurnComplete("s1");
+    });
+    act(() => useVoicePilotStore.getState().requestResume("s1"));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(4));
+    for (const socket of FakeWebSocket.instances.slice(2)) socket.open();
+    await waitFor(() =>
+      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
+    );
+    expect(createSpeechCapture).toHaveBeenCalledTimes(2);
+    expect(sendEnvelope).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances.slice(2).flatMap(socketControlTypes)).not.toContain("speak");
+  });
+
+  it.each(["reply", "approval"])(
+    "interrupts %s playback locally and only accepts a fresh wake hit from standby",
+    async (kind) => {
+      const worker = {
+        postMessage: vi.fn(),
+        terminate: vi.fn(),
+        onmessage: null as ((e: { data: unknown }) => void) | null,
+      };
+      vi.stubGlobal(
+        "Worker",
+        class {
+          constructor() {
+            return worker;
+          }
+        },
+      );
+      const emit = (data: unknown) => act(() => worker.onmessage?.({ data }));
+      const lastMode = () =>
+        worker.postMessage.mock.calls
+          .map(([msg]) => msg)
+          .filter((msg) => msg.type === "listen")
+          .at(-1);
+      useVoicePilotStore.getState().enable("s1");
+      render(<VoicePilotController sessionId="s1" />);
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+      emit({ type: "ready" });
+      asrSocket().open();
+      ttsSocket().open();
+      await waitForListeningReady();
+      act(() => {
+        if (kind === "approval") {
+          useChatStore.getState().addApprovalRequest("s1", {
+            requestId: "toolu_1",
+            toolName: "Bash",
+            input: { command: "pnpm test" },
+            status: "pending",
+          });
+          return;
+        }
+        useChatStore.getState().appendAssistantText("s1", "我正在播报一条消息。");
+        useChatStore.getState().markTurnComplete("s1");
+      });
+      await waitFor(() => expect(socketControlTypes(ttsSocket())).toContain("speak"));
+      await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
+      const pause = lastMode();
+      expect(pause.command).toBe("pause");
+      emit({ ...pause, type: "hit" });
+      await waitFor(() =>
+        expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
+          phase: "standby",
+          wakeStatus: "ready",
+        }),
+      );
+      expect(playerStop).toHaveBeenCalled();
+      expect(asrSocket().readyState).toBe(FakeWebSocket.CLOSED);
+      expect(ttsSocket().readyState).toBe(FakeWebSocket.CLOSED);
+      const resume = lastMode();
+      expect(resume.command).toBe("resume");
+      emit({ ...resume, type: "hit", generation: pause.generation });
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("standby");
+      speechCaptureCallbacks().onFrame({
+        pcm: new Uint8Array(3200),
+        speechProbability: 1,
+        activityLevel: 1,
+      });
+      expect(worker.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        type: "audio",
+        generation: resume.generation,
+      });
+      emit({ ...resume, type: "hit" });
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(4));
+      for (const socket of FakeWebSocket.instances.slice(2)) socket.open();
+      if (kind === "approval") {
+        await waitFor(() =>
+          expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
+        );
+        await waitFor(() =>
+          expect(FakeWebSocket.instances.slice(2).flatMap(socketControlTypes)).toContain("speak"),
+        );
+      }
+      expect(sendEnvelope).not.toHaveBeenCalled();
+      expect(sendControl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("stays disconnected if the chat is remounted during standby", async () => {
+    useVoicePilotStore.getState().enable("s1");
+    const view = render(<VoicePilotController sessionId="s1" />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    asrSocket().open();
+    ttsSocket().open();
+    await waitForListeningReady();
+    act(() => useVoicePilotStore.getState().requestPause("s1"));
+    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("standby");
+    view.unmount();
+    render(<VoicePilotController sessionId="s1" />);
+    await act(flushMicrotasks);
+    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("suspended");
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(sendEnvelope).not.toHaveBeenCalled();
+  });
+
   it("sends exactly one separate close notice without touching the typed draft", async () => {
     useVoicePilotStore.getState().enable("s1");
     render(<VoicePilotController sessionId="s1" />);

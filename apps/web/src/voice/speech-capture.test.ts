@@ -64,6 +64,34 @@ describe("speech capture", () => {
     });
   });
 
+  it("stops safely inside a speech-end callback with frames left in the batch", async () => {
+    const audio = fakeAudioContext();
+    const classifier = fakeClassifier(Array(10).fill(true));
+    const capture = await createSpeechCapture(
+      {
+        source: { kind: "microphone" },
+        onFrame: vi.fn(),
+        onSpeechStart: vi.fn(),
+        onSpeechEnd: () => {
+          void capture.stop();
+        },
+      },
+      {
+        createVad: vi.fn().mockResolvedValue(classifier),
+        getUserMedia: vi.fn().mockResolvedValue(audio.stream),
+        createAudioContext: () => audio.context,
+        fetch: vi.fn(),
+      },
+    );
+    await capture.start();
+    audio.processor.onaudioprocess?.({
+      inputBuffer: { getChannelData: () => new Float32Array(320 * 44) },
+    } as unknown as AudioProcessingEvent);
+    await capture.stop();
+    expect(classifier.process).toHaveBeenCalledTimes(40);
+    expect(audio.stopTrack).toHaveBeenCalledOnce();
+  });
+
   it("frames microphone PCM and emits sustained speech transitions", async () => {
     const audio = fakeAudioContext();
     const classifier = fakeClassifier([...Array(10).fill(true), ...Array(30).fill(false)]);

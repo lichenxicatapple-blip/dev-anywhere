@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { routeVoiceText } from "./voice-command-router";
 
 describe("routeVoiceText", () => {
+  it("reserves the complete voice control phrases without swallowing ordinary requests", () => {
+    const context = { phase: "listening" } as const;
+    expect(routeVoiceText("暂停 语音助手。", context)).toEqual({
+      kind: "command",
+      command: { type: "pause" },
+    });
+    expect(routeVoiceText("继续语音助手！", context)).toEqual({
+      kind: "command",
+      command: { type: "resume" },
+    });
+    for (const text of ["暂停", "继续", "暂时不要暂停语音助手", "继续语音输入"]) {
+      expect(routeVoiceText(text, context)).toEqual({ kind: "agentText", text });
+    }
+  });
+
   it("routes exit phrases even when ASR adds surrounding speech", () => {
     expect(routeVoiceText("退出语音助手", { phase: "listening" })).toEqual({
       kind: "command",

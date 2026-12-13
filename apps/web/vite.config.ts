@@ -180,8 +180,12 @@ export default defineConfig({
       },
       workbox: {
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
-        // HEIC decoding is optional and large; fetch it only when native decoding fails.
-        globIgnores: ["**/heic-preview.worker-*.js"],
+        // Keep optional codecs and the local voice model out of initial app downloads.
+        globIgnores: [
+          "**/heic-preview.worker-*.js",
+          "**/sherpa-onnx-*",
+          "**/voice-keyword.worker-*.js",
+        ],
         importScripts: ["notification-sw.js", "direct-download-sw.js"],
         navigateFallback: "/index.html",
         // relay 接口不进 SPA 兜底, 避免 SW 把 WS 握手/API 错导到 index.html
@@ -196,6 +200,15 @@ export default defineConfig({
         ],
         // 字体走 runtime cache: 体积大, 变更少, 不预缓存免占包
         runtimeCaching: [
+          {
+            urlPattern: ({ url, sameOrigin }) =>
+              sameOrigin && /^\/assets\/(sherpa-onnx-|voice-keyword\.worker-)/.test(url.pathname),
+            handler: "CacheFirst",
+            options: {
+              cacheName: "dev-anywhere-voice-keywords",
+              expiration: { maxEntries: 10, purgeOnQuotaError: true },
+            },
+          },
           {
             urlPattern: /^\/fonts\/.*\.(woff2|woff|ttf|otf|css)$/,
             handler: "CacheFirst",

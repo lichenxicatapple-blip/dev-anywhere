@@ -2,6 +2,42 @@ import { describe, expect, it } from "vitest";
 import { createVoicePilotSessionMachine } from "./voice-pilot-session-machine";
 
 describe("VoicePilotSessionMachine", () => {
+  it.each(["listening", "waiting", "speaking", "approval"] as const)(
+    "enters standby from %s, ignores stale callbacks and reconnects only on resume",
+    (phase) => {
+      const machine = createVoicePilotSessionMachine();
+      machine.hydrateReadyForTest(phase);
+      expect(machine.send({ type: "standbyRequested" })).toEqual({
+        phase: "standby",
+        effects: [{ type: "cancelTurnBuffer" }, { type: "enterStandby" }],
+      });
+      for (const event of [
+        { type: "asrFinal", text: "允许" },
+        { type: "approvalArrived", requestId: "r1" },
+        { type: "providerError", error: "socket closed" },
+        { type: "agentBecameIdle" },
+        { type: "ttsFinished" },
+        { type: "enableRequested" },
+      ] as const) {
+        expect(machine.send(event)).toEqual({ phase: "standby", effects: [] });
+      }
+      expect(machine.send({ type: "resumeRequested" }).phase).toBe("starting");
+      expect(machine.send({ type: "ttsReady" }).phase).toBe("starting");
+    },
+  );
+
+  it("suspends local wake listening when backgrounded and stays suspended on remount", () => {
+    const machine = createVoicePilotSessionMachine();
+    machine.hydrateReadyForTest("standby");
+    expect(machine.send({ type: "suspendRequested" })).toMatchObject({
+      phase: "suspended",
+      effects: expect.arrayContaining([{ type: "releaseWakeLock" }, { type: "suspendRuntime" }]),
+    });
+    const restored = createVoicePilotSessionMachine("suspended");
+    expect(restored.send({ type: "enableRequested" })).toEqual({ phase: "suspended", effects: [] });
+    expect(restored.send({ type: "resumeRequested" }).phase).toBe("starting");
+  });
+
   it("starts capture after ASR and TTS are ready", () => {
     const machine = createVoicePilotSessionMachine();
 

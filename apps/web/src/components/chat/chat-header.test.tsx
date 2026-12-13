@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
+  hasSpeakerSample,
   requestVoiceConfig,
   uploadFile,
   toastError,
@@ -16,6 +17,7 @@ const {
   voicePilotWakeLockDisable,
   wakeLockState,
 } = vi.hoisted(() => ({
+  hasSpeakerSample: vi.fn(),
   requestVoiceConfig: vi.fn(),
   uploadFile: vi.fn(),
   toastError: vi.fn(),
@@ -36,6 +38,8 @@ const {
     toggle: vi.fn(async () => undefined),
   },
 }));
+
+vi.mock("@/voice/speaker-profile", () => ({ hasSpeakerSample }));
 
 vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: { requestVoiceConfig, uploadFile },
@@ -104,6 +108,7 @@ describe("ChatHeader PTY upload menu", () => {
         })),
       },
     });
+    hasSpeakerSample.mockReset().mockResolvedValue(true);
     requestVoiceConfig.mockReset();
     requestVoiceConfig.mockResolvedValue({
       config: {
@@ -166,6 +171,7 @@ describe("ChatHeader PTY upload menu", () => {
       ptyAutoYesBySessionKey: {},
     });
     useAppStore.setState({
+      voiceSpeakerLock: false,
       ptyFontSize: 14,
       chatContentFontSize: 14,
       selectedProxyId: "proxy-1",
@@ -946,55 +952,70 @@ describe("ChatHeader PTY upload menu", () => {
     expect(onFind).toHaveBeenCalledTimes(1);
   });
 
-  it("lets JSON sessions toggle Voice Pilot from the overflow menu", async () => {
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
+  it.each([false, true])(
+    "starts Voice Pilot with the configured speaker lock (%s)",
+    async (locked) => {
+      useAppStore.setState({ voiceSpeakerLock: locked });
+      useSessionStore.setState({
+        sessions: [
+          {
+            sessionId: "s1",
+            kind: "agent",
+            mode: "json",
+            provider: "claude",
+            state: "idle",
+            cwd: "/tmp/project",
+            lastActive: 1,
+          },
+        ],
+      });
+      render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
+
+      const menuTrigger = screen.getByRole("button", { name: "会话操作" });
+      fireEvent.keyDown(menuTrigger, { key: "Enter" });
+
+      const item = await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" });
+      fireEvent.click(item);
+
+      const dialog = await screen.findByRole("dialog");
+      await waitFor(() => expect(document.activeElement).toBe(dialog));
+      expect(screen.queryByRole("switch", { name: "声纹锁定" })).toBeNull();
+      expect(screen.queryByText(/接下来请听我的声音/)).toBeNull();
+      expect(hasSpeakerSample).toHaveBeenCalledTimes(locked ? 1 : 0);
+      expect(screen.getByText("持续聆听并保持屏幕常亮。")).toBeVisible();
+      expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
+
+      fireEvent.click(screen.getByRole("button", { name: "开启 Voice Pilot" }));
+
+      await waitFor(() =>
+        expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
+          enabled: true,
+          speaker: locked ? "loading" : "off",
+          phase: "starting",
+        }),
+      );
+      expect(prepareVoicePlayback).toHaveBeenCalledTimes(1);
+      expect(voiceAudioSessionAcquire).toHaveBeenCalledWith("capture");
+      expect(voiceAudioSessionRelease).toHaveBeenCalledTimes(1);
+      expect(voicePilotWakeLockEnable).toHaveBeenCalledWith("voice-pilot:s1");
+      expect(voicePilotWakeLockDisable).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the microphone off when speaker lock is on but the recording is missing", async () => {
+    useAppStore.setState({ voiceSpeakerLock: true });
+    hasSpeakerSample.mockResolvedValueOnce(false);
+    useSessionStore.setState({ sessions: [] });
     render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-
-    const item = await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" });
-    fireEvent.click(item);
-
-    const dialog = await screen.findByRole("dialog");
-    await waitFor(() => expect(document.activeElement).toBe(dialog));
-    const speakerLock = screen.getByRole("switch", { name: "声纹锁定" });
-    expect(speakerLock).toHaveAttribute("aria-checked", "false");
-    fireEvent.click(speakerLock);
-    expect(speakerLock).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByText(/请独自朗读/)).toBeVisible();
-    expect(screen.getByText(/接下来请听我的声音/)).toBeVisible();
-    fireEvent.click(speakerLock);
-    expect(
-      screen.getByText(/开启后会持续聆听并保持屏幕常亮.*关闭时会单独发一条消息/),
-    ).not.toBeNull();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
-
-    fireEvent.click(screen.getByRole("button", { name: "开启 Voice Pilot" }));
-
+    fireEvent.keyDown(screen.getByRole("button", { name: "会话操作" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" }));
     await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        enabled: true,
-        phase: "starting",
-      }),
+      expect(toastInfo).toHaveBeenCalledWith("请在「设置 → Voice Pilot」录入声纹或关闭声纹锁定。"),
     );
-    expect(prepareVoicePlayback).toHaveBeenCalledTimes(1);
-    expect(voiceAudioSessionAcquire).toHaveBeenCalledWith("capture");
-    expect(voiceAudioSessionRelease).toHaveBeenCalledTimes(1);
-    expect(voicePilotWakeLockEnable).toHaveBeenCalledWith("voice-pilot:s1");
-    expect(voicePilotWakeLockDisable).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
+    expect(useAppStore.getState().voiceSpeakerLock).toBe(true);
   });
 
   it("shows a toast and keeps Voice Pilot disabled when voice settings are missing", async () => {

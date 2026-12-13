@@ -1,5 +1,5 @@
 import type { VoiceSpeechFrame } from "./speech-capture";
-import { profileForSession } from "./speaker-profile";
+import { loadSpeakerSample } from "./speaker-profile";
 
 export const SPEAKER_PHRASE = "你好，接下来请听我的声音，和我一起完成今天的工作。";
 export type SpeakerState =
@@ -16,12 +16,16 @@ export type SpeakerState =
 type Options = {
   url: string;
   state: (state: SpeakerState) => void;
-  cue: (success: boolean) => Promise<void>;
-  checking: (active: boolean) => void;
-  final: (text: string) => void;
-  interrupted: () => void;
-  failed: () => void;
-};
+  failed: (reason?: string) => void;
+} & (
+  | { verified: (sample: Uint8Array) => void }
+  | {
+      cue: () => Promise<void>;
+      checking: (active: boolean) => void;
+      final: (text: string) => void;
+      interrupted: () => void;
+    }
+);
 const PRE_ROLL = 16;
 const MAX_FRAMES = 500;
 function concat(frames: VoiceSpeechFrame[]) {
@@ -37,9 +41,7 @@ function concat(frames: VoiceSpeechFrame[]) {
 // One realtime session per active pilot. Only VAD-confirmed speech and its
 // short pre-roll leave the browser. A registration never becomes a chat turn.
 export class SpeakerLock {
-  private readonly profile = profileForSession();
   private sample?: Uint8Array;
-  private saved = false;
   private ws?: WebSocket;
   private timer?: ReturnType<typeof setTimeout>;
   private resultTimer?: ReturnType<typeof setTimeout>;
@@ -55,14 +57,13 @@ export class SpeakerLock {
   private pending = 0;
   private generation = 0;
   constructor(private readonly options: Options) {}
-  async load() {
-    const sample = await this.profile.load();
-    if (this.disposed) return;
-    this.sample = sample;
-    this.saved = Boolean(sample);
+  private get session() {
+    return "verified" in this.options ? undefined : this.options;
   }
-  get hasSample() {
-    return Boolean(this.sample);
+  async load() {
+    const sample = await loadSpeakerSample();
+    if (this.disposed) sample?.fill(0);
+    else this.sample = sample;
   }
   get ready() {
     return this.connected;
@@ -72,6 +73,11 @@ export class SpeakerLock {
     this.active = true;
     this.retry = 0;
     if (!this.sample) {
+      // Only the settings recorder may enroll a speaker from live audio.
+      if (this.session) {
+        this.failed("phrase");
+        return;
+      }
       this.listening = true;
       this.options.state("enrolling");
       return;
@@ -89,7 +95,7 @@ export class SpeakerLock {
     this.frames = [];
     this.generation++;
     clearTimeout(this.resultTimer);
-    this.options.checking(false);
+    this.session?.checking(false);
     // Do not allow a late result from an interrupted turn to enter an approval.
     if (this.pending || this.speaking || !this.connected) this.disconnect();
     this.speaking = false;
@@ -114,9 +120,9 @@ export class SpeakerLock {
     this.ws = undefined;
     ws?.close();
   }
-  private failed(permanent = false) {
+  private failed(reason?: string) {
     // Discard an incomplete command before releasing the submission timer.
-    if (this.active && (this.speaking || this.pending)) this.options.interrupted();
+    if (this.active && (this.speaking || this.pending)) this.session?.interrupted();
     this.generation++;
     this.disconnect();
     this.frames = [];
@@ -126,14 +132,14 @@ export class SpeakerLock {
     this.awaiting = false;
     this.pending = 0;
     if (!this.active) return;
-    this.options.checking(false);
-    if (!permanent && this.retry < 2) {
+    this.session?.checking(false);
+    if (reason !== "origin" && reason !== "config" && reason !== "phrase" && this.retry < 2) {
       this.options.state("retrying");
       this.timer = setTimeout(() => this.connect(), 1000 * ++this.retry);
       return;
     }
     this.options.state("failed");
-    this.options.failed();
+    this.options.failed(reason);
   }
   private connect() {
     if (!this.active || this.ws || !this.sample) return;
@@ -162,33 +168,35 @@ export class SpeakerLock {
         return;
       }
       if (msg?.type === "error") {
-        if (msg.code === "phrase") {
+        if (msg.code === "phrase" && !this.session) {
           this.disconnect();
           this.sample?.fill(0);
           this.sample = undefined;
-          this.saved = false;
           this.retry = 0;
-          this.prompt(false);
+          this.options.state("too-short");
           return;
         }
-        this.failed(msg.code === "origin" || msg.code === "config");
+        this.failed(msg.code);
         return;
       }
       if (msg?.type === "ready" && !this.connected) {
         clearTimeout(this.timer);
+        if ("verified" in this.options && this.sample) {
+          // Settings only needs a validated recording. Close before accepting any speech.
+          const sample = this.sample.slice();
+          this.dispose();
+          this.options.verified(sample);
+          return;
+        }
         this.connected = true;
         this.retry = 0;
-        if (!this.saved && this.sample) {
-          void this.profile.save(this.sample);
-          this.saved = true;
-        }
-        this.prompt(true);
+        this.signalReady();
         return;
       }
       if (!this.active || !this.listening || !this.connected || !this.awaiting) return;
       if (msg?.type === "final" && typeof msg.text === "string" && msg.text.trim()) {
         this.options.state("locked");
-        this.options.final(msg.text);
+        this.session?.final(msg.text);
       } else if (msg?.type === "ignored") {
         this.options.state("unmatched");
       } else return;
@@ -201,14 +209,14 @@ export class SpeakerLock {
   }
   private settle() {
     this.pending = 0;
-    this.options.checking(false);
+    this.session?.checking(false);
   }
-  private prompt(success: boolean) {
+  private signalReady() {
     const generation = ++this.generation;
     this.listening = false;
-    this.options.state(success ? "locked" : "too-short");
-    void this.options
-      .cue(success)
+    this.options.state("locked");
+    void this.session
+      ?.cue()
       .catch(() => {})
       .then(() => {
         if (this.active && generation === this.generation) this.listening = true;
@@ -230,7 +238,7 @@ export class SpeakerLock {
       clearTimeout(this.resultTimer);
       this.answered = false;
       this.awaiting = true;
-      this.options.checking(true);
+      this.session?.checking(true);
       this.flush();
     }
   }
@@ -241,7 +249,7 @@ export class SpeakerLock {
       const frames = this.frames;
       this.frames = [];
       if (frames.length < 150 || frames.filter((f) => f.speechProbability > 0.5).length < 90) {
-        this.prompt(false);
+        this.options.state("too-short");
         return;
       }
       this.sample = concat(frames);

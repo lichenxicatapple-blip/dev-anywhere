@@ -67,6 +67,9 @@ vi.mock("@/voice/pcm-stream-player", () => ({
 import { createBundledBailianVoiceCapabilities } from "@dev-anywhere/shared";
 import { SettingsDialog } from "./settings-dialog";
 import { useAppStore } from "@/stores/app-store";
+import * as speakerEnrollment from "@/voice/speaker-enrollment";
+import { SPEAKER_PHRASE } from "@/voice/speaker-lock";
+import { useSpeakerProfile } from "@/voice/speaker-profile";
 
 const SAFARI_MACINTOSH_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.5 Safari/605.1.15";
@@ -120,6 +123,7 @@ function chooseVoiceSetting(label: string, optionName: string) {
 describe("SettingsDialog", () => {
   afterEach(() => {
     cleanup();
+    useSpeakerProfile.setState(useSpeakerProfile.getInitialState());
     restoreCurrentDeviceHints();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -331,8 +335,63 @@ describe("SettingsDialog", () => {
     expect(localStorage.getItem("dev_anywhere_voiceSpeakerLock")).toBe("1");
     expect(useAppStore.getState().voiceSpeakerLock).toBe(true);
     expect(updateVoiceConfig).not.toHaveBeenCalled();
+    expect(await screen.findByText("请先保存百炼密钥和地域。")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "开始录音" })).toBeNull();
     fireEvent.click(toggle);
     expect(localStorage.getItem("dev_anywhere_voiceSpeakerLock")).toBe("0");
+  });
+
+  it("hides a saved voice while speaker lock is off and reuses it when enabled again", async () => {
+    render(<SettingsDialog open onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
+    const toggle = await screen.findByRole("switch", { name: "声纹锁定" });
+    act(() => useSpeakerProfile.setState({ saved: true }));
+    fireEvent.click(toggle);
+    expect(screen.getByText("已绑定")).toBeVisible();
+    fireEvent.click(toggle);
+    expect(screen.queryByText("已绑定")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重新录入" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "删除录音" })).toBeNull();
+    expect(screen.getByRole("button", { name: "录音说明" })).toBeVisible();
+    expect(useSpeakerProfile.getState().saved).toBe(true);
+    fireEvent.click(toggle);
+    expect(screen.getByText("已绑定")).toBeVisible();
+    expect(screen.getByRole("button", { name: "重新录入" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "删除录音" })).toBeVisible();
+    fireEvent.click(toggle);
+  });
+
+  it("shows the reading prompt only while the microphone is recording", async () => {
+    const { config } = await requestVoiceConfig();
+    requestVoiceConfig.mockResolvedValueOnce({ config: { ...config, configured: true } });
+    const record = vi
+      .spyOn(speakerEnrollment, "recordSpeaker")
+      .mockImplementationOnce((signal, setPhase) => {
+        setPhase("permission");
+        return new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      });
+    render(<SettingsDialog open onOpenChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
+    const toggle = await screen.findByRole("switch", { name: "声纹锁定" });
+    fireEvent.click(toggle);
+    const start = await screen.findByRole("button", { name: "开始录音" });
+    expect(screen.queryByText(SPEAKER_PHRASE)).toBeNull();
+    fireEvent.click(start);
+    expect(screen.getByText("正在打开麦克风")).toBeVisible();
+    expect(screen.queryByText(SPEAKER_PHRASE)).toBeNull();
+    const [signal, setPhase] = record.mock.calls[0];
+    act(() => setPhase("recording"));
+    expect(screen.getByText("请朗读以下文字")).toBeVisible();
+    expect(screen.getByText(SPEAKER_PHRASE)).toBeVisible();
+    act(() => setPhase("verifying"));
+    expect(screen.getByText("正在验证")).toBeVisible();
+    expect(screen.queryByText(SPEAKER_PHRASE)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(signal.aborted).toBe(true);
+    expect(screen.getByRole("button", { name: "开始录音" })).toBeEnabled();
+    fireEvent.click(toggle);
   });
 
   it("shows the Voice Pilot settings entry with a subtitle", () => {
@@ -673,7 +732,7 @@ describe("SettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
 
     expect(screen.getByRole("heading", { name: "设置 Voice Pilot" })).not.toBeNull();
-    expect(screen.getByText("连接语音服务后，即可以语音交互的形式驱动会话。")).not.toBeNull();
+    expect(screen.getByText("设置语音识别、音色和声纹。")).toHaveClass("sr-only");
     expect(screen.getByText("阿里云百炼")).not.toBeNull();
     await waitFor(() => expect(requestVoiceConfig).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(requestVoiceCapabilities).toHaveBeenCalledWith({ region: "cn" }));

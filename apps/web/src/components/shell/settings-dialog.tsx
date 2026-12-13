@@ -1,4 +1,3 @@
-import { SpeakerOptions } from "../chat/speaker-options";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
@@ -13,7 +12,6 @@ import {
   KeyRound,
   LogOut,
   Monitor,
-  Fingerprint,
   RefreshCw,
   Server,
   SunMoon,
@@ -109,7 +107,7 @@ function settingsViewDescription(view: SettingsView): string {
   if (view === "version") return "Web 与 Relay 服务器版本。";
   if (view === "relay-token") return "连接受保护的 Relay 服务器，保存后立即重连。";
   if (view === "clients") return "管理当前连接的 Web 客户端。";
-  return "连接语音服务后，即可以语音交互的形式驱动会话。";
+  return "设置语音识别、音色和声纹。";
 }
 
 export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
@@ -126,8 +124,6 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   const setThemePreference = useAppStore((s) => s.setThemePreference);
   const ptyScrollTraceEnabled = useAppStore((s) => s.ptyScrollTraceEnabled);
   const setPtyScrollTraceEnabled = useAppStore((s) => s.setPtyScrollTraceEnabled);
-  const speakerLock = useAppStore((s) => s.voiceSpeakerLock);
-  const setSpeakerLock = useAppStore((s) => s.setVoiceSpeakerLock);
   const [view, setView] = useState<SettingsView>("menu");
   const [previousOpen, setPreviousOpen] = useState(open);
   const [relayHealth, setRelayHealth] = useState<RelayHealthState>({ kind: "idle" });
@@ -266,16 +262,23 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                 >
                   <ArrowLeft className="size-4" aria-hidden="true" />
                 </Button>
-                <div className="min-w-0 space-y-1.5 pt-0.5 text-left">
+                <div
+                  className={cn(
+                    "min-w-0 space-y-1.5 pt-0.5 text-left",
+                    view === "voice" && "self-center",
+                  )}
+                >
                   <DialogTitle>{settingsViewTitle(view)}</DialogTitle>
-                  <DialogDescription className="max-w-[28rem] leading-5">
+                  <DialogDescription
+                    className={cn("max-w-[28rem] leading-5", view === "voice" && "sr-only")}
+                  >
                     {settingsViewDescription(view)}
                   </DialogDescription>
                 </div>
               </div>
               {view === "voice" ? (
                 <div
-                  className="mr-4 mt-3.5 border-t border-border/70"
+                  className="mr-4 mt-2 border-t border-border/70"
                   data-slot="voice-settings-header-divider"
                 />
               ) : null}
@@ -299,16 +302,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
         ) : view === "clients" ? (
           <RelayClientsPanel />
         ) : view === "voice" ? (
-          <VoiceSettingsPanel scrollRef={voiceScrollRef}>
-            <SettingsToggleItem
-              icon={<Fingerprint className="size-4" />}
-              label="声纹锁定"
-              detail="下次开启 Voice Pilot 时使用百炼实时说话人增强。"
-              checked={speakerLock}
-              onCheckedChange={setSpeakerLock}
-            />
-            <SpeakerOptions settings enabled={speakerLock} />
-          </VoiceSettingsPanel>
+          <VoiceSettingsPanel scrollRef={voiceScrollRef} />
         ) : (
           <SettingsMainView
             relayTokenSaved={relayTokenSaved}

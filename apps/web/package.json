@@ -27,6 +27,7 @@
     "highlight.js": "^11.11.1",
     "jmuxer": "2.1.3",
     "lucide-react": "^1.8.0",
+    "ptmaker-kws-zh-en": "1.0.1",
     "radix-ui": "^1.4.3",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

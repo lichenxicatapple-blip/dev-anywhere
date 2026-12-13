@@ -41,14 +41,10 @@ function transact(action: Action, sample?: Uint8Array): Promise<Uint8Array | und
 }
 interface Profile {
   saved: boolean;
-  replace: boolean;
-  remember: boolean;
   notice: string;
 }
 export const useSpeakerProfile = create<Profile>(() => ({
   saved: false,
-  replace: false,
-  remember: false,
   notice: "",
 }));
 
@@ -66,36 +62,32 @@ export async function loadSpeakerSample() {
     return undefined;
   }
 }
+export async function hasSpeakerSample() {
+  const sample = await loadSpeakerSample();
+  sample?.fill(0);
+  return Boolean(sample);
+}
 export async function deleteSpeakerSample() {
   ++revision;
   try {
     await transact("delete");
     useSpeakerProfile.setState({
       saved: false,
-      replace: false,
-      remember: false,
-      notice: "已删除本机录音。",
+      notice: "",
     });
   } catch {
     useSpeakerProfile.setState({ notice: "删除失败，请检查浏览器存储权限。" });
   }
 }
-export function profileForSession() {
+export async function saveSpeakerSample(sample: Uint8Array) {
   const current = revision;
-  const { replace, remember } = useSpeakerProfile.getState();
-  return {
-    load: async () => (replace ? undefined : loadSpeakerSample()),
-    save: async (sample: Uint8Array) => {
-      if (current !== revision || (!replace && !remember)) return;
-      try {
-        await transact("save", sample);
-        if (current === revision) {
-          ++revision;
-          useSpeakerProfile.setState({ saved: true, replace: false, remember: false, notice: "" });
-        }
-      } catch {
-        useSpeakerProfile.setState({ notice: "本次可以使用，浏览器未能保存新录音。" });
-      }
-    },
-  };
+  try {
+    await transact("save", sample);
+    if (current !== revision) return false;
+    ++revision;
+    useSpeakerProfile.setState({ saved: true, notice: "" });
+    return true;
+  } catch {
+    return false;
+  }
 }

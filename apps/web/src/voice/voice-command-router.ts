@@ -2,6 +2,8 @@ import type { VoicePilotPhase } from "./voice-pilot-store";
 
 export type VoiceCommand =
   | { type: "repeat" }
+  | { type: "pause" }
+  | { type: "resume" }
   | { type: "exit" }
   | { type: "approve_once" }
   | { type: "approve_always" }
@@ -46,6 +48,12 @@ function normalizeCommandText(text: string): string {
   return text.trim().replace(/[。！？!?，,\s]+$/u, "");
 }
 
+export function voiceModeCommand(text: string): "pause" | "resume" | undefined {
+  const phrase = normalizeCommandText(text).replace(/\s+/gu, "");
+  if (phrase === "暂停语音助手") return "pause";
+  if (phrase === "继续语音助手") return "resume";
+}
+
 function approvalCommandText(text: string): string {
   const normalized = normalizeCommandText(text);
   const parts = normalized
@@ -65,6 +73,8 @@ function matchApprovalCommand(text: string): VoiceCommand | undefined {
 export function routeVoiceText(text: string, context: VoiceRouteContext): VoiceRouteResult {
   const raw = text.trim();
   const normalized = normalizeCommandText(raw);
+  const mode = voiceModeCommand(raw);
+  if (mode) return { kind: "command", command: { type: mode } };
   const approvalCommand =
     context.approvalPromptActive === true ? matchApprovalCommand(raw) : undefined;
   if (approvalCommand) {

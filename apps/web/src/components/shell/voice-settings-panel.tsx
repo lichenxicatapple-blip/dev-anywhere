@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { ClearCredentialDialog } from "@/components/shell/clear-credential-dialog";
+import { SpeakerOptions } from "@/components/chat/speaker-options";
 import { Button } from "@/components/ui/button";
 import { voiceAudioSession, type VoiceAudioSessionLease } from "@/voice/browser-audio-session";
 import { PcmStreamPlayer } from "@/voice/pcm-stream-player";
@@ -85,7 +86,7 @@ function FieldBlock({
   help?: string | null;
 }) {
   return (
-    <div className="block min-w-0 rounded-lg border border-border/75 bg-card/55 p-3.5 transition-colors focus-within:border-ring/55 focus-within:bg-card/75 sm:p-3">
+    <div className="block min-w-0">
       <span className="block text-[13px] font-medium leading-none text-muted-foreground">
         {label}
       </span>
@@ -126,7 +127,7 @@ function ChoiceField({
 
   return (
     <div
-      className="min-w-0 rounded-lg border border-border/75 bg-card/55 p-3.5 sm:p-3"
+      className="min-w-0"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           setOpen(false);
@@ -220,10 +221,9 @@ function ChoiceLabel({ label, muted = false }: { label: string; muted?: boolean 
   );
 }
 
-export function VoiceSettingsPanel({
-  scrollRef,
-  children,
-}: { scrollRef?: Ref<HTMLDivElement>; children?: ReactNode } = {}) {
+export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivElement> } = {}) {
+  const [recording, setRecording] = useState(false);
+  const [savedRegion, setSavedRegion] = useState(DEFAULT_CONFIG.region);
   const [config, setConfig] = useState<VoiceProviderConfig>(DEFAULT_CONFIG);
   const [turnIdleSecondsInput, setTurnIdleSecondsInput] = useState(
     String(DEFAULT_CONFIG.turnIdleSeconds),
@@ -262,6 +262,7 @@ export function VoiceSettingsPanel({
           return;
         }
         setConfig(result.config);
+        setSavedRegion(result.config.region);
         setTurnIdleSecondsInput(String(result.config.turnIdleSeconds));
         setApiKey("");
         setClearApiKey(false);
@@ -377,7 +378,7 @@ export function VoiceSettingsPanel({
   );
   const turnIdleSecondsMessage = parsedTurnIdleSeconds ? null : "请输入正整数秒数";
   const validationMessage = voiceCompatibilityMessage ?? turnIdleSecondsMessage;
-  const actionDisabled = busy || Boolean(validationMessage);
+  const actionDisabled = busy || recording || Boolean(validationMessage);
   const regionOptions: ChoiceOption[] = useMemo(
     () => [
       { value: "cn", label: "中国大陆" },
@@ -465,6 +466,7 @@ export function VoiceSettingsPanel({
         return;
       }
       setConfig(result.config);
+      setSavedRegion(result.config.region);
       setTurnIdleSecondsInput(String(result.config.turnIdleSeconds));
       setApiKey("");
       setClearApiKey(false);
@@ -595,7 +597,7 @@ export function VoiceSettingsPanel({
       autoComplete="off"
       onSubmit={(event) => {
         event.preventDefault();
-        void handleSave();
+        if (!recording) void handleSave();
       }}
     >
       <div
@@ -607,42 +609,23 @@ export function VoiceSettingsPanel({
           data-slot="voice-settings-scroll"
           ref={scrollRef}
         >
-          <div className="space-y-3" data-slot="voice-settings-fields">
-            <div className="grid gap-2 rounded-lg border border-border/75 bg-card/55 p-3.5 sm:p-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium leading-none text-muted-foreground">
-                    服务商
-                  </div>
-                  <div className="mt-2 truncate text-base font-medium text-foreground md:text-sm">
-                    阿里云百炼
-                  </div>
-                  <div className="mt-1 text-xs text-muted-foreground">
-                    {capabilities.ttsModels.find((model) => model.value === config.ttsModel)?.label}
-                  </div>
-                </div>
-                <span className="shrink-0 rounded-full border border-primary/35 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">
-                  Bailian
-                </span>
-              </div>
+          <div className="space-y-5" data-slot="voice-settings-fields">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+              <span className="text-sm font-medium">阿里云百炼</span>
+              <span className="text-xs text-muted-foreground">
+                {capabilities.ttsModels.find((model) => model.value === config.ttsModel)?.label}
+              </span>
             </div>
-
             <FieldBlock
               label={
                 <span className="flex items-center justify-between gap-2">
-                  <span>阿里云百炼 API Key</span>
+                  <span>API Key</span>
                   <span id={keyStatusId} className="text-xs font-normal" aria-live="polite">
                     {keyStatus()}
                   </span>
                 </span>
               }
-              help={
-                clearApiKey
-                  ? "点击「保存」后清空密钥。"
-                  : config.configured && !apiKey.trim()
-                    ? "留空沿用当前密钥，输入新密钥可替换。"
-                    : null
-              }
+              help={clearApiKey ? "点击「保存」后清空密钥。" : null}
             >
               <div className="flex min-w-0 gap-2">
                 <div className="relative min-w-0 flex-1">
@@ -770,7 +753,19 @@ export function VoiceSettingsPanel({
                 className={`${inputClassName} w-full`}
               />
             </FieldBlock>
-            {children}
+            <div className="border-t border-border/70 pt-2">
+              <SpeakerOptions
+                settings={{
+                  busy,
+                  needsKey:
+                    !config.configured ||
+                    clearApiKey ||
+                    Boolean(apiKey.trim()) ||
+                    config.region !== savedRegion,
+                  setRecording,
+                }}
+              />
+            </div>
           </div>
         </div>
       </div>

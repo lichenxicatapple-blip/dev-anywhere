@@ -19,12 +19,14 @@ export type VoicePilotEffect =
   | { type: "denyTool"; requestId: string }
   | { type: "cleanup" }
   | { type: "suspendRuntime" }
+  | { type: "enterStandby" }
   | { type: "setError"; error: string };
 
 export type VoicePilotEvent =
   | { type: "enableRequested" }
   | { type: "disableRequested" }
   | { type: "suspendRequested" }
+  | { type: "standbyRequested" }
   | { type: "resumeRequested" }
   | { type: "configReady" }
   | { type: "micPermissionGranted" }
@@ -62,11 +64,21 @@ const VOICE_PILOT_TRANSITIONS: Record<VoicePilotPhase, readonly VoicePilotPhase[
   idle: ["starting"],
   starting: ["suspended", "listening", "speaking", "error", "idle"],
   suspended: ["starting", "idle"],
-  listening: ["suspended", "submitting", "waiting", "speaking", "approval", "error", "idle"],
+  standby: ["starting", "suspended", "idle"],
+  listening: [
+    "standby",
+    "suspended",
+    "submitting",
+    "waiting",
+    "speaking",
+    "approval",
+    "error",
+    "idle",
+  ],
   submitting: ["suspended", "waiting", "speaking", "approval", "error", "idle"],
-  waiting: ["suspended", "listening", "speaking", "approval", "error", "idle"],
-  speaking: ["suspended", "waiting", "listening", "approval", "error", "idle"],
-  approval: ["suspended", "waiting", "speaking", "error", "idle"],
+  waiting: ["standby", "suspended", "listening", "speaking", "approval", "error", "idle"],
+  speaking: ["standby", "suspended", "waiting", "listening", "approval", "error", "idle"],
+  approval: ["standby", "suspended", "waiting", "speaking", "error", "idle"],
   error: ["suspended", "idle"],
 };
 
@@ -86,9 +98,11 @@ export interface VoicePilotSessionMachine {
   hydrateReadyForTest(phase: VoicePilotPhase): void;
 }
 
-export function createVoicePilotSessionMachine(): VoicePilotSessionMachine {
+export function createVoicePilotSessionMachine(
+  initial: "idle" | "suspended" = "idle",
+): VoicePilotSessionMachine {
   let fsm = createFSM<VoicePilotPhase>({
-    initial: "idle",
+    initial,
     transitions: VOICE_PILOT_TRANSITIONS,
   });
   let readiness: Readiness = { config: false, mic: false, asr: false, tts: false };
@@ -137,7 +151,16 @@ export function createVoicePilotSessionMachine(): VoicePilotSessionMachine {
         ]);
       }
 
-      if (event.type === "resumeRequested" && fsm.is("suspended")) {
+      if (
+        event.type === "standbyRequested" &&
+        fsm.isIn(["listening", "waiting", "speaking", "approval"])
+      ) {
+        transitionTo("standby");
+        readiness = { config: false, mic: false, asr: false, tts: false };
+        return result([{ type: "cancelTurnBuffer" }, { type: "enterStandby" }]);
+      }
+
+      if (event.type === "resumeRequested" && fsm.isIn(["suspended", "standby"])) {
         transitionTo("starting");
         readiness = { config: false, mic: false, asr: false, tts: false };
         return result([
@@ -146,6 +169,9 @@ export function createVoicePilotSessionMachine(): VoicePilotSessionMachine {
           { type: "requestWakeLock" },
         ]);
       }
+
+      // Late socket callbacks and approvals cannot restart the microphone.
+      if (fsm.isIn(["standby", "suspended"])) return result();
 
       if (event.type === "providerError") {
         transitionTo("error");

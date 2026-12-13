@@ -1,0 +1,71 @@
+ptmaker-kws-zh-en 第三方组件与许可证
+
+本包只放静态资源，供葡萄童创网页与小程序经 CDN 下载。包内文件来自下列开源项目：
+
+1. sherpa-onnx（https://github.com/k2-fsa/sherpa-onnx）
+   sherpa-onnx-kws.js、sherpa-onnx-wasm-kws-main.js、sherpa-onnx-wasm-kws-main.wasm、sherpa-onnx-wasm-kws-main.data
+   由 sherpa-onnx v1.13.8 源码自行编译。
+   许可证：Apache License 2.0，全文见同目录 LICENSE。
+
+2. ONNX Runtime（https://github.com/microsoft/onnxruntime）
+   编译进 sherpa-onnx-wasm-kws-main.wasm。
+   许可证：MIT，原文附在本文件末尾。ONNX Runtime 自带的第三方组件见其仓库的 ThirdPartyNotices.txt。
+
+3. 关键词识别模型 sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20
+   出处：sherpa-onnx 项目发布（https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models）。
+   tokens.txt、en.phone 取自该模型包；encoder.onnx、kws-small.bin、native-io.json 由该模型导出；
+   sherpa-onnx-wasm-kws-main.data 里也打包了这个模型。
+
+4. pinyin-data（https://github.com/mozillazg/pinyin-data）
+   pinyin.json 由其 pinyin.txt 生成。
+   许可证：MIT，原文附在本文件末尾。
+
+----------------------------------------------------------------------
+ONNX Runtime
+
+MIT License
+
+Copyright (c) Microsoft Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----------------------------------------------------------------------
+pinyin-data
+
+The MIT License (MIT)
+
+Copyright (c) 2016 mozillazg
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

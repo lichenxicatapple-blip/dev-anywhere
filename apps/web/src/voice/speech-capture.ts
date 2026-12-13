@@ -203,6 +203,8 @@ export async function createSpeechCapture(
   processor.onaudioprocess = (event) => {
     if (!callbacksEnabled) return;
     slicer.push(event.inputBuffer.getChannelData(0), (samples) => {
+      // Enrollment may stop capture while a batch still has frames left.
+      if (!callbacksEnabled) return;
       const pcm = floatToInt16Pcm(samples);
       const isSpeech = classifier.process(pcm);
       options.onFrame({
@@ -210,6 +212,7 @@ export async function createSpeechCapture(
         speechProbability: isSpeech ? 1 : 0,
         activityLevel: frameActivityLevel(samples),
       });
+      if (!callbacksEnabled) return;
       const transition = gate.push(isSpeech);
       if (transition === "speech-start") options.onSpeechStart();
       if (transition === "speech-end") options.onSpeechEnd();

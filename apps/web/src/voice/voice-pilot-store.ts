@@ -1,3 +1,4 @@
+import type { KeywordStatus } from "./voice-keywords";
 import type { SpeakerState } from "./speaker-lock";
 import { create } from "zustand";
 import { devtools } from "zustand/middleware";
@@ -7,6 +8,7 @@ export type VoicePilotPhase =
   | "idle"
   | "starting"
   | "suspended"
+  | "standby"
   | "listening"
   | "submitting"
   | "waiting"
@@ -24,6 +26,8 @@ export interface VoicePilotState {
   approvalRequestId: string | null;
   activityLevel: number;
   waveform: PcmWaveformBin[];
+  wakeStatus: KeywordStatus;
+  pauseRequestSeq: number;
   resumeRequestSeq: number;
 }
 
@@ -33,6 +37,8 @@ interface VoicePilotStoreState {
   setSpeaker: (sessionId: string, speaker: SpeakerState) => void;
   disable: (sessionId: string) => void;
   markCloseNotified: (sessionId: string) => void;
+  setWakeStatus: (sessionId: string, status: KeywordStatus) => void;
+  requestPause: (sessionId: string) => void;
   requestResume: (sessionId: string) => void;
   setPhase: (sessionId: string, phase: VoicePilotPhase) => void;
   setError: (sessionId: string, error: string) => void;
@@ -55,6 +61,8 @@ export const DEFAULT_VOICE_PILOT_STATE: VoicePilotState = {
   approvalRequestId: null,
   activityLevel: 0,
   waveform: [],
+  wakeStatus: "loading",
+  pauseRequestSeq: 0,
   resumeRequestSeq: 0,
 };
 
@@ -87,6 +95,7 @@ export const useVoicePilotStore = create<VoicePilotStoreState>()(
           ensureSession(state, sessionId, (current) => ({
             ...current,
             enabled: true,
+            wakeStatus: "loading",
             speaker: speakerLock ? "loading" : "off",
             closeNoticePending: false,
             phase: "starting",
@@ -126,6 +135,17 @@ export const useVoicePilotStore = create<VoicePilotStoreState>()(
           ensureSession(state, sessionId, (current) => ({ ...current, closeNoticePending: false })),
         ),
 
+      setWakeStatus: (sessionId, wakeStatus) =>
+        set((state) => ensureSession(state, sessionId, (current) => ({ ...current, wakeStatus }))),
+
+      requestPause: (sessionId) =>
+        set((state) =>
+          ensureSession(state, sessionId, (current) => ({
+            ...current,
+            pauseRequestSeq: current.pauseRequestSeq + 1,
+          })),
+        ),
+
       requestResume: (sessionId) =>
         set((state) =>
           ensureSession(state, sessionId, (current) => ({
@@ -139,6 +159,8 @@ export const useVoicePilotStore = create<VoicePilotStoreState>()(
           ensureSession(state, sessionId, (current) => ({
             ...current,
             phase,
+            wakeStatus:
+              phase === "standby" && current.phase !== phase ? "loading" : current.wakeStatus,
             error: phase === "error" ? current.error : null,
           })),
         ),

@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   encodePcm16ToMuLaw,
   voicePilotMessageId,
   MESSAGE_ENVELOPE_VERSION,
 } from "@dev-anywhere/shared";
 import { relayClientRef } from "@/hooks/use-relay-setup";
-import { getRelayClientToken } from "@/lib/relay-client-token";
+import { toVoiceWsUrl } from "@/voice/voice-ws-url";
 import { useScreenWakeLockScope } from "@/hooks/use-screen-wake-lock";
 import {
   EMPTY_SLICE,
@@ -37,7 +37,9 @@ import { voicePlaybackContext } from "@/voice/voice-playback-context";
 import { speakOnDevice } from "@/voice/local-speech";
 import { prepareSpeechText, speakableReply } from "@/voice/speech-text";
 import { describeToolApprovalForSpeech } from "@/voice/tool-approval-speech";
-import { routeVoiceText, type VoiceCommand } from "@/voice/voice-command-router";
+import { useVoiceKeywords } from "@/voice/use-voice-keywords";
+import type { VoiceKeyword } from "@/voice/voice-keywords";
+import { routeVoiceText, voiceModeCommand, type VoiceCommand } from "@/voice/voice-command-router";
 import { isVoicePilotAgentBusy } from "@/voice/voice-pilot-agent-state";
 import { createVoicePilotEarcon, type VoicePilotEarcon } from "@/voice/voice-pilot-earcon";
 import {
@@ -147,14 +149,6 @@ function browserAudioSessionType(): string | null {
       }
     ).audioSession?.type ?? null
   );
-}
-
-function toVoiceWsUrl(path: "/voice/asr" | "/voice/tts" | "/voice/speaker"): string {
-  const base = new URL(path, window.location.origin);
-  base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  const token = getRelayClientToken();
-  if (token) base.searchParams.set("token", token);
-  return base.toString();
 }
 
 function parseSocketMessage(data: unknown): VoiceSocketMessage | null {
@@ -332,7 +326,9 @@ export function VoicePilotController({
   const sessionMachineRef = useRef<VoicePilotSessionMachine | null>(null);
   const awaitingTurnCompletionRef = useRef(false);
   const observedTurnCompletionVersionRef = useRef(turnCompletionVersion);
+  const lastPauseRequestSeqRef = useRef(pilot.pauseRequestSeq);
   const lastResumeRequestSeqRef = useRef(pilot.resumeRequestSeq);
+  const resumingStandbyRef = useRef(false);
   agentBusyRef.current = agentBusy;
 
   const traceVoice = useCallback(
@@ -380,7 +376,10 @@ export function VoicePilotController({
 
   function ensureSessionMachine(): VoicePilotSessionMachine {
     if (!sessionMachineRef.current) {
-      sessionMachineRef.current = createVoicePilotSessionMachine();
+      const previous = useVoicePilotStore.getState().bySessionId[sessionId]?.phase;
+      sessionMachineRef.current = createVoicePilotSessionMachine(
+        previous === "suspended" || previous === "standby" ? "suspended" : "idle",
+      );
     }
     return sessionMachineRef.current;
   }
@@ -443,14 +442,20 @@ export function VoicePilotController({
         case "stopCapture":
           await stopCapture();
           break;
-        case "beginListening":
+        case "beginListening": {
+          const resuming = resumingStandbyRef.current;
+          resumingStandbyRef.current = false;
           if (shouldCaptureNow()) {
             await beginListening(true);
           } else {
             await stopCapture();
+            if (resuming && voicePilotEnabled() && currentPilotPhase() === "listening") {
+              await playEarcon("listening-start").catch(() => undefined);
+            }
             syncCapturePhaseWithAgentState();
           }
           break;
+        }
         case "playCue":
           await preparePlayback();
           await playEarcon(effect.cue);
@@ -464,7 +469,9 @@ export function VoicePilotController({
           break;
         case "speakText":
         case "speakStatic": {
+          if (currentPilotPhase() === "standby") break;
           await preparePlayback();
+          if (currentPilotPhase() === "standby") break;
           const socket = ttsRef.current;
           if (!socket || socket.readyState !== WebSocket.OPEN) {
             pendingSpeechRef.current.push(effect.text);
@@ -503,7 +510,25 @@ export function VoicePilotController({
         case "cleanup":
           cleanupRuntime();
           break;
+        case "enterStandby": {
+          // Detach every cloud path before acknowledging the pause.
+          const player = playerRef.current;
+          cleanupRuntime(false);
+          spokenApprovalRequestIdRef.current = null;
+          if (player) {
+            try {
+              await player.resume();
+              if (currentPilotPhase() === "standby") {
+                player.enqueue(createVoicePilotEarcon("user-end", TTS_SAMPLE_RATE).pcm);
+              }
+            } catch {
+              // A blocked audio output must not undo a pause.
+            }
+          }
+          break;
+        }
         case "suspendRuntime":
+          stopLocal();
           cleanupRuntime(false);
           break;
         case "setError":
@@ -577,6 +602,35 @@ export function VoicePilotController({
       pilotRef.current.phase
     );
   });
+
+  const handleKeyword = useEventCallback((command: VoiceKeyword) => {
+    if (!voicePilotEnabled() || document.hidden) return;
+    const phase = currentPilotPhase();
+    if (command === "resume") {
+      if (phase !== "standby") return;
+      resumingStandbyRef.current = true;
+      stopLocal();
+      void sendMachineEvent({ type: "resumeRequested" });
+    } else if (["listening", "waiting", "speaking", "approval"].includes(phase)) {
+      void sendMachineEvent({ type: "standbyRequested" });
+    }
+  });
+  // The approval phase spans both reading the prompt and listening for a decision.
+  const [listeningForDecision, setListeningForDecision] = useState(false);
+  const { feed: feedKeyword, stopLocal } = useVoiceKeywords({
+    sessionId,
+    enabled,
+    phase: pilot.phase,
+    listeningForDecision,
+    onKeyword: handleKeyword,
+  });
+
+  useEffect(() => {
+    if (!enabled || pilot.phase !== "standby" || pilot.wakeStatus !== "unavailable") return;
+    const notice = new AbortController();
+    void speakOnDevice("已暂停。语音唤醒不可用，恢复时请点继续。", notice.signal);
+    return () => notice.abort();
+  }, [enabled, pilot.phase, pilot.wakeStatus, sessionId]);
 
   const shouldCaptureNow = useEventCallback((): boolean => {
     const phase = currentPilotPhase();
@@ -661,7 +715,7 @@ export function VoicePilotController({
         const lock = new SpeakerLock({
           url: toVoiceWsUrl("/voice/speaker"),
           state: (state) => store.setSpeaker(sessionId, state),
-          cue: (ok) => playEarcon(ok ? "listening-start" : "playback-interrupted"),
+          cue: () => playEarcon("listening-start"),
           checking: (checking) => turnBufferRef.current?.setCheckingSpeaker(checking),
           interrupted: () => {
             turnBufferRef.current?.cancel();
@@ -707,6 +761,7 @@ export function VoicePilotController({
 
   const stopCapture = useCallback(
     async (originatingStartGeneration?: number): Promise<void> => {
+      setListeningForDecision(false);
       const attemptId = asrAttemptIdRef.current;
       const generation = captureGenerationRef.current + 1;
       captureGenerationRef.current = generation;
@@ -859,6 +914,8 @@ export function VoicePilotController({
     const startPromise = (async () => {
       await captureShutdownRef.current;
       if (captureGenerationRef.current !== generation || !shouldCaptureNow()) return;
+      setListeningForDecision(currentPilotPhase() === "approval");
+      stopLocal();
       const transport = asrTransportRef.current;
       if (!transport) throw new Error("语音识别连接不可用");
       setAudioSessionMode("capture");
@@ -913,6 +970,8 @@ export function VoicePilotController({
             useVoicePilotStore.getState().setActivityLevel(sessionId, 0);
             return;
           }
+          // When locked, only the verified transcript may pause normal listening.
+          if (!speakerGate) feedKeyword(pcm);
           const currentStore = useVoicePilotStore.getState();
           currentStore.setActivityLevel(sessionId, activityLevel);
           currentStore.appendWaveform(
@@ -952,7 +1011,7 @@ export function VoicePilotController({
         details: { source: capture.source, sampleRate: ASR_SAMPLE_RATE },
       });
 
-      if (playStartCue && (!speakerGate?.hasSample || speakerGate.ready)) {
+      if (playStartCue && (!speakerGate || speakerGate.ready)) {
         await preparePlayback();
         await playEarcon("listening-start");
       }
@@ -1042,6 +1101,7 @@ export function VoicePilotController({
     (resetMachine = true) => {
       traceVoice("runtime", "cleanup-started");
       setupGenerationRef.current++;
+      resumingStandbyRef.current = false;
       const captureShutdown = stopCapture();
       if (!resetMachine) speakerLockRef.current?.suspend();
       turnBufferRef.current?.dispose();
@@ -1143,7 +1203,7 @@ export function VoicePilotController({
   }
 
   function enqueueSpeechItem(item: SpeechQueueItem): void {
-    if (!voicePilotEnabled()) return;
+    if (!voicePilotEnabled() || currentPilotPhase() === "standby") return;
     if (activeSpeechRef.current?.key === item.key) return;
     if (speechQueueRef.current.some((queued) => queued.key === item.key)) return;
     speechQueueRef.current.push(item);
@@ -1253,6 +1313,10 @@ export function VoicePilotController({
       const store = useVoicePilotStore.getState();
       // 命令文本不进消息历史: 任何命令路径先丢弃当前轮的 partial 气泡
       discardVoicePartialBubble();
+      if (command.type === "pause" || command.type === "resume") {
+        handleKeyword(command.type);
+        return true;
+      }
       if (command.type === "repeat") {
         speak(pilotRef.current.lastSpokenText || "还没有可以复述的内容。");
         return true;
@@ -1286,7 +1350,7 @@ export function VoicePilotController({
       }
       return true;
     },
-    [discardVoicePartialBubble, sendMachineEvent, sessionId, speak],
+    [discardVoicePartialBubble, handleKeyword, sendMachineEvent, sessionId, speak],
   );
 
   const handleCompletedVoiceTurn = useCallback(
@@ -1311,7 +1375,7 @@ export function VoicePilotController({
       });
       // 文本路径: turnIdleElapsed effect 触发 stopCapture + playCue user-end
       await sendMachineEvent({ type: "turnIdleElapsed" });
-      if (!useVoicePilotStore.getState().bySessionId[sessionId]?.enabled) return;
+      if (!voicePilotEnabled() || !["submitting", "approval"].includes(currentPilotPhase())) return;
       if (approval) {
         traceVoice("runtime", "approval-guidance-requested", {
           details: { chars: route.text.length },
@@ -1329,6 +1393,8 @@ export function VoicePilotController({
     },
     [
       commitRecognizedInput,
+      currentPilotPhase,
+      voicePilotEnabled,
       discardVoicePartialBubble,
       handleCommand,
       sendMachineEvent,
@@ -1342,9 +1408,19 @@ export function VoicePilotController({
     (text: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
+      // Do not wait for the normal end-of-turn delay to stop sending audio.
+      const command = voiceModeCommand(trimmed);
+      if (command) {
+        if (command === "pause") handleKeyword(command);
+        else {
+          turnBufferRef.current?.appendPartial("");
+          discardVoicePartialBubble();
+        }
+        return;
+      }
       void sendMachineEvent({ type: "asrFinal", text: trimmed });
     },
-    [sendMachineEvent],
+    [discardVoicePartialBubble, handleKeyword, sendMachineEvent],
   );
 
   const handleAsrAttemptComplete = useEventCallback(
@@ -1739,7 +1815,9 @@ export function VoicePilotController({
     return () => {
       const store = useVoicePilotStore.getState();
       const previous = store.bySessionId[sessionId];
-      if (
+      if (previous?.enabled && previous.phase === "standby") {
+        store.setPhase(sessionId, "suspended");
+      } else if (
         previous?.enabled &&
         ["loading", "initializing", "retrying", "failed"].includes(previous.speaker)
       ) {
@@ -1778,11 +1856,20 @@ export function VoicePilotController({
 
   useEffect(() => {
     if (!enabled) {
+      lastPauseRequestSeqRef.current = pilot.pauseRequestSeq;
       lastResumeRequestSeqRef.current = pilot.resumeRequestSeq;
       return;
     }
+    if (pilot.pauseRequestSeq !== lastPauseRequestSeqRef.current) {
+      lastPauseRequestSeqRef.current = pilot.pauseRequestSeq;
+      handleKeyword("pause");
+    }
     if (pilot.resumeRequestSeq === lastResumeRequestSeqRef.current) return;
     lastResumeRequestSeqRef.current = pilot.resumeRequestSeq;
+    if (currentPilotPhase() === "standby") {
+      handleKeyword("resume");
+      return;
+    }
     if (currentPilotPhase() !== "suspended") return;
     traceVoice("runtime", "resume-requested");
     void sendMachineEvent({ type: "resumeRequested" }).catch((err: unknown) => {
@@ -1792,6 +1879,8 @@ export function VoicePilotController({
   }, [
     currentPilotPhase,
     enabled,
+    handleKeyword,
+    pilot.pauseRequestSeq,
     pilot.resumeRequestSeq,
     sendMachineEvent,
     sessionId,
@@ -1808,7 +1897,7 @@ export function VoicePilotController({
     const lastAssistant = [...messages]
       .reverse()
       .find((message) => message.role === "assistant" && message.text.trim());
-    if (!assistantHistoryPrimedRef.current) {
+    if (!assistantHistoryPrimedRef.current || currentPilotPhase() === "standby") {
       if (lastAssistant?.text.trim()) {
         spokenAssistantTextByIdRef.current.set(
           lastAssistant.id,
@@ -1841,7 +1930,13 @@ export function VoicePilotController({
   }, [enabled, syncCapturePhaseWithAgentState, turnCompletionVersion]);
 
   useEffect(() => {
-    if (!enabled || pilot.phase === "suspended" || pilot.phase === "starting") return;
+    if (
+      !enabled ||
+      pilot.phase === "suspended" ||
+      pilot.phase === "standby" ||
+      pilot.phase === "starting"
+    )
+      return;
     const approval = firstPendingApproval(pendingApprovals);
     if (!approval) {
       spokenApprovalRequestIdRef.current = null;
