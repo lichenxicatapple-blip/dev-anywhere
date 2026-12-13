@@ -75,6 +75,7 @@ export class RelayHistoryHandlers {
               requestId,
               sessionId: sid,
               ...(before !== undefined ? { before } : {}),
+              error: "消息加载失败",
               messages: [],
               hasMore: false,
             }),

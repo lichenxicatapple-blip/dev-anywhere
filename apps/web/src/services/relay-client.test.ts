@@ -1334,6 +1334,20 @@ describe("RelayClient request handling", () => {
     await expect(promise).rejects.toThrow("历史会话扫描失败");
   });
 
+  it("rejects a history read failure instead of replacing the conversation with an empty page", async () => {
+    const { relay, ws } = createClient();
+    const request = relay.requestSessionMessagesPage("s1");
+    ws.emit({
+      type: "session_history_messages",
+      requestId: sentRequestId(ws),
+      sessionId: "s1",
+      messages: [],
+      hasMore: false,
+      error: "消息加载失败",
+    });
+    await expect(request).rejects.toThrow("消息加载失败");
+  });
+
   it("waits for matching session message responses", async () => {
     const { relay, ws } = createClient();
     const promise = relay.requestSessionMessages("s1");

@@ -52,6 +52,8 @@ import { shouldUseRelayForSmallFile, useAppStore } from "@/stores/app-store";
 import { transferFile } from "@/lib/file-transfer-routes";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+// Allow a provider's 10s history timeout to reach the client before its transport timer expires.
+const HISTORY_PAGE_TIMEOUT_MS = 15_000;
 // Shutting down can require rediscovery, the native command, and confirmation of disconnect.
 const SIMULATOR_SHUTDOWN_TIMEOUT_MS = 60_000;
 const LATENCY_PROBE_TIMEOUT_MS = 3_000;
@@ -1648,7 +1650,7 @@ export class RelayClient {
 
   requestSessionMessages(
     sessionId: string,
-    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    timeoutMs = HISTORY_PAGE_TIMEOUT_MS,
   ): Promise<SessionHistoryMessage[]> {
     return this.requestSessionMessagesPage(sessionId, {}, timeoutMs).then((resp) => resp.messages);
   }
@@ -1656,7 +1658,7 @@ export class RelayClient {
   requestSessionMessagesPage(
     sessionId: string,
     options: { limit?: number; before?: string } = {},
-    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    timeoutMs = HISTORY_PAGE_TIMEOUT_MS,
   ): Promise<SessionHistoryPage> {
     const requestId = nextRequestId("session-messages");
     return this.waitForMessage(
@@ -1677,12 +1679,15 @@ export class RelayClient {
       "读取会话消息超时",
       timeoutMs,
       requestId,
-    ).then((resp) => ({
-      messages: resp.messages,
-      hasMore: resp.hasMore ?? false,
-      ...(resp.nextBefore !== undefined ? { nextBefore: resp.nextBefore } : {}),
-      ...(resp.before !== undefined ? { before: resp.before } : {}),
-    }));
+    ).then((resp) => {
+      if (resp.error) throw new Error(resp.error);
+      return {
+        messages: resp.messages,
+        hasMore: resp.hasMore ?? false,
+        ...(resp.nextBefore !== undefined ? { nextBefore: resp.nextBefore } : {}),
+        ...(resp.before !== undefined ? { before: resp.before } : {}),
+      };
+    });
   }
 
   requestAgentStatuses(

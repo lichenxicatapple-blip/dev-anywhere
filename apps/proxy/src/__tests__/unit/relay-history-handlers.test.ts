@@ -116,6 +116,38 @@ describe("RelayHistoryHandlers pending approval replay", () => {
 });
 
 describe("RelayHistoryHandlers resumed JSON history", () => {
+  it("distinguishes a provider timeout from an empty conversation without exposing details", async () => {
+    mockedReadSessionMessagesPage.mockRejectedValueOnce(
+      new Error("session/load timed out after 10000ms"),
+    );
+    const sent: string[] = [];
+    const handlers = new RelayHistoryHandlers({
+      relaySend: (data) => sent.push(data),
+      sessionManager: {
+        getSession: () => ({ provider: "antigravity", historySessionId: "previous" }),
+      } as never,
+      permissionBroker: new PermissionBroker(),
+      workerRegistry: { replayAssistantSnapshot: vi.fn() } as never,
+    });
+    handlers.onSessionMessagesRequest({
+      type: "session_messages_request",
+      sessionId: "s1",
+      requestId: "get-history",
+    });
+    await vi.waitFor(
+      () =>
+        expect(sent.map((raw) => JSON.parse(raw))).toContainEqual(
+          expect.objectContaining({
+            type: "session_history_messages",
+            sessionId: "s1",
+            requestId: "get-history",
+            error: "消息加载失败",
+          }),
+        ),
+      { timeout: 300 },
+    );
+  });
+
   it("keeps reading the resumed transcript after Claude reports a new active session id", async () => {
     mockedReadSessionMessagesPage.mockImplementation(async (claudeSessionId) => {
       if (claudeSessionId === "resume-native") {

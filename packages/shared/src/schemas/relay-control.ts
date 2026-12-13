@@ -1822,6 +1822,7 @@ const relayControlDefinitions = [
     "session_history_messages",
     {
       ...RequestIdShape,
+      ...RequestErrorShape,
       sessionId: IdSchema,
       before: z.string().optional(),
       messages: z.array(SessionHistoryMessageSchema),

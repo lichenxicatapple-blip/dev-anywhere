@@ -267,7 +267,7 @@ export function createChatMessageHandler(relay: ChatRelay | null): (msg: Inbound
         handlePermissionDecisionResult(msg);
         break;
       case "session_history_messages":
-        if (msg.requestId) break;
+        if (msg.requestId || msg.error) break;
         handleSessionHistoryMessages(msg);
         break;
       case "turn_result":

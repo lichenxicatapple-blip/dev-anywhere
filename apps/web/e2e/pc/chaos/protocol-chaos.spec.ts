@@ -6,6 +6,64 @@ test.describe("protocol chaos", () => {
     await installFakeRelay(page);
   });
 
+  test("distinguishes a failed history load from a genuinely empty session", async ({ page }) => {
+    await selectFakeProxy(page);
+    await page.evaluate(() => {
+      const socket = window.__devAnywhereE2E!.socket!;
+      const emit = socket.emitJson.bind(socket);
+      let attempts = 0;
+      socket.emitJson = (msg) => {
+        if (
+          msg.type === "session_history_messages" &&
+          msg.sessionId === "test-sess" &&
+          ++attempts <= 2
+        ) {
+          emit({ ...msg, error: "消息加载失败" });
+          return;
+        }
+        emit(msg);
+      };
+    });
+    await page.goto(`${BASE_URL}/#/chat/test-sess?mode=json`);
+    await expect(page.getByText("正在加载消息…")).toBeVisible();
+    await expect(page.getByText("消息加载失败")).toBeVisible();
+    await expect(page.getByText("开始对话")).toHaveCount(0);
+    await page.getByRole("button", { name: "重试", exact: true }).click();
+    await expect(page.getByText("开始对话")).toBeVisible();
+  });
+
+  test("keeps cached messages while retrying a failed refresh on return", async ({ page }) => {
+    await selectFakeProxy(page);
+    await page.evaluate(() => {
+      const socket = window.__devAnywhereE2E!.socket!;
+      const emit = socket.emitJson.bind(socket);
+      let attempts = 0;
+      const cached = { role: "user", text: "已有记录", timestamp: Date.now(), cursor: "old" };
+      socket.emitJson = (msg) => {
+        if (msg.type !== "session_history_messages" || msg.sessionId !== "test-sess")
+          return emit(msg);
+        attempts++;
+        if (attempts === 2) return emit({ ...msg, error: "消息加载失败" });
+        const answer = {
+          role: "assistant",
+          text: "最新回复",
+          timestamp: Date.now(),
+          cursor: "new",
+        };
+        emit({ ...msg, messages: attempts === 1 ? [cached] : [cached, answer] });
+      };
+    });
+    const url = `${BASE_URL}/#/chat/test-sess?mode=json`;
+    await page.goto(url);
+    await expect(page.getByText("已有记录")).toBeVisible();
+    await page.goto(`${BASE_URL}/#/sessions`);
+    await expect(page.locator('[data-slot="message-list"]')).toHaveCount(0);
+    await page.goto(url);
+    await expect(page.getByText("已有记录")).toBeVisible();
+    await expect(page.getByText("最新回复")).toBeVisible();
+    await expect(page.getByText("已有记录")).toHaveCount(1);
+  });
+
   test("ignores stale requestId snapshots after the matching resources response has applied", async ({
     page,
   }) => {

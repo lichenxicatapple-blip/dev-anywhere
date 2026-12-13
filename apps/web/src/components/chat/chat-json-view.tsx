@@ -20,6 +20,7 @@ import { FOLLOW_OUTPUT_BOTTOM_THRESHOLD, useFollowOutput } from "@/hooks/use-fol
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useVisualViewportBottomOffset } from "@/hooks/use-visual-viewport";
 import { EmptyState } from "@/components/shell/empty-state";
+import { Button } from "@/components/ui/button";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { getEffectiveChatContentFontSize } from "@/lib/chat-font-size";
 import { estimateChatMessageHeight } from "@/lib/chat-message-size-estimate";
@@ -40,6 +41,7 @@ interface ChatJsonViewProps {
 }
 
 const HISTORY_PAGE_SIZE = 50;
+const HISTORY_RETRY_DELAY_MS = 1_000;
 const HISTORY_LOAD_TOP_THRESHOLD = 96;
 type SearchHistoryMessage = SessionHistoryMessage;
 
@@ -57,6 +59,9 @@ export function ChatJsonView({
   );
   const historyLoading = useChatStore(
     (s) => s.bySessionId[sessionId]?.historyLoading ?? EMPTY_SLICE.historyLoading,
+  );
+  const historyInitialized = useChatStore(
+    (s) => s.bySessionId[sessionId]?.historyInitialized ?? false,
   );
   const followLatestRequest = useChatStore(
     (s) => s.bySessionId[sessionId]?.followLatestRequest ?? EMPTY_SLICE.followLatestRequest,
@@ -115,8 +120,8 @@ export function ChatJsonView({
   const [findHistoryFailed, setFindHistoryFailed] = useState(false);
   const findHistoryLoadGenerationRef = useRef(0);
   const findHistoryLoadingRef = useRef(false);
-  const historyRefreshKeyRef = useRef<string | null>(null);
-  const historyRefreshGenerationRef = useRef(0);
+  const [historyErrorFor, setHistoryErrorFor] = useState<string | null>(null);
+  const [historyRetry, setHistoryRetry] = useState(0);
   const preservePrependRef = useRef<{ previousScrollHeight: number } | null>(null);
   const lastTraceGeometryRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null);
   const traceJsonScrollRef = useRef<
@@ -166,44 +171,61 @@ export function ChatJsonView({
   // 直接 URL 进入 /chat/:id 时, 本 effect 会在 connected/proxyOnline 变 true 后重放
   useEffect(() => {
     const relay = relayClientRef;
-    if (!relay || !sessionId || !connected || !proxyOnline) {
-      historyRefreshKeyRef.current = null;
-      historyRefreshGenerationRef.current += 1;
-      return;
-    }
-    // React StrictMode 会重复执行 effect。每个连接周期只同步一次，连接中断后再开放重试。
-    if (historyRefreshKeyRef.current === sessionId) return;
-    historyRefreshKeyRef.current = sessionId;
-    const refreshGeneration = ++historyRefreshGenerationRef.current;
+    if (!relay || !sessionId || !connected || !proxyOnline) return;
+    let cancelled = false;
+    let pending = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const historySlice = useChatStore.getState().bySessionId[sessionId];
     const isRefresh = historySlice?.historyInitialized === true;
+    // 自动重试也沿用第一次请求的时间，保留等待期间收到的实时消息。
     const refreshStartedAt = Date.now();
-    traceJsonScrollRef.current(isRefresh ? "history-refresh:request" : "history-initial:request");
-    setHistoryLoading(sessionId, true);
-    void relay
-      .requestSessionMessagesPage(sessionId, { limit: HISTORY_PAGE_SIZE })
-      .then((page) => {
-        if (historyRefreshGenerationRef.current !== refreshGeneration) return;
-        traceJsonScrollRef.current(
-          isRefresh ? "history-refresh:response" : "history-initial:response",
-          {
-            historyHasMore: page.hasMore,
-          },
-        );
-        useChatStore.getState().loadHistoryPage(sessionId, {
-          mode: isRefresh ? "refresh" : "replace",
-          messages: page.messages,
-          hasMore: page.hasMore,
-          nextBefore: page.nextBefore,
-          preserveLiveSince: refreshStartedAt,
-        });
-      })
-      .catch(() => {
-        if (historyRefreshGenerationRef.current !== refreshGeneration) return;
-        historyRefreshKeyRef.current = null;
-        useChatStore.getState().setHistoryLoading(sessionId, false);
+    const loadLatest = async (canRetry: boolean) => {
+      if (cancelled) return;
+      traceJsonScrollRef.current(isRefresh ? "history-refresh:request" : "history-initial:request");
+      let page;
+      try {
+        page = await relay.requestSessionMessagesPage(sessionId, { limit: HISTORY_PAGE_SIZE });
+      } catch {
+        if (cancelled) return;
+        if (canRetry) {
+          retryTimer = setTimeout(() => void loadLatest(false), HISTORY_RETRY_DELAY_MS);
+          return;
+        }
+        pending = false;
+        setHistoryErrorFor(sessionId);
+        setHistoryLoading(sessionId, false);
+        return;
+      }
+      if (cancelled) return;
+      pending = false;
+      traceJsonScrollRef.current(
+        isRefresh ? "history-refresh:response" : "history-initial:response",
+        {
+          historyHasMore: page.hasMore,
+        },
+      );
+      useChatStore.getState().loadHistoryPage(sessionId, {
+        mode: isRefresh ? "refresh" : "replace",
+        messages: page.messages,
+        hasMore: page.hasMore,
+        nextBefore: page.nextBefore,
+        preserveLiveSince: refreshStartedAt,
       });
-  }, [sessionId, connected, proxyOnline, setHistoryLoading]);
+    };
+    // 避免 StrictMode 在首次挂载时发出两次请求。
+    queueMicrotask(() => {
+      if (cancelled) return;
+      pending = true;
+      setHistoryErrorFor(null);
+      setHistoryLoading(sessionId, true);
+      void loadLatest(true);
+    });
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      if (pending) setHistoryLoading(sessionId, false);
+    };
+  }, [sessionId, connected, proxyOnline, setHistoryLoading, historyRetry]);
 
   const loadOlderHistory = useCallback(() => {
     const relay = relayClientRef;
@@ -718,11 +740,32 @@ export function ChatJsonView({
     message.id.startsWith(`history-${sessionId}-`),
   );
   const findLoading = Boolean(findQuery) && (findHistoryLoading || historyLoading);
+  const online = connected && proxyOnline;
+  const historyError =
+    historyErrorFor === sessionId && online ? (
+      <div role="status" className="flex items-center justify-center gap-3 py-2 text-sm">
+        {messages.length ? "消息刷新失败" : "消息加载失败"}
+        <Button type="button" variant="outline" onClick={() => setHistoryRetry((n) => n + 1)}>
+          重试
+        </Button>
+      </div>
+    ) : null;
 
   if (messages.length === 0 && !hasPendingApprovals) {
     return (
       <div className="relative h-full">
-        <EmptyState variant="no-messages" />
+        {historyError ? (
+          <div className="grid h-full place-items-center">{historyError}</div>
+        ) : !historyInitialized || historyLoading ? (
+          <div
+            role="status"
+            className="grid h-full place-items-center text-sm text-muted-foreground"
+          >
+            {online ? "正在加载消息…" : "等待连接…"}
+          </div>
+        ) : (
+          <EmptyState variant="no-messages" />
+        )}
         {findOpen ? (
           <ChatFindBar
             query={findQuery}
@@ -742,6 +785,7 @@ export function ChatJsonView({
 
   return (
     <div className="flex flex-col h-full">
+      {historyError}
       <div className="flex-1 relative min-h-0">
         {findOpen ? (
           <ChatFindBar
