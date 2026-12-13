@@ -763,7 +763,7 @@ describe("SettingsDialog", () => {
       });
     });
     expect(await screen.findByText("已保存")).not.toBeNull();
-    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    expect(screen.queryByText("已保存在 Relay")).toBeNull();
     expect(screen.getByLabelText("阿里云百炼 API Key")).toHaveValue("");
     expect(screen.getByLabelText("阿里云百炼 API Key")).toHaveAttribute("placeholder", "••••••••");
     expect(onOpenChange).not.toHaveBeenCalled();
@@ -802,6 +802,7 @@ describe("SettingsDialog", () => {
     expect(footer?.className).toContain("sm:px-5");
     expect(footer?.className).toContain("pt-0");
     expect(fields?.className).not.toContain("pb-");
+    expect(fields?.querySelectorAll(":scope > hr")).toHaveLength(4);
     expect(divider?.className).toContain("border-t");
     expect(divider?.className).toContain("mr-4");
     expect(footerDivider?.className).toContain("border-t");
@@ -867,6 +868,14 @@ describe("SettingsDialog", () => {
     });
     chooseVoiceSetting("语音音色", "龙安朗 · 男 · 动态清爽 · 年龄 20-25");
     const testButton = screen.getByRole("button", { name: "测试" });
+    const voiceGroup = document.querySelector('[data-slot="voice-settings-voice"]');
+    expect(voiceGroup).toContainElement(screen.getByRole("button", { name: "语音音色" }));
+    expect(voiceGroup?.previousElementSibling?.tagName).toBe("HR");
+    expect(voiceGroup?.nextElementSibling?.tagName).toBe("HR");
+    expect(voiceGroup).toContainElement(testButton);
+    expect(document.querySelector('[data-slot="voice-settings-footer"]')).not.toContainElement(
+      testButton,
+    );
     expect(testButton.querySelector("svg")).not.toBeNull();
     fireEvent.click(testButton);
 
@@ -894,7 +903,8 @@ describe("SettingsDialog", () => {
       });
     });
     expect(playerEnqueue).toHaveBeenCalledWith(new Uint8Array([1, 2]));
-    expect(await screen.findByText("正在播放测试音频")).not.toBeNull();
+    expect(voiceGroup).toContainElement(await screen.findByText("正在播放测试音频"));
+    expect(screen.getByRole("button", { name: "语音音色" })).toBeDisabled();
     expect(testButton).toHaveProperty("disabled", true);
     const saveButton = screen.getByRole("button", { name: "保存" });
     expect(saveButton).toHaveProperty("disabled", true);
@@ -903,6 +913,11 @@ describe("SettingsDialog", () => {
     expect(await screen.findByText("测试通过")).not.toBeNull();
     await waitFor(() => expect(testButton).toHaveProperty("disabled", false));
     expect(audioSessionType).toBe("auto");
+    expect(screen.getByRole("button", { name: "语音音色" })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("阿里云百炼 API Key"), {
+      target: { value: "updated-test-key" },
+    });
+    expect(screen.queryByText("测试通过")).toBeNull();
   });
 
   it("does not report a successful voice test when no playable audio is returned", async () => {
@@ -967,20 +982,20 @@ describe("SettingsDialog", () => {
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
 
     fireEvent.click(screen.getByRole("button", { name: "Voice Pilot" }));
-    expect(await screen.findByText("已保存在 Relay")).toBeInTheDocument();
     const keyInput = screen.getByLabelText("阿里云百炼 API Key");
+    await waitFor(() => expect(keyInput).toHaveAttribute("placeholder", "••••••••"));
+    expect(screen.queryByText("已保存在 Relay")).toBeNull();
     expect(keyInput).toHaveValue("");
-    expect(keyInput).toHaveAttribute("placeholder", "••••••••");
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
     expect(screen.getByRole("alertdialog", { name: "清空百炼 API Key？" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    expect(keyInput).toHaveAttribute("placeholder", "••••••••");
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
     fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
     expect(screen.getByText("待清空")).toBeInTheDocument();
     expect(keyInput).not.toHaveAttribute("placeholder");
     fireEvent.click(screen.getByRole("button", { name: "撤销" }));
-    expect(screen.getByText("已保存在 Relay")).toBeInTheDocument();
+    expect(screen.queryByText("待清空")).toBeNull();
     expect(keyInput).toHaveAttribute("placeholder", "••••••••");
     fireEvent.click(screen.getByRole("button", { name: "清空" }));
     fireEvent.click(screen.getByRole("button", { name: "确认清空" }));

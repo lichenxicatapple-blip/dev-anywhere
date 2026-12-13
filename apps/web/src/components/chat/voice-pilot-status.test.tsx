@@ -34,10 +34,12 @@ describe("VoicePilotStatus", () => {
     expect(screen.getByText("正在准备语音唤醒…")).not.toBeNull();
     store.setWakeStatus("s1", "ready");
     view.rerender(panel());
-    expect(screen.getByText("说「继续语音助手」恢复")).not.toBeNull();
+    expect(screen.queryByText("已暂停")).toBeNull();
+    expect(screen.getByText("说「继续语音助手」恢复")).toHaveClass("text-center", "text-base");
+    expect(screen.getByRole("button", { name: "继续" })).toHaveTextContent(/^$/);
     store.setWakeStatus("s1", "unavailable");
     view.rerender(panel());
-    expect(screen.getByText("语音唤醒不可用，请点继续")).not.toBeNull();
+    expect(screen.getByText("语音唤醒不可用，点播放键继续")).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "继续" }));
     expect(useVoicePilotStore.getState().bySessionId.s1?.resumeRequestSeq).toBe(1);
   });
@@ -140,8 +142,9 @@ describe("VoicePilotStatus", () => {
       </TooltipProvider>,
     );
 
-    expect(screen.getByText("已暂停")).not.toBeNull();
-    expect(screen.getByText("页面曾进入后台，继续后才会重新使用麦克风。")).not.toBeNull();
+    expect(screen.queryByText("已暂停")).toBeNull();
+    expect(screen.getByText("麦克风已关闭，点播放键继续")).toHaveClass("text-center", "text-base");
+    expect(document.querySelector('[data-slot="voice-pilot-waveform"]')).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "继续" }));
     expect(useVoicePilotStore.getState().bySessionId.s1?.resumeRequestSeq).toBe(1);
   });

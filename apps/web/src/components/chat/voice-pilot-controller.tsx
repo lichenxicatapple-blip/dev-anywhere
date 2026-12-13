@@ -628,7 +628,7 @@ export function VoicePilotController({
   useEffect(() => {
     if (!enabled || pilot.phase !== "standby" || pilot.wakeStatus !== "unavailable") return;
     const notice = new AbortController();
-    void speakOnDevice("已暂停。语音唤醒不可用，恢复时请点继续。", notice.signal);
+    void speakOnDevice("已暂停。语音唤醒不可用，点播放键继续。", notice.signal);
     return () => notice.abort();
   }, [enabled, pilot.phase, pilot.wakeStatus, sessionId]);
 

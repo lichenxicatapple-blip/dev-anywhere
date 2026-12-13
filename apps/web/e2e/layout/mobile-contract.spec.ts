@@ -297,6 +297,31 @@ test.describe("mobile UX contract", () => {
     await expect(dialog).toBeVisible();
     await expect(page.getByRole("heading", { name: "设置 Voice Pilot" })).toBeVisible();
     await expectTouchTarget(dialog.locator('[data-slot="voice-settings-back"]'));
+    const voiceGroup = dialog.locator('[data-slot="voice-settings-voice"]');
+    const voice = voiceGroup.getByRole("button", { name: "语音音色" });
+    const testButton = voiceGroup.getByRole("button", { name: "测试", exact: true });
+    await expectTouchTarget(testButton);
+    await expectTouchTarget(dialog.getByRole("button", { name: "保存", exact: true }));
+    await dialog.evaluate(async (el) => {
+      await Promise.allSettled(el.getAnimations().map((animation) => animation.finished));
+    });
+    const voiceBox = await voice.boundingBox();
+    const testBox = await testButton.boundingBox();
+    expect(testBox!.y).toBeGreaterThanOrEqual(voiceBox!.y + voiceBox!.height);
+    expect(testBox!.x + testBox!.width).toBeCloseTo(voiceBox!.x + voiceBox!.width, 0);
+    await voice.click();
+    const selected = voiceGroup.getByRole("option", { selected: true });
+    const check = selected.locator("svg");
+    await expect(check).toBeVisible();
+    const checkBox = await check.boundingBox();
+    const arrowBox = await voice.locator("svg").boundingBox();
+    expect(checkBox!.x + checkBox!.width / 2).toBeCloseTo(arrowBox!.x + arrowBox!.width / 2, 0);
+    await selected.click();
+    await dialog.getByRole("switch", { name: "声纹锁定" }).click();
+    const record = dialog.getByRole("button", { name: "开始录音" });
+    await expectTouchTarget(record);
+    const recordBox = await record.boundingBox();
+    expect(recordBox!.x + recordBox!.width).toBeCloseTo(testBox!.x + testBox!.width, 0);
     await expectMobileInsetSurface(page, dialog, { requireTopInset: true });
   });
 

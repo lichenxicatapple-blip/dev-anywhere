@@ -359,6 +359,12 @@ test.describe("L4 mobile / Voice Pilot", () => {
     await emitRecognizedSpeech(emuPage, "暂停语音助手。");
     await expect(panel).toHaveAttribute("data-phase", "standby");
     await expect(panel).toContainText("说「继续语音助手」恢复", { timeout: 20000 });
+    await expect(panel).not.toContainText("已暂停");
+    const hint = panel.getByText("说「继续语音助手」恢复", { exact: true });
+    await expect(hint).toHaveCSS("text-align", "center");
+    expect(
+      await hint.evaluate((el) => parseFloat(getComputedStyle(el).fontSize)),
+    ).toBeGreaterThanOrEqual(16);
     const sent = () => emuPage.evaluate(() => window.__devAnywhereE2E?.voice.asrSent.length);
     const before = await sent();
     await emitSyntheticSpeech(emuPage);

@@ -13,11 +13,11 @@ import {
   type PcmWaveformBin,
 } from "@/voice/pcm-waveform";
 
-const PHASE_CHIPS: Record<VoicePilotPhase, string> = {
+const PHASE_CHIPS: Record<VoicePilotPhase, string | null> = {
   idle: "离线",
   starting: "准备中",
-  suspended: "已暂停",
-  standby: "待命",
+  suspended: null,
+  standby: null,
   listening: "聆听",
   submitting: "发送",
   waiting: "等待",
@@ -71,11 +71,13 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
 
   const standby = phase === "standby";
   const failed = pilot.speaker === "failed" && phase === "suspended";
+  const paused = standby || (phase === "suspended" && !failed);
   const setup = ["loading", "retrying", "initializing"].includes(pilot.speaker);
   const preparing = !standby && setup && phase !== "suspended" && phase !== "error";
   const tone = failed ? "error" : PHASE_TONE[phase];
   const active = !standby && phase !== "error" && phase !== "suspended";
   const canPause = !preparing && ["listening", "waiting", "speaking", "approval"].includes(phase);
+  const toggleLabel = paused ? "继续" : "暂停语音助手";
   const wavePath = buildWavePath(pilot.waveform);
   const label = failed
     ? "准备失败"
@@ -91,14 +93,12 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
       ? "说「继续语音助手」恢复"
       : pilot.wakeStatus === "loading"
         ? "正在准备语音唤醒…"
-        : "语音唤醒不可用，请点继续"
+        : "语音唤醒不可用，点播放键继续"
     : pilot.error?.trim() ||
       (failed
         ? "声纹验证失败，请重试。"
         : phase === "suspended"
-          ? setup
-            ? "准备已暂停。"
-            : "页面曾进入后台，继续后才会重新使用麦克风。"
+          ? "麦克风已关闭，点播放键继续"
           : preparing
             ? "听到提示音后再说话。"
             : pilot.speaker === "unmatched"
@@ -112,19 +112,22 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
       role="status"
       aria-live="polite"
       className={cn(
-        "dev-voice-pilot-panel mb-2 min-h-[4.5rem] overflow-hidden rounded-md border px-3 py-2.5 text-sm shadow-sm",
+        "dev-voice-pilot-panel mb-2 overflow-hidden rounded-md border px-3 text-sm shadow-sm",
+        paused ? "pt-3 pb-2.5" : "min-h-[4.5rem] py-2.5",
         active && "dev-voice-pilot-panel-active",
       )}
     >
-      <div className={cn("min-w-0", canPause ? "pr-20" : "pr-8")}>
-        <div className="flex min-w-0 items-center gap-2">
+      <div className={cn("min-w-0", !paused && (canPause ? "pr-20" : "pr-8"))}>
+        <div className={cn("flex min-w-0 items-center gap-2", paused && "pr-20")}>
           <span className="truncate font-semibold text-foreground">Voice Pilot</span>
-          <span
-            data-slot="voice-pilot-live-chip"
-            className="dev-voice-pilot-chip rounded-[3px] border px-1.5 py-0.5 text-[10px] font-medium leading-none tracking-normal"
-          >
-            {label}
-          </span>
+          {label && (
+            <span
+              data-slot="voice-pilot-live-chip"
+              className="dev-voice-pilot-chip shrink-0 rounded-[3px] border px-1.5 py-0.5 text-xs font-medium leading-none tracking-normal"
+            >
+              {label}
+            </span>
+          )}
           {preparing && (
             <LoaderCircle className="ml-auto size-4 motion-safe:animate-spin" aria-hidden="true" />
           )}
@@ -133,11 +136,16 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
           )}
         </div>
         {detailText ? (
-          <div className="mt-1 min-w-0 break-words text-xs leading-5 text-muted-foreground">
+          <div
+            className={cn(
+              "mt-1 min-w-0 break-words",
+              paused ? "text-center text-base text-foreground/90" : "text-sm text-muted-foreground",
+            )}
+          >
             {detailText}
           </div>
         ) : null}
-        {phase === "suspended" || standby ? (
+        {failed ? (
           <div className="mt-2 flex flex-wrap gap-2">
             <Button
               type="button"
@@ -146,42 +154,53 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
               data-slot="voice-pilot-resume"
               onClick={() => requestResume(sessionId)}
             >
-              {failed ? <RotateCcw aria-hidden="true" /> : <Play aria-hidden="true" />}
-              {failed ? "重试" : "继续"}
+              <RotateCcw aria-hidden="true" />
+              重试
             </Button>
-            {failed && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="min-h-10"
-                onClick={() => {
-                  useVoicePilotStore.getState().setSpeaker(sessionId, "off");
-                  requestResume(sessionId);
-                }}
-              >
-                本次关闭声纹锁定
-              </Button>
-            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-10"
+              onClick={() => {
+                useVoicePilotStore.getState().setSpeaker(sessionId, "off");
+                requestResume(sessionId);
+              }}
+            >
+              本次关闭声纹锁定
+            </Button>
           </div>
         ) : null}
       </div>
-      {canPause && (
+      {(canPause || paused) && (
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
               type="button"
               variant="ghost"
               size="icon-sm"
-              aria-label="暂停语音助手"
-              data-slot="voice-pilot-pause"
-              className="absolute right-14 top-2 size-7 rounded-md p-0 after:absolute after:-inset-2"
-              onClick={() => useVoicePilotStore.getState().requestPause(sessionId)}
+              aria-label={toggleLabel}
+              data-slot={paused ? "voice-pilot-resume" : "voice-pilot-pause"}
+              className={cn(
+                "absolute right-14 top-2 size-7 rounded-md p-0 after:absolute after:-inset-2",
+                paused && "text-primary",
+              )}
+              onClick={() =>
+                paused
+                  ? requestResume(sessionId)
+                  : useVoicePilotStore.getState().requestPause(sessionId)
+              }
             >
-              <Pause aria-hidden="true" />
+              {paused ? (
+                <Play aria-hidden="true" className="fill-current" />
+              ) : (
+                <Pause aria-hidden="true" />
+              )}
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="top">暂停语音助手</TooltipContent>
+          <TooltipContent side="top" className="pointer-coarse:hidden">
+            {toggleLabel}
+          </TooltipContent>
         </Tooltip>
       )}
       <Tooltip>
@@ -198,9 +217,11 @@ export function VoicePilotStatus({ sessionId }: { sessionId: string }) {
             <X aria-hidden="true" className="size-4" />
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="top">停止 Voice Pilot</TooltipContent>
+        <TooltipContent side="top" className="pointer-coarse:hidden">
+          停止 Voice Pilot
+        </TooltipContent>
       </Tooltip>
-      {!standby && !preparing && !failed && !(setup && phase === "suspended") && (
+      {!paused && !preparing && !failed && (
         <div
           data-slot="voice-pilot-waveform"
           data-activity-level={Math.round(level * 100)}

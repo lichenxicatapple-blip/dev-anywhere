@@ -106,8 +106,8 @@ function SpeakerRecorder({
           </p>
         )
       )}
-      <div className="flex flex-wrap items-center gap-2">
-        {phase ? (
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {phase && (
           <div className="flex min-h-11 flex-1 items-center gap-2 text-sm" role="status">
             {phase === "recording" ? (
               <Mic aria-hidden className="size-4 text-primary" />
@@ -128,23 +128,22 @@ function SpeakerRecorder({
               </div>
             )}
           </div>
-        ) : (
-          !blocked && (
-            <Button
-              variant="outline"
-              type="button"
-              className="min-h-11"
-              disabled={settings.busy}
-              onClick={() => void start()}
-            >
-              <Mic aria-hidden />
-              {error ? "重试" : "开始录音"}
-            </Button>
-          )
         )}
         {(onCancel || phase) && phase !== "saving" && (
           <Button type="button" variant="ghost" className="min-h-11" onClick={cancel}>
             取消
+          </Button>
+        )}
+        {!phase && !blocked && (
+          <Button
+            variant="outline"
+            type="button"
+            className="min-h-11"
+            disabled={settings.busy}
+            onClick={() => void start()}
+          >
+            <Mic aria-hidden />
+            {error ? "重试" : "开始录音"}
           </Button>
         )}
       </div>

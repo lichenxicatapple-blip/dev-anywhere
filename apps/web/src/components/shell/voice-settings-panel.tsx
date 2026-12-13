@@ -45,7 +45,7 @@ type SaveState =
   | { kind: "playingTest"; transcript?: string }
   | { kind: "testPassed"; transcript?: string }
   | { kind: "saved" }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; source?: "test" };
 
 const DEFAULT_CONFIG: VoiceProviderConfig = {
   provider: "aliyun-bailian",
@@ -87,9 +87,7 @@ function FieldBlock({
 }) {
   return (
     <div className="block min-w-0">
-      <span className="block text-[13px] font-medium leading-none text-muted-foreground">
-        {label}
-      </span>
+      <span className="block text-sm font-medium text-foreground/80">{label}</span>
       <div className="mt-2 min-w-0">{children}</div>
       {help ? (
         <span className="mt-2 block text-xs leading-relaxed text-muted-foreground">{help}</span>
@@ -102,6 +100,7 @@ function ChoiceField({
   label,
   value,
   options,
+  disabled,
   onChange,
   action,
   placeholder = "请选择",
@@ -110,6 +109,7 @@ function ChoiceField({
   label: string;
   value: string;
   options: ChoiceOption[];
+  disabled: boolean;
   onChange: (value: string) => void;
   action?: ReactNode;
   placeholder?: string;
@@ -135,7 +135,7 @@ function ChoiceField({
       }}
     >
       <div className="flex items-center justify-between gap-2">
-        <div id={labelId} className="text-[13px] font-medium leading-none text-muted-foreground">
+        <div id={labelId} className="text-sm font-medium text-foreground/80">
           {label}
         </div>
         {action}
@@ -145,7 +145,7 @@ function ChoiceField({
         aria-labelledby={labelId}
         aria-haspopup="listbox"
         aria-expanded={open}
-        disabled={options.length === 0}
+        disabled={disabled || options.length === 0}
         className={`mt-2 flex w-full min-w-0 items-center justify-between gap-3 rounded-md border border-border bg-input px-3 text-left outline-none transition-colors hover:border-primary/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 ${selectedHasDetail ? "min-h-[60px] py-2" : "min-h-11"}`}
         onClick={() => setOpen((current) => !current)}
         data-slot="voice-settings-choice-trigger"
@@ -170,7 +170,7 @@ function ChoiceField({
                 {option.group && options[index - 1]?.group !== option.group && (
                   <div
                     role="presentation"
-                    className="px-2.5 pb-1 pt-2 text-xs font-medium text-muted-foreground"
+                    className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground"
                   >
                     {option.group}
                   </div>
@@ -180,16 +180,14 @@ function ChoiceField({
                   role="option"
                   aria-label={option.label}
                   aria-selected={active}
-                  className="flex w-full min-w-0 items-center gap-2 rounded-sm px-2.5 py-2.5 text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
+                  className="flex w-full min-w-0 items-center gap-2 rounded-sm px-2 py-2.5 text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
                   onClick={() => {
                     onChange(option.value);
                     setOpen(false);
                   }}
                 >
-                  <span className="flex size-4 shrink-0 items-center justify-center text-primary">
-                    {active ? <Check className="size-4" aria-hidden="true" /> : null}
-                  </span>
                   <ChoiceLabel label={option.label} />
+                  {active && <Check className="size-4 shrink-0 text-primary" aria-hidden="true" />}
                 </button>
               </Fragment>
             );
@@ -402,12 +400,12 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
     [compatibleTtsVoices],
   );
 
-  function keyStatus(): string {
+  function keyStatus(): string | null {
     if (!configLoaded) return state.kind === "error" ? "读取失败" : "读取中";
     if (clearApiKey) return "待清空";
     if (apiKey.trim()) return "待保存";
     if (config.apiKeyFromEnv) return "来自环境变量";
-    return config.configured ? "已保存在 Relay" : "未设置";
+    return config.configured ? null : "未设置";
   }
 
   function voiceHelp(): string | null {
@@ -485,19 +483,19 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
   async function handleTest() {
     if (busy) return;
     if (validationMessage) {
-      setState({ kind: "error", message: validationMessage });
+      setState({ kind: "error", source: "test", message: validationMessage });
       return;
     }
     const relay = relayClientRef;
     if (!relay) {
-      setState({ kind: "error", message: "请先连接 Relay 服务器" });
+      setState({ kind: "error", source: "test", message: "请先连接 Relay 服务器" });
       return;
     }
     let playback: PreparedTestPlayback;
     try {
       playback = prepareTestPlayback();
     } catch (err) {
-      setState({ kind: "error", message: audioPlaybackErrorMessage(err) });
+      setState({ kind: "error", source: "test", message: audioPlaybackErrorMessage(err) });
       return;
     }
     setState({ kind: "testing" });
@@ -508,7 +506,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
       ]);
       if (!result.success || result.error) {
         stopTestPlayback();
-        setState({ kind: "error", message: result.error ?? "语音配置测试失败" });
+        setState({ kind: "error", source: "test", message: result.error ?? "语音配置测试失败" });
         return;
       }
       const playbackMs = await playTestAudio(result, playback.context);
@@ -520,7 +518,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
       }, playbackMs);
     } catch (err) {
       stopTestPlayback();
-      setState({ kind: "error", message: audioPlaybackErrorMessage(err) });
+      setState({ kind: "error", source: "test", message: audioPlaybackErrorMessage(err) });
     }
   }
 
@@ -590,6 +588,28 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
     return Math.max(MIN_TEST_PLAYBACK_MS, durationMs);
   }
 
+  const testFeedback =
+    state.kind === "testing" ||
+    state.kind === "playingTest" ||
+    state.kind === "testPassed" ||
+    (state.kind === "error" && state.source === "test");
+  function clearTestFeedback() {
+    if (testFeedback && !busy) setState({ kind: "idle" });
+  }
+  const feedback = statusText ? (
+    <div
+      role={state.kind === "error" ? "alert" : "status"}
+      aria-live="polite"
+      className={
+        state.kind === "error"
+          ? "min-w-0 flex-1 wrap-anywhere text-sm text-destructive"
+          : "min-w-0 flex-1 text-sm text-muted-foreground"
+      }
+    >
+      {statusText}
+    </div>
+  ) : null;
+
   return (
     <form
       className="flex min-h-0 min-w-0 flex-1 flex-col"
@@ -609,7 +629,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
           data-slot="voice-settings-scroll"
           ref={scrollRef}
         >
-          <div className="space-y-5" data-slot="voice-settings-fields">
+          <div className="space-y-4" data-slot="voice-settings-fields">
             <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
               <span className="text-sm font-medium">阿里云百炼</span>
               <span className="text-xs text-muted-foreground">
@@ -643,6 +663,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                     placeholder={hasSavedApiKey && !clearApiKey ? "••••••••" : undefined}
                     value={apiKey}
                     onChange={(event) => {
+                      clearTestFeedback();
                       setApiKey(event.target.value);
                       if (!event.target.value.trim() && catalogRequest.apiKey) {
                         setCapabilities(createBundledBailianVoiceCapabilities());
@@ -668,6 +689,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                     title="清空百炼 API Key？"
                     description="点击「保存」后，此 Relay 上保存的密钥会被删除，所有连接的设备都会受影响。如果服务器没有备用密钥，语音功能将不可用。"
                     onConfirm={() => {
+                      clearTestFeedback();
                       setApiKey("");
                       setClearApiKey(true);
                       if (catalogRequest.apiKey) setCatalogRequest({});
@@ -689,10 +711,12 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
 
             <ChoiceField
               label="地域"
+              disabled={busy}
               value={config.region}
               options={regionOptions}
               onChange={(value) => {
                 if (value === config.region) return;
+                clearTestFeedback();
                 setCatalogRequest({});
                 setCapabilities(createBundledBailianVoiceCapabilities());
                 setConfig((current) => ({
@@ -706,41 +730,68 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
               }}
             />
 
+            <hr className="border-border/70" />
             <ChoiceField
               label="语音识别模型"
+              disabled={busy}
               value={config.asrModel}
               options={asrOptions}
-              onChange={(value) => setConfig((current) => ({ ...current, asrModel: value }))}
+              onChange={(value) => {
+                clearTestFeedback();
+                setConfig((current) => ({ ...current, asrModel: value }));
+              }}
             />
 
-            <ChoiceField
-              label="语音音色"
-              value={selectedTtsVoice}
-              options={ttsVoiceOptions}
-              placeholder={compatibleTtsVoices.length === 0 ? "暂无可用音色" : "请选择音色"}
-              onChange={(value) => setConfig((current) => ({ ...current, ttsVoice: value }))}
-              action={
-                <button
+            <hr className="border-border/70" />
+            <div data-slot="voice-settings-voice">
+              <ChoiceField
+                label="语音音色"
+                disabled={busy}
+                value={selectedTtsVoice}
+                options={ttsVoiceOptions}
+                placeholder={compatibleTtsVoices.length === 0 ? "暂无可用音色" : "请选择音色"}
+                onChange={(value) => {
+                  clearTestFeedback();
+                  setConfig((current) => ({ ...current, ttsVoice: value }));
+                }}
+                action={
+                  <button
+                    type="button"
+                    className="-my-2 flex min-h-11 items-center gap-1.5 rounded px-1.5 text-sm text-foreground/80 hover:text-foreground disabled:opacity-60"
+                    disabled={
+                      loadingVoices || busy || clearApiKey || (!apiKey.trim() && !config.configured)
+                    }
+                    onClick={() => {
+                      if (keyChanged) setCapabilities(createBundledBailianVoiceCapabilities());
+                      setCatalogRequest(apiKey.trim() ? { apiKey: apiKey.trim() } : {});
+                    }}
+                  >
+                    <RefreshCw
+                      className={`size-3.5 ${loadingVoices ? "motion-safe:animate-spin" : ""}`}
+                      aria-hidden="true"
+                    />
+                    {loadingVoices ? "正在读取" : "刷新音色"}
+                  </button>
+                }
+                help={voiceHelp()}
+              />
+
+              <div className="mt-2 flex min-w-0 items-center justify-end gap-3">
+                {testFeedback && feedback}
+                <Button
                   type="button"
-                  className="flex min-h-8 items-center gap-1.5 rounded px-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
-                  disabled={
-                    loadingVoices || busy || clearApiKey || (!apiKey.trim() && !config.configured)
-                  }
-                  onClick={() => {
-                    if (keyChanged) setCapabilities(createBundledBailianVoiceCapabilities());
-                    setCatalogRequest(apiKey.trim() ? { apiKey: apiKey.trim() } : {});
-                  }}
+                  variant="outline"
+                  className="min-h-11 px-4 sm:min-h-9"
+                  disabled={actionDisabled || clearApiKey}
+                  onClick={() => void handleTest()}
                 >
-                  <RefreshCw
-                    className={`size-3.5 ${loadingVoices ? "motion-safe:animate-spin" : ""}`}
-                    aria-hidden="true"
-                  />
-                  {loadingVoices ? "正在读取" : "刷新音色"}
-                </button>
-              }
-              help={voiceHelp()}
-            />
+                  <Play className="size-4" aria-hidden="true" />
+                  测试
+                </Button>
+              </div>
+            </div>
 
+            <hr className="border-border/70" />
             <FieldBlock label="结束停顿时间（秒）" help={turnIdleSecondsMessage}>
               <input
                 aria-label="结束停顿时间（秒）"
@@ -753,19 +804,18 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                 className={`${inputClassName} w-full`}
               />
             </FieldBlock>
-            <div className="border-t border-border/70 pt-2">
-              <SpeakerOptions
-                settings={{
-                  busy,
-                  needsKey:
-                    !config.configured ||
-                    clearApiKey ||
-                    Boolean(apiKey.trim()) ||
-                    config.region !== savedRegion,
-                  setRecording,
-                }}
-              />
-            </div>
+            <hr className="border-border/70" />
+            <SpeakerOptions
+              settings={{
+                busy,
+                needsKey:
+                  !config.configured ||
+                  clearApiKey ||
+                  Boolean(apiKey.trim()) ||
+                  config.region !== savedRegion,
+                setRecording,
+              }}
+            />
           </div>
         </div>
       </div>
@@ -775,30 +825,9 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
         data-slot="voice-settings-footer"
       >
         <div className="mr-4 border-t border-border/70" data-slot="voice-settings-footer-divider" />
-        <div className="mt-3.5 flex items-center justify-end gap-2">
-          {statusText ? (
-            <div
-              role={state.kind === "error" ? "alert" : "status"}
-              aria-live="polite"
-              className={
-                state.kind === "error"
-                  ? "min-w-0 flex-1 text-sm text-destructive"
-                  : "min-w-0 flex-1 text-sm text-muted-foreground"
-              }
-            >
-              {statusText}
-            </div>
-          ) : null}
-          <Button
-            type="button"
-            variant="outline"
-            disabled={actionDisabled || clearApiKey}
-            onClick={() => void handleTest()}
-          >
-            <Play className="size-4" aria-hidden="true" />
-            测试
-          </Button>
-          <Button type="submit" disabled={actionDisabled}>
+        <div className="mr-4 mt-3.5 flex items-center justify-end gap-2">
+          {!testFeedback && feedback}
+          <Button type="submit" className="min-h-11 sm:min-h-9" disabled={actionDisabled}>
             <SaveIcon className="size-4" aria-hidden="true" />
             {state.kind === "saving" ? "保存中..." : "保存"}
           </Button>
