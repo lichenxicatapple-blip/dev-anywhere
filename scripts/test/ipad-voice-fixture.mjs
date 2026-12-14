@@ -7,24 +7,14 @@ import path from "node:path";
 const ENTER = "\uE007";
 const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const FIXTURE_ENDPOINT = "/__dev_anywhere_debug/voice-fixture";
-const LEADING_SILENCE_ASSERT_MS = 6_000;
 const POLL_INTERVAL_MS = 250;
 const PAGE_READY_TIMEOUT_MS = 45_000;
 const STARTUP_TIMEOUT_MS = 45_000;
-const ASR_START_TIMEOUT_MS = 25_000;
 const ASR_FINAL_TIMEOUT_MS = 60_000;
 const AGENT_RESPONSE_TIMEOUT_MS = 180_000;
 const TTS_TIMEOUT_MS = 90_000;
 const SAFARIDRIVER_START_TIMEOUT_MS = 10_000;
-const FAILURE_EVENTS = new Set([
-  "attempt-error",
-  "mode-failed",
-  "provider-error",
-  "speech-attempt-failed",
-  "start-failed",
-  "startup-failed",
-  "wake-lock-failed",
-]);
+const FAILURE_EVENTS = new Set(["error"]);
 
 const baseUrl = requiredEnv("IPAD_VOICE_UAT_URL");
 const voiceSessionId = requiredEnv("DEV_ANYWHERE_VOICE_FIXTURE_SESSION_ID");
@@ -75,78 +65,47 @@ try {
     throw new Error("Voice Pilot diagnostics are unavailable in the UAT build");
   }
 
-  await activateElement("css selector", '[data-slot="chat-overflow-trigger"]');
-  await activateElement("css selector", '[data-slot="chat-menu-voice-pilot-item"]');
-  await activateElement("css selector", '[data-slot="voice-pilot-confirm-start"]');
-
+  await activateElement("css selector", '[data-slot="input-voice-pilot-button"]');
   await waitForVoiceEvent(
-    (event) => event.scope === "runtime" && event.event === "wake-lock-acquired",
-    STARTUP_TIMEOUT_MS,
-    "Wake Lock acquisition",
-  );
-  await waitForVoiceEvent(
-    (event) =>
-      event.scope === "capture" &&
-      event.event === "source-ready" &&
-      event.details?.source === "fixture",
+    (event) => event.event === "source-ready" && event.details?.source === "fixture",
     STARTUP_TIMEOUT_MS,
     "fixed recording source",
   );
   await waitForVoiceEvent(
-    (event) => event.scope === "capture" && event.event === "listening",
+    (event) => event.event === "listening",
     STARTUP_TIMEOUT_MS,
-    "Voice Pilot listening state",
-  );
-
-  await sleep(LEADING_SILENCE_ASSERT_MS);
-  const eventsAfterSilence = await voiceEvents();
-  assertNoFailures(eventsAfterSilence);
-  if (eventsAfterSilence.some(isAsrAttemptStart)) {
-    throw new Error(
-      `ASR opened during the fixture's first ${LEADING_SILENCE_ASSERT_MS}ms of silence`,
-    );
-  }
-
-  await waitForVoiceEvent(isAsrAttemptStart, ASR_START_TIMEOUT_MS, "speech-triggered ASR start");
-  await waitForVoiceEvent(
-    (event) => event.scope === "asr" && event.event === "provider-ready",
-    ASR_START_TIMEOUT_MS,
-    "ASR provider readiness",
+    "duplex listening",
   );
   await waitForVoiceEvent(
-    (event) => event.scope === "asr" && event.event === "final-received",
+    (event) => event.event === "transcript-final",
     ASR_FINAL_TIMEOUT_MS,
-    "ASR final transcript",
+    "final transcript",
   );
   await waitForVoiceEvent(
-    (event) => event.scope === "runtime" && event.event === "user-text-submitted",
+    (event) => event.event === "user-text-submitted",
     ASR_FINAL_TIMEOUT_MS,
-    "transcript submission to Agent",
+    "submitted instruction",
   );
-  await waitForVoiceEvent(
-    (event) =>
-      event.scope === "runtime" &&
-      event.event === "assistant-text-queued" &&
-      typeof event.details?.messageId === "string" &&
-      event.details.messageId.length > 0,
+  const result = await waitForVoiceEvent(
+    (event) => event.event === "agent-result-sent",
     AGENT_RESPONSE_TIMEOUT_MS,
-    "Agent response",
+    "agent result",
+  );
+  const pcm = await waitForVoiceEvent(
+    (event) => event.event === "first-pcm" && event.sequence > result.sequence,
+    TTS_TIMEOUT_MS,
+    "spoken result",
   );
   await waitForVoiceEvent(
-    (event) => event.scope === "tts" && event.event === "first-pcm-received",
+    (event) => event.event === "tts-finished" && event.sequence > pcm.sequence,
     TTS_TIMEOUT_MS,
-    "first TTS PCM chunk",
-  );
-  await waitForVoiceEvent(
-    (event) => event.scope === "tts" && event.event === "provider-finished",
-    TTS_TIMEOUT_MS,
-    "completed TTS response",
+    "completed playback",
   );
 
   const events = await voiceEvents();
   assertNoFailures(events);
   await saveEvidence({ targetUrl, ipadUdid, events, passed: true });
-  log(`PASS: fixed recording completed Wake Lock -> VAD -> ASR -> Agent -> TTS`);
+  log(`PASS: fixed recording completed Doubao dialogue -> Agent -> spoken result`);
   log(`Evidence: ${evidencePath}`);
   log(`Screenshot: ${screenshotPath}`);
 } catch (error) {
@@ -364,10 +323,6 @@ function assertNoFailures(events) {
   throw new Error(
     `Voice Pilot ${failure.scope}/${failure.event}: ${JSON.stringify(failure.details ?? {})}`,
   );
-}
-
-function isAsrAttemptStart(event) {
-  return event.scope === "asr" && event.event === "speech-attempt-starting";
 }
 
 async function saveEvidence({ targetUrl, ipadUdid, events, passed, error = null }) {

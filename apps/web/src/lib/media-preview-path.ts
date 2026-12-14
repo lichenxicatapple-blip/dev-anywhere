@@ -14,7 +14,7 @@ const EXPLICIT_MEDIA_PATH_RE =
   /(?<![A-Za-z0-9._+-])@(?:~\/|[^\s`"'<>，。；：！？、@])[^\s`"'<>，。；：！？、@]*?\.(?:png|jpe?g|webp|gif|bmp|heic|heif|mp4|webm|mov|m4v|ogv)(?=$|[\s`"'<>),;:!?，。；：！？、]|\.(?:$|[\s`"'<>),;:!?，。；：！？、]))/giu;
 const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|heic|heif|mp4|webm|mov|m4v|ogv)$/i;
 
-export type MediaPreviewKind = "image" | "video";
+type MediaPreviewKind = "image" | "video";
 
 interface MediaPreviewPathMatch {
   kind: MediaPreviewKind;

@@ -285,186 +285,82 @@ describe("RelayControlSchema", () => {
     });
   });
 
-  it("parses relay-local voice config controls without routing them to proxy", () => {
-    expect(
-      RelayControlSchema.parse({
-        type: "voice_config_request",
-        requestId: "voice-config-1",
-      }),
-    ).toEqual({
-      type: "voice_config_request",
-      requestId: "voice-config-1",
-    });
-
-    expect(
-      RelayControlSchema.parse({
-        type: "voice_config_response",
-        requestId: "voice-config-1",
-        config: {
-          provider: "aliyun-bailian",
-          configured: true,
-          region: "cn",
-          asrModel: "qwen3-asr-flash-realtime",
-          ttsModel: "qwen-audio-3.1-tts-plus",
-          ttsVoice: "longanlingxin_v3.1",
-          turnIdleSeconds: 5,
-        },
-      }),
-    ).toMatchObject({
-      type: "voice_config_response",
-      requestId: "voice-config-1",
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
+  it("keeps config updates, tests and capabilities on the relay", () => {
+    const config = { provider: "volcengine-doubao", appId: "app", accessToken: "test-only" };
+    const requestId = "voice-1";
+    for (const message of [
+      { type: "voice_config_request", requestId },
+      { type: "voice_config_update", requestId, config },
+      { type: "voice_config_test", requestId, config },
+      { type: "voice_capabilities_request", requestId },
+      {
+        type: "voice_capabilities_request",
+        requestId,
+        config: { openApiAccessKeyId: "preview", openApiSecretKey: "test-only" },
       },
-    });
-
-    expect(
-      RelayControlSchema.parse({
-        type: "voice_config_update",
-        requestId: "voice-update-1",
-        config: {
-          provider: "aliyun-bailian",
-          apiKey: "sk-secret",
-          region: "intl",
-          asrModel: "qwen3-asr-flash-realtime",
-          ttsModel: "qwen-audio-3.1-tts-plus",
-          ttsVoice: "longanlingxin_v3.1",
-          turnIdleSeconds: 5,
-        },
-      }),
-    ).toMatchObject({
-      type: "voice_config_update",
-      requestId: "voice-update-1",
-      config: {
-        apiKey: "sk-secret",
-      },
-    });
-
-    expect(isClientToProxyRelayControlType("voice_config_request")).toBe(false);
-    expect(isProxyToClientRelayControlType("voice_config_response")).toBe(false);
-  });
-
-  it("parses relay-local voice capability controls without routing them to proxy", () => {
+    ]) {
+      const parsed = RelayControlSchema.parse(message);
+      expect(parsed).toEqual(message);
+      expect(isClientToProxyRelayControlType(parsed.type)).toBe(false);
+    }
     expect(
       RelayControlSchema.parse({
         type: "voice_capabilities_request",
-        requestId: "voice-capabilities-1",
+        requestId,
         region: "cn",
+        apiKey: "obsolete",
       }),
-    ).toEqual({
-      type: "voice_capabilities_request",
-      requestId: "voice-capabilities-1",
-      region: "cn",
-    });
-
-    expect(
-      RelayControlSchema.parse({
-        type: "voice_capabilities_response",
-        requestId: "voice-capabilities-1",
-        capabilities: {
-          asrModels: [
-            {
-              value: "qwen3-asr-flash-realtime",
-              label: "Qwen3 ASR Flash Realtime",
-              source: "official",
-            },
-          ],
-          ttsModels: [
-            {
-              value: "qwen-audio-3.1-tts-plus",
-              label: "Qwen Audio 3.1 TTS Plus",
-              source: "official",
-            },
-          ],
-          ttsVoices: [
-            {
-              value: "longanhuan_v3.1",
-              label: "龙安欢 · 女 · 欢脱元气 · 20-30",
-              gender: "female",
-              age: "20-30",
-              model: "qwen-audio-3.1-tts-plus",
-              source: "official",
-            },
-          ],
-          fetchedAt: 1760000000000,
-        },
-      }),
-    ).toMatchObject({
-      type: "voice_capabilities_response",
-      requestId: "voice-capabilities-1",
-      capabilities: {
-        asrModels: [{ value: "qwen3-asr-flash-realtime" }],
-        ttsVoices: [{ value: "longanhuan_v3.1", gender: "female" }],
-      },
-    });
-
-    expect(isClientToProxyRelayControlType("voice_capabilities_request")).toBe(false);
-    expect(isProxyToClientRelayControlType("voice_capabilities_response")).toBe(false);
+    ).toEqual({ type: "voice_capabilities_request", requestId });
   });
 
-  it("parses relay-local voice config test controls without routing them to proxy", () => {
-    expect(
-      RelayControlSchema.parse({
-        type: "voice_config_test",
-        requestId: "voice-test-1",
-        config: {
-          apiKey: "sk-secret",
-          region: "cn",
-          asrModel: "qwen3-asr-flash-realtime",
-          ttsModel: "qwen-audio-3.1-tts-plus",
-          ttsVoice: "longanlingxin_v3.1",
+  it("returns public voice metadata and PCM previews without exposing credentials", () => {
+    const config = {
+      provider: "volcengine-doubao",
+      appId: "app",
+      configured: true,
+      hasAccessToken: true,
+      openApiAccessKeyId: "preview",
+      hasOpenApiSecretKey: true,
+      speaker: "S_demo",
+      speakerGender: "female",
+      speechStyle: "natural",
+      resourceId: "volc.seedasr.sauc.duration",
+      botName: "小助",
+    };
+    const requestId = "voice-2";
+    for (const message of [
+      { type: "voice_config_response", requestId, config },
+      { type: "voice_config_update_response", requestId, config, success: true },
+      {
+        type: "voice_capabilities_response",
+        requestId,
+        capabilities: {
+          voices: [{ value: "S_demo", label: "Demo", source: "custom" }],
+          supportsCustomSpeaker: true,
         },
-      }),
-    ).toMatchObject({
-      type: "voice_config_test",
-      requestId: "voice-test-1",
-      config: {
-        apiKey: "sk-secret",
       },
-    });
-
-    expect(
-      RelayControlSchema.parse({
+      {
         type: "voice_config_test_response",
-        requestId: "voice-test-1",
+        requestId,
         success: true,
         audioBase64: "AQI=",
-        audioSampleRate: 16000,
+        audioSampleRate: 24000,
         audioEncoding: "pcm_s16le",
-        transcript: "语音助手测试",
-      }),
-    ).toEqual({
-      type: "voice_config_test_response",
-      requestId: "voice-test-1",
-      success: true,
-      audioBase64: "AQI=",
-      audioSampleRate: 16000,
-      audioEncoding: "pcm_s16le",
-      transcript: "语音助手测试",
-    });
-
-    expect(isClientToProxyRelayControlType("voice_config_test")).toBe(false);
-    expect(isProxyToClientRelayControlType("voice_config_test_response")).toBe(false);
-  });
-
-  it("rejects API keys in voice config responses", () => {
-    expect(() =>
-      RelayControlSchema.parse({
-        type: "voice_config_response",
-        requestId: "voice-config-1",
-        config: {
-          provider: "aliyun-bailian",
-          configured: true,
-          region: "cn",
-          asrModel: "qwen3-asr-flash-realtime",
-          ttsModel: "qwen-audio-3.1-tts-plus",
-          ttsVoice: "longanlingxin_v3.1",
-          turnIdleSeconds: 5,
-          apiKey: "sk-secret",
-        },
-      }),
-    ).toThrow();
+        transcript: "你好，豆包实时语音已就绪。",
+      },
+    ]) {
+      const parsed = RelayControlSchema.parse(message);
+      expect(parsed).toEqual(message);
+      expect(isProxyToClientRelayControlType(parsed.type)).toBe(false);
+      if (message.config) {
+        expect(
+          RelayControlSchema.safeParse({
+            ...message,
+            config: { ...config, accessToken: "test-only" },
+          }).success,
+        ).toBe(false);
+      }
+    }
   });
 
   it("parses session rename request and response with requestId correlation", () => {

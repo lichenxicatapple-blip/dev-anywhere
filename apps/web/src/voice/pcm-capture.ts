@@ -1,52 +1,43 @@
-export function floatToInt16Pcm(samples: Float32Array): Uint8Array {
-  const output = new Int16Array(samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    const sample = Math.max(-1, Math.min(1, samples[i] ?? 0));
-    output[i] = sample < 0 ? Math.round(sample * 32768) : Math.floor(sample * 32767);
-  }
-  return new Uint8Array(output.buffer);
+export interface VoiceSpeechFrame {
+  pcm: Uint8Array;
+  activityLevel: number;
 }
 
-interface PcmCapture {
-  stop: () => Promise<void>;
-}
-
-export async function createPcmCapture(
-  onChunk: (chunk: Uint8Array) => void,
-  options: { sampleRate?: number } = {},
-): Promise<PcmCapture> {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      sampleRate: options.sampleRate ?? 16000,
-    },
-  });
-  const audioContext = new AudioContext({ sampleRate: options.sampleRate ?? 16000 });
-  const source = audioContext.createMediaStreamSource(stream);
-  const processor = audioContext.createScriptProcessor(4096, 1, 1);
-  processor.onaudioprocess = (event) => {
-    onChunk(floatToInt16Pcm(event.inputBuffer.getChannelData(0)));
-  };
-  source.connect(processor);
-  processor.connect(audioContext.destination);
-  if (audioContext.state === "suspended") {
-    await audioContext.resume();
-  }
-  let stopPromise: Promise<void> | null = null;
-  return {
-    stop() {
-      stopPromise ??= (async () => {
-        processor.onaudioprocess = null;
-        processor.disconnect();
-        source.disconnect();
-        stream.getTracks().forEach((track) => track.stop());
-        if (audioContext.state !== "closed") {
-          await audioContext.close();
-        }
-      })();
-      return stopPromise;
-    },
+// Also embedded, without module imports, in the AudioWorklet. Keep the encoder self-contained.
+export function createPcmFramer(sampleRate: number, emit: (frame: VoiceSpeechFrame) => void) {
+  const outputRate = 16000;
+  const frameSize = 320;
+  let view = new DataView(new ArrayBuffer(frameSize * 2));
+  let length = 0;
+  let energy = 0;
+  // Integrate native samples across each output interval. Integer weights keep 44.1 kHz
+  // aligned across render quanta when a browser ignores the requested context rate.
+  let remaining = sampleRate;
+  let sum = 0;
+  return (input: Float32Array) => {
+    for (const value of input) {
+      let weight = outputRate;
+      while (weight > 0) {
+        const used = Math.min(remaining, weight);
+        sum += value * used;
+        weight -= used;
+        remaining -= used;
+        if (remaining > 0) continue;
+        const sample = Math.max(-1, Math.min(1, sum / sampleRate));
+        remaining = sampleRate;
+        sum = 0;
+        view.setInt16(
+          length * 2,
+          sample < 0 ? Math.round(sample * 32768) : Math.floor(sample * 32767),
+          true,
+        );
+        energy += sample * sample;
+        if (++length !== frameSize) continue;
+        emit({ pcm: new Uint8Array(view.buffer), activityLevel: Math.sqrt(energy / frameSize) });
+        view = new DataView(new ArrayBuffer(frameSize * 2));
+        length = 0;
+        energy = 0;
+      }
+    }
   };
 }

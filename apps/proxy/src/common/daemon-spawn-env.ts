@@ -5,9 +5,9 @@ import {
 } from "./login-shell-path.js";
 import { isDirectAutoUpdateInvocation } from "./auto-update-invocation.js";
 
-export type DaemonSpawnPathSource = "caller" | "login-shell" | "fallback";
+type DaemonSpawnPathSource = "caller" | "login-shell" | "fallback";
 
-export interface DaemonSpawnEnvironment {
+interface DaemonSpawnEnvironment {
   env: NodeJS.ProcessEnv;
   pathSource: DaemonSpawnPathSource;
   failureReason?: LoginShellPathFailureReason;

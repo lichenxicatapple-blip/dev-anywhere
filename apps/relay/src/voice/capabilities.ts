@@ -1,127 +1,74 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { signedHeaders } from "./volcengine-signature.js";
 import {
-  createBundledBailianVoiceCapabilities,
-  isQwenPlusCustomVoice,
-  QWEN_TTS_PLUS,
+  createBundledDoubaoVoiceCapabilities,
+  isValidDoubaoSpeaker,
   type VoiceCapabilities,
-  type VoiceOption,
 } from "@dev-anywhere/shared";
-import { bailianTtsBaseUrl } from "./bailian-endpoints.js";
+import { z } from "zod";
 import type { StoredVoiceConfig } from "./config-store.js";
 
-export interface VoiceCapabilitiesProvider {
-  read: (config: StoredVoiceConfig) => Promise<VoiceCapabilities>;
-}
+const HOST = "open.volcengineapi.com";
+const QUERY = "Action=ListMegaTTSTrainStatus&Version=2023-11-07";
+const TrainStatusResponse = z.object({
+  ResponseMetadata: z.object({ Error: z.unknown().optional() }).optional(),
+  Result: z.object({
+    Statuses: z.array(
+      z
+        .object({
+          SpeakerID: z.string().refine(isValidDoubaoSpeaker),
+          State: z.enum(["Active", "Success"]),
+          Alias: z.string().nullish().catch(undefined),
+        })
+        .optional()
+        .catch(undefined),
+    ),
+  }),
+});
 
-interface BailianVoiceCapabilitiesProviderOptions {
-  fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
-  baseUrl?: string;
-  dataDir?: string;
-  now?: () => number;
-}
-
-interface CustomVoice {
-  voice_id?: string;
-  target_model?: string;
-  status?: string;
-  voice_prompt?: string;
-}
-
-const PAGE_SIZE = 100;
-const MAX_VOICES = 1000;
-
-// The alias belongs to the local VoiceCloner installation. Bailian only knows the ID.
-function readBeijingAliases(dataDir?: string): Map<string, string> {
-  const aliases = new Map<string, string>();
-  if (!dataDir) return aliases;
-  const file = join(dataDir, "voice-aliases.json");
-  if (!existsSync(file)) return aliases;
+export async function readVoiceCapabilities(
+  {
+    appId,
+    openApiAccessKeyId: ak,
+    openApiSecretKey: sk,
+  }: Pick<StoredVoiceConfig, "appId" | "openApiAccessKeyId" | "openApiSecretKey">,
+  {
+    fetchImpl = fetch,
+    now = new Date(),
+    signal,
+  }: { fetchImpl?: typeof fetch; now?: Date; signal?: AbortSignal } = {},
+): Promise<VoiceCapabilities> {
+  const capabilities = createBundledDoubaoVoiceCapabilities(now.getTime());
+  if (!appId || !ak || !sk) return capabilities;
   try {
-    const entries = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-    for (const [name, id] of Object.entries(entries)) {
-      if (name.trim() && typeof id === "string" && isQwenPlusCustomVoice(id)) {
-        aliases.set(id, name.trim());
-      }
+    const body = JSON.stringify({ AppID: appId });
+    const timeout = AbortSignal.timeout(8000);
+    const response = await fetchImpl(`https://${HOST}/?${QUERY}`, {
+      method: "POST",
+      headers: signedHeaders(
+        { host: HOST, query: QUERY, service: "speech_saas_prod" },
+        ak,
+        sk,
+        body,
+        now,
+      ),
+      body,
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (!response.ok) throw new Error("OpenAPI request failed");
+    const json = TrainStatusResponse.parse(await response.json());
+    if (json.ResponseMetadata?.Error) throw new Error("OpenAPI error");
+    const seen = new Set(capabilities.voices.map(({ value }) => value));
+    for (const status of json.Result.Statuses) {
+      if (!status || seen.has(status.SpeakerID)) continue;
+      const id = status.SpeakerID;
+      seen.add(id);
+      const alias = status.Alias?.trim();
+      capabilities.voices.push({ value: id, label: alias || id, source: "custom" });
     }
   } catch {
-    // Invalid local aliases must not block the account catalog.
-    return aliases;
+    // Do not surface upstream error bodies, headers or signing credentials.
+    capabilities.customVoicesUnavailable = true;
   }
-  return aliases;
-}
-
-function customVoiceOption(
-  voice: CustomVoice,
-  aliases: Map<string, string>,
-): VoiceOption | undefined {
-  const id = voice?.voice_id;
-  if (typeof id !== "string" || voice.status !== "OK" || !isQwenPlusCustomVoice(id)) return;
-  if (voice.target_model && voice.target_model !== QWEN_TTS_PLUS) return;
-  const name = aliases.get(id) ?? id.slice(QWEN_TTS_PLUS.length + 1);
-  return {
-    value: id,
-    label: [name, "自定义", voice.voice_prompt].filter(Boolean).join(" · "),
-    model: QWEN_TTS_PLUS,
-    source: "custom",
-  };
-}
-
-export function createBailianVoiceCapabilitiesProvider(
-  options: BailianVoiceCapabilitiesProviderOptions = {},
-): VoiceCapabilitiesProvider {
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  const now = options.now ?? Date.now;
-
-  return {
-    async read(config) {
-      const bundled = createBundledBailianVoiceCapabilities(now());
-      const custom = new Map<string, VoiceOption>();
-      const aliases = readBeijingAliases(config.region === "cn" ? options.dataDir : undefined);
-      if (!config.apiKey) {
-        for (const [value, name] of aliases) {
-          bundled.ttsVoices.push({
-            value,
-            label: `${name} · 自定义 · 待验证`,
-            model: QWEN_TTS_PLUS,
-            source: "custom",
-          });
-        }
-        return bundled;
-      }
-      try {
-        const base = bailianTtsBaseUrl(config.region, options.baseUrl);
-        const signal = AbortSignal.timeout(8000);
-        for (let page = 0; page * PAGE_SIZE < MAX_VOICES; page++) {
-          const response = await fetchImpl(`${base}/services/audio/tts/customization`, {
-            method: "POST",
-            redirect: "error",
-            signal,
-            headers: {
-              Authorization: `Bearer ${config.apiKey}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              model: "voice-enrollment",
-              input: { action: "list_voice", page_size: PAGE_SIZE, page_index: page },
-            }),
-          });
-          if (!response.ok) throw new Error("音色列表请求失败");
-          const payload = (await response.json()) as { output?: { voice_list?: CustomVoice[] } };
-          const list = payload.output?.voice_list;
-          if (!Array.isArray(list)) throw new Error("音色列表格式无效");
-          for (const voice of list) {
-            const option = customVoiceOption(voice, aliases);
-            if (option) custom.set(option.value, option);
-          }
-          if (list.length < PAGE_SIZE) break;
-        }
-      } catch {
-        bundled.customVoicesUnavailable = true;
-      }
-
-      bundled.ttsVoices.push(...custom.values());
-      return bundled;
-    },
-  };
+  return capabilities;
 }

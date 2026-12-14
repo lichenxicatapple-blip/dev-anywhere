@@ -15,14 +15,11 @@ import { handleProxyConnection } from "./handlers/proxy.js";
 import { handleClientConnection } from "./handlers/client.js";
 import { setupHeartbeat } from "./heartbeat.js";
 import { createRelayChaos, type RelayChaosOptions } from "./chaos.js";
-import { handleSpeaker, speakerSamples } from "./voice/speaker.js";
-import { createVoiceConfigStore } from "./voice/config-store.js";
-import { handleVoiceAsrConnection, type VoiceAsrClientFactory } from "./voice/asr-ws.js";
-import { handleVoiceTtsConnection, type VoiceTtsClientFactory } from "./voice/tts-ws.js";
-import { createBailianVoiceProvider } from "./voice/bailian-provider.js";
-import type { VoiceCapabilitiesProvider } from "./voice/capabilities.js";
+import { createVoiceConfigStore, type VoiceDefaults } from "./voice/config-store.js";
+import { handleVoiceRealtimeConnection } from "./voice/realtime-ws.js";
+import { createDoubaoVoiceProvider } from "./voice/provider.js";
+import type { VoiceSocketFactory } from "./voice/volcengine-socket.js";
 import type { VoiceConfigTester } from "./voice/config-test.js";
-import { createVoiceProviderRegistry, type VoiceProviderRegistry } from "./voice/provider.js";
 import { RemoteFileBridge } from "./remote-file-bridge.js";
 import { mountWebApp } from "./web-app.js";
 import { PtySnapshotRouteRegistry } from "./pty-snapshot-route-registry.js";
@@ -52,19 +49,14 @@ export interface RelayServerOptions {
   chaos?: RelayChaosOptions;
   fontAssetDir?: string;
   webAssetDir?: string | false;
-  voiceApiKey?: string;
-  voiceTtsBaseUrl?: string;
-  voiceDefaults?: {
-    region?: "cn" | "intl";
-    asrModel?: string;
-    ttsModel?: string;
-    ttsVoice?: string;
-  };
-  voiceAsrClientFactory?: VoiceAsrClientFactory;
-  voiceTtsClientFactory?: VoiceTtsClientFactory;
-  voiceCapabilitiesProvider?: VoiceCapabilitiesProvider;
+  voiceAppId?: string;
+  voiceAccessToken?: string;
+  voiceOpenApiAccessKeyId?: string;
+  voiceOpenApiSecretKey?: string;
+  voiceDefaults?: VoiceDefaults;
+  voiceSocketFactory?: VoiceSocketFactory;
   voiceConfigTester?: VoiceConfigTester;
-  voiceProviderRegistry?: VoiceProviderRegistry;
+  voiceFetchImpl?: typeof fetch;
 }
 
 export interface RelayServer {
@@ -132,20 +124,16 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   const voiceConfigStore = createVoiceConfigStore({
     dataDir,
     defaults: options.voiceDefaults,
-    environmentApiKey: options.voiceApiKey,
+    environmentAppId: options.voiceAppId,
+    environmentAccessToken: options.voiceAccessToken,
+    environmentOpenApiAccessKeyId: options.voiceOpenApiAccessKeyId,
+    environmentOpenApiSecretKey: options.voiceOpenApiSecretKey,
   });
-  const voiceProviders =
-    options.voiceProviderRegistry ??
-    createVoiceProviderRegistry([
-      createBailianVoiceProvider({
-        dataDir,
-        ttsBaseUrl: options.voiceTtsBaseUrl,
-        asrClientFactory: options.voiceAsrClientFactory,
-        ttsClientFactory: options.voiceTtsClientFactory,
-        capabilitiesProvider: options.voiceCapabilitiesProvider,
-        configTester: options.voiceConfigTester,
-      }),
-    ]);
+  const voiceProvider = createDoubaoVoiceProvider({
+    socketFactory: options.voiceSocketFactory,
+    configTester: options.voiceConfigTester,
+    fetchImpl: options.voiceFetchImpl,
+  });
   const relayChaos = chaos?.enabled ? createRelayChaos(chaos, logger) : undefined;
   const devicePreviewBridge = new DevicePreviewBridge({
     registry,
@@ -167,7 +155,6 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   }
   const app = express();
   app.disable("x-powered-by");
-  const publishSpeaker = speakerSamples(app);
 
   // 字体优先读持久化目录；Docker 镜像再回退到随包内置字体，避免空 volume 让 Web 字体 404。
   const fontsDir = dataDir ? `${dataDir}/fonts` : `${homedir()}/.dev-anywhere/relay-data/fonts`;
@@ -249,10 +236,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     maxPayload: DATA_CHANNEL_MAX_PAYLOAD_BYTES,
     perMessageDeflate: false,
   });
-  // Voice sockets intentionally do not negotiate permessage-deflate: audio is already compressed
-  // or latency-sensitive, so deflating it only adds CPU and head-of-line delay.
-  const voiceAsrWss = new WebSocketServer({ noServer: true });
-  const voiceTtsWss = new WebSocketServer({ noServer: true });
+  const voiceRealtimeWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: DATA_CHANNEL_MAX_PAYLOAD_BYTES,
+    perMessageDeflate: false,
+  });
 
   httpServer.on("upgrade", (request, socket, head) => {
     const url = new URL(request.url ?? "/", "http://localhost");
@@ -305,12 +293,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       return;
     }
 
-    if (
-      pathname === "/client" ||
-      pathname === "/voice/asr" ||
-      pathname === "/voice/speaker" ||
-      pathname === "/voice/tts"
-    ) {
+    if (pathname === "/client" || pathname === "/voice/realtime" || pathname === "/voice/asr") {
       if (clientTokenRequired) {
         const token = url.searchParams.get("token");
         if (token !== clientToken) {
@@ -323,19 +306,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
           return;
         }
       }
-      if (pathname === "/client") {
-        clientWss.handleUpgrade(request, socket, head, (ws) => {
-          clientWss.emit("connection", ws, request);
-        });
-      } else if (pathname === "/voice/asr" || pathname === "/voice/speaker") {
-        voiceAsrWss.handleUpgrade(request, socket, head, (ws) => {
-          voiceAsrWss.emit("connection", ws, request);
-        });
-      } else {
-        voiceTtsWss.handleUpgrade(request, socket, head, (ws) => {
-          voiceTtsWss.emit("connection", ws, request);
-        });
-      }
+      // Existing Nginx installations may only forward the /voice/asr upgrade.
+      const targetWss = pathname === "/client" ? clientWss : voiceRealtimeWss;
+      targetWss.handleUpgrade(request, socket, head, (ws) => {
+        targetWss.emit("connection", ws, request);
+      });
       return;
     }
 
@@ -373,7 +348,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       devicePreviewBridge,
       relayChaos,
       voiceConfigStore,
-      voiceProviders,
+      voiceProvider,
       remoteFileBridge,
       {
         userAgent: firstHeaderValue(request.headers["user-agent"]),
@@ -383,21 +358,8 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     );
   });
 
-  voiceAsrWss.on("connection", (ws, request) => {
-    if (request.url?.split("?")[0] === "/voice/speaker") {
-      const origin = request.headers.origin;
-      const valid =
-        origin &&
-        /^https:\/\/[a-zA-Z0-9.-]+(?::[0-9]{1,5})?$/.test(origin) &&
-        origin === "https://" + request.headers.host;
-      handleSpeaker(ws, valid ? origin : "", voiceConfigStore, voiceProviders, publishSpeaker);
-      return;
-    }
-    handleVoiceAsrConnection(ws, voiceConfigStore, logger, voiceProviders);
-  });
-
-  voiceTtsWss.on("connection", (ws) => {
-    handleVoiceTtsConnection(ws, voiceConfigStore, logger, voiceProviders);
+  voiceRealtimeWss.on("connection", (ws) => {
+    handleVoiceRealtimeConnection(ws, voiceConfigStore, logger, voiceProvider, dataDir);
   });
 
   const proxyHeartbeat = setupHeartbeat(proxyWss, heartbeatInterval, {
@@ -424,13 +386,9 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     logger,
     peerType: "file-stream",
   });
-  const voiceAsrHeartbeat = setupHeartbeat(voiceAsrWss, heartbeatInterval, {
+  const voiceHeartbeat = setupHeartbeat(voiceRealtimeWss, heartbeatInterval, {
     logger,
-    peerType: "voice-asr",
-  });
-  const voiceTtsHeartbeat = setupHeartbeat(voiceTtsWss, heartbeatInterval, {
-    logger,
-    peerType: "voice-tts",
+    peerType: "voice-realtime",
   });
 
   async function close(): Promise<void> {
@@ -438,8 +396,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     clearInterval(clientHeartbeat);
     clearInterval(devicePreviewStreamHeartbeat);
     clearInterval(fileStreamHeartbeat);
-    clearInterval(voiceAsrHeartbeat);
-    clearInterval(voiceTtsHeartbeat);
+    clearInterval(voiceHeartbeat);
     webPreviewRoutes.dispose();
     devicePreviewBridge.dispose();
 
@@ -455,10 +412,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     for (const ws of fileStreamWss.clients) {
       ws.terminate();
     }
-    for (const ws of voiceAsrWss.clients) {
-      ws.terminate();
-    }
-    for (const ws of voiceTtsWss.clients) {
+    for (const ws of voiceRealtimeWss.clients) {
       ws.terminate();
     }
 
@@ -488,13 +442,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
         });
       }),
       new Promise<void>((resolve, reject) => {
-        voiceAsrWss.close((err) => {
-          if (err) reject(err);
-          else resolve();
-        });
-      }),
-      new Promise<void>((resolve, reject) => {
-        voiceTtsWss.close((err) => {
+        voiceRealtimeWss.close((err) => {
           if (err) reject(err);
           else resolve();
         });

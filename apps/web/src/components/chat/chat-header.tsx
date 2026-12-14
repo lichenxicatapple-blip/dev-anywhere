@@ -6,7 +6,6 @@ import {
   Keyboard,
   Lightbulb,
   Maximize,
-  Mic,
   Minus,
   MoreVertical,
   Pencil,
@@ -55,24 +54,9 @@ import { uploadFilesAndShowToast } from "@/lib/file-upload-payload";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { SessionRenameDialog } from "@/components/session/session-rename-dialog";
 import { TerminalDimensionInput } from "./terminal-dimension-input";
-import { screenWakeLockManager } from "@/lib/screen-wake-lock-manager";
 import { cn } from "@/lib/utils";
-import { DEFAULT_VOICE_PILOT_STATE, useVoicePilotStore } from "@/voice/voice-pilot-store";
-import { voiceAudioSession, type VoiceAudioSessionLease } from "@/voice/browser-audio-session";
-import { voicePlaybackContext } from "@/voice/voice-playback-context";
-import { recordVoicePilotDiagnostic } from "@/voice/voice-pilot-diagnostics";
-import { hasSpeakerSample } from "@/voice/speaker-profile";
-import { voicePilotWakeLockScopeKey } from "@/voice/voice-pilot-wake-lock";
-import { resolveVoiceSpeechSource } from "@/voice/speech-capture";
+import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 import { getUploadPickerPolicy } from "@/lib/upload-picker-policy";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 
 interface ChatHeaderProps {
   sessionId: string;
@@ -105,34 +89,6 @@ function ChatSessionTitle({ title, isPtyTitle }: { title: string; isPtyTitle: bo
       <span className="truncate">{indicator ? ` ${label}` : label}</span>
     </span>
   );
-}
-
-function microphoneErrorMessage(err: unknown): string {
-  const name = err instanceof Error ? err.name : "";
-  if (name === "NotAllowedError" || name === "SecurityError") {
-    return "没有麦克风权限，请在浏览器里允许访问麦克风。";
-  }
-  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-    return "未检测到可用麦克风。";
-  }
-  if (name === "NotReadableError" || name === "TrackStartError") {
-    return "麦克风正在被其他应用占用。";
-  }
-  return err instanceof Error ? err.message : "无法访问麦克风。";
-}
-
-async function ensureMicrophoneReady(): Promise<void> {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error("当前浏览器不支持麦克风访问。");
-  }
-  let stream: MediaStream | null = null;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch (err) {
-    throw new Error(microphoneErrorMessage(err), { cause: err });
-  } finally {
-    stream?.getTracks().forEach((track) => track.stop());
-  }
 }
 
 const menuItemClass = "min-h-9 gap-2.5";
@@ -224,12 +180,7 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const isTerminalSession = session?.kind === "terminal";
   const screenWakeLock = useScreenWakeLockScope(sessionId);
-  const voicePilot = useVoicePilotStore(
-    (s) => s.bySessionId[sessionId] ?? DEFAULT_VOICE_PILOT_STATE,
-  );
-  const speakerLock = useAppStore((s) => s.voiceSpeakerLock);
-  const enableVoicePilot = useVoicePilotStore((s) => s.enable);
-  const disableVoicePilot = useVoicePilotStore((s) => s.disable);
+  const voicePilotControlsWakeLock = useVoicePilotStore((s) => s.activeSessionId !== null);
   const hasLockedName = Boolean(session?.nameLocked && session?.name);
   const terminalPathTitle = formatUnlockedTerminalPathName(session, homePath);
   const title =
@@ -245,9 +196,6 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
   const minFontSize =
     !isPty && touchEditingSurface ? MOBILE_CHAT_CONTENT_FONT_SIZE_MIN : MIN_CHAT_FONT_SIZE;
   const resetFontSize = isPty ? resetPtyFontSize : resetChatContentFontSize;
-  const [voicePilotConfirmOpen, setVoicePilotConfirmOpen] = useState(false);
-  const [voicePilotStarting, setVoicePilotStarting] = useState(false);
-  const voicePilotControlsWakeLock = voicePilot.enabled;
   const screenWakeLockChecked = screenWakeLock.active || voicePilotControlsWakeLock;
   const screenWakeLockDisabled =
     screenWakeLock.pending || !screenWakeLock.supported || voicePilotControlsWakeLock;
@@ -268,104 +216,6 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
     void screenWakeLock.toggle().catch((err: unknown) => {
       toast.error(err instanceof Error ? err.message : String(err));
     });
-  }
-
-  async function toggleVoicePilot(nextChecked: boolean | "indeterminate") {
-    if (isPty || isTerminalSession) {
-      toast.info("Voice Pilot 目前适用于聊天会话。");
-      return;
-    }
-    if (nextChecked !== true) {
-      disableVoicePilot(sessionId);
-      return;
-    }
-    const relay = relayClientRef;
-    if (!relay) {
-      toast.error("请先连接开发机");
-      return;
-    }
-    try {
-      const result = await relay.requestVoiceConfig();
-      if (!result.config?.configured) {
-        toast.info("请先在设置里配置 Voice Pilot。");
-        return;
-      }
-      if (speakerLock && !(await hasSpeakerSample())) {
-        toast.info("请在「设置 → Voice Pilot」录入声纹或关闭声纹锁定。");
-        return;
-      }
-      setVoicePilotConfirmOpen(true);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function confirmVoicePilotStart(): Promise<void> {
-    setVoicePilotStarting(true);
-    let audioSessionLease: VoiceAudioSessionLease | null = null;
-    let wakeLockHandedOff = false;
-    const wakeLockScopeKey = voicePilotWakeLockScopeKey(sessionId);
-    try {
-      recordVoicePilotDiagnostic({
-        sessionId,
-        scope: "runtime",
-        event: "wake-lock-requested",
-        details: {
-          userActivationActive: navigator.userActivation?.isActive ?? false,
-          visibilityState: document.visibilityState,
-          secureContext: window.isSecureContext,
-        },
-      });
-      const wakeLockReady = screenWakeLockManager.enable(wakeLockScopeKey).then(
-        () => {
-          recordVoicePilotDiagnostic({
-            sessionId,
-            scope: "runtime",
-            event: "wake-lock-acquired",
-          });
-        },
-        (error: unknown) => {
-          recordVoicePilotDiagnostic({
-            sessionId,
-            scope: "runtime",
-            event: "wake-lock-failed",
-            details: {
-              error: error instanceof Error ? error.message : String(error),
-            },
-          });
-          throw new Error("屏幕常亮请求被浏览器拒绝，Voice Pilot 未开启。", {
-            cause: error,
-          });
-        },
-      );
-      // Browser-gated capabilities must be requested directly from this click.
-      // iPadOS otherwise loses user activation before React effects are flushed.
-      audioSessionLease = voiceAudioSession.acquire("capture");
-      const playbackReady = voicePlaybackContext.prepare();
-      const speechSource = resolveVoiceSpeechSource();
-      const speechSourceReady =
-        speechSource.kind === "microphone" ? ensureMicrophoneReady() : Promise.resolve();
-      await Promise.all([wakeLockReady, playbackReady, speechSourceReady]);
-      enableVoicePilot(sessionId, speakerLock);
-      wakeLockHandedOff = true;
-      setVoicePilotConfirmOpen(false);
-    } catch (err) {
-      recordVoicePilotDiagnostic({
-        sessionId,
-        scope: "runtime",
-        event: "startup-failed",
-        details: {
-          error: err instanceof Error ? err.message : String(err),
-        },
-      });
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      audioSessionLease?.release();
-      if (!wakeLockHandedOff) {
-        await screenWakeLockManager.disable(wakeLockScopeKey).catch(() => undefined);
-      }
-      setVoicePilotStarting(false);
-    }
   }
 
   // PTY 模式上传文件: 触发隐藏 input → 读字节 → relay.uploadFile → 把返回路径作为
@@ -596,19 +446,6 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                     <Zap aria-hidden="true" />
                   </ChatMenuIcon>
                   <span className="min-w-0 flex-1">Always yes</span>
-                </DropdownMenuCheckboxItem>
-              )}
-              {!isPty && !isTerminalSession && (
-                <DropdownMenuCheckboxItem
-                  checked={voicePilot.enabled}
-                  className="min-h-9 justify-start gap-2.5 pl-2 pr-8 [&>span:first-child]:left-auto [&>span:first-child]:right-2"
-                  data-slot="chat-menu-voice-pilot-item"
-                  onCheckedChange={toggleVoicePilot}
-                >
-                  <ChatMenuIcon>
-                    <Mic aria-hidden="true" />
-                  </ChatMenuIcon>
-                  <span className="min-w-0 flex-1">Voice Pilot</span>
                 </DropdownMenuCheckboxItem>
               )}
               <DropdownMenuSeparator />
@@ -873,43 +710,6 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
         onOpenChange={setRenameOpen}
         onRename={handleRename}
       />
-      <Dialog
-        open={voicePilotConfirmOpen && !voicePilot.enabled}
-        onOpenChange={(open) => {
-          if (!voicePilotStarting) setVoicePilotConfirmOpen(open);
-        }}
-      >
-        <DialogContent
-          className="sm:max-w-md"
-          data-slot="voice-pilot-wake-lock-dialog"
-          focusSurfaceOnOpen
-        >
-          <DialogHeader className="text-left">
-            <DialogTitle>开启 Voice Pilot？</DialogTitle>
-            <DialogDescription>持续聆听并保持屏幕常亮。</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={voicePilotStarting}
-              onClick={() => setVoicePilotConfirmOpen(false)}
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              data-slot="voice-pilot-confirm-start"
-              disabled={voicePilotStarting}
-              onClick={() => {
-                void confirmVoicePilotStart();
-              }}
-            >
-              {voicePilotStarting ? "正在开启..." : "开启 Voice Pilot"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
       {isPty ? (
         <>
           <input

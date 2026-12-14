@@ -14,7 +14,7 @@ vi.mock("node:child_process", () => ({
 }));
 
 function readStdinLines(): Array<Record<string, unknown>> {
-  const chunk = mockChild.mockStdin.read();
+  const chunk = mockChild.mockStdin.read(mockChild.mockStdin.readableLength);
   if (!chunk) return [];
   return chunk
     .toString()

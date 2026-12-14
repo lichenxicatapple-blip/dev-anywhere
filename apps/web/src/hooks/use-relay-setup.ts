@@ -1,5 +1,6 @@
 // WebSocket + RelayClient + phase-machine 初始化 hook，应用启动时在 App 组件中调用一次
 import { useEffect, useRef } from "react";
+import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 import { useAppStore } from "@/stores/app-store";
 import { WebSocketManager } from "@/services/websocket";
 import { RelayClient } from "@/services/relay-client";
@@ -176,6 +177,25 @@ export async function reconnectRelayClient(signal?: AbortSignal): Promise<void> 
 }
 
 export function useRelaySetup(): void {
+  const connected = useAppStore((state) => state.connected);
+  useEffect(() => {
+    useVoicePilotStore.getState().setConfigured(null);
+    if (!connected || !relayClientRef) return;
+    let current = true;
+    void relayClientRef
+      .requestVoiceConfig()
+      .then(({ config }) => {
+        const store = useVoicePilotStore.getState();
+        if (current && config && store.configured === null) store.setConfigured(config.configured);
+      })
+      .catch(() => {
+        // A slow config request must never gate a direct user activation.
+      });
+    return () => {
+      current = false;
+    };
+  }, [connected]);
+
   const wsRef = useRef<WebSocketManager | null>(null);
   const relayRef = useRef<RelayClient | null>(null);
   const timersRef = useRef<Timers | null>(null);

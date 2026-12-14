@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { posix } from "node:path";
 
-export const LOGIN_SHELL_PATH_TIMEOUT_MS = 5_000;
-export const LOGIN_SHELL_PATH_OUTPUT_LIMIT_BYTES = 16 * 1024;
+const LOGIN_SHELL_PATH_TIMEOUT_MS = 5_000;
+const LOGIN_SHELL_PATH_OUTPUT_LIMIT_BYTES = 16 * 1024;
 
 const PATH_FRAME_START = Buffer.from("\x1edev-anywhere-path\x1f");
 const PATH_FRAME_END = Buffer.from("\x1edev-anywhere-path-end\x1f");
@@ -20,7 +20,7 @@ export type LoginShellPathFailureReason =
   | "invalid-output"
   | "invalid-path";
 
-export type LoginShellPathRefreshResult =
+type LoginShellPathRefreshResult =
   | { source: "login-shell"; path: string }
   | {
       source: "fallback";

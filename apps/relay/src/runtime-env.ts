@@ -2,7 +2,7 @@
 // 类型化输出 + 一次性校验，避免 parseInt / 默认值散落在 index.ts 和 chaos.ts。
 import { homedir } from "node:os";
 import { parseRelayChaosFromEnv, type RelayChaosOptions } from "./chaos.js";
-import { bailianTtsBaseUrl } from "./voice/bailian-endpoints.js";
+import type { VoiceDefaults } from "./voice/config-store.js";
 
 const DEFAULT_DATA_DIR = `${homedir()}/.dev-anywhere/relay-data`;
 const DEFAULT_PORT = 3100;
@@ -22,14 +22,11 @@ interface RelayRuntimeEnv {
   allowedOrigins: string[];
   logLevel: string;
   chaos: RelayChaosOptions;
-  voiceApiKey?: string;
-  voiceTtsBaseUrl?: string;
-  voiceDefaults: {
-    region?: "cn" | "intl";
-    asrModel?: string;
-    ttsModel?: string;
-    ttsVoice?: string;
-  };
+  voiceAppId?: string;
+  voiceAccessToken?: string;
+  voiceOpenApiAccessKeyId?: string;
+  voiceOpenApiSecretKey?: string;
+  voiceDefaults: VoiceDefaults;
 }
 
 function parsePort(value: string | undefined, fallback: number, source: string): number {
@@ -54,15 +51,10 @@ function nonEmpty(value: string | undefined): string | undefined {
   return value && value.length > 0 ? value : undefined;
 }
 
-function parseVoiceRegion(value: string | undefined): "cn" | "intl" | undefined {
-  if (!value) return undefined;
-  if (value === "cn" || value === "intl") return value;
-  throw new Error(`Invalid BAILIAN_REGION=${JSON.stringify(value)}: expected cn or intl`);
-}
-
 export function loadRelayRuntimeEnv(env: NodeJS.ProcessEnv = process.env): RelayRuntimeEnv {
   const dataDirRaw = env.DATA_DIR ?? DEFAULT_DATA_DIR;
-  const voiceRegion = parseVoiceRegion(env.BAILIAN_REGION);
+  const speaker = env.VOLCENGINE_SPEAKER?.trim();
+  const resourceId = env.VOLCENGINE_RESOURCE_ID?.trim();
   return {
     port: parsePort(env.PORT, DEFAULT_PORT, "PORT"),
     dataDir: dataDirRaw.length > 0 ? dataDirRaw : undefined,
@@ -79,13 +71,13 @@ export function loadRelayRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Relay
       .filter((s) => s.length > 0),
     logLevel: env.LOG_LEVEL ?? "info",
     chaos: parseRelayChaosFromEnv(env),
-    voiceApiKey: nonEmpty(env.DASHSCOPE_API_KEY?.trim()),
-    voiceTtsBaseUrl: bailianTtsBaseUrl("cn", env.DASHSCOPE_TTS_BASE_URL?.trim()),
+    voiceAppId: nonEmpty(env.VOLCENGINE_APP_ID?.trim()),
+    voiceAccessToken: nonEmpty(env.VOLCENGINE_ACCESS_TOKEN?.trim()),
+    voiceOpenApiAccessKeyId: nonEmpty(env.VOLCENGINE_OPENAPI_AK?.trim()),
+    voiceOpenApiSecretKey: nonEmpty(env.VOLCENGINE_OPENAPI_SK?.trim()),
     voiceDefaults: {
-      ...(voiceRegion ? { region: voiceRegion } : {}),
-      ...(nonEmpty(env.BAILIAN_ASR_MODEL) ? { asrModel: env.BAILIAN_ASR_MODEL } : {}),
-      ...(nonEmpty(env.BAILIAN_TTS_MODEL) ? { ttsModel: env.BAILIAN_TTS_MODEL } : {}),
-      ...(nonEmpty(env.BAILIAN_TTS_VOICE) ? { ttsVoice: env.BAILIAN_TTS_VOICE } : {}),
+      ...(speaker ? { speaker } : {}),
+      ...(resourceId ? { resourceId } : {}),
     },
   };
 }

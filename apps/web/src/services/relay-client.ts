@@ -58,6 +58,21 @@ const HISTORY_PAGE_TIMEOUT_MS = 15_000;
 const SIMULATOR_SHUTDOWN_TIMEOUT_MS = 60_000;
 const LATENCY_PROBE_TIMEOUT_MS = 3_000;
 
+// Voice answers accumulate by question ID across spoken turns. Normalize them
+// to the same ordered wire payload used by CursorAskQuestionCard.
+export interface IndexedQuestionApproval {
+  type: "tool_approve";
+  sessionId: string;
+  payload: {
+    toolId: string;
+    cursorAnswer: {
+      type: "ask_question";
+      outcome: "answered";
+      answers: Record<string, { selectedOptionIds: string[] }>;
+    };
+  };
+}
+
 export type InboundMessage = MessageEnvelope | RelayControlMessage;
 type ProxyInfoResult = Array<{
   proxyId: string;
@@ -1535,7 +1550,7 @@ export class RelayClient {
   }
 
   requestVoiceCapabilities(
-    options: { region?: VoiceProviderConfig["region"]; apiKey?: string } = {},
+    config?: VoiceConfigUpdate,
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Promise<VoiceCapabilitiesResult> {
     const requestId = nextRequestId("voice-capabilities");
@@ -1547,8 +1562,7 @@ export class RelayClient {
           JSON.stringify({
             type: "voice_capabilities_request",
             requestId,
-            ...(options.region ? { region: options.region } : {}),
-            ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+            config,
           }),
         ),
       "读取语音能力列表超时",
@@ -1805,7 +1819,21 @@ export class RelayClient {
   }
 
   // 发送控制消息
-  sendControl(msg: RelayControlMessage): boolean {
+  sendControl(msg: RelayControlMessage | IndexedQuestionApproval): boolean {
+    if (msg.type === "tool_approve") {
+      const answer = msg.payload.cursorAnswer;
+      if (answer?.type === "ask_question" && answer.answers && !Array.isArray(answer.answers)) {
+        const answers = Object.entries(answer.answers).map(([questionId, choice]) => ({
+          questionId,
+          ...choice,
+        }));
+        const normalized: RelayControlMessage = {
+          ...msg,
+          payload: { ...msg.payload, cursorAnswer: { ...answer, answers } },
+        };
+        return this.ws.send(JSON.stringify(normalized));
+      }
+    }
     return this.ws.send(JSON.stringify(msg));
   }
 

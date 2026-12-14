@@ -38,7 +38,7 @@ type FlightTombstone = {
   expiresAt: number;
 };
 
-export type HistoryRouteRegistration =
+type HistoryRouteRegistration =
   | { kind: "leader"; upstreamRequestId: string }
   | { kind: "joined"; upstreamRequestId: string }
   | { kind: "duplicate" }
@@ -46,18 +46,18 @@ export type HistoryRouteRegistration =
   | { kind: "client_capacity_exceeded" }
   | { kind: "capacity_exceeded" };
 
-export type HistoryRouteTarget = {
+type HistoryRouteTarget = {
   clientWs: WebSocket;
   requestId: string;
 };
 
-export type HistoryRouteResolution =
+type HistoryRouteResolution =
   | { kind: "matched"; targets: HistoryRouteTarget[] }
   | { kind: "stale_proxy" }
   | { kind: "tombstone" }
   | { kind: "unmatched" };
 
-export interface SessionHistoryRouteRegistryOptions {
+interface SessionHistoryRouteRegistryOptions {
   maxEntries?: number;
   maxPendingPerClient?: number;
   pendingTtlMs?: number;

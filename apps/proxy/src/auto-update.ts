@@ -9,7 +9,7 @@ const UPDATE_RETRY_MAX_MS = 6 * 60 * 60_000;
 const QUICK_TUNNEL_PROFILE = "quick-tunnel";
 const UPDATE_UNSUPPORTED_EXIT_CODE = 64;
 
-export interface RelayAutoUpdaterOptions {
+interface RelayAutoUpdaterOptions {
   enabled: boolean;
   profileName: string;
   relayName: string;
@@ -21,7 +21,7 @@ export interface RelayAutoUpdaterOptions {
   retryMaxMs?: number;
 }
 
-export interface RelayAutoUpdater {
+interface RelayAutoUpdater {
   considerRelayVersion(version: string): void;
   dispose(): void;
 }

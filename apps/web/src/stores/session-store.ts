@@ -19,7 +19,7 @@ import {
 
 export type HistoryLoadStatus = "idle" | "loading" | "loaded" | "error";
 
-export interface CodexActiveWriterConflict {
+interface CodexActiveWriterConflict {
   activeWriterPid?: number;
 }
 

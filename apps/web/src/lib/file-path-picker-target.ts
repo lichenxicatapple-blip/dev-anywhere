@@ -1,4 +1,4 @@
-export type PickerMode = "insert" | "select";
+type PickerMode = "insert" | "select";
 
 interface PickerTarget {
   currentPath: string;

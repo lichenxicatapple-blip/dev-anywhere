@@ -18,30 +18,20 @@ export interface PtySelectionRange {
   readonly columnMode?: boolean;
 }
 
-export interface PtySelectionClientPoint {
+interface PtySelectionClientPoint {
   readonly x: number;
   readonly y: number;
 }
 
-export interface PtySelectionPointerPressCandidate {
+interface PtySelectionPointerPressCandidate {
   readonly pointerId: number;
   readonly client: PtySelectionClientPoint;
   readonly bufferPoint: PtySelectionBufferPoint | null;
   readonly columnMode?: boolean;
 }
 
-export type PtySelectionHandle = "anchor" | "focus";
-export type PtyManagedSelectionPhase =
-  | "idle"
-  | "pressed"
-  | "selecting"
-  | "selected"
-  | "handle-drag";
-
-export type PtyManagedSelectionFinishResult =
-  | "commit-selection"
-  | "preserve-selection"
-  | "clear-on-click";
+type PtySelectionHandle = "anchor" | "focus";
+type PtyManagedSelectionFinishResult = "commit-selection" | "preserve-selection" | "clear-on-click";
 
 interface PtyIdleSelectionState {
   readonly phase: "idle";
@@ -86,7 +76,7 @@ export type PtyManagedSelectionState =
   | PtySelectedSelectionState
   | PtyHandleDragSelectionState;
 
-export type PtyManagedSelectionEvent =
+type PtyManagedSelectionEvent =
   | { readonly type: "pointer-press"; readonly candidate: PtySelectionPointerPressCandidate }
   | {
       readonly type: "resolve-press-range";

@@ -25,7 +25,9 @@ import type { Socket } from "node:net";
 import { existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import {
+  createJsonObserverFake,
   createRelayConnectionFake,
+  createSessionManagerFake,
   createWorkerRegistryFake,
   createWritableSocketFake,
 } from "./test-fakes.js";
@@ -708,7 +710,7 @@ describe("RelayRouter input routing", () => {
     expect(relay.sendEnvelope).not.toHaveBeenCalled();
   });
 
-  it("adds hands-free guidance only to voice worker input and echoes only the transcript", () => {
+  it("forwards Voice Pilot instructions unchanged to the worker and history", () => {
     const workerSend = vi.fn<(_sessionId: string, message: { content: string }) => boolean>(
       () => true,
     );
@@ -721,15 +723,17 @@ describe("RelayRouter input routing", () => {
       timestamp: 1700000000000,
       source: "client",
       version: "1.0",
-      payload: { text: "检查一下项目", messageId: "s1-voice-user-1700000000000" },
+      payload: {
+        text: "检查 src/app.ts，给出完整 diff。",
+        messageId: "s1-voice-user-1700000000000",
+      },
     };
     router.handle(input);
     expect(workerSend).toHaveBeenCalledTimes(1);
-    const content = workerSend.mock.calls[0]![1].content;
-    expect(content).toContain("不方便看屏幕");
-    expect(content).toContain("不要输出代码");
-    expect(content).toContain("仅适用于本轮");
-    expect(content.endsWith(input.payload.text)).toBe(true);
+    expect(workerSend).toHaveBeenCalledWith("s1", {
+      type: "worker_input",
+      content: input.payload.text,
+    });
     expect(relay.envelopes[0]).toMatchObject({ payload: input.payload });
     router.handle({ ...input, seq: 2, payload: { text: "现在给我代码", messageId: "s1-user-2" } });
     expect(workerSend).toHaveBeenLastCalledWith("s1", {
@@ -1944,6 +1948,60 @@ describe("RelayRouter input routing", () => {
     expect(workerSend).not.toHaveBeenCalled();
     expect(terminalWrite).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["win32", "codex", "proxy-hosted", "\x1b[F\r"],
+    ["win32", "codex", "local-terminal", "\x1b[F\r"],
+    ["win32", "claude", "local-terminal", "\r"],
+    ["darwin", "codex", "proxy-hosted", "\r"],
+    ["linux", "codex", "proxy-hosted", "\r"],
+  ] as const)(
+    "submits delegated paste in one write on %s %s (%s)",
+    (platform, provider, ptyOwner, submit) => {
+      const { socket, write } = createWritableSocketFake();
+      const handlers = new RelayInputHandlers({
+        platform,
+        sessionManager: createSessionManagerFake([
+          {
+            id: "s1",
+            kind: "agent",
+            mode: "pty",
+            provider,
+            ptyOwner,
+            state: SessionState.IDLE,
+            createdAt: 1,
+            updatedAt: 1,
+            cwd: testCwd,
+            pid: 1,
+          },
+        ]),
+        terminalSockets: new Map([["s1", socket]]),
+        workerRegistry: createWorkerRegistryFake(),
+        jsonObserver: createJsonObserverFake(),
+        relayConnection: createRelayConnectionFake().relayConnection,
+        remoteFileStreamManager: createRemoteFileStreamManagerFake(),
+        remoteFileUploadManager: createRemoteFileUploadManagerFake(),
+      });
+      const body = "检查重连逻辑\r\n" + "x".repeat(1529);
+      const prompt = "来自会话 sender · da-delegate 回复编号 ABC123\n\n" + body;
+      expect(handlers.onDelegation("s1", prompt, body, "message")).toBe("delivered");
+      expect(write).toHaveBeenCalledOnce();
+      expect(parseIpc(write.mock.calls[0][0])).toEqual({
+        type: "pty_input",
+        sessionId: "s1",
+        data:
+          "\x1b[200~来自会话 sender · da-delegate 回复编号 ABC123\r\r检查重连逻辑\r" +
+          "x".repeat(1529) +
+          "\x1b[201~" +
+          submit,
+      });
+
+      // A user's ordinary paste must remain editable, even on Windows Codex.
+      const manual = "\x1b[200~draft\x1b[201~";
+      handlers.onRemoteInputRaw({ type: "remote_input_raw", sessionId: "s1", data: manual });
+      expect(parseIpc(write.mock.calls[1][0])).toMatchObject({ data: manual });
+    },
+  );
 
   it("forwards remote_input_raw to PTY sessions without appending Enter", () => {
     const terminalWrite = vi.fn();

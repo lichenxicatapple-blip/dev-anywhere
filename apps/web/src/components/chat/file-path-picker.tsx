@@ -496,7 +496,7 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
                   }
                 }}
                 placeholder="目录名称"
-                className="min-h-11 min-w-0 flex-1 rounded-md border border-border bg-input px-2 text-base outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-8 md:min-h-0 md:text-sm"
+                className="min-h-11 min-w-0 flex-1 rounded-md border border-border bg-input px-2 text-base outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring md:h-8 md:min-h-0 md:text-sm"
                 autoComplete="off"
                 autoCorrect="off"
                 spellCheck={false}
@@ -504,7 +504,7 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
               <button
                 type="button"
                 data-slot="file-path-picker-create-directory-submit"
-                className="min-h-11 rounded-md bg-primary px-3 text-sm text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50 md:h-8 md:min-h-0"
+                className="min-h-11 rounded-md bg-primary px-3 text-sm text-primary-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 md:h-8 md:min-h-0"
                 disabled={!joinRemoteChildDirectory(absolutePath, newDirName) || creatingDir}
                 onClick={() => void handleCreateDirectory()}
               >

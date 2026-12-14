@@ -1,48 +1,25 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const {
-  hasSpeakerSample,
-  requestVoiceConfig,
-  uploadFile,
-  toastError,
-  toastInfo,
-  toastLoading,
-  toastSuccess,
-  sendRawSpy,
-  prepareVoicePlayback,
-  voiceAudioSessionAcquire,
-  voiceAudioSessionRelease,
-  voicePilotWakeLockEnable,
-  voicePilotWakeLockDisable,
-  wakeLockState,
-} = vi.hoisted(() => ({
-  hasSpeakerSample: vi.fn(),
-  requestVoiceConfig: vi.fn(),
-  uploadFile: vi.fn(),
-  toastError: vi.fn(),
-  toastInfo: vi.fn(),
-  toastLoading: vi.fn(() => "loading-id"),
-  toastSuccess: vi.fn(),
-  sendRawSpy: vi.fn(),
-  prepareVoicePlayback: vi.fn(),
-  voiceAudioSessionAcquire: vi.fn(),
-  voiceAudioSessionRelease: vi.fn(),
-  voicePilotWakeLockEnable: vi.fn(),
-  voicePilotWakeLockDisable: vi.fn(),
-  wakeLockState: {
-    active: false,
-    pending: false,
-    supported: true,
-    unavailableReason: null as "insecure-context" | "unsupported" | null,
-    toggle: vi.fn(async () => undefined),
-  },
-}));
-
-vi.mock("@/voice/speaker-profile", () => ({ hasSpeakerSample }));
+const { uploadFile, toastError, toastInfo, toastLoading, toastSuccess, sendRawSpy, wakeLockState } =
+  vi.hoisted(() => ({
+    uploadFile: vi.fn(),
+    toastError: vi.fn(),
+    toastInfo: vi.fn(),
+    toastLoading: vi.fn(() => "loading-id"),
+    toastSuccess: vi.fn(),
+    sendRawSpy: vi.fn(),
+    wakeLockState: {
+      active: false,
+      pending: false,
+      supported: true,
+      unavailableReason: null as "insecure-context" | "unsupported" | null,
+      toggle: vi.fn(async () => undefined),
+    },
+  }));
 
 vi.mock("@/hooks/use-relay-setup", () => ({
-  relayClientRef: { requestVoiceConfig, uploadFile },
+  relayClientRef: { uploadFile },
   wsManagerRef: null,
 }));
 
@@ -70,23 +47,6 @@ vi.mock("@/hooks/use-media-query", () => ({
 vi.mock("@/hooks/use-screen-wake-lock", () => ({
   useScreenWakeLockScope: () => wakeLockState,
 }));
-vi.mock("@/voice/voice-playback-context", () => ({
-  voicePlaybackContext: {
-    prepare: prepareVoicePlayback,
-  },
-}));
-vi.mock("@/voice/browser-audio-session", () => ({
-  voiceAudioSession: {
-    acquire: voiceAudioSessionAcquire,
-  },
-}));
-vi.mock("@/lib/screen-wake-lock-manager", () => ({
-  screenWakeLockManager: {
-    enable: voicePilotWakeLockEnable,
-    disable: voicePilotWakeLockDisable,
-  },
-}));
-
 import { ChatHeader } from "./chat-header";
 import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
 import { useAppStore } from "@/stores/app-store";
@@ -100,27 +60,6 @@ describe("ChatHeader PTY upload menu", () => {
     useFileStore.setState({ homePath: "/Users/dev" });
     sessionStorage.clear();
     window.history.replaceState({}, "", "/");
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: {
-        getUserMedia: vi.fn(async () => ({
-          getTracks: () => [{ stop: vi.fn() }],
-        })),
-      },
-    });
-    hasSpeakerSample.mockReset().mockResolvedValue(true);
-    requestVoiceConfig.mockReset();
-    requestVoiceConfig.mockResolvedValue({
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanlingxin_v3.1",
-        turnIdleSeconds: 3,
-      },
-    });
     uploadFile.mockReset();
     uploadFile.mockResolvedValue({
       sessionId: "s1",
@@ -133,18 +72,6 @@ describe("ChatHeader PTY upload menu", () => {
     toastLoading.mockReset();
     toastLoading.mockReturnValue("loading-id");
     sendRawSpy.mockReset();
-    prepareVoicePlayback.mockReset();
-    prepareVoicePlayback.mockResolvedValue({});
-    voiceAudioSessionAcquire.mockReset();
-    voiceAudioSessionRelease.mockReset();
-    voiceAudioSessionAcquire.mockReturnValue({
-      setMode: vi.fn(),
-      release: voiceAudioSessionRelease,
-    });
-    voicePilotWakeLockEnable.mockReset();
-    voicePilotWakeLockEnable.mockResolvedValue(undefined);
-    voicePilotWakeLockDisable.mockReset();
-    voicePilotWakeLockDisable.mockResolvedValue(undefined);
     Object.assign(wakeLockState, {
       active: false,
       pending: false,
@@ -171,7 +98,6 @@ describe("ChatHeader PTY upload menu", () => {
       ptyAutoYesBySessionKey: {},
     });
     useAppStore.setState({
-      voiceSpeakerLock: false,
       ptyFontSize: 14,
       chatContentFontSize: 14,
       selectedProxyId: "proxy-1",
@@ -952,84 +878,7 @@ describe("ChatHeader PTY upload menu", () => {
     expect(onFind).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, true])(
-    "starts Voice Pilot with the configured speaker lock (%s)",
-    async (locked) => {
-      useAppStore.setState({ voiceSpeakerLock: locked });
-      useSessionStore.setState({
-        sessions: [
-          {
-            sessionId: "s1",
-            kind: "agent",
-            mode: "json",
-            provider: "claude",
-            state: "idle",
-            cwd: "/tmp/project",
-            lastActive: 1,
-          },
-        ],
-      });
-      render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-      const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-      fireEvent.keyDown(menuTrigger, { key: "Enter" });
-
-      const item = await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" });
-      fireEvent.click(item);
-
-      const dialog = await screen.findByRole("dialog");
-      await waitFor(() => expect(document.activeElement).toBe(dialog));
-      expect(screen.queryByRole("switch", { name: "声纹锁定" })).toBeNull();
-      expect(screen.queryByText(/接下来请听我的声音/)).toBeNull();
-      expect(hasSpeakerSample).toHaveBeenCalledTimes(locked ? 1 : 0);
-      expect(screen.getByText("持续聆听并保持屏幕常亮。")).toBeVisible();
-      expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
-
-      fireEvent.click(screen.getByRole("button", { name: "开启 Voice Pilot" }));
-
-      await waitFor(() =>
-        expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-          enabled: true,
-          speaker: locked ? "loading" : "off",
-          phase: "starting",
-        }),
-      );
-      expect(prepareVoicePlayback).toHaveBeenCalledTimes(1);
-      expect(voiceAudioSessionAcquire).toHaveBeenCalledWith("capture");
-      expect(voiceAudioSessionRelease).toHaveBeenCalledTimes(1);
-      expect(voicePilotWakeLockEnable).toHaveBeenCalledWith("voice-pilot:s1");
-      expect(voicePilotWakeLockDisable).not.toHaveBeenCalled();
-    },
-  );
-
-  it("keeps the microphone off when speaker lock is on but the recording is missing", async () => {
-    useAppStore.setState({ voiceSpeakerLock: true });
-    hasSpeakerSample.mockResolvedValueOnce(false);
-    useSessionStore.setState({ sessions: [] });
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-    fireEvent.keyDown(screen.getByRole("button", { name: "会话操作" }), { key: "Enter" });
-    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" }));
-    await waitFor(() =>
-      expect(toastInfo).toHaveBeenCalledWith("请在「设置 → Voice Pilot」录入声纹或关闭声纹锁定。"),
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
-    expect(useAppStore.getState().voiceSpeakerLock).toBe(true);
-  });
-
-  it("shows a toast and keeps Voice Pilot disabled when voice settings are missing", async () => {
-    requestVoiceConfig.mockResolvedValueOnce({
-      config: {
-        provider: "aliyun-bailian",
-        configured: false,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanlingxin_v3.1",
-        turnIdleSeconds: 3,
-      },
-    });
+  function setJsonSession() {
     useSessionStore.setState({
       sessions: [
         {
@@ -1043,251 +892,11 @@ describe("ChatHeader PTY upload menu", () => {
         },
       ],
     });
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-
-    const item = await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" });
-    fireEvent.click(item);
-
-    await waitFor(() => expect(toastInfo).toHaveBeenCalledWith("请先在设置里配置 Voice Pilot。"));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
-  });
-
-  it("shows a toast and keeps Voice Pilot disabled when no microphone is available", async () => {
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: {
-        getUserMedia: vi.fn(async () => {
-          const error = new Error("not found");
-          error.name = "NotFoundError";
-          throw error;
-        }),
-      },
-    });
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-
-    const item = await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" });
-    fireEvent.click(item);
-
-    expect(await screen.findByRole("dialog")).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "开启 Voice Pilot" }));
-
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("未检测到可用麦克风。"));
-    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
-    expect(voiceAudioSessionRelease).toHaveBeenCalledTimes(1);
-    expect(voicePilotWakeLockDisable).toHaveBeenCalledWith("voice-pilot:s1");
-  });
-
-  it("does not request microphone permission when the development voice fixture is selected", async () => {
-    const getUserMedia = vi.fn(async () => {
-      throw new Error("fixture startup must not access the microphone");
-    });
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: { getUserMedia },
-    });
-    window.history.replaceState({}, "", "/?voice-fixture=default");
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" }));
-    fireEvent.click(await screen.findByRole("button", { name: "开启 Voice Pilot" }));
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        enabled: true,
-        phase: "starting",
-      }),
-    );
-    expect(getUserMedia).not.toHaveBeenCalled();
-  });
-
-  it("requests Voice Pilot wake lock from the confirmation click and rolls back denial", async () => {
-    voicePilotWakeLockEnable.mockRejectedValueOnce(
-      new DOMException("Permission was denied", "NotAllowedError"),
-    );
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" }));
-    fireEvent.click(await screen.findByRole("button", { name: "开启 Voice Pilot" }));
-
-    await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith("屏幕常亮请求被浏览器拒绝，Voice Pilot 未开启。"),
-    );
-    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
-    expect(voicePilotWakeLockDisable).toHaveBeenCalledWith("voice-pilot:s1");
-  });
-
-  it("leaves the starting state when wake lock fails while microphone access is pending", async () => {
-    voicePilotWakeLockEnable.mockRejectedValueOnce(
-      new DOMException("Permission was denied", "NotAllowedError"),
-    );
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: {
-        getUserMedia: vi.fn(() => new Promise<MediaStream>(() => undefined)),
-      },
-    });
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" }));
-    fireEvent.click(await screen.findByRole("button", { name: "开启 Voice Pilot" }));
-
-    await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith("屏幕常亮请求被浏览器拒绝，Voice Pilot 未开启。"),
-    );
-    expect(screen.getByRole("button", { name: "开启 Voice Pilot" })).not.toBeDisabled();
-    expect(voiceAudioSessionRelease).toHaveBeenCalledTimes(1);
-    expect(voicePilotWakeLockDisable).toHaveBeenCalledWith("voice-pilot:s1");
-  });
-
-  it("shows a toast and keeps Voice Pilot disabled when microphone permission is denied", async () => {
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: {
-        getUserMedia: vi.fn(async () => {
-          const error = new Error("denied");
-          error.name = "NotAllowedError";
-          throw error;
-        }),
-      },
-    });
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-
-    const item = await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" });
-    fireEvent.click(item);
-
-    expect(await screen.findByRole("dialog")).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "开启 Voice Pilot" }));
-
-    await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith("没有麦克风权限，请在浏览器里允许访问麦克风。"),
-    );
-    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
-  });
-
-  it("can turn off Voice Pilot without rechecking provider config", async () => {
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
-    useVoicePilotStore.getState().enable("s1");
-    requestVoiceConfig.mockClear();
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
-
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-
-    const item = await screen.findByRole("menuitemcheckbox", { name: "Voice Pilot" });
-    fireEvent.click(item);
-
-    await waitFor(() => expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).toBe(false));
-    expect(requestVoiceConfig).not.toHaveBeenCalled();
-  });
+  }
 
   it("shows screen wake lock as controlled while Voice Pilot is running", async () => {
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-    });
-    useVoicePilotStore.getState().enable("s1");
+    setJsonSession();
+    useVoicePilotStore.getState().patch("s1", { enabled: true });
     render(<ChatHeader onFind={() => {}} sessionId="s1" mode="json" />);
 
     const menuTrigger = screen.getByRole("button", { name: "会话操作" });
@@ -1300,19 +909,14 @@ describe("ChatHeader PTY upload menu", () => {
     expect(wakeLockItem.getAttribute("aria-disabled")).toBe("true");
   });
 
-  it("does not show Voice Pilot for PTY sessions", async () => {
-    render(<ChatHeader onFind={() => {}} sessionId="s1" mode="pty" />);
+  it.each(["json", "pty"] as const)("omits Voice Pilot from the %s session menu", async (mode) => {
+    if (mode === "json") setJsonSession();
+    render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode={mode} />);
+    fireEvent.keyDown(screen.getByRole("button", { name: "会话操作" }), { key: "Enter" });
 
-    const menuTrigger = screen.getByRole("button", { name: "会话操作" });
-    fireEvent.keyDown(menuTrigger, { key: "Enter" });
-
-    await waitFor(() => {
-      expect(document.querySelector('[data-slot="chat-overflow-menu"]')).not.toBeNull();
-    });
-
+    await screen.findByRole("menu");
     expect(screen.queryByRole("menuitem", { name: "Voice Pilot" })).toBeNull();
     expect(screen.queryByRole("menuitemcheckbox", { name: "Voice Pilot" })).toBeNull();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.enabled).not.toBe(true);
   });
 
   it("keeps the page interactive while the overflow menu is open so mobile outside taps can dismiss it", async () => {

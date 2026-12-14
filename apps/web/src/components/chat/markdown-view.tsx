@@ -20,6 +20,7 @@ import { findInlinePathLinks, type InlinePathLinkKind } from "@/lib/inline-path-
 import { findInlineWebLinks } from "@/lib/inline-web-links";
 import { useFileDownload } from "./file-download-link";
 import { useMediaPreview } from "./media-preview";
+import { remarkCjkFriendly } from "./remark-cjk-friendly";
 
 interface MarkdownViewProps {
   text: string;
@@ -31,6 +32,8 @@ interface MarkdownViewProps {
 const TRAILING_INLINE_MARKER = "\uE000";
 const INLINE_PATH_SCHEME = "dev-anywhere-path:";
 const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
+const FILE_URI_RE = /^file:\/\//i;
+const LINE_FRAGMENT_RE = /#L?\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
 
 type MarkdownAstNode = {
   type: string;
@@ -99,19 +102,46 @@ function safeDecodeHrefPath(href: string): string {
 }
 
 function stripLocalSourceLocation(path: string): string {
-  return path.replace(/:\d+(?::\d+)?$/, "");
+  return path.replace(LINE_FRAGMENT_RE, "").replace(/:\d+(?::\d+)?$/, "");
+}
+
+function decodeLocalFileUri(uri: string): string | null {
+  if (!FILE_URI_RE.test(uri)) return null;
+  try {
+    const url = new URL(uri);
+    if (
+      url.protocol !== "file:" ||
+      (url.hostname && url.hostname.toLowerCase() !== "localhost") ||
+      url.search ||
+      (url.hash && url.hash.match(LINE_FRAGMENT_RE)?.index !== 0)
+    )
+      return null;
+    const path = decodeURIComponent(url.pathname);
+    if (!path.startsWith("/") || /^\/[\\/]/.test(path)) return null;
+    for (const char of path) {
+      const code = char.charCodeAt(0);
+      if (code < 32 || code === 127) return null;
+    }
+    return WINDOWS_DRIVE_PATH_RE.test(path.slice(1)) ? path.slice(1) : path;
+  } catch {
+    return null;
+  }
 }
 
 function decodeLocalPathHref(href: string): { kind: InlinePathLinkKind; path: string } | null {
   if (
     !href ||
     href.startsWith("#") ||
-    (/^[a-z][a-z0-9+.-]*:/i.test(href) && !WINDOWS_DRIVE_PATH_RE.test(href))
+    (/^[a-z][a-z0-9+.-]*:/i.test(href) &&
+      !WINDOWS_DRIVE_PATH_RE.test(href) &&
+      !FILE_URI_RE.test(href))
   )
     return null;
   // Codex file links may append :line or :line:column for editor navigation.
   // Remote-file APIs need the underlying filesystem path, without that source location.
-  const path = stripLocalSourceLocation(safeDecodeHrefPath(href));
+  const decoded = FILE_URI_RE.test(href) ? decodeLocalFileUri(href) : safeDecodeHrefPath(href);
+  if (!decoded) return null;
+  const path = stripLocalSourceLocation(decoded);
   const mediaKind = getMediaPreviewKind(path);
   if (mediaKind && isMediaPreviewPath(path)) return { kind: mediaKind, path };
   if (isFileDownloadPath(path, { allowBare: true })) return { kind: "file", path };
@@ -122,11 +152,10 @@ function markdownUrlTransform(value: string, key: string, node: unknown): string
   if (value.startsWith(INLINE_PATH_SCHEME)) return value;
   // A Windows drive is a local path, not an external URL protocol. Convert it
   // to a file action before the Markdown URL sanitizer rejects the colon.
-  if (WINDOWS_DRIVE_PATH_RE.test(value)) {
+  if (key === "href" && (WINDOWS_DRIVE_PATH_RE.test(value) || FILE_URI_RE.test(value))) {
     const local = decodeLocalPathHref(value);
     return local ? encodeInlinePathHref(local.kind, local.path) : "";
   }
-  void key;
   void node;
   return defaultUrlTransform(value);
 }
@@ -134,6 +163,7 @@ function markdownUrlTransform(value: string, key: string, node: unknown): string
 type InlineAutoLinkMatch =
   | {
       type: "path";
+      text?: string;
       kind: InlinePathLinkKind;
       path: string;
       start: number;
@@ -148,7 +178,21 @@ type InlineAutoLinkMatch =
     };
 
 function linkifyTextNode(value: string): MarkdownAstNode[] {
+  const files: InlineAutoLinkMatch[] = [];
+  for (const match of value.matchAll(/(?<![\w:/.-])file:\/\/[^\s\x60"'<>，。；：！？、]+/giu)) {
+    const text = match[0].replace(/[)\].,;!]+$/u, "");
+    const local = decodeLocalPathHref(text);
+    if (local)
+      files.push({
+        type: "path",
+        ...local,
+        text,
+        start: match.index,
+        end: match.index + text.length,
+      });
+  }
   const matches: InlineAutoLinkMatch[] = [
+    ...files,
     ...findInlinePathLinks(value).map((match) => ({
       type: "path" as const,
       ...match,
@@ -224,7 +268,7 @@ function linkifyMatches(value: string, matches: InlineAutoLinkMatch[]): Markdown
         type: "link",
         url: encodeInlinePathHref(match.kind, match.path),
         title: null,
-        children: [{ type: "text", value: match.path }],
+        children: [{ type: "text", value: match.text ?? match.path }],
       });
     } else {
       nodes.push({
@@ -282,6 +326,34 @@ function remarkInlinePathLinks() {
   };
 }
 
+const pathGraphemes =
+  typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : undefined;
+
+function renderInlinePathLabel(icon: ReactNode, children: ReactNode) {
+  const [first, ...rest] = Children.toArray(children);
+  if (typeof first !== "string" || !first) {
+    return (
+      <>
+        {icon}
+        {children}
+      </>
+    );
+  }
+  const head = pathGraphemes?.segment(first).containing(0)?.segment ?? Array.from(first)[0];
+  return (
+    <>
+      <span className="whitespace-nowrap">
+        {icon}
+        {head}
+      </span>
+      {first.slice(head.length)}
+      {rest}
+    </>
+  );
+}
+
 function InlinePathAction({
   href,
   children,
@@ -296,6 +368,7 @@ function InlinePathAction({
   const { openMediaPreview } = useMediaPreview();
 
   if (!decoded) {
+    if (!href.trim()) return <span>{children}</span>;
     const isExternalWebLink = /^https?:\/\//i.test(href);
     return (
       <a
@@ -327,9 +400,15 @@ function InlinePathAction({
   const isVideo = decoded.kind === "video";
   const isMedia = isImage || isVideo;
   const Icon = isImage ? ImageIcon : isVideo ? Film : Download;
+  const activate = () => {
+    if (isMedia) openMediaPreview(decoded.path);
+    else download(decoded.path);
+  };
+  // Native buttons form atomic boxes even with display:inline. Let filenames wrap with the prose.
   return (
-    <button
-      type="button"
+    <span
+      role="button"
+      tabIndex={0}
       data-slot={
         isImage
           ? "inline-image-preview-link"
@@ -340,20 +419,24 @@ function InlinePathAction({
       title={decoded.path}
       aria-label={`${isMedia ? "预览" : "下载"} ${decoded.path}`}
       className={cn(
-        "inline cursor-pointer items-baseline rounded-sm border-0 bg-transparent p-0 font-mono text-[0.95em] underline decoration-dotted underline-offset-2 transition-colors",
+        "inline cursor-pointer text-left align-baseline rounded-sm font-mono text-[0.95em] underline decoration-dotted underline-offset-2 transition-colors [overflow-wrap:anywhere]",
         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         tone === "on-primary"
           ? "text-primary-foreground hover:bg-primary-foreground/10"
           : "text-[var(--color-status-working)] hover:bg-accent/70",
       )}
-      onClick={() => {
-        if (isMedia) openMediaPreview(decoded.path);
-        else download(decoded.path);
+      onClick={activate}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        activate();
       }}
     >
-      <Icon className="mr-1 inline size-3 align-[-0.125em]" aria-hidden="true" />
-      {children}
-    </button>
+      {renderInlinePathLabel(
+        <Icon className="mr-1 inline size-3 align-[-0.125em]" aria-hidden="true" />,
+        children,
+      )}
+    </span>
   );
 }
 
@@ -409,7 +492,7 @@ export const MarkdownView = memo(function MarkdownView({
       style={{ fontSize: "inherit" }}
     >
       <Markdown
-        remarkPlugins={[remarkGfm, remarkInlinePathLinks]}
+        remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkInlinePathLinks]}
         rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
         urlTransform={markdownUrlTransform}
         skipHtml

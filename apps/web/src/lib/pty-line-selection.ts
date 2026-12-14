@@ -247,7 +247,7 @@ function findSemanticTextRanges(text: string): TerminalLineTextRange[] {
   return ranges.sort((left, right) => left.start - right.start || left.end - right.end);
 }
 
-export function normalizeTerminalSelectionPoints(
+function normalizeTerminalSelectionPoints(
   anchor: TerminalSelectionPoint,
   focus: TerminalSelectionPoint,
 ): { start: TerminalSelectionPoint; end: TerminalSelectionPoint } {
@@ -257,7 +257,7 @@ export function normalizeTerminalSelectionPoints(
   return { start: focus, end: anchor };
 }
 
-export function extractTerminalRangeText(
+function extractTerminalRangeText(
   terminal: Terminal,
   start: TerminalSelectionPoint,
   end: TerminalSelectionPoint,

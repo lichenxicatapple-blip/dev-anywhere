@@ -1,0 +1,52 @@
+import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { VoiceTurnDiagnosticEntry } from "./realtime-turns.js";
+
+const MAX_LOG_BYTES = 2 * 1024 * 1024;
+
+interface VoiceTurnLogRecord extends VoiceTurnDiagnosticEntry {
+  timestamp: string;
+  sessionId: string;
+  sessionTitle?: string;
+  dialogId?: string;
+  wavFile?: string;
+}
+
+type VoiceTurnLogger = (
+  session: Pick<VoiceTurnLogRecord, "sessionId" | "sessionTitle" | "dialogId" | "wavFile">,
+  entry: VoiceTurnDiagnosticEntry,
+) => void;
+
+export function createVoiceTurnLogger(dataDir?: string): VoiceTurnLogger | undefined {
+  if (!dataDir) return undefined;
+  const file = join(dataDir, "voice-turns.ndjson");
+  let dirReady = false;
+
+  return (session, entry) => {
+    try {
+      if (!dirReady) {
+        mkdirSync(dirname(file), { recursive: true });
+        dirReady = true;
+      }
+      try {
+        if (statSync(file).size >= MAX_LOG_BYTES) {
+          renameSync(file, file + ".1");
+        }
+      } catch {
+        // File does not exist yet on first write.
+      }
+      const record: VoiceTurnLogRecord = {
+        timestamp: new Date().toISOString(),
+        sessionId: session.sessionId,
+        dialogId: session.dialogId,
+        wavFile: session.wavFile,
+        ...(session.sessionTitle ? { sessionTitle: session.sessionTitle } : {}),
+        ...entry,
+      };
+      appendFileSync(file, JSON.stringify(record) + "\n", { encoding: "utf8", mode: 0o600 });
+      chmodSync(file, 0o600);
+    } catch {
+      // Diagnostic logging must never interrupt a live voice session.
+    }
+  };
+}

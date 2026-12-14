@@ -24,14 +24,37 @@ function float32ActivityLevel(samples: Float32Array): number {
   return Math.min(1, Math.sqrt(sum / count) * 10);
 }
 
-export interface PcmStreamPlayerSnapshot {
+function createDispatchCue(context: AudioContext): AudioBuffer {
+  const rate = context.sampleRate;
+  const buffer = context.createBuffer(1, Math.round(rate * 0.082), rate);
+  const samples = buffer.getChannelData(0);
+  const attack = 0.006;
+  function tone(time: number, frequency: number, duration: number) {
+    if (time <= 0 || time >= duration) return 0;
+    const gain = time < attack ? time / attack : (duration - time) / (duration - attack);
+    return Math.sin(2 * Math.PI * frequency * time) * Math.sin(Math.PI * 0.5 * gain) ** 2;
+  }
+  // Overlap D5 and A5 briefly, then normalize the pair rather than clipping their sum.
+  let peak = 0;
+  for (let i = 1; i < samples.length - 1; i++) {
+    const time = i / rate;
+    const value = tone(time, 587.33, 0.05) + tone(time - 0.03, 880, 0.052);
+    samples[i] = value;
+    peak = Math.max(peak, Math.abs(value));
+  }
+  const volume = 0.045 / peak;
+  for (let i = 0; i < samples.length; i++) samples[i] *= volume;
+  return buffer;
+}
+
+interface PcmStreamPlayerSnapshot {
   contextState: string;
   contextTime: number;
   nextStartTime: number;
   queuedMs: number;
 }
 
-export interface PcmStreamPlayerEvent extends PcmStreamPlayerSnapshot {
+interface PcmStreamPlayerEvent extends PcmStreamPlayerSnapshot {
   event:
     | "resume-start"
     | "resume-finished"
@@ -44,14 +67,19 @@ export interface PcmStreamPlayerEvent extends PcmStreamPlayerSnapshot {
   error?: string;
 }
 
+export const DEFAULT_SPEECH_GAIN = 0.32;
+
 interface PcmStreamPlayerOptions {
+  speechGain?: number;
   onActivityLevel?: (level: number) => void;
   onPlaybackChunk?: (chunk: Uint8Array) => void;
   onPlaybackEvent?: (event: PcmStreamPlayerEvent) => void;
 }
 
 export class PcmStreamPlayer {
+  private speechOutput?: GainNode;
   private readonly sources = new Set<AudioBufferSourceNode>();
+  private dispatchCue?: AudioBuffer;
   private nextStartTime = 0;
   private activityEndToken = 0;
   private readonly timelineTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -69,7 +97,7 @@ export class PcmStreamPlayer {
         await this.context.resume();
       }
       if (this.context.state !== "running") {
-        throw new Error("浏览器未允许播放 Voice Pilot 提示音");
+        throw new Error("浏览器未允许播放实时语音");
       }
       this.emitPlaybackEvent("resume-finished");
     } catch (error) {
@@ -78,6 +106,30 @@ export class PcmStreamPlayer {
       });
       throw error;
     }
+  }
+
+  playDispatchCue(): void {
+    if (this.context.state !== "running") return;
+    try {
+      this.dispatchCue ??= createDispatchCue(this.context);
+      const source = this.context.createBufferSource();
+      source.buffer = this.dispatchCue;
+      source.connect(this.context.destination);
+      source.start();
+    } catch {
+      // A device change can close the context after submission. Never retry a sent command.
+    }
+  }
+
+  private output(): AudioNode {
+    if (typeof this.context.createGain !== "function") return this.context.destination;
+    if (!this.speechOutput) {
+      const gain = this.context.createGain();
+      gain.gain.value = this.options.speechGain ?? DEFAULT_SPEECH_GAIN;
+      gain.connect(this.context.destination);
+      this.speechOutput = gain;
+    }
+    return this.speechOutput;
   }
 
   enqueue(chunk: Uint8Array): number {
@@ -89,7 +141,7 @@ export class PcmStreamPlayer {
     buffer.getChannelData(0).set(samples);
     const source = this.context.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.context.destination);
+    source.connect(this.output());
     const startAt = Math.max(this.context.currentTime, this.nextStartTime);
     source.start(startAt);
     const endAt = startAt + buffer.duration;
@@ -118,7 +170,13 @@ export class PcmStreamPlayer {
   }
 
   stop(): void {
-    for (const source of this.sources) source.stop();
+    for (const source of this.sources) {
+      try {
+        source.stop();
+      } catch {
+        // The node can finish before its ended event reaches the main thread.
+      }
+    }
     this.sources.clear();
     this.nextStartTime = this.context.currentTime;
     this.activityEndToken += 1;

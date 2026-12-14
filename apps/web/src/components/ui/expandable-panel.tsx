@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
 export function ExpandablePanel({
@@ -6,15 +6,22 @@ export function ExpandablePanel({
   open,
   className,
   onEscape,
+  onExpanded,
   children,
 }: {
   id: string;
   open: boolean;
   className: string;
   onEscape?: () => void;
+  onExpanded?: () => void;
   children: ReactNode;
 }) {
   const panel = useRef<HTMLDivElement>(null);
+  const [settledOpen, setSettledOpen] = useState(open);
+
+  useEffect(() => {
+    if (!open) setSettledOpen(false);
+  }, [open]);
 
   useEffect(() => {
     if (!open || !onEscape) return;
@@ -41,13 +48,38 @@ export function ExpandablePanel({
       id={id}
       inert={!open}
       aria-hidden={!open}
+      data-open={open ? "true" : "false"}
+      style={{ opacity: open ? 1 : 0 }}
+      onTransitionEnd={(event) => {
+        if (open && event.target === event.currentTarget && event.propertyName === "opacity") {
+          setSettledOpen(true);
+          onExpanded?.();
+        }
+      }}
       className={cn(
-        "grid transition-[grid-template-rows] duration-200 ease-in-out motion-reduce:transition-none",
-        open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+        "grid transition-[grid-template-rows,opacity] duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-opacity motion-reduce:duration-150",
+        open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0",
       )}
     >
-      <div className="flex min-h-0 flex-col justify-end overflow-hidden">
-        <div className={cn("shrink-0", className)}>{children}</div>
+      <div
+        className={cn(
+          "flex min-h-0 flex-col justify-end",
+          !open
+            ? "overflow-hidden"
+            : settledOpen
+              ? "overflow-visible"
+              : "overflow-visible [clip-path:inset(0_-6px_-6px_-6px)]",
+        )}
+      >
+        <div
+          className={cn(
+            "shrink-0 transition-transform duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transform-none motion-reduce:transition-none",
+            open ? "translate-y-0" : "-translate-y-1",
+            className,
+          )}
+        >
+          {children}
+        </div>
       </div>
     </div>
   );

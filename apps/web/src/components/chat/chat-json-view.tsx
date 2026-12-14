@@ -6,6 +6,7 @@ import type { SessionHistoryMessage } from "@dev-anywhere/shared";
 import { EMPTY_SLICE, useChatStore } from "@/stores/chat-store";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
+import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 import { MessageBubble } from "./message-bubble";
 import { ToolApprovalCard } from "./tool-approval-card";
 import { CursorAskQuestionCard } from "./cursor-ask-question-card";
@@ -37,6 +38,7 @@ import {
 interface ChatJsonViewProps {
   sessionId: string;
   findRequest?: number;
+  onReadHistory?: () => void;
   onScrollbarWidthChange?: (width: number) => void;
 }
 
@@ -49,6 +51,7 @@ export function ChatJsonView({
   sessionId,
   findRequest,
   onScrollbarWidthChange,
+  onReadHistory,
 }: ChatJsonViewProps) {
   const messages = useChatStore((s) => s.bySessionId[sessionId]?.messages ?? EMPTY_SLICE.messages);
   const historyHasMore = useChatStore(
@@ -155,8 +158,9 @@ export function ChatJsonView({
   const rawKbOffset = useVisualViewportBottomOffset();
   const kbOffset = forceHardwareInput ? 0 : rawKbOffset;
   const isAtBottomSnapshot = useRef(isAtBottom);
-  useEffect(() => {
+  useLayoutEffect(() => {
     isAtBottomSnapshot.current = isAtBottom;
+    if (isAtBottom) setNewMsgsWhileAway(false);
   }, [isAtBottom]);
   useEffect(() => {
     if (!scrollEl || !isAtBottomSnapshot.current) return;
@@ -204,12 +208,20 @@ export function ChatJsonView({
           historyHasMore: page.hasMore,
         },
       );
+      // A voice turn may complete while this route is unmounted. Its live messages
+      // can predate this refresh and still be newer than the provider's history.
+      const talking = useVoicePilotStore.getState().activeSessionId === sessionId;
+      if (talking && isRefresh && !page.messages.length && historySlice.messages.length) {
+        setHistoryLoading(sessionId, false);
+        return;
+      }
+      const latestSaved = page.messages.at(-1)?.timestamp ?? 0;
       useChatStore.getState().loadHistoryPage(sessionId, {
         mode: isRefresh ? "refresh" : "replace",
         messages: page.messages,
         hasMore: page.hasMore,
         nextBefore: page.nextBefore,
-        preserveLiveSince: refreshStartedAt,
+        preserveLiveSince: talking ? Math.min(latestSaved, refreshStartedAt) : refreshStartedAt,
       });
     };
     // 避免 StrictMode 在首次挂载时发出两次请求。
@@ -361,19 +373,24 @@ export function ChatJsonView({
     };
   }, [sessionId]);
 
+  const previousScrollTop = useRef(0);
   const handleMessageListScroll = useCallback(() => {
     if (!scrollEl) return;
     const { scrollTop, scrollHeight, clientHeight } = scrollEl;
     if (clientHeight > 0) {
       readingTopRef.current =
         scrollHeight - clientHeight - scrollTop > FOLLOW_OUTPUT_BOTTOM_THRESHOLD ? scrollTop : null;
+      // Resizing the composer can move a pinned list. Only react to moving up away from its end.
+      if (readingTopRef.current !== null && scrollTop < previousScrollTop.current)
+        onReadHistory?.();
     }
+    previousScrollTop.current = scrollTop;
     traceJsonScrollRef.current("scroll");
     if (scrollTop <= HISTORY_LOAD_TOP_THRESHOLD) {
       traceJsonScrollRef.current("scroll:top-threshold");
       loadOlderHistory();
     }
-  }, [loadOlderHistory, scrollEl]);
+  }, [loadOlderHistory, onReadHistory, scrollEl]);
 
   const getMessageItemKey = useCallback(
     (index: number) => messages[index]?.id ?? index,
@@ -569,14 +586,14 @@ export function ChatJsonView({
     let secondRaf = 0;
     const firstRaf = requestAnimationFrame(() => {
       secondRaf = requestAnimationFrame(() => {
-        virtualizer.scrollToIndex(messageCount - 1, { align: "end", behavior: "auto" });
+        if (isAtBottomSnapshot.current) scrollToBottom();
       });
     });
     return () => {
       cancelAnimationFrame(firstRaf);
       cancelAnimationFrame(secondRaf);
     };
-  }, [effectiveChatContentFontSize, scrollEl, virtualizer]);
+  }, [effectiveChatContentFontSize, scrollEl, scrollToBottom, virtualizer]);
 
   useLayoutEffect(() => {
     const preserve = preservePrependRef.current;
@@ -663,17 +680,10 @@ export function ChatJsonView({
     return () => cancelAnimationFrame(raf);
   }, [followLatestRequest, messages.length, scrollEl, scrollToBottom]);
 
-  // isAtBottom 用 ref 传到下方新消息 effect: 新消息到达时只看"当前是否在底",
-  // isAtBottom 自身变化不应触发 amber (离底仅代表用户在看旧消息, 不是有新消息)
-  const isAtBottomRef = useRef(isAtBottom);
   const restoringReadingPositionRef = useRef(savedReadingTop !== null);
-  useEffect(() => {
-    isAtBottomRef.current = isAtBottom;
-    if (isAtBottom) setNewMsgsWhileAway(false);
-  }, [isAtBottom]);
 
   // 新消息/streaming delta 到达: 若当前在底则追随, 否则记 "有新消息" (amber)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!initialScrollDoneRef.current || messages.length === 0) return;
     if (restoringReadingPositionRef.current) {
       restoringReadingPositionRef.current = false;
@@ -682,24 +692,23 @@ export function ChatJsonView({
     if (findOpen && findQuery) return;
     if (preservePrependRef.current) return;
     const followLiveVoiceTranscript = isLiveVoiceTranscript(lastMsg);
-    if (isAtBottomRef.current || followLiveVoiceTranscript) {
+    if (isAtBottomSnapshot.current || followLiveVoiceTranscript) {
       traceJsonScrollRef.current(
         followLiveVoiceTranscript ? "follow-voice-transcript" : "follow-output",
       );
-      virtualizer.scrollToIndex(messages.length - 1, {
-        align: "end",
-        behavior: "auto",
-      });
+      // The virtual rows end above the thinking indicator and voice dock clearance.
+      scrollToBottom();
     } else {
       traceJsonScrollRef.current("new-message-while-away");
       setNewMsgsWhileAway(true);
     }
-    // lastMsg?.text 让 streaming delta 每次追加也能触发 scrollToIndex
+    // Follow text deltas without treating a manual scroll as a new message.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findOpen, findQuery, messages.length, lastMsg?.text]);
+  }, [findOpen, findQuery, messages.length, lastMsg?.text, scrollToBottom]);
 
   const pendingApprovalQueue = pendingApprovals.filter((a) => a.status === "pending");
   const hasPendingApprovals = pendingApprovalQueue.length > 0;
+  const hasTray = hasPendingApprovals || cursorTodos.length > 0;
 
   useEffect(() => {
     if (!isWorking) {
@@ -751,7 +760,7 @@ export function ChatJsonView({
       </div>
     ) : null;
 
-  if (messages.length === 0 && !hasPendingApprovals) {
+  if (messages.length === 0 && !hasTray) {
     return (
       <div className="relative h-full">
         {historyError ? (
@@ -786,7 +795,7 @@ export function ChatJsonView({
   return (
     <div className="flex flex-col h-full">
       {historyError}
-      <div className="flex-1 relative min-h-0">
+      <div className="flex-1 relative min-h-0" data-voice-clearance={hasTray ? "tray" : "messages"}>
         {findOpen ? (
           <ChatFindBar
             query={findQuery}
@@ -809,7 +818,12 @@ export function ChatJsonView({
           {scrollEl && (
             // min-h-full + flex-1 filler 让 totalSize<clientHeight 时内容贴底显示,
             // 溢出时 filler basis=0 shrink→0, virtualizer 从顶部开始正常滚动
-            <div className="flex flex-col min-h-full">
+            <div
+              className="flex flex-col min-h-full"
+              style={{
+                paddingBottom: hasTray ? undefined : "var(--dev-voice-dock-clearance, 0px)",
+              }}
+            >
               <div className="flex-1" aria-hidden />
               {(historyLoading || historyHasMore || hasHistoryMessages) && (
                 <div
@@ -872,19 +886,15 @@ export function ChatJsonView({
           hasNewMessages={newMsgsWhileAway}
           className={findOpen ? "top-14" : undefined}
           onClick={() => {
-            // 用户点击 -> smooth
-            virtualizer.scrollToIndex(Math.max(messages.length - 1, 0), {
-              align: "end",
-              behavior: "smooth",
-            });
             scrollToBottom();
             setNewMsgsWhileAway(false);
           }}
         />
         {traceEnabled ? <JsonScrollTraceButton /> : null}
       </div>
-      {(hasPendingApprovals || cursorTodos.length > 0) && (
+      {hasTray && (
         <div
+          style={{ marginBottom: "var(--dev-voice-dock-clearance, 0px)" }}
           className="dev-render-scroll dev-chat-rail-inset flex flex-col gap-2 overflow-x-hidden overflow-y-auto py-2"
           aria-live="polite"
         >

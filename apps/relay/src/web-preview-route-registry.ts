@@ -15,15 +15,12 @@ export const webPreviewResponseByRequest = {
 } as const;
 
 export type WebPreviewRequestType = keyof typeof webPreviewResponseByRequest;
-export type WebPreviewResponseType = (typeof webPreviewResponseByRequest)[WebPreviewRequestType];
+type WebPreviewResponseType = (typeof webPreviewResponseByRequest)[WebPreviewRequestType];
 export type WebPreviewRequestMessage = Extract<
   RelayControlMessage,
   { type: WebPreviewRequestType }
 >;
-export type WebPreviewResponseMessage = Extract<
-  RelayControlMessage,
-  { type: WebPreviewResponseType }
->;
+type WebPreviewResponseMessage = Extract<RelayControlMessage, { type: WebPreviewResponseType }>;
 const requestTypes = new Set<string>(Object.keys(webPreviewResponseByRequest));
 const responseTypes = new Set<string>(Object.values(webPreviewResponseByRequest));
 

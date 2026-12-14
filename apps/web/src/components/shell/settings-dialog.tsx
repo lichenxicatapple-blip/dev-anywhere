@@ -107,7 +107,7 @@ function settingsViewDescription(view: SettingsView): string {
   if (view === "version") return "Web 与 Relay 服务器版本。";
   if (view === "relay-token") return "连接受保护的 Relay 服务器，保存后立即重连。";
   if (view === "clients") return "管理当前连接的 Web 客户端。";
-  return "设置语音识别、音色和声纹。";
+  return "设置豆包实时语音和音色。";
 }
 
 export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
@@ -398,16 +398,16 @@ function SettingsMainView({
     >
       <SettingsSection title="服务">
         <SettingsMenuItem
-          icon={<AudioLines className="size-4" aria-hidden="true" />}
-          label="Voice Pilot"
-          detail="用语音输入、听取回复和处理审批"
-          onClick={onOpenVoice}
-        />
-        <SettingsMenuItem
           icon={<KeyRound className="size-4" aria-hidden="true" />}
           label="Relay Token"
           detail={`${relayTokenSaved ? "已保存" : "未设置"} · 受保护的 Relay 服务器`}
           onClick={onOpenRelayToken}
+        />
+        <SettingsMenuItem
+          icon={<AudioLines className="size-4" aria-hidden="true" />}
+          label="Voice Pilot"
+          detail="用语音输入、听取回复和处理审批"
+          onClick={onOpenVoice}
         />
         <SettingsMenuItem
           icon={<Users className="size-4" aria-hidden="true" />}

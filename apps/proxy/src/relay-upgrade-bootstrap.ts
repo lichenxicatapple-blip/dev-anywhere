@@ -14,7 +14,7 @@ const DEFAULT_RETRY_MAX_MS = 5 * 60_000;
 
 class InvalidRelayUpgradeBootstrapResponseError extends Error {}
 
-export interface RelayUpgradeBootstrapAdmissionEvent {
+interface RelayUpgradeBootstrapAdmissionEvent {
   direction: ProxyProtocolAdmissionDirectionType;
   relayVersion?: string;
   relayControlProtocolVersion?: number;
@@ -67,7 +67,7 @@ export async function fetchRelayUpgradeBootstrap(options: {
   return parsed.data;
 }
 
-export interface RelayUpgradeBootstrapMonitor {
+interface RelayUpgradeBootstrapMonitor {
   request(): void;
   markControlProtocolConnected(): void;
   dispose(): void;

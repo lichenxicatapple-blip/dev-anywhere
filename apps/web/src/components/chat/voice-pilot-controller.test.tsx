@@ -1,2293 +1,1578 @@
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { VoiceCopilotAction, VoiceRealtimeServerMessage } from "@dev-anywhere/shared";
+import type { connectRealtimeVoice } from "@/voice/voice-realtime-transport";
+import type { createSpeechCapture } from "@/voice/speech-capture";
 
-const {
-  createSpeechCapture,
-  sendEnvelope,
-  sendControl,
-  requestVoiceConfig,
-  wakeEnable,
-  wakeDisable,
-  playerEnqueue,
-  playerResume,
-  playerStop,
-  setPlayerActivityHandler,
-  setPlayerChunkHandler,
-  emitPlayerActivity,
-  emitPlayerChunk,
-  voiceAudioSessionAcquire,
-  voiceAudioSessionSetMode,
-  voiceAudioSessionRelease,
-  voicePlaybackContextGet,
-  voicePlaybackContextPrepare,
-  voicePlaybackContextReactivate,
-} = vi.hoisted(() => {
-  const activity = { handler: null as ((level: number) => void) | null };
-  const playbackChunk = { handler: null as ((chunk: Uint8Array) => void) | null };
-  return {
-    createSpeechCapture: vi.fn(),
-    sendEnvelope: vi.fn(),
-    sendControl: vi.fn(),
-    requestVoiceConfig: vi.fn(),
-    wakeEnable: vi.fn(),
-    wakeDisable: vi.fn(),
-    playerEnqueue: vi.fn(),
-    playerResume: vi.fn(),
-    playerStop: vi.fn(),
-    setPlayerActivityHandler: (next: ((level: number) => void) | null) => {
-      activity.handler = next;
-    },
-    setPlayerChunkHandler: (next: ((chunk: Uint8Array) => void) | null) => {
-      playbackChunk.handler = next;
-    },
-    emitPlayerActivity: (level: number) => {
-      activity.handler?.(level);
-    },
-    emitPlayerChunk: (chunk: Uint8Array) => {
-      playbackChunk.handler?.(chunk);
-    },
-    voiceAudioSessionAcquire: vi.fn(),
-    voiceAudioSessionSetMode: vi.fn(),
-    voiceAudioSessionRelease: vi.fn(),
-    voicePlaybackContextGet: vi.fn(),
-    voicePlaybackContextPrepare: vi.fn(),
-    voicePlaybackContextReactivate: vi.fn(),
-  };
-});
-
+const mock = vi.hoisted(() => ({
+  connect: vi.fn<typeof connectRealtimeVoice>(),
+  capture: vi.fn<typeof createSpeechCapture>(),
+  start: vi.fn(),
+  pause: vi.fn(),
+  stop: vi.fn(),
+  send: vi.fn(),
+  close: vi.fn(),
+  acquire: vi.fn(),
+  release: vi.fn(),
+  prepare: vi.fn(),
+  wake: vi.fn(),
+  unlock: vi.fn(),
+  play: vi.fn(),
+  cue: vi.fn(),
+  silence: vi.fn(),
+  resume: vi.fn(),
+  resumeCapture: vi.fn(),
+  recover: vi.fn(),
+  unavailable: vi.fn(),
+  mediaClose: vi.fn(),
+  mediaPause: vi.fn(),
+  mediaStart: vi.fn(),
+  queuedMs: 0,
+  envelope: vi.fn(),
+  control: vi.fn(),
+  info: vi.fn(),
+}));
 vi.mock("@/hooks/use-relay-setup", () => ({
-  relayClientRef: {
-    requestVoiceConfig,
-    sendEnvelope,
-    sendControl,
-  },
+  relayClientRef: { sendEnvelope: mock.envelope, sendControl: mock.control },
   wsManagerRef: null,
 }));
-
-vi.mock("@/hooks/use-screen-wake-lock", () => ({
-  useScreenWakeLockScope: () => ({
-    active: false,
-    pending: false,
-    supported: true,
-    enable: wakeEnable,
-    disable: wakeDisable,
-    toggle: vi.fn(),
-  }),
+vi.mock("@/components/toast", () => ({
+  toast: { info: mock.info, warning: vi.fn(), error: vi.fn() },
 }));
-
-vi.mock("@/voice/speech-capture", () => ({
-  createSpeechCapture,
-  resolveVoiceSpeechSource: () => ({ kind: "microphone" }),
+vi.mock("@/lib/screen-wake-lock-manager", () => ({
+  screenWakeLockManager: { enable: mock.wake, disable: mock.unlock },
 }));
-
-vi.mock("@/voice/browser-audio-session", () => ({
-  voiceAudioSession: {
-    acquire: voiceAudioSessionAcquire,
-  },
-}));
-
+vi.mock("@/voice/voice-background-keepalive", () => ({ startVoiceBackground: mock.mediaStart }));
+vi.mock("@/voice/speech-capture", () => ({ createSpeechCapture: mock.capture }));
+vi.mock("@/voice/browser-audio-session", () => ({ voiceAudioSession: { acquire: mock.acquire } }));
 vi.mock("@/voice/voice-playback-context", () => ({
-  voicePlaybackContext: {
-    get: voicePlaybackContextGet,
-    prepare: voicePlaybackContextPrepare,
-    reactivateAfterCapture: voicePlaybackContextReactivate,
-  },
+  voicePlaybackContext: { prepare: mock.prepare },
 }));
-
 vi.mock("@/voice/pcm-stream-player", () => ({
   PcmStreamPlayer: class {
-    constructor(
-      _context: AudioContext,
-      _sampleRate?: number,
-      options?: {
-        onActivityLevel?: (level: number) => void;
-        onPlaybackChunk?: (chunk: Uint8Array) => void;
-        onPlaybackEvent?: (event: unknown) => void;
-      },
-    ) {
-      setPlayerActivityHandler(options?.onActivityLevel ?? null);
-      setPlayerChunkHandler(options?.onPlaybackChunk ?? null);
+    enqueue = mock.play;
+    playDispatchCue = mock.cue;
+    stop = mock.silence;
+    resume = mock.resume;
+    snapshot() {
+      return { queuedMs: mock.queuedMs };
     }
-
-    enqueue = playerEnqueue;
-    resume = playerResume;
-    stop = playerStop;
-    snapshot = () => ({
-      contextState: "running",
-      contextTime: 0,
-      nextStartTime: 0,
-      queuedMs: 0,
-    });
   },
 }));
+vi.mock("@/voice/voice-realtime-transport", () => ({ connectRealtimeVoice: mock.connect }));
 
-class FakeWebSocket extends EventTarget {
-  static instances: FakeWebSocket[] = [];
-  static autoAsrReady = true;
-  static CONNECTING = 0;
-  static OPEN = 1;
-  static CLOSED = 3;
+import { useChatStore, type ToolApprovalRequest } from "@/stores/chat-store";
+import { useSessionStore } from "@/stores/session-store";
+import { useVoicePilotStore } from "@/voice/voice-pilot-store";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
+import { useAppStore } from "@/stores/app-store";
+import { VoicePilotController } from "./voice-pilot-controller";
+import { VoicePilotStage } from "./voice-pilot-stage";
+import { InputBar } from "./input-bar";
 
-  readyState = FakeWebSocket.CONNECTING;
-  binaryType: BinaryType = "blob";
-  sent: Array<string | ArrayBufferLike | Blob | ArrayBufferView> = [];
-  asrAttemptId: string | null = null;
-  pendingAsrMessages: unknown[] = [];
-
-  constructor(readonly url: string) {
-    super();
-    FakeWebSocket.instances.push(this);
-  }
-
-  send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
-    if (this.readyState !== FakeWebSocket.OPEN) {
-      throw new Error("WebSocket is not open");
-    }
-    this.sent.push(data);
-    const parsed = typeof data === "string" ? JSON.parse(data) : null;
-    if (FakeWebSocket.autoAsrReady && this.url.includes("/voice/asr") && parsed?.type === "start") {
-      this.asrAttemptId = parsed.attemptId as string;
-      queueMicrotask(() => {
-        if (this.readyState === FakeWebSocket.OPEN) {
-          this.emitJson({ type: "ready", attemptId: this.asrAttemptId });
-          for (const payload of this.pendingAsrMessages.splice(0)) this.emitJson(payload);
-        }
-      });
-    } else if (this.url.includes("/voice/asr") && parsed?.type === "start") {
-      this.asrAttemptId = parsed.attemptId as string;
-    }
-  }
-
-  open(): void {
-    this.readyState = FakeWebSocket.OPEN;
-    this.dispatchEvent(new Event("open"));
-  }
-
-  close(): void {
-    this.readyState = FakeWebSocket.CLOSED;
-    this.dispatchEvent(new CloseEvent("close"));
-  }
-
-  emitJson(payload: unknown): void {
-    if (this.url.includes("/voice/asr") && !this.asrAttemptId) {
-      this.pendingAsrMessages.push(payload);
-      return;
-    }
-    const message =
-      this.url.includes("/voice/asr") &&
-      payload &&
-      typeof payload === "object" &&
-      !("attemptId" in payload) &&
-      this.asrAttemptId
-        ? { ...payload, attemptId: this.asrAttemptId }
-        : payload;
-    this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
-  }
-}
-
-function asrSocket(): FakeWebSocket {
-  const socket = FakeWebSocket.instances.find((ws) => ws.url.includes("/voice/asr"));
-  if (!socket) throw new Error("ASR socket was not created");
-  return socket;
-}
-
-function ttsSocket(): FakeWebSocket {
-  const socket = FakeWebSocket.instances.find((ws) => ws.url.includes("/voice/tts"));
-  if (!socket) throw new Error("TTS socket was not created");
-  return socket;
-}
-
-function socketControlTypes(socket: FakeWebSocket): string[] {
-  return socket.sent
-    .filter((item): item is string => typeof item === "string")
-    .map((item) => JSON.parse(item).type as string);
-}
-
-interface SpeechCaptureCallbacks {
-  onFrame: (frame: { pcm: Uint8Array; speechProbability: number; activityLevel: number }) => void;
-  onSpeechStart: () => void;
-  onSpeechEnd: () => void;
-}
-
-function speechCaptureCallbacks(callIndex = createSpeechCapture.mock.calls.length - 1) {
-  const callbacks = createSpeechCapture.mock.calls[callIndex]?.[0] as
-    | SpeechCaptureCallbacks
-    | undefined;
-  if (!callbacks) throw new Error("Speech capture callbacks were not created");
-  return callbacks;
-}
-
-function emitMicFrame(callIndex = createSpeechCapture.mock.calls.length - 1): void {
-  speechCaptureCallbacks(callIndex).onFrame({
-    pcm: new Uint8Array([0xff, 0x7f, 0xff, 0x7f, 0x00, 0x40, 0x00, 0x40]),
-    speechProbability: 0.9,
-    activityLevel: 0.8,
-  });
-}
-
-function emitMicSpeechChunk(callIndex = createSpeechCapture.mock.calls.length - 1): void {
-  emitMicFrame(callIndex);
-  speechCaptureCallbacks(callIndex).onSpeechStart();
-}
-
-async function finishMicSpeech(text: string): Promise<void> {
-  const asr = asrSocket();
-  speechCaptureCallbacks().onSpeechEnd();
-  await waitFor(() => expect(socketControlTypes(asr).at(-1)).toBe("stop"));
-  asr.emitJson({ type: "final", text });
-  asr.emitJson({ type: "closed", code: 1000, reason: "done" });
-}
-
-function speechCaptureResult(stop = vi.fn().mockResolvedValue(undefined)) {
-  return {
-    source: "microphone" as const,
-    start: vi.fn().mockResolvedValue(undefined),
-    stop,
+const pilot = () => useVoicePilotStore.getState().bySessionId.s1;
+const chat = useChatStore.getState;
+const events = () => mock.connect.mock.calls[0][0];
+const capture = () => mock.capture.mock.calls[0][0];
+const slot = (name: string) =>
+  document.querySelector<HTMLElement>(`[data-slot="voice-pilot-${name}"]`)!;
+const emit = (message: VoiceRealtimeServerMessage) => act(() => events().onMessage(message));
+const action = (action: VoiceCopilotAction, replyId?: string) =>
+  emit({ type: "copilot_action", action, replyId });
+const speech = () => emit({ type: "user_speech_started", interrupted: true });
+const frame = { pcm: new Uint8Array(640), activityLevel: 0.3 };
+const dispatch = { kind: "dispatch", text: "检查重连", rawTranscript: "检查前方转弯重连" } as const;
+const ready = { type: "ready", dialogId: "dialog", speaker: "S_demo" } as const;
+const approve = (optionIndex?: number) =>
+  action({ kind: "resolve_approval", decision: "approve", optionIndex });
+const deny = () => action({ kind: "resolve_approval", decision: "deny" });
+const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+const showApproval = (fields: Partial<ToolApprovalRequest> = {}) => {
+  const request: ToolApprovalRequest = {
+    status: "pending",
+    toolName: "Bash",
+    requestId: "request",
+    input: { command: "pnpm test" },
+    ...fields,
   };
-}
+  act(() => chat().addApprovalRequest("s1", request));
+  return request;
+};
+const question = {
+  id: "q",
+  prompt: "存在哪里？",
+  options: [
+    { id: "cloud", label: "云端" },
+    { id: "local", label: "本地" },
+  ],
+};
 
-async function flushMicrotasks(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-}
-
-async function waitForListeningReady(): Promise<void> {
-  await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(1));
-  await waitFor(() =>
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
+function TestRoute() {
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  const id = pathname.split("/")[2];
+  const expanded = useVoicePilotStore((s) => s.bySessionId[id]?.viewMode === "expanded");
+  return (
+    <>
+      <output data-testid="path">
+        {pathname}
+        {search}
+      </output>
+      {["/sessions", "/chat/s1", "/chat/s2", "/chat/tty?mode=pty", "/preview/device/d1"].map(
+        (path) => (
+          <button key={path} onClick={() => void navigate(path)}>
+            {path}
+          </button>
+        ),
+      )}
+      {pathname.startsWith("/chat/") &&
+        !search.includes("pty") &&
+        (expanded ? <VoicePilotStage sessionId={id} /> : <InputBar sessionId={id} />)}
+    </>
   );
 }
+function mount(grace?: number) {
+  return render(
+    <MemoryRouter initialEntries={["/chat/s1"]}>
+      <VoicePilotController dispatchGraceMs={grace}>
+        <TestRoute />
+      </VoicePilotController>
+    </MemoryRouter>,
+  );
+}
+function clickStart() {
+  fireEvent.click(screen.getByRole("button", { name: "开启实时语音" }));
+}
+async function start(grace?: number) {
+  const view = mount(grace);
+  await act(async () => clickStart());
+  emit(ready);
+  return view;
+}
 
-import { VoicePilotController } from "./voice-pilot-controller";
-import { EMPTY_SLICE, useChatStore } from "@/stores/chat-store";
-import { useSessionStore } from "@/stores/session-store";
-import {
-  clearVoicePilotDiagnostics,
-  getVoicePilotDiagnostics,
-} from "@/voice/voice-pilot-diagnostics";
-import { useAppStore } from "@/stores/app-store";
-import { useVoicePilotStore } from "@/voice/voice-pilot-store";
-
-describe("VoicePilotController", () => {
-  beforeEach(() => {
-    cleanup();
-    FakeWebSocket.instances = [];
-    FakeWebSocket.autoAsrReady = true;
-    vi.stubGlobal("WebSocket", FakeWebSocket);
-    vi.stubGlobal(
-      "AudioContext",
-      class {
-        currentTime = 0;
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.useFakeTimers();
+  mock.queuedMs = 0;
+  mock.connect.mockReturnValue({ send: mock.send, close: mock.close });
+  mock.send.mockReturnValue(true);
+  mock.envelope.mockReturnValue(true);
+  mock.control.mockReturnValue(true);
+  mock.resume.mockResolvedValue(undefined);
+  mock.acquire.mockReturnValue({ release: mock.release });
+  mock.mediaStart.mockReturnValue({
+    close: mock.mediaClose,
+    setPaused: mock.mediaPause,
+    setTitle: vi.fn(),
+    restore: vi.fn(),
+  });
+  mock.recover.mockResolvedValue(undefined);
+  mock.resumeCapture.mockResolvedValue(undefined);
+  mock.unavailable.mockReturnValue(false);
+  mock.capture.mockResolvedValue({
+    source: "microphone",
+    processor: "worklet",
+    start: mock.start,
+    setPaused: mock.pause,
+    resumeContext: mock.resumeCapture,
+    microphoneUnavailable: mock.unavailable,
+    recoverMicrophone: mock.recover,
+    stop: mock.stop,
+  });
+  mock.prepare.mockResolvedValue({});
+  mock.wake.mockResolvedValue(undefined);
+  mock.unlock.mockResolvedValue(undefined);
+  useVoicePilotStore.getState().resetAll();
+  useAppStore.setState({ selectedProxyId: "machine-a" });
+  useSessionStore.setState({
+    sessions: [
+      {
+        sessionId: "s1",
+        name: "测试会话",
+        kind: "agent",
+        mode: "json",
+        provider: "claude",
+        state: "idle",
+        cwd: "/project",
+        lastActive: 1,
       },
+    ],
+    agentStatusBySessionId: {},
+    ptyStateBySessionId: {},
+  });
+  useChatStore.setState({ bySessionId: {} });
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("one-click duplex session and stage", () => {
+  it("prepares every activation-sensitive resource in the button click without waiting for a config lookup", async () => {
+    mount();
+    expect(screen.getByRole("button", { name: "开启实时语音" })).toHaveAttribute(
+      "data-slot",
+      "input-voice-pilot-button",
     );
-    createSpeechCapture.mockReset();
-    createSpeechCapture.mockImplementation(async () => speechCaptureResult());
-    sendEnvelope.mockReset();
-    sendEnvelope.mockReturnValue(true);
-    sendControl.mockReset();
-    requestVoiceConfig.mockReset();
-    requestVoiceConfig.mockResolvedValue({
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanlingxin_v3.1",
-      },
+    clickStart();
+    expect(mock.wake).toHaveBeenCalledWith("voice-pilot:s1");
+    expect(mock.acquire).toHaveBeenCalledWith("capture");
+    expect(mock.prepare).toHaveBeenCalledOnce();
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(events()).toMatchObject({ sessionId: "s1", sessionTitle: "测试会话" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(slot("stage")).toHaveTextContent("连接中");
+    expect(mock.start).not.toHaveBeenCalled();
+    await act(async () => {
+      events().onMessage(ready);
     });
-    wakeEnable.mockReset();
-    wakeEnable.mockResolvedValue(undefined);
-    wakeDisable.mockReset();
-    wakeDisable.mockResolvedValue(undefined);
-    playerEnqueue.mockReset();
-    playerEnqueue.mockReturnValue(0);
-    playerResume.mockReset();
-    playerResume.mockResolvedValue(undefined);
-    playerStop.mockReset();
-    setPlayerActivityHandler(null);
-    setPlayerChunkHandler(null);
-    voiceAudioSessionAcquire.mockReset();
-    voiceAudioSessionSetMode.mockReset();
-    voiceAudioSessionRelease.mockReset();
-    voicePlaybackContextGet.mockReset();
-    voicePlaybackContextGet.mockReturnValue({});
-    voicePlaybackContextPrepare.mockReset();
-    voicePlaybackContextPrepare.mockResolvedValue({});
-    voicePlaybackContextReactivate.mockReset();
-    voicePlaybackContextReactivate.mockResolvedValue({});
-    voiceAudioSessionAcquire.mockReturnValue({
-      setMode: voiceAudioSessionSetMode,
-      release: voiceAudioSessionRelease,
-    });
-    clearVoicePilotDiagnostics();
-    useVoicePilotStore.getState().resetAll();
-    useAppStore.setState({ voiceSpeakerLock: false });
-    useChatStore.setState({ bySessionId: { s1: { ...EMPTY_SLICE, inputDraft: "typed draft" } } });
-    useSessionStore.setState({
-      sessions: [
-        {
-          sessionId: "s1",
-          kind: "agent",
-          mode: "json",
-          provider: "claude",
-          state: "idle",
-          cwd: "/tmp/project",
-          lastActive: 1,
-        },
-      ],
-      agentStatusBySessionId: {},
-      ptyStateBySessionId: {},
-    });
+    expect(slot("stage")).toHaveTextContent("正在聆听");
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
+    expect(mock.start).toHaveBeenCalledOnce();
+    expect(useVoicePilotStore.getState().configured).toBe(true);
+    expect(mock.release).not.toHaveBeenCalled();
+    fireEvent.click(slot("stop"));
+    expect(slot("stage")).toBeNull();
+    expect(mock.release).toHaveBeenCalledOnce();
+    expect(mock.unlock).toHaveBeenCalledWith("voice-pilot:s1");
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(mock.close).toHaveBeenCalledOnce();
+    expect(mock.envelope).not.toHaveBeenCalled();
   });
 
-  afterEach(() => {
-    cleanup();
-    vi.unstubAllGlobals();
+  it("directs unconfigured users to settings without activating hardware", () => {
+    useVoicePilotStore.getState().setConfigured(false);
+    mount();
+    clickStart();
+    expect(mock.info).toHaveBeenCalledWith(expect.stringContaining("设置 → Voice Pilot"));
+    expect(mock.capture).not.toHaveBeenCalled();
+    expect(mock.connect).not.toHaveBeenCalled();
   });
 
-  it("pauses through the ASR fallback without a local worker and resumes by button", async () => {
-    vi.stubGlobal("Worker", undefined);
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    emitMicSpeechChunk();
-    await finishMicSpeech("暂停语音助手。");
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "standby",
-        wakeStatus: "unavailable",
-        enabled: true,
+  it("sends PCM while replying, shows only the dictation and interrupts queued audio immediately", async () => {
+    await start();
+    speech();
+    emit({ type: "user_transcript", text: "测试", final: false });
+    expect(slot("user-transcript")).toHaveTextContent("测试");
+    expect(pilot().userTranscriptFinal).toBe(false);
+    emit({ type: "user_transcript", text: "测试重连", final: true });
+    emit({ type: "user_speech_ended" });
+    expect(pilot().userTranscriptFinal).toBe(true);
+    emit({ type: "assistant_text", text: "我来检查", delta: "我来检查", final: false });
+    expect(slot("stage")).not.toHaveTextContent("我来检查");
+    emit({ type: "tts_started" });
+    expect(mock.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "session_context", ttsPlaying: true }),
+    );
+    expect(slot("primary-toggle")).toHaveTextContent("正在播报");
+    act(() => {
+      events().onAudio(frame.pcm);
+      capture().onFrame(frame);
+    });
+    expect(mock.play).toHaveBeenCalledWith(frame.pcm);
+    expect(mock.send).toHaveBeenCalledWith(frame.pcm);
+    mock.silence.mockClear();
+    speech();
+    expect(mock.silence).toHaveBeenCalledOnce();
+    expect(pilot().phase).toBe("listening");
+    act(() => events().onAudio(frame.pcm));
+    expect(mock.play).toHaveBeenCalledOnce();
+    act(() => capture().onFrame(frame));
+    expect(pilot().waveform.length).toBeGreaterThan(0);
+    expect(mock.capture).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the previous clause across an incomplete classification and a second breath", async () => {
+    await start();
+    emit({ type: "user_speech_started", questionId: "q1", interrupted: false });
+    emit({
+      type: "user_transcript",
+      questionId: "q1",
+      text: "我刚看了 DeepSeek V3 的技术报告",
+      final: true,
+    });
+    emit({ type: "user_speech_ended", questionId: "q1" });
+    emit({ type: "copilot_action", questionId: "q1", action: { kind: "chat" } });
+    emit({ type: "copilot_action", questionId: "q1", replyId: "r1", action: { kind: "chat" } });
+    expect(pilot().silentHold).toBe(true);
+    expect(slot("assistant-transcript")).toBeNull();
+    // User continues speaking after a brief breath; previous clause stays visible and joins smoothly.
+    emit({ type: "user_speech_started", questionId: "q2", interrupted: true });
+    expect(slot("user-transcript")).toHaveTextContent("我刚看了 DeepSeek V3 的技术报告");
+    emit({ type: "user_transcript", questionId: "q2", text: "帮我找一下官方链接", final: true });
+    expect(slot("user-transcript")).toHaveTextContent(
+      "我刚看了 DeepSeek V3 的技术报告，帮我找一下官方链接",
+    );
+    emit({ type: "user_speech_ended", questionId: "q2" });
+    emit({ type: "copilot_action", questionId: "q2", action: { kind: "chat" } });
+    expect(slot("assistant-transcript")).toBeNull();
+    emit({ type: "tts_started", replyId: "r2" });
+    expect(pilot().userTranscript).toBe("我刚看了 DeepSeek V3 的技术报告，帮我找一下官方链接");
+  });
+
+  it("keeps a new reply playing when a superseded reply ends late", async () => {
+    await start();
+    emit({ type: "tts_started", replyId: "prior" });
+    speech();
+    emit({ type: "tts_started", replyId: "new" });
+    emit({ type: "tts_finished", replyId: "prior" });
+    expect(pilot().phase).toBe("speaking");
+    act(() => events().onAudio(frame.pcm));
+    expect(mock.play).toHaveBeenCalledWith(frame.pcm);
+    emit({ type: "tts_finished", replyId: "new" });
+    expect(pilot().phase).toBe("listening");
+  });
+
+  it("waits for scheduled playback to drain without changing audio routes", async () => {
+    await start();
+    mock.send.mockClear();
+    mock.queuedMs = 200;
+    emit({ type: "tts_started" });
+    emit({ type: "tts_finished" });
+    advance(199);
+    expect(pilot().phase).toBe("speaking");
+    expect(mock.send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "session_context", ttsPlaying: true }),
+    );
+    advance(1);
+    expect(mock.send).toHaveBeenCalledTimes(2);
+    expect(mock.send).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "session_context", ttsPlaying: false }),
+    );
+    expect(pilot().phase).toBe("listening");
+    expect(mock.acquire).toHaveBeenCalledOnce();
+    expect(mock.release).not.toHaveBeenCalled();
+  });
+
+  it("toggles from the whole target or floating capsule and restores listening without a second microphone", async () => {
+    await start();
+    fireEvent.click(slot("waveform"));
+    expect(slot("primary-toggle")).toHaveTextContent("已暂停");
+    expect(mock.pause).toHaveBeenLastCalledWith(true);
+    expect(mock.send).toHaveBeenCalledWith({ type: "pause" });
+    act(() => {
+      capture().onFrame(frame);
+      events().onAudio(frame.pcm);
+    });
+    expect(mock.send).not.toHaveBeenCalledWith(frame.pcm);
+    expect(mock.play).not.toHaveBeenCalled();
+    fireEvent.click(slot("minimize"));
+    expect(slot("stage")).toBeNull();
+    expect(slot("floating")).toHaveTextContent("已暂停");
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    expect(mock.pause).toHaveBeenLastCalledWith(false);
+    expect(mock.send).toHaveBeenCalledWith({ type: "resume" });
+    emit(ready);
+    emit({ type: "assistant_text", text: "最新回复", delta: "回复", final: true });
+    expect(slot("floating")).toHaveTextContent("正在聆听");
+    expect(slot("floating")).not.toHaveTextContent("最新回复");
+    fireEvent.click(slot("expand"));
+    expect(slot("stage")).not.toHaveTextContent("最新回复");
+    expect(slot("primary-toggle")).toHaveTextContent("正在聆听");
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(mock.release).not.toHaveBeenCalled();
+    fireEvent.click(slot("minimize"));
+    fireEvent.click(screen.getByRole("button", { name: "结束语音" }));
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(slot("floating")).toBeNull();
+  });
+
+  it("stays alive on visibility changes and releases the device on pagehide", async () => {
+    await start();
+    fireEvent(document, new Event("visibilitychange"));
+    expect(mock.stop).not.toHaveBeenCalled();
+    fireEvent(window, new Event("pagehide"));
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(mock.close).toHaveBeenCalledOnce();
+    expect(pilot()).toBeUndefined();
+  });
+
+  it("repairs a track after focus and reuses the dialogue on a gesture-only recovery", async () => {
+    mock.wake.mockRejectedValueOnce(new Error("unavailable"));
+    await start();
+    mock.unavailable.mockReturnValue(true);
+    mock.recover.mockRejectedValueOnce(new DOMException("gesture", "NotAllowedError"));
+    act(() => capture().onEnded());
+    fireEvent(window, new Event("focus"));
+    advance(399);
+    expect(mock.recover).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(mock.recover).toHaveBeenCalledOnce();
+    expect(pilot().phase).toBe("error");
+    expect(slot("stage")).toHaveTextContent("返回前台后请轻触恢复麦克风");
+    expect(mock.close).not.toHaveBeenCalled();
+    mock.recover.mockImplementationOnce(async () => {
+      mock.unavailable.mockReturnValue(false);
+    });
+    await act(async () => fireEvent.click(slot("primary-toggle")));
+    expect(mock.recover).toHaveBeenCalledTimes(2);
+    expect(pilot().phase).toBe("listening");
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(mock.connect).toHaveBeenCalledOnce();
+    expect(mock.release).not.toHaveBeenCalled();
+  });
+
+  it("displays connection errors and releases resources even before capture resolves", async () => {
+    mock.capture.mockRejectedValueOnce(new DOMException("denied", "NotAllowedError"));
+    mount();
+    await act(async () => clickStart());
+    expect(pilot().phase).toBe("error");
+    expect(slot("stage")).toHaveTextContent("麦克风权限未开启");
+    expect(mock.release).toHaveBeenCalledOnce();
+    expect(mock.close).toHaveBeenCalledOnce();
+  });
+
+  it("auto-reconnects on transient upstream connection_lost without closing the microphone and fails after exhausting retries", async () => {
+    await start();
+    emit({
+      type: "error",
+      errorCode: "connection_lost",
+      error: "豆包实时语音连接已断开",
+      recoverable: true,
+    });
+    expect(pilot().phase).toBe("connecting");
+    expect(mock.stop).not.toHaveBeenCalled();
+    expect(mock.close).not.toHaveBeenCalled();
+    advance(350);
+    expect(mock.send).toHaveBeenLastCalledWith({
+      type: "start",
+      sessionId: "s1",
+      sessionTitle: "测试会话",
+    });
+    emit(ready);
+    expect(pilot().phase).toBe("listening");
+    expect(mock.capture).toHaveBeenCalledOnce();
+    // After 5 seconds of stability, the retry budget resets.
+    advance(5000);
+    for (const delay of [350, 700]) {
+      emit({
+        type: "error",
+        errorCode: "connection_lost",
+        error: "豆包实时语音连接已断开",
+        recoverable: true,
+      });
+      expect(pilot().phase).toBe("connecting");
+      advance(delay);
+    }
+    emit({
+      type: "error",
+      errorCode: "connection_lost",
+      error: "豆包实时语音连接已断开",
+      recoverable: true,
+    });
+    expect(pilot().phase).toBe("error");
+    expect(slot("stage")).toHaveTextContent("豆包实时语音连接已断开");
+    expect(mock.stop).toHaveBeenCalledOnce();
+  });
+});
+
+describe("voice commands", () => {
+  it("acknowledges a silent transfer once, after submission, without entering playback", async () => {
+    await start();
+    emit({ type: "user_speech_started", questionId: "q1", interrupted: false });
+    emit({ type: "user_transcript", questionId: "q1", text: dispatch.text, final: true });
+    expect(mock.cue).not.toHaveBeenCalled();
+    expect(slot("assistant-transcript")).toBeNull();
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "draft");
+    action(dispatch, "r-ack");
+    action(dispatch, "r-ack");
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
+    expect(pilot().userTranscript).toBe("");
+    expect(slot("pending")).toBeNull();
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(mock.cue).toHaveBeenCalledOnce();
+    expect(mock.envelope).toHaveBeenCalledBefore(mock.cue);
+    expect(mock.play).not.toHaveBeenCalled();
+    expect(pilot().phase).toBe("listening");
+  });
+
+  it("holds a draft for an explicit grace window, then writes a standard user bubble and envelope once", async () => {
+    await start(1100);
+    action(dispatch, "r1");
+    expect(slot("pending")).toHaveTextContent(dispatch.text);
+    action(dispatch, "r1");
+    advance(1099);
+    expect(mock.cue).not.toHaveBeenCalled();
+    expect(mock.envelope).not.toHaveBeenCalled();
+    advance(1);
+    expect(mock.cue).toHaveBeenCalledOnce();
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    const bubble = chat().bySessionId.s1.messages[0];
+    expect(bubble).toMatchObject({ text: dispatch.text, role: "user", isPartial: false });
+    expect(mock.envelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "user_input",
+        sessionId: "s1",
+        payload: { messageId: bubble.id, text: dispatch.text },
+        source: "client",
       }),
     );
-    expect(asrSocket().readyState).toBe(FakeWebSocket.CLOSED);
-    expect(ttsSocket().readyState).toBe(FakeWebSocket.CLOSED);
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", "这段话不应补播。");
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    act(() => useVoicePilotStore.getState().requestResume("s1"));
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(4));
-    for (const socket of FakeWebSocket.instances.slice(2)) socket.open();
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
-    );
-    expect(createSpeechCapture).toHaveBeenCalledTimes(2);
-    expect(sendEnvelope).not.toHaveBeenCalled();
-    expect(FakeWebSocket.instances.slice(2).flatMap(socketControlTypes)).not.toContain("speak");
+    expect(slot("pending")).toBeNull();
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
+    expect(screen.queryByRole("button", { name: "停止任务" })).toBeNull();
+    fireEvent.click(slot("stop"));
+    expect(mock.envelope).toHaveBeenCalledOnce();
   });
 
-  it.each(["reply", "approval"])(
-    "interrupts %s playback locally and only accepts a fresh wake hit from standby",
-    async (kind) => {
-      const worker = {
-        postMessage: vi.fn(),
-        terminate: vi.fn(),
-        onmessage: null as ((e: { data: unknown }) => void) | null,
-      };
-      vi.stubGlobal(
-        "Worker",
-        class {
-          constructor() {
-            return worker;
-          }
-        },
-      );
-      const emit = (data: unknown) => act(() => worker.onmessage?.({ data }));
-      const lastMode = () =>
-        worker.postMessage.mock.calls
-          .map(([msg]) => msg)
-          .filter((msg) => msg.type === "listen")
-          .at(-1);
-      useVoicePilotStore.getState().enable("s1");
-      render(<VoicePilotController sessionId="s1" />);
-      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-      emit({ type: "ready" });
-      asrSocket().open();
-      ttsSocket().open();
-      await waitForListeningReady();
-      act(() => {
-        if (kind === "approval") {
-          useChatStore.getState().addApprovalRequest("s1", {
-            requestId: "toolu_1",
-            toolName: "Bash",
-            input: { command: "pnpm test" },
-            status: "pending",
-          });
-          return;
-        }
-        useChatStore.getState().appendAssistantText("s1", "我正在播报一条消息。");
-        useChatStore.getState().markTurnComplete("s1");
-      });
-      await waitFor(() => expect(socketControlTypes(ttsSocket())).toContain("speak"));
-      await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-      const pause = lastMode();
-      expect(pause.command).toBe("pause");
-      emit({ ...pause, type: "hit" });
-      await waitFor(() =>
-        expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-          phase: "standby",
-          wakeStatus: "ready",
-        }),
-      );
-      expect(playerStop).toHaveBeenCalled();
-      expect(asrSocket().readyState).toBe(FakeWebSocket.CLOSED);
-      expect(ttsSocket().readyState).toBe(FakeWebSocket.CLOSED);
-      const resume = lastMode();
-      expect(resume.command).toBe("resume");
-      emit({ ...resume, type: "hit", generation: pause.generation });
-      expect(FakeWebSocket.instances).toHaveLength(2);
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("standby");
-      speechCaptureCallbacks().onFrame({
-        pcm: new Uint8Array(3200),
-        speechProbability: 1,
-        activityLevel: 1,
-      });
-      expect(worker.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
-        type: "audio",
-        generation: resume.generation,
-      });
-      emit({ ...resume, type: "hit" });
-      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(4));
-      for (const socket of FakeWebSocket.instances.slice(2)) socket.open();
-      if (kind === "approval") {
-        await waitFor(() =>
-          expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
-        );
-        await waitFor(() =>
-          expect(FakeWebSocket.instances.slice(2).flatMap(socketControlTypes)).toContain("speak"),
-        );
+  it("cancels the timer on barge-in and immediately flushes only the updated instruction", async () => {
+    await start(50);
+    action(dispatch);
+    advance(40);
+    speech();
+    advance(100);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    action({ ...dispatch, text: "检查重连并补回归测试" });
+    fireEvent.click(slot("send-held"));
+    expect(mock.envelope.mock.calls[0][0].payload.text).toBe("检查重连并补回归测试");
+    advance(100);
+    expect(mock.envelope).toHaveBeenCalledOnce();
+  });
+
+  it.each(["speaking", "held", "pending", "paused"])(
+    "discards a %s draft and rejects late frames",
+    async (phase) => {
+      await start(1100);
+      emit({ type: "user_speech_started", questionId: "old", interrupted: false });
+      emit({ type: "user_transcript", questionId: "old", text: "旁人", final: false });
+      const cancel = slot("discard-draft");
+      const send = slot("send-held");
+      expect(cancel.nextElementSibling).toBe(send);
+      if (phase !== "speaking") {
+        emit({ type: "user_transcript", questionId: "old", text: "旁人说话", final: true });
+        action({ kind: "chat" });
       }
-      expect(sendEnvelope).not.toHaveBeenCalled();
-      expect(sendControl).not.toHaveBeenCalled();
+      if (phase === "pending") action(dispatch);
+      if (phase === "paused") fireEvent.click(slot("primary-toggle"));
+      expect(slot("discard-draft")).toBe(cancel);
+      expect(slot("send-held")).toBe(send);
+      expect(cancel).toBeEnabled();
+      if (phase === "paused") expect(send).toBeDisabled();
+      fireEvent.click(cancel);
+      expect(mock.send).toHaveBeenLastCalledWith({ type: "discard_pending" });
+      expect(cancel).toBeDisabled();
+      expect(cancel.isConnected).toBe(true);
+      if (phase === "paused") fireEvent.click(slot("primary-toggle"));
+      emit({ type: "user_transcript", questionId: "old", text: "迟到", final: true });
+      emit({ type: "user_speech_ended", questionId: "old" });
+      emit({ type: "copilot_action", questionId: "old", action: dispatch });
+      expect(pilot()).toMatchObject({
+        pendingDispatch: null,
+        userTranscript: "",
+        userTranscriptFinal: false,
+        silentHold: false,
+      });
+      advance(1500);
+      expect(mock.envelope).not.toHaveBeenCalled();
+      expect(mock.cue).not.toHaveBeenCalled();
+      emit({ type: "user_speech_started", questionId: "new", interrupted: false });
+      emit({ type: "user_transcript", questionId: "new", text: "新话", final: false });
+      emit({ type: "user_transcript", questionId: "old", text: "迟到", final: true });
+      expect(pilot().userTranscript).toBe("新话");
+      expect(slot("discard-draft")).toBe(cancel);
     },
   );
 
-  it("stays disconnected if the chat is remounted during standby", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    const view = render(<VoicePilotController sessionId="s1" />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    act(() => useVoicePilotStore.getState().requestPause("s1"));
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("standby");
-    view.unmount();
-    render(<VoicePilotController sessionId="s1" />);
-    await act(flushMicrotasks);
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("suspended");
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(sendEnvelope).not.toHaveBeenCalled();
+  it("keeps the send row through dictation and exit and submits the final wording without grace", async () => {
+    await start(1100);
+    const row = slot("stage").querySelector<HTMLButtonElement>(".dev-voice-draft .dev-voice-send")!;
+    expect(row).toBeDisabled();
+    expect(row).not.toHaveAttribute("data-slot");
+    speech();
+    emit({ type: "user_transcript", text: "检查重", final: false });
+    expect(slot("send-held")).toBe(row);
+    expect(row).toBeEnabled();
+    expect(pilot().silentHold).toBe(false);
+    fireEvent.click(row);
+    expect(mock.send).toHaveBeenLastCalledWith({ type: "flush_pending" });
+    expect(slot("send-held")).toBe(row);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    emit({ type: "user_transcript", text: "检查重连逻辑", final: true });
+    emit({ type: "user_speech_ended" });
+    action({ kind: "chat" });
+    expect(slot("send-held")).toBe(row);
+    expect(mock.cue).not.toHaveBeenCalled();
+    action({ kind: "dispatch", text: "检查重连逻辑", rawTranscript: "检查重连逻辑" }, "final");
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(mock.envelope.mock.calls[0][0].payload.text).toBe("检查重连逻辑");
+    expect(mock.cue).toHaveBeenCalledOnce();
+    expect(slot("stage").querySelector(".dev-voice-draft .dev-voice-send")).toBe(row);
+    expect(row).toBeDisabled();
+    expect(row).not.toHaveAttribute("data-slot");
+    advance(1200);
+    expect(mock.envelope).toHaveBeenCalledOnce();
   });
 
-  it("sends exactly one separate close notice without touching the typed draft", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    expect(sendEnvelope).not.toHaveBeenCalled();
-    act(() => useVoicePilotStore.getState().disable("s1"));
-    act(() => useVoicePilotStore.getState().disable("s1"));
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    const notice = sendEnvelope.mock.calls[0]?.[0];
-    expect(notice).toMatchObject({ type: "user_input", sessionId: "s1", source: "client" });
-    expect(notice.payload.messageId).toMatch(/^s1-voice-close-/);
-    expect(notice.payload.text).toContain("已经关闭");
-    expect(notice.payload.text).toContain("恢复正常");
-    expect(useChatStore.getState().bySessionId.s1?.inputDraft).toBe("typed draft");
-  });
-
-  it("waits for a busy agent to finish before sending a close notice", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    act(() => useSessionStore.getState().updateSessionState("s1", "working"));
-    act(() => useVoicePilotStore.getState().disable("s1"));
-    expect(sendEnvelope).not.toHaveBeenCalled();
-    act(() => useSessionStore.getState().updateSessionState("s1", "idle"));
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(sendEnvelope.mock.calls[0]?.[0].payload.text).toContain("已经关闭");
-  });
-
-  it("opens ASR/TTS sockets and enables wake lock when Voice Pilot starts", async () => {
-    const capture = speechCaptureResult();
-    createSpeechCapture.mockResolvedValueOnce(capture);
-    useVoicePilotStore.getState().enable("s1");
-
-    const view = render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(requestVoiceConfig).toHaveBeenCalledTimes(1));
-    expect(wakeEnable).toHaveBeenCalledTimes(1);
-    expect(asrSocket().url).toContain("/voice/asr");
-    expect(ttsSocket().url).toContain("/voice/tts");
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    expect(asrSocket().sent).toHaveLength(0);
-
-    emitMicSpeechChunk();
-    await waitFor(() => expect(socketControlTypes(asrSocket())).toContain("start"));
-    expect(JSON.parse(asrSocket().sent[0] as string)).toMatchObject({
-      type: "start",
-      sessionId: "s1",
-      sampleRate: 16000,
-      encoding: "mulaw",
+  it("merges an interrupted premature dispatch with the user's continued clause and supports one-tap 发送 on silent continuation wait", async () => {
+    await start(50);
+    // Case 1: silent continuation wait ("继续。") produces copilot_action chat with no assistant_text -> shows 发送
+    emit({ type: "user_speech_started", questionId: "q1", interrupted: false });
+    emit({
+      type: "user_transcript",
+      questionId: "q1",
+      text: "最近发了 M4 模型，我很想学习那篇技术报告",
+      final: true,
     });
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
-    );
-    expect(voiceAudioSessionAcquire).toHaveBeenCalledWith("capture");
-    expect(voiceAudioSessionSetMode.mock.calls.slice(0, 2)).toEqual([["playback"], ["capture"]]);
-    expect(playerEnqueue.mock.invocationCallOrder[0]).toBeLessThan(
-      capture.start.mock.invocationCallOrder[0],
-    );
-
-    view.unmount();
-    await waitFor(() => expect(voiceAudioSessionRelease).toHaveBeenCalledTimes(1));
-  });
-
-  it("releases voice resources in the background and resumes only after an explicit request", async () => {
-    const firstStop = vi.fn().mockResolvedValue(undefined);
-    const secondStop = vi.fn().mockResolvedValue(undefined);
-    createSpeechCapture
-      .mockResolvedValueOnce(speechCaptureResult(firstStop))
-      .mockResolvedValueOnce(speechCaptureResult(secondStop));
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "hidden",
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("suspended"),
-    );
-    expect(firstStop).toHaveBeenCalledTimes(1);
-    expect(playerStop).toHaveBeenCalled();
-    expect(wakeDisable).toHaveBeenCalled();
-
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "visible",
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-    await flushMicrotasks();
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("suspended");
-
-    act(() => {
-      useVoicePilotStore.getState().requestResume("s1");
-    });
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(4));
-    FakeWebSocket.instances[2]?.open();
-    FakeWebSocket.instances[3]?.open();
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
-    );
-    expect(sendEnvelope).not.toHaveBeenCalled();
-  });
-
-  it("does not create voice sockets when config returns after the page was hidden", async () => {
-    let resolveConfig:
-      | ((value: Awaited<ReturnType<typeof requestVoiceConfig>>) => void)
-      | undefined;
-    requestVoiceConfig.mockReturnValueOnce(
-      new Promise((resolve) => {
-        resolveConfig = resolve;
-      }),
-    );
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(requestVoiceConfig).toHaveBeenCalledTimes(1));
-
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "hidden",
-    });
-    window.dispatchEvent(new PageTransitionEvent("pagehide"));
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("suspended"),
-    );
-
-    resolveConfig?.({
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanlingxin_v3.1",
+    emit({ type: "user_speech_ended", questionId: "q1" });
+    emit({ type: "copilot_action", questionId: "q1", replyId: "r1", action: { kind: "chat" } });
+    expect(slot("send-held")).toHaveTextContent("发送");
+    fireEvent.click(slot("send-held"));
+    expect(mock.send).toHaveBeenLastCalledWith({ type: "flush_pending" });
+    expect(mock.cue).not.toHaveBeenCalled();
+    emit({
+      type: "copilot_action",
+      questionId: "q1",
+      action: {
+        kind: "dispatch",
+        text: "最近发了 M4 模型，我很想学习那篇技术报告",
+        rawTranscript: "最近发了 M4 模型，我很想学习那篇技术报告",
       },
     });
-    await flushMicrotasks();
+    // Flushes immediately without waiting for the 50ms grace timer!
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(mock.cue).toHaveBeenCalledOnce();
+    expect(mock.envelope.mock.calls[0][0].payload.text).toBe(
+      "最近发了 M4 模型，我很想学习那篇技术报告",
+    );
 
-    expect(FakeWebSocket.instances).toHaveLength(0);
-    expect(createSpeechCapture).not.toHaveBeenCalled();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("suspended");
-
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "visible",
+    // Case 2: premature dispatch interrupted during grace window merges prior draft + new clause
+    mock.envelope.mockClear();
+    act(() => useSessionStore.getState().updateSessionState("s1", "idle", Date.now()));
+    action({
+      kind: "dispatch",
+      text: "前半段背景铺垫",
+      rawTranscript: "前半段背景铺垫",
     });
-  });
-
-  it("keeps silence local and flushes speech only after the ASR provider is ready", async () => {
-    FakeWebSocket.autoAsrReady = false;
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    asr.open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicFrame(0);
-    expect(socketControlTypes(asr)).toEqual([]);
-    expect(asr.sent.filter((item) => item instanceof Uint8Array)).toHaveLength(0);
-    speechCaptureCallbacks(0).onSpeechStart();
-    emitMicFrame(0);
-    await waitFor(() => expect(socketControlTypes(asr)).toEqual(["start"]));
-    expect(asr.sent.filter((item) => item instanceof Uint8Array)).toHaveLength(0);
-
-    asr.emitJson({ type: "ready" });
-    await waitFor(() =>
-      expect(asr.sent.filter((item) => item instanceof Uint8Array).length).toBeGreaterThanOrEqual(
-        2,
-      ),
-    );
-    expect(playerResume).toHaveBeenCalledTimes(1);
-    expect(useVoicePilotStore.getState().bySessionId.s1?.waveform.length).toBeGreaterThan(0);
-  });
-
-  it("rearms the speech pipeline after an empty ASR attempt without replacing capture", async () => {
-    const firstStop = vi.fn().mockResolvedValue(undefined);
-    createSpeechCapture.mockResolvedValueOnce(speechCaptureResult(firstStop));
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    asr.open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicSpeechChunk(0);
-    speechCaptureCallbacks(0).onSpeechEnd();
-    await waitFor(() => expect(socketControlTypes(asr)).toEqual(["start", "stop"]));
-    asr.emitJson({ type: "closed", code: 1000, reason: "empty" });
-
-    await waitFor(() =>
-      expect(
-        getVoicePilotDiagnostics().some((entry) => entry.event === "rearmed-after-empty-attempt"),
-      ).toBe(true),
-    );
-    expect(firstStop).not.toHaveBeenCalled();
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-    expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-      enabled: true,
-      phase: "listening",
-      error: null,
+    advance(20);
+    speech();
+    action({
+      kind: "dispatch",
+      text: "帮我搜索官方技术报告链接",
+      rawTranscript: "帮我搜索官方技术报告链接",
     });
-
-    emitMicSpeechChunk(0);
-    await waitFor(() => expect(socketControlTypes(asr)).toEqual(["start", "stop", "start"]));
-  });
-
-  it.each(["before", "after"])("keeps resumed speech %s the previous ASR closes", async (when) => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={3000} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    asr.open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    try {
-      emitMicSpeechChunk(0);
-      await vi.advanceTimersByTimeAsync(50);
-      speechCaptureCallbacks(0).onSpeechEnd();
-      expect(socketControlTypes(asr)).toEqual(["start", "stop"]);
-      asr.emitJson({ type: "partial", text: "查一下订单" });
-      if (when === "before") emitMicSpeechChunk(0);
-      await vi.advanceTimersByTimeAsync(400);
-      asr.emitJson({ type: "final", text: "查一下订单。" });
-      asr.emitJson({ type: "closed", code: 1000, reason: "done" });
-      if (when === "after") {
-        await vi.advanceTimersByTimeAsync(2500);
-        emitMicSpeechChunk(0);
-      }
-      await vi.advanceTimersByTimeAsync(3200);
-      expect(sendEnvelope).not.toHaveBeenCalled();
-      expect(socketControlTypes(asr)).toEqual(["start", "stop", "start"]);
-      expect(asr.sent.filter((item) => item instanceof Uint8Array)).toHaveLength(2);
-      speechCaptureCallbacks(0).onSpeechEnd();
-      asr.emitJson({ type: "final", text: "先别改代码。" });
-      asr.emitJson({ type: "closed", code: 1000, reason: "done" });
-      await vi.advanceTimersByTimeAsync(4000);
-      expect(sendEnvelope).toHaveBeenCalledTimes(1);
-      expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({
-        payload: { text: "查一下订单。\n先别改代码。" },
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("waits for a late transcript after stop instead of submitting the partial", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={3000} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    asr.open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    try {
-      emitMicSpeechChunk(0);
-      await vi.advanceTimersByTimeAsync(50);
-      asr.emitJson({ type: "partial", text: "帮我改" });
-      speechCaptureCallbacks(0).onSpeechEnd();
-      await vi.advanceTimersByTimeAsync(3200);
-      expect(sendEnvelope).not.toHaveBeenCalled();
-      asr.emitJson({ type: "final", text: "帮我改文档。" });
-      asr.emitJson({ type: "closed", code: 1000, reason: "done" });
-      await vi.advanceTimersByTimeAsync(4000);
-      expect(sendEnvelope).toHaveBeenCalledTimes(1);
-      expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({ payload: { text: "帮我改文档。" } });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("drives the Voice Pilot activity meter from microphone and speech PCM", async () => {
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicFrame(0);
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.activityLevel).toBeGreaterThan(0),
-    );
-
-    ttsSocket().dispatchEvent(
-      new MessageEvent("message", { data: new Uint8Array([0xff, 0x7f, 0x00, 0x40]).buffer }),
-    );
-    emitPlayerActivity(0.42);
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.activityLevel).toBeGreaterThan(0),
-    );
-
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.activityLevel).toBe(0),
+    advance(50);
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(mock.envelope.mock.calls[0][0].payload.text).toBe(
+      "前半段背景铺垫，帮我搜索官方技术报告链接",
     );
   });
 
-  it("adds speech waveform data only when its PCM chunk reaches playback", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    useVoicePilotStore.getState().clearWaveform("s1");
-    const chunk = new Uint8Array([0xff, 0x7f, 0x00, 0x40]);
-
-    ttsSocket().dispatchEvent(new MessageEvent("message", { data: chunk.buffer }));
-    expect(useVoicePilotStore.getState().bySessionId.s1?.waveform).toEqual([]);
-
-    emitPlayerChunk(chunk);
-    expect(useVoicePilotStore.getState().bySessionId.s1?.waveform.length).toBeGreaterThan(0);
-  });
-
-  it("returns to listening after a transient ASR failure without user interaction", async () => {
-    const stopCapture = vi.fn();
-    createSpeechCapture.mockResolvedValueOnce(speechCaptureResult(stopCapture));
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "error", error: "ASR disconnected" });
-
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2), { timeout: 2000 });
-    expect(stopCapture).toHaveBeenCalledTimes(1);
-    expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-      phase: "listening",
-      error: null,
-    });
-    emitMicSpeechChunk();
-    await finishMicSpeech("继续检查");
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-  });
-
-  it("preserves recognized text through a transient error and still waits for idle", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={400} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    asr.open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    emitMicSpeechChunk();
-    await waitFor(() => expect(socketControlTypes(asr)).toContain("start"));
-    asr.emitJson({ type: "partial", text: "请检查项目状态" });
-    asr.emitJson({ type: "error", error: "ASR disconnected" });
-
-    expect(sendEnvelope).not.toHaveBeenCalled();
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({
-      type: "user_input",
-      payload: { text: "请检查项目状态" },
-    });
-    expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-      phase: "waiting",
-      error: null,
-    });
-  });
-
-  it("ignores late startup failures after Voice Pilot is disabled", async () => {
-    const rejectWakeLock: Array<(error: Error) => void> = [];
-    wakeEnable.mockReturnValueOnce(
-      new Promise<undefined>((_resolve, reject) => {
-        rejectWakeLock.push(reject);
-      }),
-    );
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(wakeEnable).toHaveBeenCalledTimes(1));
+  it("queues without sending over a working agent and preserves a keyboard draft", async () => {
+    await start(30);
     act(() => {
-      useVoicePilotStore.getState().disable("s1");
-    });
-    rejectWakeLock[0]?.(new Error("wake lock failed late"));
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        enabled: false,
-        phase: "idle",
-        error: null,
-      }),
-    );
-  });
-
-  it("starts a fresh ASR session after each spoken reply so a second utterance is captured", async () => {
-    const firstStop = vi.fn();
-    const secondStop = vi.fn();
-    createSpeechCapture
-      .mockResolvedValueOnce(speechCaptureResult(firstStop))
-      .mockResolvedValueOnce(speechCaptureResult(secondStop));
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    const tts = ttsSocket();
-    asr.open();
-    tts.open();
-    await waitForListeningReady();
-    emitMicSpeechChunk();
-    await finishMicSpeech("第一轮");
-
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(firstStop).toHaveBeenCalledTimes(1);
-    expect(socketControlTypes(asr)).toEqual(["start", "stop"]);
-
-    useChatStore.getState().appendAssistantText("s1", "收到。");
-    useChatStore.getState().markTurnComplete("s1");
-    act(() => {
-      useSessionStore.getState().updateSessionState("s1", "idle");
-    });
-    await waitFor(() =>
-      expect(
-        tts.sent.some((item) => typeof item === "string" && JSON.parse(item).type === "speak"),
-      ).toBe(true),
-    );
-
-    tts.emitJson({ type: "finished" });
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
-    );
-    expect(createSpeechCapture).toHaveBeenCalledTimes(2);
-    expect(socketControlTypes(asr)).toEqual(["start", "stop"]);
-
-    const binaryMessageCount = asr.sent.filter((item) => item instanceof Uint8Array).length;
-    emitMicSpeechChunk();
-    await waitFor(() =>
-      expect(asr.sent.filter((item) => item instanceof Uint8Array).length).toBeGreaterThan(
-        binaryMessageCount,
-      ),
-    );
-    expect(socketControlTypes(asr)).toEqual(["start", "stop", "start"]);
-  });
-
-  it("does not resume microphone capture while the agent session is still working", async () => {
-    createSpeechCapture
-      .mockResolvedValueOnce(speechCaptureResult(vi.fn()))
-      .mockResolvedValueOnce(speechCaptureResult(vi.fn()));
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    const tts = ttsSocket();
-    asr.open();
-    tts.open();
-    await waitForListeningReady();
-    emitMicSpeechChunk();
-    await finishMicSpeech("查一下项目状态");
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(useSessionStore.getState().sessions[0]?.state).toBe("working");
-
-    useChatStore.getState().appendAssistantText("s1", "我先检查一下。");
-    useChatStore.getState().markTurnComplete("s1");
-    await waitFor(() => {
-      const speaks = tts.sent
-        .map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .filter((item) => item?.type === "speak");
-      expect(speaks[0]?.text).toBe("我先检查一下。");
-    });
-
-    tts.emitJson({ type: "finished" });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting"),
-    );
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-
-    act(() => {
-      useSessionStore.getState().updateSessionState("s1", "idle");
-    });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-  });
-
-  it("waits when agent status is thinking even if the session state has not flipped yet", async () => {
-    const firstStop = vi.fn();
-    const secondStop = vi.fn();
-    createSpeechCapture
-      .mockResolvedValueOnce(speechCaptureResult(firstStop))
-      .mockResolvedValueOnce(speechCaptureResult(secondStop));
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
-    );
-
-    act(() => {
-      useSessionStore.getState().setAgentStatus("s1", {
-        provider: "claude",
-        phase: "thinking",
-        seq: 1,
-        updatedAt: 100,
-      });
-    });
-
-    await waitFor(() => {
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting");
-      expect(firstStop).toHaveBeenCalled();
-    });
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-
-    act(() => {
-      useSessionStore.getState().setAgentStatus("s1", {
-        provider: "claude",
-        phase: "idle",
-        seq: 2,
-        updatedAt: 110,
-      });
-    });
-    await flushMicrotasks();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting");
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-
-    act(() => {
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    await waitFor(() => {
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening");
-      expect(createSpeechCapture).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  it("sends final ASR text as JSON input without touching the typed draft", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    emitMicSpeechChunk();
-    await finishMicSpeech("请实现语音助手");
-
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(sendEnvelope.mock.calls[0][0]).toMatchObject({
-      type: "user_input",
-      sessionId: "s1",
-      payload: { text: "请实现语音助手" },
-      source: "client",
-    });
-    expect(useChatStore.getState().bySessionId.s1?.inputDraft).toBe("typed draft");
-  });
-
-  it("does not submit an ASR final immediately; submission waits for the turn buffer", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    asr.open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    emitMicSpeechChunk();
-    await finishMicSpeech("嗯。");
-
-    expect(sendEnvelope).not.toHaveBeenCalled();
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({
-      type: "user_input",
-      sessionId: "s1",
-      payload: { text: "嗯。" },
-    });
-  });
-
-  it("accepts provider text without applying a second local volume threshold", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    speechCaptureCallbacks().onSpeechStart();
-    await finishMicSpeech("请继续");
-
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({
-      payload: { text: "请继续" },
-    });
-  });
-
-  it("plays a local earcon before sending recognized speech to the agent", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    emitMicSpeechChunk();
-    await finishMicSpeech("执行下一步");
-
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(playerEnqueue).toHaveBeenCalled();
-    expect(playerEnqueue.mock.invocationCallOrder[0]).toBeLessThan(
-      sendEnvelope.mock.invocationCallOrder[0],
-    );
-  });
-
-  it("waits for microphone teardown before reactivating playback", async () => {
-    const finishStop: Array<() => void> = [];
-    const stop = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          finishStop.push(resolve);
-        }),
-    );
-    createSpeechCapture.mockResolvedValueOnce(speechCaptureResult(stop));
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    playerEnqueue.mockClear();
-    voicePlaybackContextReactivate.mockClear();
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("执行下一步");
-    await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
-
-    expect(voicePlaybackContextReactivate).not.toHaveBeenCalled();
-    expect(playerEnqueue).not.toHaveBeenCalled();
-
-    finishStop[0]?.();
-    await waitFor(() => expect(voicePlaybackContextReactivate).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(playerEnqueue).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-  });
-
-  it("speaks completed assistant prose through TTS", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    useChatStore.getState().appendAssistantText("s1", "可以，我来处理。");
-    useChatStore.getState().markTurnComplete("s1");
-
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: "speak", text: "可以，我来处理。" }),
-        ]),
-      );
-    });
-    expect(useVoicePilotStore.getState().bySessionId.s1?.lastSpokenText).toBe("可以，我来处理。");
-  });
-
-  it("does not speak URLs from completed assistant messages", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    useChatStore
-      .getState()
-      .appendAssistantText(
-        "s1",
-        "来源：[国务院通知](https://www.gov.cn/zhengce/content/2025-11/04/content_7047098.htm)",
-      );
-    useChatStore.getState().markTurnComplete("s1");
-
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: "speak", text: "来源：国务院通知" }),
-        ]),
-      );
-    });
-    expect(useVoicePilotStore.getState().bySessionId.s1?.lastSpokenText).toBe("来源：国务院通知");
-  });
-
-  it("waits for queued TTS playback before resuming microphone capture", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    const tts = ttsSocket();
-    tts.open();
-    await waitForListeningReady();
-
-    useChatStore.getState().appendAssistantText("s1", "我会继续处理。");
-    useChatStore.getState().markTurnComplete("s1");
-    await waitFor(() => {
-      const sent = tts.sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null));
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: "speak", text: "我会继续处理。" }),
-        ]),
-      );
-    });
-
-    playerEnqueue.mockReturnValueOnce(30);
-    tts.dispatchEvent(
-      new MessageEvent("message", { data: new Uint8Array([0xff, 0x7f, 0x00, 0x40]).buffer }),
-    );
-    tts.emitJson({ type: "finished" });
-    await Promise.resolve();
-
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-  });
-
-  it("retries a transient TTS failure once without resubmitting user input", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    useChatStore.getState().appendAssistantText("s1", "第二句回复。");
-    useChatStore.getState().markTurnComplete("s1");
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([expect.objectContaining({ type: "speak", text: "第二句回复。" })]),
-      );
-    });
-
-    ttsSocket().emitJson({
-      type: "error",
-      errorCode: "provider_closed",
-      error: "Voice TTS provider closed before finishing",
-    });
-
-    await waitFor(() => expect(socketControlTypes(ttsSocket())).toEqual(["speak", "speak"]), {
-      timeout: 2000,
-    });
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-    expect(useVoicePilotStore.getState().bySessionId.s1?.error).toBeNull();
-    expect(sendEnvelope).not.toHaveBeenCalled();
-  });
-
-  it("skips punctuation, preserves short words and recovers after TTS rejects one character", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", "。");
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    expect(socketControlTypes(ttsSocket())).toEqual([]);
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", "好");
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    await waitFor(() => expect(socketControlTypes(ttsSocket())).toEqual(["speak"]));
-    ttsSocket().emitJson({ type: "error", error: "Qwen 语音合成失败 HTTP 400 InvalidParameter" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "listening",
-        error: null,
-        lastSpokenText: "好",
-      }),
-    );
-    expect(socketControlTypes(ttsSocket())).toEqual(["speak"]);
-    expect(sendEnvelope).not.toHaveBeenCalled();
-  });
-
-  it("does not duplicate played audio and never repeats a failed user request", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    const tts = ttsSocket();
-    tts.open();
-    await waitForListeningReady();
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", "查到了两条订单。");
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    await waitFor(() => expect(socketControlTypes(tts)).toEqual(["speak"]));
-    tts.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1, 2]).buffer }));
-    tts.emitJson({ type: "error", errorCode: "provider_closed" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-    expect(
-      getVoicePilotDiagnostics().some(
-        (entry) =>
-          entry.event === "earcon-starting" && entry.details?.kind === "playback-interrupted",
-      ),
-    ).toBe(true);
-    expect(socketControlTypes(tts)).toEqual(["speak"]);
-    expect(sendEnvelope).not.toHaveBeenCalled();
-  });
-
-  it("reconnects an idle playback socket without interrupting the microphone", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    const old = ttsSocket();
-    old.open();
-    await waitForListeningReady();
-    old.close();
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(3));
-    const fresh = FakeWebSocket.instances[2]!;
-    fresh.open();
-    old.emitJson({ type: "error", error: "late error" });
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening");
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", "可以继续。");
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    await waitFor(() => expect(socketControlTypes(fresh)).toEqual(["speak"]));
-  });
-
-  it("ignores idle TTS provider close notifications after finished speech", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    useChatStore.getState().appendAssistantText("s1", "第二句回复。");
-    useChatStore.getState().markTurnComplete("s1");
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([expect.objectContaining({ type: "speak", text: "第二句回复。" })]),
-      );
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-    ttsSocket().emitJson({ type: "closed", code: 1000, reason: "Bye" });
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        enabled: true,
-        error: null,
-      }),
-    );
-  });
-
-  it("does not speak the last historical assistant message when enabled", async () => {
-    useChatStore.getState().appendAssistantText("s1", "这是打开前的历史回复。");
-    useChatStore.getState().markTurnComplete("s1");
-    useVoicePilotStore.getState().enable("s1");
-
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await Promise.resolve();
-
-    expect(
-      ttsSocket()
-        .sent.filter((item): item is string => typeof item === "string")
-        .map((item) => JSON.parse(item)),
-    ).not.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ type: "speak", text: "这是打开前的历史回复。" }),
-      ]),
-    );
-    await waitForListeningReady();
-
-    useChatStore.getState().appendAssistantText("s1", "这是打开后的新回复。");
-    useChatStore.getState().markTurnComplete("s1");
-
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: "speak", text: "这是打开后的新回复。" }),
-        ]),
-      );
-    });
-  });
-
-  it("waits for the ASR socket before resuming capture after early speech playback", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    ttsSocket().open();
-
-    useChatStore.getState().appendAssistantText("s1", "启动期间的新回复。");
-    useChatStore.getState().markTurnComplete("s1");
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: "speak", text: "启动期间的新回复。" }),
-        ]),
-      );
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-    await flushMicrotasks();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).not.toBe("error");
-    expect(useVoicePilotStore.getState().bySessionId.s1?.error).toBeNull();
-    expect(createSpeechCapture).not.toHaveBeenCalled();
-
-    asrSocket().open();
-
-    await waitForListeningReady();
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening");
-  });
-
-  it("queues assistant speech until the TTS socket is open", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-
-    useChatStore.getState().appendAssistantText("s1", "第一句回复。");
-    useChatStore.getState().markTurnComplete("s1");
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.lastSpokenText).toBe("第一句回复。"),
-    );
-    expect(ttsSocket().sent).toHaveLength(0);
-    ttsSocket().open();
-
-    await waitFor(() => {
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([expect.objectContaining({ type: "speak", text: "第一句回复。" })]),
-      );
-    });
-  });
-
-  it("requests the next sentence while the previous audio is still playing", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    const tts = ttsSocket();
-    tts.open();
-    await waitForListeningReady();
-    act(() => useChatStore.getState().appendAssistantText("s1", "这里有两件事。"));
-    await waitFor(() => expect(tts.sent).toHaveLength(1));
-    playerEnqueue.mockReturnValueOnce(2000);
-    tts.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([1, 2, 3, 4]).buffer }));
-    tts.emitJson({ type: "finished" });
-    act(() => useChatStore.getState().appendAssistantText("s1", "先说第一件。"));
-    await waitFor(() => expect(tts.sent).toHaveLength(2), { timeout: 300 });
-    expect(JSON.parse(String(tts.sent[1])).text).toBe("先说第一件。");
-    expect(createSpeechCapture).toHaveBeenCalledTimes(1);
-  });
-
-  it("starts a complete sentence before message completion and never reads it twice", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    const speech = () => ttsSocket().sent.map((item) => JSON.parse(String(item)).text);
-    act(() => useChatStore.getState().appendAssistantText("s1", "先看结果。接下来"));
-    await waitFor(() => expect(speech()).toEqual(["先看结果。"]));
-    act(() => useChatStore.getState().appendAssistantText("s1", "继续检查。"));
-    act(() => useChatStore.getState().markTurnComplete("s1"));
-    await flushMicrotasks();
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(speech()).toEqual(["先看结果。", "接下来继续检查。"]));
-    expect(useVoicePilotStore.getState().bySessionId.s1?.lastSpokenText).toBe(
-      "先看结果。接下来继续检查。",
-    );
-  });
-
-  it("keeps original prose around code and tables without a summary request", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    act(() => {
-      useChatStore
-        .getState()
-        .appendAssistantText(
-          "s1",
-          "修好了。\n~~~js\nthrow Error()\n~~~\n|a|b|\n|---|---|\n|1|2|\n请试试。",
-        );
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    await waitFor(() => expect(ttsSocket().sent).toHaveLength(1));
-    expect(JSON.parse(String(ttsSocket().sent[0])).text).toBe("修好了。请试试。");
-  });
-
-  it("describes pending approval details locally once and asks for short approval commands", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    useChatStore.getState().addApprovalRequest("s1", {
-      requestId: "toolu_1",
-      toolName: "Bash",
-      input: { command: "pnpm test" },
-      status: "pending",
-    });
-
-    await waitFor(() => {
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "approval",
-        approvalRequestId: "toolu_1",
-      });
-      const sent = ttsSocket().sent.map((item) =>
-        typeof item === "string" ? JSON.parse(item) : null,
-      );
-      expect(sent).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            type: "speak",
-            text: "需要审批：工具 Bash 请求执行命令。请说允许、始终允许或拒绝。",
-          }),
-        ]),
-      );
-      expect(
-        sent.filter((item) => item?.type === "speak" && String(item.text).includes("审批")),
-      ).toHaveLength(1);
-      expect(
-        sent.some((item) => item?.type === "speak" && String(item.text).includes("批准这次")),
-      ).toBe(false);
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-
-    await waitFor(() => {
-      expect(createSpeechCapture).toHaveBeenCalledTimes(2);
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "approval",
-        approvalRequestId: "toolu_1",
-      });
-    });
-  });
-
-  it("announces multiple pending approvals one at a time with queue context", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    act(() => {
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_1",
-        toolName: "WebSearch",
-        input: { query: "recent operating systems papers" },
-        status: "pending",
-      });
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_2",
-        toolName: "Read",
-        input: { file_path: "/tmp/package.json" },
-        status: "pending",
-      });
-    });
-
-    await waitFor(() => {
-      const speaks = ttsSocket()
-        .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .filter((item) => item?.type === "speak");
-      expect(speaks[0]?.text).toBe(
-        "有 2 个工具审批待处理。第 1 个，共 2 个。需要审批：工具 WebSearch 请求搜索：recent operating systems papers。请说允许、始终允许或拒绝。",
-      );
-    });
-
-    act(() => {
-      useChatStore.getState().updateApprovalStatus("s1", "toolu_1", "approved");
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-
-    await waitFor(() => {
-      const speaks = ttsSocket()
-        .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .filter((item) => item?.type === "speak");
-      expect(speaks.map((item) => item.text)).toContain(
-        "需要审批：工具 Read 请求操作 tmp/package.json。请说允许、始终允许或拒绝。",
-      );
-    });
-  });
-
-  it("speaks newly visible assistant text before announcing a simultaneous approval", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    const assistantText = "我直接用网络搜索查最近几年顶会的 OS 论文与思潮。";
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", assistantText);
-      useChatStore.getState().markTurnComplete("s1");
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_1",
-        toolName: "mcp__serper__web_search",
-        input: { query: "SOSP 2025 accepted papers operating systems", num: 10 },
-        status: "pending",
-      });
-    });
-
-    await waitFor(() => {
-      const speaks = ttsSocket()
-        .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .filter((item) => item?.type === "speak");
-      expect(speaks[0]?.text).toBe(assistantText);
-      expect(speaks).toHaveLength(1);
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-
-    await waitFor(() => {
-      const speaks = ttsSocket()
-        .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .filter((item) => item?.type === "speak");
-      expect(speaks[1]?.text).toBe(
-        "需要审批：工具 mcpserperwebsearch 请求搜索：SOSP 2025 accepted papers operating systems，最多返回 10 条。请说允许、始终允许或拒绝。",
-      );
-    });
-  });
-
-  it("speaks in-progress assistant text before announcing approval when Claude requests a tool before Stop", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    const assistantText = "我用网络搜索查一下近年操作系统领域的论文和研究方向。";
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", assistantText);
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_1",
-        toolName: "WebSearch",
-        input: { query: "recent operating systems papers research directions" },
-        status: "pending",
-      });
-    });
-
-    await waitFor(() => {
-      const speaks = ttsSocket()
-        .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .filter((item) => item?.type === "speak");
-      expect(speaks[0]?.text).toBe(assistantText);
-      expect(speaks).toHaveLength(1);
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-
-    await waitFor(() => {
-      const speaks = ttsSocket()
-        .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-        .filter((item) => item?.type === "speak");
-      expect(speaks[1]?.text).toBe(
-        "需要审批：工具 WebSearch 请求搜索：recent operating systems papers research directions。请说允许、始终允许或拒绝。",
-      );
-    });
-
-    act(() => {
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    await flushMicrotasks();
-    const speaks = ttsSocket()
-      .sent.map((item) => (typeof item === "string" ? JSON.parse(item) : null))
-      .filter((item) => item?.type === "speak");
-    expect(speaks.map((item) => item.text)).toEqual([
-      assistantText,
-      "需要审批：工具 WebSearch 请求搜索：recent operating systems papers research directions。请说允许、始终允许或拒绝。",
-    ]);
-  });
-
-  it("approves pending tools with the short approval voice command after the prompt finishes", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    useChatStore.getState().addApprovalRequest("s1", {
-      requestId: "toolu_1",
-      toolName: "Bash",
-      input: { command: "pnpm test" },
-      status: "pending",
-    });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
-    );
-
-    emitMicSpeechChunk();
-    // Capture was stopped for the approval prompt. A stale mic callback cannot approve.
-    expect(socketControlTypes(asrSocket())).toEqual([]);
-
-    await waitFor(() => expect(sendEnvelope).not.toHaveBeenCalled());
-    expect(sendControl).not.toHaveBeenCalled();
-    await waitFor(() =>
-      expect(
-        ttsSocket().sent.some(
-          (item) =>
-            typeof item === "string" &&
-            JSON.parse(item).type === "speak" &&
-            JSON.parse(item).text.includes("允许、始终允许或拒绝"),
-        ),
-      ).toBe(true),
-    );
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-
-    // An incomplete transcript must not authorize an action.
-    emitMicSpeechChunk();
-    speechCaptureCallbacks().onSpeechEnd();
-    await waitFor(() => expect(socketControlTypes(asrSocket()).at(-1)).toBe("stop"));
-    asrSocket().emitJson({ type: "partial", text: "允许" });
-    asrSocket().emitJson({ type: "closed", code: 1000, reason: "done" });
-    expect(useChatStore.getState().bySessionId.s1?.messages.some((m) => m.isPartial)).toBe(false);
-    expect(sendControl).not.toHaveBeenCalled();
-
-    emitMicSpeechChunk();
-    await waitFor(() =>
-      expect(socketControlTypes(asrSocket())).toEqual(["start", "stop", "start"]),
-    );
-    await finishMicSpeech("允许");
-
-    await waitFor(() =>
-      expect(sendControl).toHaveBeenCalledWith({
-        type: "tool_approve",
-        sessionId: "s1",
-        payload: { toolId: "toolu_1", whitelistTool: false },
-      }),
-    );
-  });
-
-  it("keeps dynamic approval options on the card instead of mapping a voice allow command", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    act(() => {
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_dynamic",
-        toolName: "AskUserQuestion",
-        input: { question: "How should this continue?" },
-        options: [
-          { optionId: "allow-once", name: "Continue once", kind: "allow_once" },
-          { optionId: "reject-once", name: "Stop now", kind: "reject_once" },
-        ],
-        status: "pending",
-      });
-    });
-
-    await waitFor(() => {
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval");
-      const spoken = ttsSocket()
-        .sent.filter((item): item is string => typeof item === "string")
-        .map((item) => JSON.parse(item));
-      expect(spoken).toContainEqual(
-        expect.objectContaining({
-          type: "speak",
-          text: "需要审批：工具 AskUserQuestion 请求执行操作。请在页面审批卡中选择一个选项。",
-        }),
-      );
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("允许");
-
-    await waitFor(() => {
-      const spoken = ttsSocket()
-        .sent.filter((item): item is string => typeof item === "string")
-        .map((item) => JSON.parse(item));
-      expect(spoken).toContainEqual(
-        expect.objectContaining({
-          type: "speak",
-          text: "当前审批包含多个选项，请在页面审批卡中选择。",
-        }),
-      );
-    });
-    expect(sendControl).not.toHaveBeenCalled();
-    expect(useChatStore.getState().bySessionId.s1?.pendingApprovals[0]).toMatchObject({
-      requestId: "toolu_dynamic",
-      status: "pending",
-    });
-  });
-
-  it("does not turn a voice allow into an answer for a multi-question Cursor prompt", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    act(() => {
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_questions",
-        toolName: "AskUserQuestion",
-        input: { question: "How should this continue?" },
-        cursorPrompt: {
-          type: "ask_question",
-          questions: [
-            {
-              id: "q1",
-              prompt: "选哪个框架？",
-              options: [{ id: "a", label: "React" }],
-            },
-            {
-              id: "q2",
-              prompt: "选哪个语言？",
-              options: [{ id: "b", label: "TypeScript" }],
-            },
-          ],
-        },
-        status: "pending",
-      });
-    });
-
-    await waitFor(() => {
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval");
-      const spoken = ttsSocket()
-        .sent.filter((item): item is string => typeof item === "string")
-        .map((item) => JSON.parse(item));
-      expect(spoken).toContainEqual(
-        expect.objectContaining({
-          type: "speak",
-          text: "需要审批：工具 AskUserQuestion 请求执行操作。请在页面审批卡中选择一个选项。",
-        }),
-      );
-    });
-
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("允许");
-
-    await waitFor(() => {
-      const spoken = ttsSocket()
-        .sent.filter((item): item is string => typeof item === "string")
-        .map((item) => JSON.parse(item));
-      expect(spoken).toContainEqual(
-        expect.objectContaining({
-          type: "speak",
-          text: "当前有问题需要回答，请在页面卡片中作答。",
-        }),
-      );
-    });
-    expect(sendControl).not.toHaveBeenCalled();
-    expect(useChatStore.getState().bySessionId.s1?.pendingApprovals[0]).toMatchObject({
-      requestId: "toolu_questions",
-      status: "pending",
-    });
-  });
-
-  it("stops approval capture and waits for formal turn completion before listening again", async () => {
-    const firstStop = vi.fn().mockResolvedValue(undefined);
-    const approvalStop = vi.fn().mockResolvedValue(undefined);
-    createSpeechCapture
-      .mockResolvedValueOnce(speechCaptureResult(firstStop))
-      .mockResolvedValueOnce(speechCaptureResult(approvalStop))
-      .mockResolvedValue(speechCaptureResult());
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    act(() => {
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_1",
-        toolName: "Bash",
-        input: { command: "pnpm test" },
-        status: "pending",
-      });
-    });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
-    );
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("拒绝");
-
-    await waitFor(() =>
-      expect(sendControl).toHaveBeenCalledWith({
-        type: "tool_deny",
-        sessionId: "s1",
-        payload: { toolId: "toolu_1" },
-      }),
-    );
-    await waitFor(() => expect(approvalStop).toHaveBeenCalledTimes(1));
-    act(() => {
-      useChatStore.getState().updateApprovalStatus("s1", "toolu_1", "denied");
-      useSessionStore.getState().updateSessionState("s1", "idle");
-    });
-    await flushMicrotasks();
-
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting");
-    expect(createSpeechCapture).toHaveBeenCalledTimes(2);
-
-    act(() => {
-      useChatStore.getState().markTurnComplete("s1");
-    });
-    await waitFor(() => {
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening");
-      expect(createSpeechCapture).toHaveBeenCalledTimes(3);
-    });
-  });
-
-  it("always-approves pending tools with the voice command after the prompt finishes", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    useChatStore.getState().addApprovalRequest("s1", {
-      requestId: "toolu_1",
-      toolName: "Write",
-      input: { file_path: "/tmp/a", content: "a" },
-      status: "pending",
-    });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
-    );
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("始终允许");
-
-    await waitFor(() =>
-      expect(sendControl).toHaveBeenCalledWith({
-        type: "tool_approve",
-        sessionId: "s1",
-        payload: { toolId: "toolu_1", whitelistTool: true },
-      }),
-    );
-  });
-
-  it("keeps approval pending and explains the valid responses after unrelated speech", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    useChatStore.getState().addApprovalRequest("s1", {
-      requestId: "toolu_1",
-      toolName: "Bash",
-      input: { command: "pnpm test" },
-      status: "pending",
-    });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("approval"),
-    );
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("我还没想好");
-
-    await waitFor(() => {
-      const spoken = ttsSocket()
-        .sent.filter((item): item is string => typeof item === "string")
-        .map((item) => JSON.parse(item));
-      expect(spoken).toContainEqual(
-        expect.objectContaining({
-          type: "speak",
-          text: "当前正在等待审批，请说允许、始终允许或拒绝。",
-        }),
-      );
-    });
-    expect(sendEnvelope).not.toHaveBeenCalled();
-    expect(sendControl).not.toHaveBeenCalled();
-    expect(useChatStore.getState().bySessionId.s1?.pendingApprovals[0]).toMatchObject({
-      requestId: "toolu_1",
-      status: "pending",
-    });
-  });
-
-  it("stays waiting when an externally resolved approval clears while the agent is busy", async () => {
-    const firstStop = vi.fn();
-    const secondStop = vi.fn();
-    const thirdStop = vi.fn();
-    createSpeechCapture
-      .mockResolvedValueOnce(speechCaptureResult(firstStop))
-      .mockResolvedValueOnce(speechCaptureResult(secondStop))
-      .mockResolvedValueOnce(speechCaptureResult(thirdStop));
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    act(() => {
-      useChatStore.getState().addApprovalRequest("s1", {
-        requestId: "toolu_1",
-        toolName: "Read",
-        input: { file_path: "/tmp/package.json" },
-        status: "pending",
-      });
-    });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "approval",
-        approvalRequestId: "toolu_1",
-      }),
-    );
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() => expect(createSpeechCapture).toHaveBeenCalledTimes(2));
-
-    act(() => {
-      useSessionStore.getState().updateSessionState("s1", "working");
-      useChatStore.getState().updateApprovalStatus("s1", "toolu_1", "approved");
-    });
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1).toMatchObject({
-        phase: "waiting",
-        approvalRequestId: null,
-      }),
-    );
-    await waitFor(() => expect(secondStop).toHaveBeenCalledTimes(1));
-    expect(createSpeechCapture).toHaveBeenCalledTimes(2);
-
-    act(() => {
-      useSessionStore.getState().updateSessionState("s1", "idle");
-    });
-
-    await waitFor(() => {
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening");
-      expect(createSpeechCapture).toHaveBeenCalledTimes(3);
-    });
-  });
-
-  it("upserts a user partial bubble while ASR partial text streams", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={10000} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "partial", text: "你好" });
-    await waitFor(() => {
-      const messages = useChatStore.getState().bySessionId.s1?.messages ?? [];
-      const partial = messages.find((m) => m.isPartial && m.role === "user");
-      expect(partial?.text).toBe("你好");
-    });
-
-    asrSocket().emitJson({ type: "partial", text: "你好世界" });
-    await waitFor(() => {
-      const messages = useChatStore.getState().bySessionId.s1?.messages ?? [];
-      const partial = messages.find((m) => m.isPartial && m.role === "user");
-      expect(partial).toMatchObject({ text: "你好世界", inputMethod: "voice" });
-    });
-    expect(sendEnvelope).not.toHaveBeenCalled();
-  });
-
-  it("commits the partial bubble in place when the turn submits", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={50} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicSpeechChunk();
-    asrSocket().emitJson({ type: "partial", text: "请检查" });
-    await flushMicrotasks();
-    const partialBefore = useChatStore
-      .getState()
-      .bySessionId.s1?.messages.find((m) => m.isPartial && m.role === "user");
-    expect(partialBefore).toBeDefined();
-    const partialId = partialBefore!.id;
-
-    await finishMicSpeech("请检查项目状态");
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-
-    expect(sendEnvelope.mock.calls[0][0]).toMatchObject({
-      type: "user_input",
-      payload: { text: "请检查项目状态", messageId: partialId },
-    });
-    const commit = useChatStore.getState().bySessionId.s1?.messages.find((m) => m.id === partialId);
-    expect(commit).toMatchObject({
+      chat().setInputDraft("s1", "还在写");
+      useSessionStore.getState().updateSessionState("s1", "working", Date.now());
+    });
+    action(dispatch);
+    advance(30);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    expect(chat().bySessionId.s1.messages[0]).toMatchObject({
       role: "user",
-      isPartial: false,
-      inputMethod: "voice",
-      text: "请检查项目状态",
+      text: dispatch.text,
+      deliveryStatus: "queued",
     });
-    const partialAfter =
-      useChatStore
-        .getState()
-        .bySessionId.s1?.messages.filter((m) => m.isPartial && m.role === "user") ?? [];
-    expect(partialAfter).toHaveLength(0);
+    expect(chat().bySessionId.s1.inputDraft).toBe("还在写");
+    expect(mock.cue).toHaveBeenCalledOnce();
   });
 
-  it("ignores late ASR partials after a voice turn has been submitted", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    const asr = asrSocket();
-    asr.open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("嗯。");
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting");
-
-    asr.emitJson({ type: "partial", text: "我最近在忙着写一个操作系统。" });
-    await Promise.resolve();
-
-    const partials =
-      useChatStore
-        .getState()
-        .bySessionId.s1?.messages.filter((m) => m.role === "user" && m.isPartial) ?? [];
-    expect(partials).toHaveLength(0);
+  it("holds dispatch during an approval, pause or failed send and clears timers on unmount", async () => {
+    const view = await start(20);
+    showApproval();
+    action(dispatch);
+    advance(20);
+    expect(mock.send).toHaveBeenCalledWith({
+      type: "speak_text",
+      content: expect.stringContaining("先完成"),
+    });
+    expect(mock.envelope).not.toHaveBeenCalled();
+    act(() => chat().updateApprovalStatus("s1", "request", "approved"));
+    action(dispatch);
+    fireEvent.click(slot("primary-toggle"));
+    expect(slot("send-held")).toBeDisabled();
+    fireEvent.click(slot("send-held"));
+    advance(100);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    mock.envelope.mockReturnValueOnce(false);
+    fireEvent.click(slot("primary-toggle"));
+    advance(20);
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(pilot().pendingDispatch?.text).toBe(dispatch.text);
+    expect(chat().bySessionId.s1.messages).toHaveLength(0);
+    action(dispatch);
+    view.unmount();
+    advance(100);
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(useVoicePilotStore.getState().activeSessionId).toBeNull();
+    expect(mock.cue).not.toHaveBeenCalled();
   });
 
-  it("submits pause as ordinary agent text", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("暂停");
-
-    await waitFor(() => expect(sendEnvelope).toHaveBeenCalledTimes(1));
-    expect(sendEnvelope.mock.calls[0]?.[0]).toMatchObject({ payload: { text: "暂停" } });
+  it("keeps a blocked draft silent until the retry actually succeeds", async () => {
+    await start();
+    act(() => useSessionStore.getState().updateSessionState("s1", "compacting", Date.now()));
+    action(dispatch);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    expect(mock.cue).not.toHaveBeenCalled();
+    act(() => useSessionStore.getState().updateSessionState("s1", "idle", Date.now()));
+    mock.envelope.mockReturnValueOnce(false);
+    fireEvent.click(slot("send-held"));
+    expect(mock.cue).not.toHaveBeenCalled();
+    fireEvent.click(slot("send-held"));
+    expect(mock.envelope).toHaveBeenCalledTimes(2);
+    expect(mock.cue).toHaveBeenCalledOnce();
+    expect(pilot().pendingDispatch).toBeNull();
   });
 
-  it("records repeat routing, replays the last response, and does not submit agent text", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
+  it("does not submit a timed draft or play a cue while the voice connection is recovering", async () => {
+    await start(50);
+    action(dispatch);
+    emit({ type: "error", error: "连接中断", errorCode: "connection_lost", recoverable: true });
+    advance(70);
+    expect(mock.cue).not.toHaveBeenCalled();
+    expect(mock.envelope).not.toHaveBeenCalled();
+    emit(ready);
+    fireEvent.click(slot("send-held"));
+    expect(mock.cue).toHaveBeenCalledOnce();
+  });
 
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    const tts = ttsSocket();
-    tts.open();
-    await waitForListeningReady();
-    useVoicePilotStore.getState().setLastSpokenText("s1", "上一条回复");
+  it("keeps an interrupted draft for explicit send when answering an approval", async () => {
+    await start(20);
+    action(dispatch);
+    showApproval();
+    speech();
+    approve();
+    act(() => chat().updateApprovalStatus("s1", "request", "approved"));
+    fireEvent.click(slot("primary-toggle"));
+    await act(async () => fireEvent.click(slot("primary-toggle")));
+    speech();
+    action({ kind: "ignore", transcript: "环境音" });
+    advance(5000);
+    expect(pilot().pendingDispatch?.text).toBe(dispatch.text);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    fireEvent.click(slot("send-held"));
+    expect(mock.envelope).toHaveBeenCalledOnce();
+  });
 
-    emitMicSpeechChunk();
-    await finishMicSpeech("再说一遍");
+  it("clears an ignored utterance and retains the previous draft when DDC retracts a filler", async () => {
+    await start();
+    speech();
+    action({ kind: "ignore", transcript: "噪音" });
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
+    expect(slot("send-held")).toBeNull();
+    speech();
+    emit({ type: "user_transcript", text: "查一下连接", final: true });
+    action({ kind: "chat" });
+    const button = slot("send-held");
+    expect(button).toHaveTextContent("发送");
+    speech();
+    emit({ type: "user_transcript", text: "嗯", final: false });
+    expect(slot("send-held")).toBe(button);
+    expect(button).toBeEnabled();
+    emit({ type: "user_transcript", text: "", final: true });
+    emit({ type: "user_speech_ended" });
+    action({ kind: "chat" });
+    expect(pilot().silentHold).toBe(true);
+    expect(slot("send-held")).toBe(button);
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "draft");
+    expect(slot("user-transcript")).toHaveTextContent(/^查一下连接$/);
+    expect(slot("stage")).not.toHaveTextContent(/环境音|嗯/);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    expect(mock.play).not.toHaveBeenCalled();
+    fireEvent.click(slot("send-held"));
+    expect(mock.send).toHaveBeenLastCalledWith({ type: "flush_pending" });
+    action({ kind: "dispatch", text: "查一下连接", rawTranscript: "查一下连接" });
+    expect(chat().bySessionId.s1.messages[0].text).toBe("查一下连接");
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
+  });
 
-    await waitFor(() =>
-      expect(
-        tts.sent
-          .filter((item): item is string => typeof item === "string")
-          .map((item) => JSON.parse(item))
-          .some((item) => item.type === "speak" && item.text === "上一条回复"),
-      ).toBe(true),
+  it("routes abort to the session worker and ignores a stale prior question", async () => {
+    await start();
+    emit({ type: "user_speech_started", questionId: "new", interrupted: true });
+    emit({ type: "copilot_action", questionId: "old", action: dispatch });
+    advance(2000);
+    expect(mock.envelope).not.toHaveBeenCalled();
+    action({ kind: "abort_agent" });
+    expect(mock.control).toHaveBeenCalledWith({ type: "session_worker_abort", sessionId: "s1" });
+  });
+
+  it("only summarizes new completed turns, omits large code blocks and keeps conclusions within 3600 characters", async () => {
+    chat().appendAssistantText("s1", "历史回复");
+    chat().markTurnComplete("s1");
+    await start();
+    expect(mock.send).toHaveBeenCalledExactlyOnceWith({
+      type: "session_context",
+      agentBusy: false,
+      pendingApproval: null,
+      ttsPlaying: false,
+      lastAssistantText: "历史回复",
+    });
+    mock.send.mockClear();
+    const head = "第一步".repeat(133) + "🧪";
+    const tail = "🧪" + "新".repeat(392) + "测试全部通过。";
+    act(() =>
+      chat().appendAssistantText(
+        "s1",
+        head +
+          "修复了 `src/chat.ts`\n```ts\n" +
+          "x".repeat(500) +
+          "\n```\n" +
+          "详细说明".repeat(1100) +
+          tail +
+          "  ",
+      ),
     );
-    expect(sendEnvelope).not.toHaveBeenCalled();
-    expect(getVoicePilotDiagnostics()).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          scope: "runtime",
-          event: "voice-command-routed",
-          details: { command: "repeat" },
-        }),
+    expect(mock.send).not.toHaveBeenCalled();
+    act(() => chat().markTurnComplete("s1"));
+    expect(mock.send).toHaveBeenCalledTimes(2);
+    expect(mock.send).toHaveBeenNthCalledWith(1, {
+      type: "session_context",
+      agentBusy: false,
+      pendingApproval: null,
+      ttsPlaying: false,
+      lastAssistantText: head + "\n…\n" + tail,
+    });
+    const result = mock.send.mock.calls[1][0];
+    expect(result).toMatchObject({ type: "agent_event", kind: "result" });
+    expect(result.content.length).toBeLessThanOrEqual(3600);
+    expect(result.content).toContain("src/chat.ts");
+    expect(result.content).toContain("测试全部通过");
+    expect(result.content).not.toContain("x".repeat(120));
+    act(() => chat().markTurnComplete("s1"));
+    expect(mock.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("announces approvals present at connect and reports results completed while paused on resume", async () => {
+    showApproval();
+    await start();
+    expect(mock.send).toHaveBeenCalledWith({
+      type: "agent_event",
+      kind: "approval",
+      content: expect.stringContaining("pnpm test"),
+    });
+    fireEvent.click(slot("primary-toggle"));
+    act(() => {
+      chat().appendAssistantText("s1", "已经完成");
+      chat().markTurnComplete("s1");
+    });
+    expect(mock.send).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "result" }));
+    fireEvent.click(slot("primary-toggle"));
+    expect(mock.send).toHaveBeenCalledWith({
+      type: "agent_event",
+      kind: "result",
+      content: "已经完成",
+    });
+  });
+});
+
+describe("spoken approvals", () => {
+  it.each(["approve", "approve_always", "deny"] as const)(
+    "reports once and resolves a normal approval with %s",
+    async (decision) => {
+      await start();
+      const approval = showApproval();
+      act(() => chat().replacePendingApprovals("s1", [{ ...approval }]));
+      expect(mock.send.mock.calls.map(([msg]) => msg.type)).toEqual([
+        "session_context",
+        "session_context",
+        "agent_event",
+      ]);
+      expect(mock.send.mock.calls[1][0].pendingApproval).toContain("pnpm test");
+      expect(slot("stage")).toHaveAttribute("data-dock-mode", "pill");
+      expect(slot("approval")).toBeNull();
+      expect(mock.send).toHaveBeenCalledWith(
+        expect.objectContaining({ content: expect.stringContaining("pnpm test") }),
+      );
+      action({ kind: "resolve_approval", decision });
+      action({ kind: "resolve_approval", decision });
+      expect(mock.control.mock.calls).toEqual([
+        [
+          {
+            type: decision === "deny" ? "tool_deny" : "tool_approve",
+            sessionId: "s1",
+            payload: {
+              toolId: "request",
+              ...(decision === "deny" ? {} : { whitelistTool: decision === "approve_always" }),
+            },
+          },
+        ],
+      ]);
+    },
+  );
+
+  it("reads plan details and accepts a create_plan like a normal approval", async () => {
+    await start();
+    showApproval({ cursorPrompt: { type: "create_plan", name: "重连改造", plan: "先补单测" } });
+    expect(mock.send).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining("先补单测") }),
+    );
+    approve();
+    expect(mock.control).toHaveBeenCalledWith({
+      type: "tool_approve",
+      sessionId: "s1",
+      payload: { toolId: "request", whitelistTool: false },
+    });
+  });
+
+  it.each([1, 2, 3])(
+    "maps option %i to the exact dynamic action, including rejection options",
+    async (index) => {
+      await start();
+      const options = [
+        { name: "允许一次", optionId: "once", kind: "allow_once" as const },
+        { name: "始终允许", optionId: "always", kind: "allow_always" as const },
+        { name: "拒绝", optionId: "reject", kind: "reject_once" as const },
+      ];
+      showApproval({ options });
+      expect(mock.send).toHaveBeenCalledWith(
+        expect.objectContaining({ content: expect.stringContaining("第2项：始终允许") }),
+      );
+      approve(index);
+      expect(mock.control).toHaveBeenCalledWith({
+        type: index === 3 ? "tool_deny" : "tool_approve",
+        sessionId: "s1",
+        payload: {
+          toolId: "request",
+          optionId: options[index - 1].optionId,
+          ...(index === 3 ? {} : { whitelistTool: index === 2 }),
+        },
+      });
+    },
+  );
+
+  it("never assigns an earlier spoken answer to a replacement approval", async () => {
+    await start();
+    showApproval();
+    speech();
+    act(() =>
+      chat().replacePendingApprovals("s1", [
+        { requestId: "different", toolName: "Write", input: {}, status: "pending" },
       ]),
     );
+    approve();
+    expect(mock.control).not.toHaveBeenCalled();
+    expect(mock.send).toHaveBeenLastCalledWith({
+      type: "speak_text",
+      content: expect.stringContaining("重新确认"),
+    });
   });
 
-  it("mirrors machine phase through listening → waiting → speaking → waiting → listening", async () => {
-    useVoicePilotStore.getState().enable("s1");
-    render(<VoicePilotController sessionId="s1" turnIdleMs={1} />);
-
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
-    asrSocket().open();
-    ttsSocket().open();
-    await waitForListeningReady();
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
-    );
-
-    emitMicSpeechChunk();
-    await finishMicSpeech("请检查项目状态");
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting"),
-    );
-
-    const beforeReplySequence = getVoicePilotDiagnostics().at(-1)?.sequence ?? 0;
-    act(() => {
-      useChatStore.getState().appendAssistantText("s1", "好的。");
-      useChatStore.getState().markTurnComplete("s1");
+  it.each([undefined, 2])("maps the spoken answer %s to a Cursor option ID", async (choice) => {
+    await start();
+    showApproval({ cursorPrompt: { type: "ask_question", questions: [question] } });
+    expect(mock.send).toHaveBeenCalledWith({
+      type: "agent_event",
+      kind: "approval",
+      content: expect.stringContaining("第1项：云端；第2项：本地"),
     });
-
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("speaking"),
-    );
-    const replyTransitions = getVoicePilotDiagnostics()
-      .filter(
-        (event) =>
-          event.sequence > beforeReplySequence &&
-          event.scope === "state-machine" &&
-          event.event === "transition",
-      )
-      .map((event) => event.details?.input);
-    expect(replyTransitions).toContain("assistantTextReady");
-    expect(replyTransitions).not.toContain("agentBecameIdle");
-
-    ttsSocket().emitJson({ type: "finished" });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("waiting"),
-    );
-
-    act(() => {
-      useSessionStore.getState().updateSessionState("s1", "idle");
+    approve(3);
+    expect(mock.control).not.toHaveBeenCalled();
+    approve(choice);
+    expect(mock.control).toHaveBeenCalledWith({
+      type: "tool_approve",
+      sessionId: "s1",
+      payload: {
+        toolId: "request",
+        cursorAnswer: {
+          type: "ask_question",
+          outcome: "answered",
+          answers: { q: { selectedOptionIds: [choice === 2 ? "local" : "cloud"] } },
+        },
+      },
     });
-    await waitFor(() =>
-      expect(useVoicePilotStore.getState().bySessionId.s1?.phase).toBe("listening"),
+  });
+
+  it("asks multiple questions in sequence before submitting all answers together", async () => {
+    await start();
+    showApproval({
+      cursorPrompt: {
+        type: "ask_question",
+        questions: [question, { ...question, id: "backup", prompt: "备份呢？" }],
+      },
+    });
+    approve(2);
+    expect(mock.control).not.toHaveBeenCalled();
+    expect(mock.send).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining("备份呢？") }),
     );
+    approve(1);
+    expect(mock.control.mock.calls[0][0].payload.cursorAnswer.answers).toEqual({
+      q: { selectedOptionIds: ["local"] },
+      backup: { selectedOptionIds: ["cloud"] },
+    });
+  });
+
+  it("skips rather than implicitly selecting the first answer when denied", async () => {
+    await start();
+    showApproval({ cursorPrompt: { type: "ask_question", questions: [question] } });
+    deny();
+    expect(mock.control).toHaveBeenCalledWith({
+      type: "tool_deny",
+      sessionId: "s1",
+      payload: { toolId: "request", cursorAnswer: { type: "ask_question", outcome: "skipped" } },
+    });
+  });
+
+  it("translates missing microphone hardware into Chinese without labeling it as a network drop", async () => {
+    mock.capture.mockRejectedValueOnce(
+      new DOMException("Requested device not found", "NotFoundError"),
+    );
+    mount();
+    await act(async () => clickStart());
+    expect(slot("primary-toggle")).toHaveTextContent(
+      "未检测到麦克风设备，请连接耳机或麦克风后重试",
+    );
+    expect(slot("primary-toggle")).toHaveTextContent("未能开启");
+    expect(slot("primary-toggle")).not.toHaveTextContent("连接中断");
+    expect(screen.getAllByRole("button", { name: "浮窗" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /看代码/ })).toBeNull();
+  });
+});
+describe("AppShell voice ownership", () => {
+  const go = (route: string) => fireEvent.click(screen.getByRole("button", { name: route }));
+  function addSecond() {
+    const sessions = useSessionStore.getState();
+    act(() =>
+      sessions.addSession({ ...sessions.sessions[0], sessionId: "s2", name: "另一个任务" }),
+    );
+  }
+
+  it("stays bound to A through the list, B, terminal, preview and a minimized visit to A", async () => {
+    await start();
+    addSecond();
+    expect(useVoicePilotStore.getState().activeSessionId).toBe("s1");
+    expect(mock.mediaStart).toHaveBeenCalledWith("测试会话", expect.any(Object));
+    fireEvent.click(slot("minimize"));
+    expect(screen.getByTestId("path")).toHaveTextContent("/sessions");
+    expect(slot("floating")).toHaveTextContent("测试会话");
+    go("/chat/s2");
+    expect(slot("stage")).toBeNull();
+    const other = screen.getByRole("button", { name: "开启实时语音" });
+    expect(other).toHaveAttribute("data-occupied", "true");
+    fireEvent.click(other);
+    const notice = "正在「测试会话」中实时语音，请先结束当前语音或点击浮窗返回";
+    expect(mock.info).toHaveBeenCalledWith(notice);
+    expect(mock.info).toHaveBeenCalledOnce();
+    act(() => {
+      chat().appendAssistantText("s2", "属于另一个任务");
+      chat().markTurnComplete("s2");
+      chat().appendAssistantText("s1", "本次测试都已通过");
+      chat().markTurnComplete("s1");
+    });
+    expect(mock.send.mock.calls.map(([msg]) => msg)).toEqual([
+      {
+        type: "session_context",
+        agentBusy: false,
+        pendingApproval: null,
+        ttsPlaying: false,
+        lastAssistantText: null,
+      },
+      {
+        type: "session_context",
+        agentBusy: false,
+        pendingApproval: null,
+        ttsPlaying: false,
+        lastAssistantText: "本次测试都已通过",
+      },
+      { type: "agent_event", kind: "result", content: "本次测试都已通过" },
+    ]);
+    showApproval();
+    expect(mock.send).toHaveBeenCalledWith({
+      type: "agent_event",
+      kind: "approval",
+      content: expect.stringContaining("pnpm test"),
+    });
+    speech();
+    approve();
+    expect(mock.control).toHaveBeenCalledWith({
+      type: "tool_approve",
+      sessionId: "s1",
+      payload: { toolId: "request", whitelistTool: false },
+    });
+    go("/chat/tty?mode=pty");
+    go("/preview/device/d1");
+    expect(slot("floating")).toBeVisible();
+    go("/chat/s1");
+    expect(slot("stage")).toBeNull();
+    expect(slot("floating")).toBeVisible();
+    expect(screen.getByLabelText("输入聊天消息")).toBeVisible();
+    fireEvent.click(slot("expand"));
+    expect(slot("stage")).toBeVisible();
+    expect(slot("floating")).toBeNull();
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(mock.connect).toHaveBeenCalledOnce();
+    expect(mock.prepare).toHaveBeenCalledOnce();
+    expect(mock.stop).not.toHaveBeenCalled();
+    expect(mock.release).not.toHaveBeenCalled();
+    expect(mock.close).not.toHaveBeenCalled();
+  });
+
+  it("minimizes on any route departure, and the floating body explicitly returns to A", async () => {
+    await start();
+    addSecond();
+    go("/chat/s2");
+    expect(pilot().viewMode).toBe("minimized");
+    fireEvent.click(slot("primary-toggle"));
+    expect(screen.getByTestId("path")).toHaveTextContent("/chat/s2");
+    fireEvent.click(slot("expand"));
+    expect(screen.getByTestId("path")).toHaveTextContent("/chat/s1");
+    expect(pilot()).toMatchObject({ phase: "paused", viewMode: "expanded" });
+    expect(mock.connect).toHaveBeenCalledOnce();
+    go("/sessions");
+    action({ kind: "chat" });
+    fireEvent.click(slot("primary-toggle"));
+    action(dispatch);
+    advance(1100);
+    expect(mock.envelope).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "s1" }));
+  });
+
+  it.each(["proxy", "removal", "termination", "snapshot"])(
+    "releases on %s before a pending command can escape",
+    async (cause) => {
+      await start(1100);
+      addSecond();
+      go("/sessions");
+      act(() => useSessionStore.getState().removeSession("s2"));
+      expect(mock.stop).not.toHaveBeenCalled();
+      action(dispatch);
+      act(() => {
+        const sessions = useSessionStore.getState();
+        if (cause === "proxy") useAppStore.setState({ selectedProxyId: "machine-b" });
+        if (cause === "removal") sessions.removeSession("s1");
+        if (cause === "termination") sessions.updateSessionState("s1", "terminated", Date.now());
+        if (cause === "snapshot") sessions.setSessions([]);
+      });
+      advance(2000);
+      expect(mock.envelope).not.toHaveBeenCalled();
+      expect(mock.close).toHaveBeenCalledOnce();
+      expect(mock.stop).toHaveBeenCalledOnce();
+      expect(mock.release).toHaveBeenCalledOnce();
+      expect(mock.mediaClose).toHaveBeenCalledOnce();
+      expect(slot("floating")).toBeNull();
+      expect(useVoicePilotStore.getState().activeSessionId).toBeNull();
+    },
+  );
+
+  it("does not toggle twice on repeated headphone actions and stops from the lock screen", async () => {
+    await start();
+    const media = mock.mediaStart.mock.calls[0][1];
+    act(() => {
+      media.pause();
+      media.pause();
+    });
+    expect(pilot().phase).toBe("paused");
+    expect(mock.mediaPause).toHaveBeenCalledExactlyOnceWith(true);
+    act(() => {
+      media.play();
+      media.play();
+    });
+    expect(pilot().phase).toBe("listening");
+    expect(mock.mediaPause).toHaveBeenCalledTimes(2);
+    act(() => media.stop());
+    expect(mock.close).toHaveBeenCalledOnce();
+    expect(mock.mediaClose).toHaveBeenCalledOnce();
+    expect(slot("stage")).toBeNull();
+  });
+
+  it("resumes contexts on foreground, waits for transient mutes and honors explicit pause", async () => {
+    await start();
+    mock.unavailable.mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    fireEvent(window, new Event("focus"));
+    expect(mock.resume).toHaveBeenCalled();
+    expect(mock.resumeCapture).toHaveBeenCalled();
+    mock.unavailable.mockReturnValue(false);
+    await act(async () => vi.advanceTimersByTimeAsync(450));
+    expect(mock.recover).not.toHaveBeenCalled();
+    mock.unavailable.mockReturnValue(true);
+    fireEvent(window, new Event("focus"));
+    fireEvent.click(slot("primary-toggle"));
+    mock.resume.mockClear();
+    mock.resumeCapture.mockClear();
+    fireEvent(window, new Event("focus"));
+    await act(async () => vi.advanceTimersByTimeAsync(6000));
+    expect(mock.resume).not.toHaveBeenCalled();
+    expect(mock.resumeCapture).not.toHaveBeenCalled();
+    expect(mock.recover).not.toHaveBeenCalled();
+    expect(pilot().phase).toBe("paused");
+  });
+
+  it("restores automatically without a new dialogue and never claims a stuck track is listening", async () => {
+    await start();
+    mock.unavailable.mockReturnValue(true);
+    mock.recover.mockImplementationOnce(async () => {
+      mock.unavailable.mockReturnValue(false);
+    });
+    fireEvent(window, new Event("focus"));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(mock.recover).toHaveBeenCalledOnce();
+    expect(mock.close).not.toHaveBeenCalled();
+    expect(pilot().phase).toBe("listening");
+    mock.unavailable.mockReturnValue(true);
+    fireEvent(window, new Event("focus"));
+    await act(async () => vi.advanceTimersByTimeAsync(820));
+    expect(pilot().phase).toBe("error");
+    expect(mock.release).not.toHaveBeenCalled();
+    fireEvent.click(slot("stop"));
+    expect(mock.release).toHaveBeenCalledOnce();
+  });
+
+  it("requires a gesture when an interrupted context never settles and ignores its late result", async () => {
+    await start();
+    let complete!: () => void;
+    mock.resumeCapture.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        complete = resolve;
+      }),
+    );
+    fireEvent(window, new Event("focus"));
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(pilot()).toMatchObject({ phase: "error", error: "返回前台后请轻触恢复麦克风" });
+    await act(async () => complete());
+    expect(pilot().phase).toBe("error");
+    await act(async () => fireEvent.click(slot("primary-toggle")));
+    expect(pilot().phase).toBe("listening");
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(mock.connect).toHaveBeenCalledOnce();
+    expect(mock.close).not.toHaveBeenCalled();
+  });
+
+  it("keeps a retry in the floating capsule on a different route", async () => {
+    await start();
+    go("/sessions");
+    act(() => events().onError("连接中断"));
+    expect(slot("floating")).toHaveTextContent("连接中断");
+    await act(async () => fireEvent.click(slot("primary-toggle")));
+    act(() => mock.connect.mock.calls[1][0].onMessage(ready));
+    expect(screen.getByTestId("path")).toHaveTextContent("/sessions");
+    expect(pilot()).toMatchObject({ phase: "listening", viewMode: "minimized" });
+    expect(mock.capture).toHaveBeenCalledTimes(2);
+  });
+});
+describe("document picture in picture", () => {
+  const makeChild = () =>
+    Object.assign(new EventTarget(), {
+      document: document.implementation.createHTMLDocument("voice"),
+      close: vi.fn(),
+      closed: false,
+    });
+  let child: ReturnType<typeof makeChild>;
+  let request: ReturnType<typeof vi.fn<() => Promise<typeof child>>>;
+  const pip = (name: string) =>
+    child.document.querySelector<HTMLElement>('[data-slot="voice-pilot-' + name + '"]')!;
+  const openWindow = async (grace?: number) => {
+    await start(grace);
+    await act(async () => fireEvent.click(slot("minimize")));
+  };
+  beforeEach(() => {
+    child = makeChild();
+    request = vi.fn().mockResolvedValue(child);
+    vi.stubGlobal("documentPictureInPicture", { requestWindow: request });
+    vi.spyOn(window, "focus").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    document.head.querySelectorAll("[data-pip-test]").forEach((node) => node.remove());
+    document.documentElement.removeAttribute("data-theme");
+    document.documentElement.classList.remove("dark");
+  });
+
+  it("discards live dictation from PiP", async () => {
+    await openWindow();
+    speech();
+    emit({ type: "user_transcript", text: "错了", final: false });
+    act(() => pip("discard-draft").click());
+    expect(mock.send).toHaveBeenLastCalledWith({ type: "discard_pending" });
+    expect(pip("user-transcript")).toBeNull();
+    expect(pip("send-held")).toBeNull();
+  });
+
+  it("shows live dictation and held clauses in PiP with no grace window, and cues only after submission", async () => {
+    await openWindow();
+    expect(child.document.title).toBe("DEV Anywhere 实时语音");
+    expect(pip("user-transcript")).toBeNull();
+    speech();
+    emit({ type: "user_transcript", text: "我，我想问", final: false });
+    expect(pip("user-transcript").textContent).toContain("我，我想问");
+    const send = pip("send-held");
+    expect(send.textContent).toContain("发送");
+    expect(send.hasAttribute("disabled")).toBe(false);
+    emit({ type: "user_transcript", text: "我想问", final: true });
+    action({ kind: "chat" });
+    expect(pip("send-held")).toBe(send);
+    speech();
+    emit({ type: "user_transcript", text: "检查重连", final: true });
+    action({ kind: "chat" });
+    expect(pip("user-transcript").textContent).toContain("我想问，检查重连");
+    expect(pilot().pendingDispatch).toBeNull();
+    mock.send.mockReturnValueOnce(false);
+    act(() => pip("send-held").click());
+    expect(pilot().silentHold).toBe(true);
+    act(() => pip("send-held").click());
+    expect(mock.send).toHaveBeenLastCalledWith({ type: "flush_pending" });
+    expect(pip("send-held")).toBe(send);
+    expect(mock.cue).not.toHaveBeenCalled();
+    action({ ...dispatch, text: "我想问，检查重连", rawTranscript: "我，我想问，检查重连" });
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(mock.envelope.mock.calls[0][0].payload.text).toBe("我想问，检查重连");
+    expect(mock.cue).toHaveBeenCalledOnce();
+    expect(pip("user-transcript")).toBeNull();
+    expect(pip("send-held")).toBeNull();
+  });
+
+  it("hides the PiP draft and send action while an approval or an error needs attention", async () => {
+    await openWindow();
+    speech();
+    emit({ type: "user_transcript", text: "看下这个文件", final: true });
+    action({ kind: "chat" });
+    showApproval();
+    expect(pip("user-transcript")).toBeNull();
+    expect(pip("send-held")).toBeNull();
+    expect(pip("pip").textContent).toContain("等待确认");
+    act(() => chat().updateApprovalStatus("s1", "request", "approved"));
+    expect(pip("user-transcript").textContent).toContain("看下这个文件");
+    emit({ type: "error", error: "连接中断" });
+    expect(pip("pip").textContent).toContain("连接中断");
+    expect(pip("user-transcript")).toBeNull();
+    expect(pip("send-held")).toBeNull();
+    expect(mock.cue).not.toHaveBeenCalled();
+  });
+
+  it("mirrors styles and live theme, submits the active draft and shares pause and hangup", async () => {
+    const style = document.createElement("style");
+    style.setAttribute("data-pip-test", "");
+    style.textContent = ":root{--test-ink:#777}";
+    const link = document.createElement("link");
+    link.setAttribute("data-pip-test", "");
+    link.rel = "stylesheet";
+    link.href = "/assets/test.css";
+    document.head.append(style, link);
+    document.documentElement.dataset.theme = "light";
+    await openWindow(1100);
+    expect(request).toHaveBeenCalledExactlyOnceWith({ width: 340, height: 220 });
+    expect(child.document.querySelector("style[data-pip-test]")?.textContent).toBe(
+      style.textContent,
+    );
+    expect(child.document.querySelector("link[data-pip-test]")?.getAttribute("href")).toBe(
+      link.href,
+    );
+    expect(child.document.documentElement.dataset.theme).toBe("light");
+    await act(async () => {
+      document.documentElement.dataset.theme = "dark";
+      document.documentElement.classList.add("dark");
+    });
+    expect(child.document.documentElement.dataset.theme).toBe("dark");
+    expect(child.document.documentElement.classList.contains("dark")).toBe(true);
+    expect(child.document.body.textContent).toContain("测试会话");
+    expect(child.document.body.textContent).toContain("Agent 空闲");
+    expect(slot("floating")).toBeNull();
+    emit({ type: "assistant_text", text: "回复播报", delta: "播报", final: true });
+    expect(child.document.body.textContent).not.toContain("回复播报");
+    expect(child.document.body.textContent).toContain("正在聆听");
+    act(() => pip("primary-toggle").click());
+    expect(pilot().phase).toBe("paused");
+    expect(pip("primary-toggle").textContent).toContain("继续");
+    act(() => pip("primary-toggle").click());
+    expect(pip("primary-toggle").textContent).toContain("暂停");
+    action(dispatch);
+    expect(child.document.body.textContent).toContain("检查重连");
+    expect(child.document.body.textContent).toContain("正在聆听");
+    expect(pip("flush-now").textContent).toBe("发送");
+    act(() => pip("flush-now").click());
+    advance(1200);
+    expect(mock.envelope).toHaveBeenCalledOnce();
+    expect(child.document.body.textContent).toContain("Agent 执行中");
+    expect(mock.cue).toHaveBeenCalledOnce();
+    showApproval();
+    expect(child.document.body.textContent).toContain("等待确认");
+    act(() => pip("stop").click());
+    expect(child.close).toHaveBeenCalledOnce();
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(child.document.body.textContent).toBe("");
+    await act(async () => {
+      document.documentElement.dataset.theme = "light";
+    });
+    expect(child.document.documentElement.dataset.theme).toBe("dark");
+  });
+
+  it("returns directly to the active session stage on native Back-to-Tab close and re-opens PiP from 浮窗", async () => {
+    await openWindow();
+    expect(screen.getByTestId("path")).toHaveTextContent("/sessions");
+    expect(slot("floating")).toBeNull();
+    expect(slot("pip-toggle")).toBeNull();
+    act(() => {
+      child.dispatchEvent(new Event("pagehide"));
+    });
+    expect(window.focus).toHaveBeenCalledOnce();
+    expect(screen.getByTestId("path")).toHaveTextContent("/chat/s1");
+    expect(slot("stage")).toBeVisible();
+    expect(slot("floating")).toBeNull();
+    expect(mock.close).not.toHaveBeenCalled();
+    expect(child.close).not.toHaveBeenCalled();
+    child = makeChild();
+    request.mockResolvedValue(child);
+    await act(async () => fireEvent.click(slot("minimize")));
+    expect(child.document.body.textContent).toContain("测试会话");
+    expect(slot("floating")).toBeNull();
+    act(() => pip("expand").click());
+    expect(child.close).toHaveBeenCalledOnce();
+    expect(window.focus).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("path")).toHaveTextContent("/chat/s1");
+    expect(slot("stage")).toBeVisible();
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(mock.stop).not.toHaveBeenCalled();
+  });
+
+  it("expands back into the active session without ending voice and stops the PiP window on pagehide", async () => {
+    await openWindow();
+    act(() => pip("expand").click());
+    expect(window.focus).toHaveBeenCalledOnce();
+    expect(child.close).toHaveBeenCalledOnce();
+    expect(slot("stage")).toBeVisible();
+    expect(mock.close).not.toHaveBeenCalled();
+    child = makeChild();
+    request.mockResolvedValue(child);
+    await act(async () => fireEvent.click(slot("minimize")));
+    fireEvent(window, new Event("pagehide"));
+    expect(child.close).toHaveBeenCalledOnce();
+    expect(mock.stop).toHaveBeenCalledOnce();
+  });
+
+  it("falls back silently to the webpage capsule when PiP is rejected and closes a late grant on stop", async () => {
+    request.mockRejectedValueOnce(new DOMException("denied", "NotAllowedError"));
+    await openWindow();
+    expect(slot("floating")).toBeVisible();
+    expect(mock.stop).not.toHaveBeenCalled();
+    fireEvent.click(slot("expand"));
+    let grant!: (value: typeof child) => void;
+    request.mockReturnValueOnce(
+      new Promise((resolve) => {
+        grant = resolve;
+      }),
+    );
+    fireEvent.click(slot("minimize"));
+    fireEvent.click(slot("stop"));
+    await act(async () => {
+      grant(child);
+    });
+    expect(child.close).toHaveBeenCalledOnce();
+    expect(child.document.body.textContent).toBe("");
+    vi.stubGlobal("documentPictureInPicture", undefined);
+    fireEvent.click(screen.getByRole("button", { name: "/chat/s1" }));
+    await act(async () => clickStart());
+    fireEvent.click(slot("minimize"));
+    expect(slot("floating")).toBeVisible();
+    expect(slot("pip-toggle")).toBeNull();
+  });
+});
+
+describe("in-place voice dock", () => {
+  function stream(revision: number, text: string) {
+    act(() =>
+      chat().upsertAssistantSnapshot("s1", {
+        turnId: "answer",
+        revision,
+        text,
+        status: "streaming",
+      }),
+    );
+  }
+
+  it("keeps the same shell from dictation to waiting, reading, playback and native approval", async () => {
+    await start(100);
+    const shell = slot("stage");
+    const expectMode = (mode: string) => {
+      expect(slot("stage")).toBe(shell);
+      expect(shell).toHaveAttribute("data-dock-mode", mode);
+      expect(shell.querySelectorAll("[data-view]:not([inert])")).toHaveLength(1);
+      expect(shell.querySelectorAll('[data-slot="voice-pilot-primary-toggle"]')).toHaveLength(1);
+    };
+    expectMode("pad");
+    expect(slot("primary-toggle")).toHaveAccessibleDescription("正在聆听");
+    fireEvent.click(screen.getByRole("button", { name: "收起语音面板" }));
+    expectMode("pill");
+    speech();
+    emit({ type: "user_transcript", text: "查一下", final: false });
+    expectMode("draft");
+    const send = slot("send-held");
+    expect(send).toBeEnabled();
+    action(dispatch);
+    expect(slot("user-transcript")).toHaveTextContent(dispatch.text);
+    expect(slot("send-held")).toBe(send);
+    expect(slot("send-held")).toHaveTextContent(/^发送$/);
+    fireEvent.click(slot("send-held"));
+    expectMode("pad");
+    act(() => chat().recordThinkingActivity("s1"));
+    stream(1, "  ");
+    expectMode("pad");
+    stream(2, "这是正文");
+    expectMode("pill");
+    fireEvent.click(screen.getByRole("button", { name: "展开语音面板" }));
+    stream(3, "这是正文的第二段");
+    expectMode("pad");
+    emit({ type: "tts_started" });
+    expectMode("pill");
+    expect(slot("primary-toggle")).toHaveTextContent("正在播报");
+    expect(slot("primary-toggle")).toHaveAccessibleDescription("正在播报");
+    fireEvent.click(screen.getByRole("button", { name: "展开语音面板" }));
+    expectMode("pad");
+    showApproval();
+    expectMode("pill");
+    expect(screen.getByRole("button", { name: "展开语音面板" })).toBeDisabled();
+    expect(shell).not.toHaveTextContent("pnpm test");
+    speech();
+    emit({ type: "user_transcript", text: "允许", final: true });
+    expectMode("pill");
+    approve();
+    act(() => chat().updateApprovalStatus("s1", "request", "approved"));
+    expectMode("pill");
+    expect(pilot().userTranscript).toBe("");
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(mock.connect).toHaveBeenCalledOnce();
+  });
+
+  it("skips playback on dispatch and stays compact once the answer starts", async () => {
+    await start();
+    speech();
+    emit({ type: "user_transcript", text: dispatch.text, final: true });
+    action(dispatch, "transfer");
+    expect(slot("stage")).toHaveAttribute("data-phase", "listening");
+    expect(mock.cue).toHaveBeenCalledOnce();
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
+    stream(1, "已经找到原因。");
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pill");
+    act(() =>
+      chat().upsertAssistantSnapshot("s1", {
+        turnId: "answer",
+        revision: 2,
+        text: "已经找到原因。",
+        status: "completed",
+      }),
+    );
+    emit({ type: "tts_started", replyId: "result" });
+    emit({ type: "tts_finished", replyId: "result" });
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pill");
+  });
+
+  it("keeps the floating caption free of tool summaries and prefers errors over approvals", async () => {
+    await start();
+    action(dispatch);
+    act(() => chat().recordThinkingActivity("s1"));
+    advance(5000);
+    fireEvent.click(slot("minimize"));
+    const caption = () => slot("expand").querySelector(".dev-voice-secondary");
+    expect(caption()).toHaveTextContent(/^正在聆听$/);
+    emit({ type: "tts_started" });
+    expect(caption()).toHaveTextContent(/^正在播报$/);
+    showApproval();
+    expect(caption()).toHaveTextContent(/^等待确认$/);
+    emit({ type: "error", error: "网络连接中断" });
+    expect(caption()).toHaveTextContent(/^网络连接中断$/);
+    fireEvent.click(slot("expand"));
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pill");
+    expect(screen.getByRole("button", { name: "重试" })).toHaveAccessibleDescription(
+      "连接中断 网络连接中断",
+    );
+    act(() => chat().updateApprovalStatus("s1", "request", "approved"));
+    expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
+    expect(screen.getByRole("button", { name: "重试" })).toHaveTextContent("连接中断");
   });
 });

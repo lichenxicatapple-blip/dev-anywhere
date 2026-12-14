@@ -71,7 +71,7 @@ function insertBeforePromptSeparator(args: string[], extra: string[]): string[] 
   return next;
 }
 
-export function buildCursorTerminalArgs(args: string[], permissionMode?: string): string[] {
+function buildCursorTerminalArgs(args: string[], permissionMode?: string): string[] {
   // Hosted PTY always sends a permissionMode (including "default"). Local wrap
   // leaves it unset so user argv stays untouched — including no `--trust`.
   if (permissionMode === undefined) return [...args];

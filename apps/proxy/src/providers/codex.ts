@@ -7,7 +7,7 @@ import type {
 import { codexDelegationContextArg } from "../common/delegation-identity.js";
 import { resolveExecutable } from "./path-resolver.js";
 
-export const CODEX_STRICT_APPROVAL_UNSUPPORTED_MESSAGE =
+const CODEX_STRICT_APPROVAL_UNSUPPORTED_MESSAGE =
   "新版 Codex 不支持“严格审批”。请刷新页面后选择“按需审批”或“跳过全部审批”。";
 
 export class CodexApprovalPolicyUnsupportedError extends Error {
@@ -21,7 +21,7 @@ export class CodexApprovalPolicyUnsupportedError extends Error {
   }
 }
 
-export interface CodexPermissionPolicy {
+interface CodexPermissionPolicy {
   approvalPolicy?: "on-request" | "never";
   sandbox?: "danger-full-access";
 }

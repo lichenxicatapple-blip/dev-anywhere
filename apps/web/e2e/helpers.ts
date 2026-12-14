@@ -73,12 +73,10 @@ declare global {
       setRelayLivenessPongEnabled(enabled: boolean): void;
       setProxyOnline(online: boolean): void;
       voice: {
-        asrSent: FakeVoiceSocketPayload[];
-        ttsSent: string[];
-        activeAsrSocketCount(): number;
-        emitAsrFinal(text: string): number;
-        emitTtsFinished(): void;
-        emitTtsError(error: string): void;
+        sent: FakeVoiceSocketPayload[];
+        path(): string | undefined;
+        emit(payload: FakeRelayMessage): void;
+        play(pcm: number[]): void;
       };
     };
     __devAnywhereFakeRelayInstalled?: boolean;
@@ -285,26 +283,8 @@ export async function installFakeRelay(
     let relayLivenessPongEnabled = true;
     const heldImagePreviewResponses: Array<() => void> = [];
     const ptyBuffers = new Map<string, string>();
-    const voiceAsrSent: FakeVoiceSocketPayload[] = [];
-    const voiceTtsSent: string[] = [];
-    type FakeVoiceSocketRef = {
-      readyState: number;
-      emitJson(payload: FakeRelayMessage): void;
-    };
-    const voiceAsrSockets = new Set<FakeVoiceSocketRef>();
-    const voiceAsrActiveSockets = new Set<FakeVoiceSocketRef>();
-    const voiceAsrAttemptIds = new Map<FakeVoiceSocketRef, string>();
-    let voiceAsrSocket: FakeVoiceSocketRef | null = null;
-    let voiceTtsSocket: { emitJson(payload: FakeRelayMessage): void } | null = null;
-
-    function setVoiceAsrSocket(socket: FakeVoiceSocketRef): void {
-      voiceAsrSocket = socket;
-      voiceAsrSockets.add(socket);
-    }
-
-    function setVoiceTtsSocket(socket: { emitJson(payload: FakeRelayMessage): void }): void {
-      voiceTtsSocket = socket;
-    }
+    const voiceSent: FakeVoiceSocketPayload[] = [];
+    const voice: { socket?: FakeRelayWebSocket } = {};
 
     function persistSessions(): void {
       localStorage.setItem(sessionStorageKey, JSON.stringify(sessions));
@@ -461,7 +441,10 @@ export async function installFakeRelay(
       static CLOSED = 3;
 
       readonly url: string;
-      readonly kind: "relay" | "voice-asr" | "voice-tts";
+      readonly kind: "relay" | "voice";
+      onopen?: () => void;
+      onmessage?: (event: MessageEvent) => void;
+      onclose?: () => void;
       binaryType: BinaryType = "arraybuffer";
       readyState = FakeRelayWebSocket.CONNECTING;
       readonly sent: string[] = [];
@@ -470,15 +453,9 @@ export async function installFakeRelay(
         super();
         this.url = url;
         const path = new URL(url, window.location.href).pathname;
-        this.kind = path.endsWith("/voice/asr")
-          ? "voice-asr"
-          : path.endsWith("/voice/tts")
-            ? "voice-tts"
-            : "relay";
-        if (this.kind === "voice-asr") {
-          setVoiceAsrSocket(this);
-        } else if (this.kind === "voice-tts") {
-          setVoiceTtsSocket(this);
+        this.kind = path === "/voice/realtime" || path === "/voice/asr" ? "voice" : "relay";
+        if (this.kind === "voice") {
+          voice.socket = this;
         } else {
           window.__devAnywhereE2E!.socket = this;
         }
@@ -498,45 +475,17 @@ export async function installFakeRelay(
         this.readyState = FakeRelayWebSocket.OPEN;
         events.push(`${this.kind}:open`);
         this.dispatchEvent(new Event("open"));
+        this.onopen?.();
       }
 
       send(raw: FakeVoiceSocketPayload): void {
-        if (this.kind === "voice-asr") {
-          voiceAsrSent.push(raw);
+        if (this.kind === "voice") {
+          voiceSent.push(raw);
           if (typeof raw === "string") {
-            try {
-              const voiceMsg = JSON.parse(raw) as FakeRelayMessage;
-              events.push(`voice-asr:send:${String(voiceMsg.type ?? "unknown")}`);
-              if (voiceMsg.type === "start") {
-                const attemptId = String(voiceMsg.attemptId ?? "");
-                voiceAsrAttemptIds.set(this, attemptId);
-                voiceAsrActiveSockets.add(this);
-                this.emitJson({ type: "ready", attemptId });
-              }
-              if (voiceMsg.type === "stop") {
-                voiceAsrActiveSockets.delete(this);
-                const attemptId = voiceAsrAttemptIds.get(this);
-                queueMicrotask(() =>
-                  this.emitJson({ type: "closed", attemptId, code: 1000, reason: "done" }),
-                );
-              }
-            } catch {
-              // Non-control text on the voice ASR socket is still recorded above.
-            }
-          }
-          return;
-        }
-        if (this.kind === "voice-tts") {
-          if (typeof raw !== "string") return;
-          voiceTtsSent.push(raw);
-          try {
-            const voiceMsg = JSON.parse(raw) as FakeRelayMessage;
-            events.push(`voice-tts:send:${String(voiceMsg.type ?? "unknown")}`);
-            if (voiceMsg.type === "speak") {
-              this.emitJson({ type: "started", requestId: voiceMsg.requestId });
-            }
-          } catch {
-            return;
+            const message = JSON.parse(raw);
+            events.push("voice:send:" + message.type);
+            if (message.type === "start")
+              this.emitJson({ type: "ready", dialogId: "dialog", speaker: "S_demo" });
           }
           return;
         }
@@ -814,12 +763,27 @@ export async function installFakeRelay(
               type: "voice_config_response",
               requestId: msg.requestId,
               config: {
-                provider: "aliyun-bailian",
+                provider: "volcengine-doubao",
                 configured: true,
-                region: "cn",
-                asrModel: "paraformer-realtime-v2",
-                ttsModel: "qwen-audio-3.1-tts-plus",
-                ttsVoice: "longanlingxin_v3.1",
+                appId: "demo",
+                hasAccessToken: true,
+                openApiAccessKeyId: "",
+                hasOpenApiSecretKey: false,
+                speaker: "zh_female_vv_uranus_bigtts",
+                speakerGender: "female",
+                speechStyle: "natural",
+                botName: "小助",
+                resourceId: "volc.seedasr.sauc.duration",
+              },
+            });
+            break;
+          case "voice_capabilities_request":
+            this.emitJson({
+              type: "voice_capabilities_response",
+              requestId: msg.requestId,
+              capabilities: {
+                voices: [{ value: "S_demo", label: "豆姐", source: "custom" }],
+                supportsCustomSpeaker: true,
               },
             });
             break;
@@ -928,25 +892,22 @@ export async function installFakeRelay(
             if (
               typeof msg.requestId !== "string" ||
               msg.requestId.length === 0 ||
-              typeof msg.sessionId !== "string" ||
-              msg.sessionId.length === 0
+              (msg.sessionId !== undefined && (typeof msg.sessionId !== "string" || !msg.sessionId))
             ) {
               throw new Error("invalid agent_status_request fixture input");
             }
             this.emitJson({
               type: "agent_status_response",
               requestId: msg.requestId,
-              statuses: [
-                {
-                  sessionId: msg.sessionId,
-                  payload: {
-                    provider: "claude",
-                    phase: "idle",
-                    seq: 1,
-                    updatedAt: Date.now(),
-                  },
-                },
-              ],
+              statuses: sessions
+                .filter(
+                  (item) =>
+                    item.kind === "agent" && (!msg.sessionId || item.sessionId === msg.sessionId),
+                )
+                .map(({ sessionId, provider }) => ({
+                  sessionId,
+                  payload: { provider, phase: "idle", seq: 1, updatedAt: Date.now() },
+                })),
             });
             break;
           case "session_messages_request":
@@ -1211,16 +1172,18 @@ export async function installFakeRelay(
       close(): void {
         this.readyState = FakeRelayWebSocket.CLOSED;
         events.push(`${this.kind}:close`);
-        if (this.kind === "voice-asr") {
-          voiceAsrSockets.delete(this);
-          voiceAsrActiveSockets.delete(this);
-          voiceAsrAttemptIds.delete(this);
-          if (voiceAsrSocket === this) voiceAsrSocket = null;
-        }
+        if (this === voice.socket) voice.socket = undefined;
+        this.onclose?.();
         this.dispatchEvent(new Event("close"));
       }
 
       emitJson(payload: FakeRelayMessage): void {
+        if (this.kind === "voice") {
+          queueMicrotask(() =>
+            this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(payload) })),
+          );
+          return;
+        }
         const statusEchoes: FakeRelayMessage[] = [];
         if (payload.type === "pty_state") {
           const session = sessions.find((s) => s.sessionId === payload.sessionId);
@@ -1418,43 +1381,17 @@ export async function installFakeRelay(
         });
       },
       voice: {
-        asrSent: voiceAsrSent,
-        ttsSent: voiceTtsSent,
-        activeAsrSocketCount() {
-          return [...voiceAsrActiveSockets].filter(
-            (socket) => socket.readyState === FakeRelayWebSocket.OPEN,
-          ).length;
+        sent: voiceSent,
+        path: () => (voice.socket ? new URL(voice.socket.url).pathname : undefined),
+        emit(payload) {
+          voice.socket?.emitJson(payload);
         },
-        emitAsrFinal(text: string) {
-          const activeSockets = [...voiceAsrActiveSockets].filter(
-            (socket) => socket.readyState === FakeRelayWebSocket.OPEN,
+        play(pcm) {
+          queueMicrotask(() =>
+            voice.socket?.onmessage?.(
+              new MessageEvent("message", { data: new Int16Array(pcm).buffer }),
+            ),
           );
-          const openSockets = [...voiceAsrSockets].filter(
-            (socket) => socket.readyState === FakeRelayWebSocket.OPEN,
-          );
-          const targets =
-            activeSockets.length > 0
-              ? activeSockets
-              : openSockets.length > 0
-                ? openSockets
-                : voiceAsrSocket
-                  ? [voiceAsrSocket]
-                  : [];
-          events.push(`voice-asr:emit-final:${targets.length}:${text}`);
-          for (const socket of targets) {
-            socket.emitJson({
-              type: "final",
-              attemptId: voiceAsrAttemptIds.get(socket) ?? "",
-              text,
-            });
-          }
-          return targets.length;
-        },
-        emitTtsError(error: string) {
-          voiceTtsSocket?.emitJson({ type: "error", error });
-        },
-        emitTtsFinished() {
-          voiceTtsSocket?.emitJson({ type: "finished" });
         },
       },
     };

@@ -293,13 +293,13 @@ body {
   }
 }
 
-/* Thinking 三点跳动: 触发态 = 请求已发出但 assistant 还没开始 streaming / 工具执行中 */
+/* Thinking 三点渐亮: 触发态 = 请求已发出但 assistant 还没开始 streaming / 工具执行中 */
 .dev-thinking-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: color-mix(in srgb, var(--foreground) 40%, transparent);
-  animation: dev-thinking-bounce 1.4s ease-in-out infinite;
+  animation: dev-thinking-pulse 1.4s ease-in-out infinite;
 }
 
 .dev-thinking-dot:nth-child(2) {
@@ -309,102 +309,22 @@ body {
   animation-delay: 0.4s;
 }
 
-@keyframes dev-thinking-bounce {
+@keyframes dev-thinking-pulse {
   0%,
   60%,
   100% {
-    transform: translateY(0);
     opacity: 0.4;
   }
   30% {
-    transform: translateY(-6px);
     opacity: 1;
   }
 }
 
-.dev-voice-pilot-panel {
-  --voice-pilot-accent: var(--color-status-working);
-  --voice-level: 0;
-  position: relative;
-  isolation: isolate;
-  border-color: var(--border);
-  background: color-mix(in srgb, var(--card) 92%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground) 5%, transparent);
-}
-
-.dev-voice-pilot-panel-active {
-  border-color: color-mix(in srgb, var(--voice-pilot-accent) 22%, var(--border));
-}
-
-.dev-voice-pilot-panel[data-tone="speak"] {
-  --voice-pilot-accent: var(--color-status-success);
-}
-
-.dev-voice-pilot-panel[data-tone="approval"] {
-  --voice-pilot-accent: var(--color-status-warning);
-}
-
-.dev-voice-pilot-panel[data-tone="error"] {
-  --voice-pilot-accent: var(--color-status-error);
-}
-
-.dev-voice-pilot-panel[data-tone="quiet"] {
-  --voice-pilot-accent: var(--muted-foreground);
-}
-
-.dev-voice-pilot-chip {
-  border-color: color-mix(in srgb, var(--voice-pilot-accent) 32%, var(--border));
-  background: color-mix(in srgb, var(--voice-pilot-accent) 10%, transparent);
-  color: color-mix(in srgb, var(--voice-pilot-accent) 78%, var(--foreground));
-}
-
-.dev-voice-pilot-stop {
-  background: transparent;
-  color: color-mix(in srgb, var(--voice-pilot-accent) 58%, var(--muted-foreground));
-}
-
-.dev-voice-pilot-stop:hover {
-  background: color-mix(in srgb, var(--voice-pilot-accent) 10%, transparent);
-  color: color-mix(in srgb, var(--voice-pilot-accent) 72%, var(--foreground));
-}
-
-.dev-voice-waveform {
-  position: relative;
-  height: 2rem;
-  min-width: 0;
-  overflow: hidden;
-  border-radius: 5px;
-  border: 1px solid color-mix(in srgb, var(--voice-pilot-accent) 16%, var(--border));
-  background: color-mix(in srgb, var(--muted) 82%, transparent);
-}
-
-.dev-voice-waveform-svg {
-  position: absolute;
-  inset: 0.35rem 0.5rem;
-  overflow: visible;
-}
-
-.dev-voice-waveform-baseline {
-  fill: none;
-  stroke: color-mix(in srgb, var(--foreground) 10%, transparent);
-  stroke-width: 1;
-  vector-effect: non-scaling-stroke;
-}
-
-.dev-voice-waveform-curve {
-  fill: none;
-  stroke: color-mix(in srgb, var(--voice-pilot-accent) 70%, var(--foreground));
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.5;
-  opacity: 0.88;
-  vector-effect: non-scaling-stroke;
-}
-
-.dev-voice-pilot-panel[data-tone="quiet"] .dev-voice-waveform-curve,
-.dev-voice-pilot-panel[data-tone="error"] .dev-voice-waveform-curve {
-  stroke: color-mix(in srgb, var(--muted-foreground) 72%, var(--border));
-  opacity: 0.48;
+@media (prefers-reduced-motion: reduce) {
+  .dev-thinking-dot,
+  .dev-cursor-blink {
+    animation: none;
+  }
 }
 
 .dev-image-preview-stage {

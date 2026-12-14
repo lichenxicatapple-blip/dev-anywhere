@@ -4,7 +4,7 @@ import { readWindowsProcess } from "./windows-process.js";
 const PROCESS_QUERY_TIMEOUT_MS = 1_000;
 const MAX_ANCESTRY_DEPTH = 64;
 
-export type ParentProcessLookup = (pid: number) => number | null;
+type ParentProcessLookup = (pid: number) => number | null;
 
 export function readParentProcessId(pid: number): number | null {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;

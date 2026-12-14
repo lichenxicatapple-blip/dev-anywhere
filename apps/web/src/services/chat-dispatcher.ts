@@ -255,7 +255,8 @@ export function createChatMessageHandler(relay: ChatRelay | null): (msg: Inbound
         handleAssistantToolUse(msg);
         break;
       case "thinking":
-        // thinking 文本不进入聊天流；UI 只通过 agent_status/session_status 展示响应状态。
+        // thinking 文本不落入消息流，仅记录活跃推理修订号供实时状态指示使用。
+        useChatStore.getState().recordThinkingActivity(msg.sessionId);
         break;
       case "user_input":
         handleUserInput(msg);

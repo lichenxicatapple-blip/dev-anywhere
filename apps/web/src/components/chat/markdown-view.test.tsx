@@ -1,6 +1,10 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { render } from "@testing-library/react";
+import { fireEvent, render, within } from "@testing-library/react";
 import { MarkdownView } from "./markdown-view";
+
+const actions = vi.hoisted(() => ({ download: vi.fn(), openMediaPreview: vi.fn() }));
+vi.mock("./file-download-link", () => ({ useFileDownload: () => actions }));
+vi.mock("./media-preview", () => ({ useMediaPreview: () => actions }));
 
 const originalMatchMedia = window.matchMedia;
 
@@ -21,7 +25,193 @@ function mockCoarsePointer(matches: boolean): void {
   }));
 }
 
+describe("MarkdownView CJK emphasis", () => {
+  it("opens strong emphasis directly between a Han character and a quotation mark", () => {
+    const { container } = render(
+      <MarkdownView text="E (Embedding)：不看原始像素，全压缩成抽象的**“心像”**；" />,
+    );
+    expect(container.querySelector("strong")?.textContent).toBe("“心像”");
+    expect(container.textContent).toBe("E (Embedding)：不看原始像素，全压缩成抽象的“心像”；");
+  });
+
+  it("resolves both ends of adjacent quoted and symbol-heavy terms", () => {
+    const { container } = render(
+      <MarkdownView text="抽象的**“心像”**是核心，提升**50%**以上，支持**C++**开发" />,
+    );
+    expect(Array.from(container.querySelectorAll("strong"), (el) => el.textContent)).toEqual([
+      "“心像”",
+      "50%",
+      "C++",
+    ]);
+  });
+
+  it("preserves the image preview action inside a strong link", () => {
+    const { container } = render(
+      <MarkdownView text="参见**[架构图](file:///Users/cat/chart.png)**说明" />,
+    );
+    const link = container.querySelector('strong [data-slot="inline-image-preview-link"]');
+    expect(link).toHaveTextContent("架构图");
+    fireEvent.click(link!);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/Users/cat/chart.png");
+  });
+
+  it("preserves underscores before CJK emphasis in the same paragraph", () => {
+    const { container } = render(
+      <MarkdownView text="user_id 与 _name_ 对应抽象的**“心像”**说明" />,
+    );
+    expect(container.querySelector("em")?.textContent).toBe("name");
+    expect(container.querySelector("strong")?.textContent).toBe("“心像”");
+    expect(container.textContent).toBe("user_id 与 name 对应抽象的“心像”说明");
+  });
+
+  it("handles GFM table cells, strikethrough and emphasis inside a link label", () => {
+    const text = [
+      "| 表示 | 状态 |",
+      "| --- | --- |",
+      "| 压缩为**“心像”**而非像素 | 废弃的~~“旧方案”~~说明 |",
+      "",
+      "[改为*“新方案”*说明](https://example.com)",
+    ].join("\n");
+    const { container } = render(<MarkdownView text={text} />);
+    expect(container.querySelector("td strong")?.textContent).toBe("“心像”");
+    expect(container.querySelector("td del")?.textContent).toBe("“旧方案”");
+    expect(container.querySelector("a em")?.textContent).toBe("“新方案”");
+  });
+
+  it.each(["あ", "カ", "한", "ㄅ", "𠀀", "🌱"])("uses full code points next to %s", (char) => {
+    const { container } = render(<MarkdownView text={char + "**“术语”**" + char} />);
+    expect(container.querySelector("strong")?.textContent).toBe("“术语”");
+  });
+
+  it.each([
+    "`抽象的**“心像”**`",
+    "```text\n抽象的**“心像”**\n```",
+    "2 * 3 = 6",
+    'a*"b"*c',
+    'user_"id"_name',
+    "变量_“名称”_值",
+    "apps/**/test.ts",
+    "中文** 空格 **中文",
+  ])("leaves protected and non-flanking input intact: %s", (text) => {
+    const { container } = render(<MarkdownView text={text} />);
+    expect(container.querySelector("strong, em, del")).toBeNull();
+    expect(container.textContent?.trim()).toBe(text.startsWith("`") ? "抽象的**“心像”**" : text);
+  });
+});
+
+describe("MarkdownView inline local paths", () => {
+  it("keeps long filenames, annotations and adjacent links inline in numbered lists", () => {
+    const image = "Transformer-单层内部解剖图.png";
+    const guide = "MiniMax-M4-导读.html";
+    const report = "MiniMax_M4_Technical_Report.pdf";
+    const link = (name: string) => `[${name}](file:///Users/cat/${name})`;
+    const text = [
+      `3. ${link(image)}（残差、归一化）`,
+      "4. 补充说明",
+      `5. 原书与完整中文导读：${link(guide)} | ${link(report)}`,
+    ].join("\n");
+    const { container } = render(<MarkdownView text={text} />);
+    const items = within(container).getAllByRole("listitem");
+    expect(items[0].textContent).toBe(`${image}（残差、归一化）`);
+    expect(items[2].textContent).toBe(`原书与完整中文导读：${guide} | ${report}`);
+
+    for (const name of [image, guide, report]) {
+      const path = `/Users/cat/${name}`;
+      const label = name === image ? "预览" : "下载";
+      const button = within(container).getByRole("button", { name: `${label} ${path}` });
+      expect(button.tagName).toBe("SPAN");
+      expect(button).toHaveAttribute("tabindex", "0");
+      expect(button).toHaveAttribute("title", path);
+      expect(button).toHaveClass(
+        "inline",
+        "text-left",
+        "align-baseline",
+        "[overflow-wrap:anywhere]",
+      );
+      expect(button.textContent).toBe(name);
+      const prefix = button.querySelector(":scope > .whitespace-nowrap");
+      expect(prefix?.querySelector("svg")).toBeInTheDocument();
+      expect(prefix?.textContent).toBe(name[0]);
+      expect(prefix?.nextSibling?.textContent).toBe(name.slice(1));
+
+      const action = name === image ? actions.openMediaPreview : actions.download;
+      action.mockClear();
+      fireEvent.click(button);
+      expect(action).toHaveBeenCalledExactlyOnceWith(path);
+      for (const key of ["Enter", " "]) {
+        action.mockClear();
+        expect(fireEvent.keyDown(button, { key })).toBe(false);
+        expect(action).toHaveBeenCalledExactlyOnceWith(path);
+      }
+      expect(fireEvent.keyDown(button, { key: "Tab" })).toBe(true);
+      expect(action).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("keeps the first grapheme intact and preserves the rest of a formatted label", () => {
+    const { container } = render(
+      <MarkdownView text="[👍🏽项目**报告**.pdf](file:///Users/cat/report.pdf)" />,
+    );
+    const button = within(container).getByRole("button");
+    expect(button.querySelector(".whitespace-nowrap")?.textContent).toBe("👍🏽");
+    expect(button.querySelector("strong")?.textContent).toBe("报告");
+    expect(button.textContent).toBe("👍🏽项目报告.pdf");
+  });
+
+  it("leaves a leading formatted child untouched", () => {
+    const { container } = render(
+      <MarkdownView text="[**手册**.pdf](file:///Users/cat/manual.pdf)" />,
+    );
+    const button = within(container).getByRole("button");
+    expect(button.querySelector(".whitespace-nowrap")).toBeNull();
+    expect(button.querySelector("svg + strong")?.textContent).toBe("手册");
+    expect(button.textContent).toBe("手册.pdf");
+  });
+});
+
 describe("MarkdownView XSS 防护", () => {
+  it.each([
+    "file:///path/a.ts#L10-L20",
+    "/path/a.ts#L10-L20",
+    "file:///path/a.ts:10:4",
+    "file:///path/a.ts#123",
+    "file:///path/a.ts#L123C4",
+  ])("downloads the source file behind %s", (href) => {
+    const { container } = render(<MarkdownView text={"[打开](" + href + ")"} />);
+    fireEvent.click(container.querySelector('[data-slot="inline-file-download-link"]')!);
+    expect(actions.download).toHaveBeenLastCalledWith("/path/a.ts");
+  });
+
+  it.each([
+    "javascript:alert(1)",
+    "file://remote/a.png",
+    "file:////remote/a.png",
+    "file:///a.png?x=1",
+    "file:///a.png#top",
+    "file:///a%00.png",
+    "file:///a%7F.png",
+    "file:///%2Fhost/a.png",
+    "",
+  ])("leaves rejected links inert for %s", (href) => {
+    const { container } = render(<MarkdownView text={"[无效](" + href + ")"} />);
+    expect(container.querySelector('a, button, [role="button"]')).toBeNull();
+    expect(container.querySelector("span")).toHaveTextContent("无效");
+  });
+
+  it("keeps bare URI labels and routes decoded paths to the matching action", () => {
+    const text =
+      "查看 file:///Users/test/图片%20A.png，下载 file://localhost/path/a.ts#L10-L20 或 FILE:///C:/clips/demo%20video.mp4";
+    const { container } = render(<MarkdownView text={text} />);
+    expect(container.textContent).toBe(text);
+    const buttons = within(container).getAllByRole("button");
+    expect(buttons).toHaveLength(3);
+    fireEvent.click(buttons[0]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/Users/test/图片 A.png");
+    fireEvent.click(buttons[1]);
+    expect(actions.download).toHaveBeenLastCalledWith("/path/a.ts");
+    fireEvent.click(buttons[2]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("C:/clips/demo video.mp4");
+  });
   it("uses theme-aware prose tokens instead of permanently inverted prose", () => {
     const { container } = render(<MarkdownView text={"hello"} />);
     const root = container.querySelector('[data-slot="markdown-view"]');

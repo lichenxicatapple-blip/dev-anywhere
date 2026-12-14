@@ -15,8 +15,8 @@ import { MediaPreviewProvider } from "@/components/chat/media-preview";
 import { QuotePreviewBar } from "@/components/chat/quote-preview-bar";
 import { StatusLine } from "@/components/chat/status-line";
 import { PtyApprovalHint } from "@/components/chat/pty-approval-hint";
-import { VoicePilotController } from "@/components/chat/voice-pilot-controller";
-import { VoicePilotStatus } from "@/components/chat/voice-pilot-status";
+import { VoicePilotStage } from "@/components/chat/voice-pilot-stage";
+import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 import { EmptyState } from "@/components/shell/empty-state";
 import { SessionExitPanel } from "@/components/chat/session-exit-panel";
 import { relayClientRef } from "@/hooks/use-relay-setup";
@@ -55,6 +55,10 @@ export function ChatPage() {
 
 function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
   useChatCommandSession(id);
+  const voiceExpanded = useVoicePilotStore((s) => {
+    const pilot = s.bySessionId[id];
+    return mode === "json" && s.activeSessionId === id && pilot?.viewMode === "expanded";
+  });
   const [scrollbarWidth, setScrollbarWidth] = useState(0);
   const findRequestSequenceRef = useRef(0);
   const [findRequest, setFindRequest] = useState<{
@@ -274,7 +278,6 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
               })
             }
           />
-          {mode === "json" && presentation === "ok" && <VoicePilotController sessionId={id} />}
           {!isTerminalSession && !showPtyApprovalHint && <StatusLine state={statusState} />}
           {showPtyApprovalHint && (
             <PtyApprovalHint
@@ -285,70 +288,85 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
               }}
             />
           )}
-          <div className="flex-1 min-h-0 relative">
-            {presentation === "session-ended" ? (
-              // 保留被动退出原因；只有无诊断或主动终止的旧会话才自动返回列表。
-              wasAutoRestoredRef.current &&
-              (!sessionExit || sessionExit.reason === "user-terminated") ? null : (
+          <div
+            className="relative flex min-h-0 flex-1 flex-col"
+            data-voice-dock-host={
+              voiceExpanded && mode === "json" && presentation === "ok" ? "" : undefined
+            }
+          >
+            <div className="flex-1 min-h-0 relative">
+              {presentation === "session-ended" ? (
+                // 保留被动退出原因；只有无诊断或主动终止的旧会话才自动返回列表。
+                wasAutoRestoredRef.current &&
+                (!sessionExit || sessionExit.reason === "user-terminated") ? null : (
+                  <SessionExitPanel
+                    exit={sessionExit}
+                    mode={mode}
+                    onBack={() => navigate("/sessions")}
+                  />
+                )
+              ) : presentation === "session-error" ? (
                 <SessionExitPanel
                   exit={sessionExit}
                   mode={mode}
+                  channelFailed
                   onBack={() => navigate("/sessions")}
                 />
-              )
-            ) : presentation === "session-error" ? (
-              <SessionExitPanel
-                exit={sessionExit}
-                mode={mode}
-                channelFailed
-                onBack={() => navigate("/sessions")}
-              />
-            ) : mode === "pty" ? (
-              <PtyKeepAliveViewport
-                sessionId={id}
-                sessionKind={session?.kind}
-                provider={session?.provider}
-                findRequest={activeFindRequest}
-                resizeRequest={resizeRequest?.sessionId === id ? resizeRequest : undefined}
-              />
-            ) : (
-              <ChatJsonView
-                sessionId={id}
-                findRequest={activeFindRequest}
-                onScrollbarWidthChange={setScrollbarWidth}
-              />
-            )}
-            {(presentation === "relay-disconnected" || presentation === "proxy-offline") && (
-              // Overlay 不替代 chat 主体: PTY 视图 unmount 会销毁 xterm 实例, BackToBottom
-              // hasNewMessages 等组件状态也丢. 重连后用户期待原状态续上, panel 浮在上层挡住即可。
-              <ConnectionLostPanel
-                variant={presentation === "relay-disconnected" ? "relay" : "proxy"}
-              />
-            )}
+              ) : mode === "pty" ? (
+                <PtyKeepAliveViewport
+                  sessionId={id}
+                  sessionKind={session?.kind}
+                  provider={session?.provider}
+                  findRequest={activeFindRequest}
+                  resizeRequest={resizeRequest?.sessionId === id ? resizeRequest : undefined}
+                />
+              ) : (
+                <ChatJsonView
+                  sessionId={id}
+                  findRequest={activeFindRequest}
+                  onScrollbarWidthChange={setScrollbarWidth}
+                  onReadHistory={
+                    voiceExpanded
+                      ? () => useVoicePilotStore.getState().setCompact(id, true)
+                      : undefined
+                  }
+                />
+              )}
+              {(presentation === "relay-disconnected" || presentation === "proxy-offline") && (
+                // Overlay 不替代 chat 主体: PTY 视图 unmount 会销毁 xterm 实例, BackToBottom
+                // hasNewMessages 等组件状态也丢. 重连后用户期待原状态续上, panel 浮在上层挡住即可。
+                <ConnectionLostPanel
+                  variant={presentation === "relay-disconnected" ? "relay" : "proxy"}
+                />
+              )}
+            </div>
+            {mode === "json" &&
+              presentation === "ok" &&
+              (voiceExpanded ? (
+                <VoicePilotStage sessionId={id} />
+              ) : (
+                <>
+                  <QuotePreviewBar sessionId={id} />
+                  <div
+                    className={`dev-chat-input-rail-inset relative z-20 overflow-visible bg-background pt-2 transition-[padding-bottom] duration-200 ease-out motion-reduce:transition-none ${
+                      effectiveLayoutKbInset > 0
+                        ? "pb-2"
+                        : "pb-[max(env(safe-area-inset-bottom),0.5rem)]"
+                    }`}
+                    data-slot="input-bar-region"
+                    // Android 输入法工具栏会侵入 visual viewport 边缘；layout inset 只负责
+                    // 键盘覆盖区，不能替代这段 Android 专属的可见安全间距。
+                    data-keyboard-edge-guard={
+                      isAndroidClient && effectiveKbOffset > 0 ? "true" : undefined
+                    }
+                  >
+                    <div className="dev-message-rail mx-auto w-full">
+                      <InputBar sessionId={id} />
+                    </div>
+                  </div>
+                </>
+              ))}
           </div>
-          {mode === "json" && presentation === "ok" && (
-            <>
-              <QuotePreviewBar sessionId={id} />
-              <div
-                className={`dev-chat-input-rail-inset relative z-20 overflow-visible bg-background pt-2 transition-[padding-bottom] duration-200 ease-out motion-reduce:transition-none ${
-                  effectiveLayoutKbInset > 0
-                    ? "pb-2"
-                    : "pb-[max(env(safe-area-inset-bottom),0.5rem)]"
-                }`}
-                data-slot="input-bar-region"
-                // Android 输入法工具栏会侵入 visual viewport 边缘；layout inset 只负责
-                // 键盘覆盖区，不能替代这段 Android 专属的可见安全间距。
-                data-keyboard-edge-guard={
-                  isAndroidClient && effectiveKbOffset > 0 ? "true" : undefined
-                }
-              >
-                <div className="dev-message-rail mx-auto w-full">
-                  <VoicePilotStatus sessionId={id} />
-                  <InputBar sessionId={id} />
-                </div>
-              </div>
-            </>
-          )}
         </div>
       </FileDownloadProvider>
     </MediaPreviewProvider>

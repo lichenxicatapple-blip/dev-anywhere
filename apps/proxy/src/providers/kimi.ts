@@ -13,7 +13,7 @@ export class KimiPermissionModeUnsupportedError extends Error {
   }
 }
 
-export type KimiAcpMode = "default" | "plan" | "auto" | "yolo";
+type KimiAcpMode = "default" | "plan" | "auto" | "yolo";
 
 export function resolveKimiAcpMode(permissionMode?: string): KimiAcpMode {
   switch (permissionMode) {

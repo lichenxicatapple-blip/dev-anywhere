@@ -80,6 +80,7 @@ interface ChatSessionSlice {
   historyLoading: boolean;
   // workingToolName 保留：session.state 只到 working 粒度，承载不了具体工具名
   workingToolName: string;
+  thinkingRevision: number;
   pendingApprovals: ToolApprovalRequest[];
   cursorTodos: CursorTodo[];
   quotedMessage: QuotedMessage | null;
@@ -98,6 +99,7 @@ export const EMPTY_SLICE: ChatSessionSlice = {
   historyNextBefore: null,
   historyLoading: false,
   workingToolName: "",
+  thinkingRevision: 0,
   pendingApprovals: [],
   cursorTodos: [],
   quotedMessage: null,
@@ -143,6 +145,7 @@ interface ChatStoreState {
     status: "approved" | "denied",
   ) => void;
   setWorkingTool: (sessionId: string, toolName: string) => void;
+  recordThinkingActivity: (sessionId: string) => void;
   setQuotedMessage: (sessionId: string, quote: QuotedMessage | null) => void;
   setInputDraft: (sessionId: string, draft: string) => void;
   addDraftAttachment: (sessionId: string, attachment: ChatDraftAttachment) => void;
@@ -388,6 +391,7 @@ export const useChatStore = create<ChatStoreState>()(
             if (slice.messages.some((m) => m.id === message.id)) return slice;
             return {
               ...slice,
+              ...(message.deliveryStatus ? {} : { thinkingRevision: 0 }),
               messages: [...slice.messages, message],
             };
           }),
@@ -396,13 +400,14 @@ export const useChatStore = create<ChatStoreState>()(
       upsertUserMessage: (sessionId, message) =>
         set((state) =>
           updateSlice(state, sessionId, (slice) => {
+            const reset = message.deliveryStatus ? {} : { thinkingRevision: 0 };
             const index = slice.messages.findIndex((m) => m.id === message.id);
             if (index === -1) {
-              return { ...slice, messages: [...slice.messages, message] };
+              return { ...slice, ...reset, messages: [...slice.messages, message] };
             }
             const next = slice.messages.slice();
             next[index] = message;
-            return { ...slice, messages: next };
+            return { ...slice, ...reset, messages: next };
           }),
         ),
 
@@ -422,6 +427,7 @@ export const useChatStore = create<ChatStoreState>()(
             messages: completeRunningActivities(closeAssistantPartials(slice.messages)),
             turnCompletionVersion: slice.turnCompletionVersion + 1,
             workingToolName: "",
+            thinkingRevision: 0,
             pendingApprovals: [],
           })),
         ),
@@ -433,6 +439,7 @@ export const useChatStore = create<ChatStoreState>()(
             messages: failRunningActivities(closeAssistantPartials(slice.messages)),
             turnCompletionVersion: slice.turnCompletionVersion + 1,
             workingToolName: "",
+            thinkingRevision: 0,
             pendingApprovals: [],
           })),
         ),
@@ -523,6 +530,14 @@ export const useChatStore = create<ChatStoreState>()(
       setWorkingTool: (sessionId, toolName) =>
         set((state) =>
           updateSlice(state, sessionId, (slice) => ({ ...slice, workingToolName: toolName })),
+        ),
+
+      recordThinkingActivity: (sessionId) =>
+        set((state) =>
+          updateSlice(state, sessionId, (slice) => ({
+            ...slice,
+            thinkingRevision: slice.thinkingRevision + 1,
+          })),
         ),
 
       setQuotedMessage: (sessionId, quote) =>

@@ -1,614 +1,320 @@
+import { useEffect, useId, useRef, useState, type Ref } from "react";
+import { Check, ChevronDown, Play, RefreshCw, Save, Trash2 } from "lucide-react";
 import {
-  Fragment,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-  type Ref,
-} from "react";
-import type {
-  VoiceCapabilities,
-  VoiceConfigUpdate,
-  VoiceOption,
-  VoiceProviderConfig,
+  DOUBAO_DEFAULT_SPEAKER,
+  DOUBAO_DEFAULT_SPEECH_STYLE,
+  getDoubaoSpeechStyles,
+  resolveDoubaoSpeakerGender,
+  voiceSpeakerGenderValues,
+  DOUBAO_OFFICIAL_VOICES,
+  isDoubaoOfficialVoice,
+  isValidDoubaoSpeaker,
+  type VoiceConfigUpdate,
+  type VoiceOption,
+  type VoiceProviderConfig,
 } from "@dev-anywhere/shared";
-import {
-  createBundledBailianVoiceCapabilities,
-  QWEN_TTS_PLUS,
-  QWEN_TTS_DEFAULT_VOICE,
-  isQwenPlusCustomVoice,
-} from "@dev-anywhere/shared";
-import {
-  Check,
-  ChevronDown,
-  KeyRound,
-  Play,
-  RefreshCw,
-  Save as SaveIcon,
-  Trash2,
-} from "lucide-react";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { ClearCredentialDialog } from "@/components/shell/clear-credential-dialog";
-import { SpeakerOptions } from "@/components/chat/speaker-options";
 import { Button } from "@/components/ui/button";
-import { voiceAudioSession, type VoiceAudioSessionLease } from "@/voice/browser-audio-session";
+import { ExpandablePanel } from "@/components/ui/expandable-panel";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { cn } from "@/lib/utils";
+import { voiceAudioSession } from "@/voice/browser-audio-session";
 import { PcmStreamPlayer } from "@/voice/pcm-stream-player";
+import { voicePlaybackContext } from "@/voice/voice-playback-context";
+import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 
-type SaveState =
-  | { kind: "idle" }
-  | { kind: "loading" }
-  | { kind: "saving" }
-  | { kind: "testing" }
-  | { kind: "playingTest"; transcript?: string }
-  | { kind: "testPassed"; transcript?: string }
-  | { kind: "saved" }
-  | { kind: "error"; message: string; source?: "test" };
+const field =
+  "min-h-11 w-full min-w-0 rounded-md border border-input bg-background px-3 text-base outline-none placeholder:text-foreground/80 placeholder:opacity-100 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 sm:min-h-10 sm:text-sm";
+const selectTrigger =
+  "min-h-11 w-full bg-background text-base shadow-none sm:min-h-10 sm:text-sm dark:bg-background dark:hover:bg-background";
+const manualId = "manual/";
+const unavailable = "暂时无法同步我的音色，仍可手动填写音色 ID。";
 
-const DEFAULT_CONFIG: VoiceProviderConfig = {
-  provider: "aliyun-bailian",
-  configured: false,
-  region: "cn",
-  asrModel: "qwen3-asr-flash-realtime",
-  ttsModel: QWEN_TTS_PLUS,
-  ttsVoice: QWEN_TTS_DEFAULT_VOICE,
-  turnIdleSeconds: 3,
-};
+type Mode = "loading" | "idle" | "saving" | "testing" | "playing";
+type Feedback = { text: string; error?: boolean };
 
-const inputClassName =
-  "min-h-11 min-w-0 rounded-md border border-border bg-input px-3 text-base outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring md:h-9 md:min-h-0 md:text-sm";
-const MIN_TEST_PLAYBACK_MS = 800;
-const MIN_SAVE_PENDING_MS = 300;
-const SAVE_SUCCESS_HOLD_MS = 1600;
-
-interface PreparedTestPlayback {
-  context: AudioContext;
-  ready: Promise<void>;
-}
-
-type AudioContextConstructor = new (options?: AudioContextOptions) => AudioContext;
-
-interface ChoiceOption {
-  value: string;
-  label: string;
-  group?: string;
-}
-
-function FieldBlock({
-  label,
-  children,
-  help,
-}: {
-  label: ReactNode;
-  children: ReactNode;
-  help?: string | null;
-}) {
-  return (
-    <div className="block min-w-0">
-      <span className="block text-sm font-medium text-foreground/80">{label}</span>
-      <div className="mt-2 min-w-0">{children}</div>
-      {help ? (
-        <span className="mt-2 block text-xs leading-relaxed text-muted-foreground">{help}</span>
-      ) : null}
-    </div>
-  );
-}
-
-function ChoiceField({
+function CredentialField({
   label,
   value,
-  options,
-  disabled,
+  placeholder,
   onChange,
-  action,
-  placeholder = "请选择",
-  help,
+  onClear,
 }: {
   label: string;
   value: string;
-  options: ChoiceOption[];
-  disabled: boolean;
-  onChange: (value: string) => void;
-  action?: ReactNode;
-  placeholder?: string;
-  help?: string | null;
+  placeholder: string;
+  onChange(value: string): void;
+  onClear?: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const listRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (open) listRef.current?.scrollIntoView?.({ block: "nearest" });
-  }, [open]);
-  const labelId = useId();
-  const selected = options.find((option) => option.value === value);
-  const selectedLabel = selected?.label ?? (value ? value : placeholder);
-  const selectedHasDetail = Boolean(splitOptionLabel(selectedLabel).detail);
-
   return (
-    <div
-      className="min-w-0"
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
-          setOpen(false);
-        }
-      }}
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div id={labelId} className="text-sm font-medium text-foreground/80">
-          {label}
-        </div>
-        {action}
-      </div>
-      <button
-        type="button"
-        aria-labelledby={labelId}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        disabled={disabled || options.length === 0}
-        className={`mt-2 flex w-full min-w-0 items-center justify-between gap-3 rounded-md border border-border bg-input px-3 text-left outline-none transition-colors hover:border-primary/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60 ${selectedHasDetail ? "min-h-[60px] py-2" : "min-h-11"}`}
-        onClick={() => setOpen((current) => !current)}
-        data-slot="voice-settings-choice-trigger"
-      >
-        <ChoiceLabel label={selectedLabel} muted={!selected && !value} />
-        <ChevronDown
-          className={`size-4 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`}
-          aria-hidden="true"
+    <div className="flex items-end gap-2">
+      <label className="min-w-0 flex-1 text-sm font-medium">
+        {label}
+        <input
+          type="password"
+          autoComplete="new-password"
+          spellCheck={false}
+          className={field + " mt-2"}
+          value={value}
+          placeholder={placeholder}
+          onChange={(event) => onChange(event.target.value)}
         />
-      </button>
-      {open ? (
-        <div
-          ref={listRef}
-          role="listbox"
-          aria-labelledby={labelId}
-          className="mt-2 max-h-[clamp(10rem,45dvh,24rem)] scroll-mb-3 overflow-y-auto rounded-md border border-border/80 bg-popover p-1 shadow-sm"
+      </label>
+      {onClear && (
+        <ClearCredentialDialog
+          title={label === "Access Token" ? "清空语音凭证？" : "清空音色同步凭证？"}
+          description={
+            label === "Access Token"
+              ? "保存后将移除已存的 AppID 和 Access Token。"
+              : "保存后将移除已存的 AccessKey ID 和 SecretAccessKey。"
+          }
+          onConfirm={onClear}
         >
-          {options.map((option, index) => {
-            const active = option.value === value;
-            return (
-              <Fragment key={option.value}>
-                {option.group && options[index - 1]?.group !== option.group && (
-                  <div
-                    role="presentation"
-                    className="px-2 pb-1 pt-2 text-xs font-medium text-muted-foreground"
-                  >
-                    {option.group}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  role="option"
-                  aria-label={option.label}
-                  aria-selected={active}
-                  className="flex w-full min-w-0 items-center gap-2 rounded-sm px-2 py-2.5 text-left text-sm outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
-                  onClick={() => {
-                    onChange(option.value);
-                    setOpen(false);
-                  }}
-                >
-                  <ChoiceLabel label={option.label} />
-                  {active && <Check className="size-4 shrink-0 text-primary" aria-hidden="true" />}
-                </button>
-              </Fragment>
-            );
-          })}
-        </div>
-      ) : null}
-      {help ? (
-        <div className="mt-2 text-xs leading-relaxed text-muted-foreground">{help}</div>
-      ) : null}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={"清空 " + label}
+            className="size-11 text-destructive sm:size-10"
+          >
+            <Trash2 aria-hidden="true" />
+          </Button>
+        </ClearCredentialDialog>
+      )}
     </div>
-  );
-}
-
-function ChoiceLabel({ label, muted = false }: { label: string; muted?: boolean }) {
-  const parts = splitOptionLabel(label);
-  return (
-    <span className="min-w-0 flex-1">
-      <span
-        className={`block truncate text-base leading-6 md:text-sm ${muted ? "text-muted-foreground" : "text-foreground"}`}
-      >
-        {parts.title}
-      </span>
-      {parts.detail ? (
-        <span className="mt-0.5 block truncate text-xs leading-4 text-muted-foreground">
-          {parts.detail}
-        </span>
-      ) : null}
-    </span>
   );
 }
 
 export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivElement> } = {}) {
-  const [recording, setRecording] = useState(false);
-  const [savedRegion, setSavedRegion] = useState(DEFAULT_CONFIG.region);
-  const [config, setConfig] = useState<VoiceProviderConfig>(DEFAULT_CONFIG);
-  const [turnIdleSecondsInput, setTurnIdleSecondsInput] = useState(
-    String(DEFAULT_CONFIG.turnIdleSeconds),
-  );
-  const [capabilities, setCapabilities] = useState<VoiceCapabilities>(() =>
-    createBundledBailianVoiceCapabilities(),
-  );
-  const [catalogRequest, setCatalogRequest] = useState<{ apiKey?: string }>({});
-  const [loadingVoices, setLoadingVoices] = useState(false);
-  const [apiKey, setApiKey] = useState("");
-  const keyStatusId = useId();
-  const [clearApiKey, setClearApiKey] = useState(false);
-  const [configLoaded, setConfigLoaded] = useState(false);
-  const [state, setState] = useState<SaveState>({ kind: "idle" });
-  const testAudioContextRef = useRef<AudioContext | null>(null);
-  const testAudioSessionLeaseRef = useRef<VoiceAudioSessionLease | null>(null);
-  const testPlayerRef = useRef<PcmStreamPlayer | null>(null);
-  const testPlaybackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(false);
+  const [config, setConfig] = useState<VoiceProviderConfig>();
+  const [draft, setDraft] = useState<VoiceConfigUpdate>({});
+  const [mode, setMode] = useState<Mode>("loading");
+  const [manual, setManual] = useState(false);
+  const [custom, setCustom] = useState<VoiceOption[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [catalogNotice, setCatalogNotice] = useState("");
+  const [testFeedback, setTestFeedback] = useState<Feedback>();
+  const [feedback, setFeedback] = useState<Feedback>();
+  const [syncOpen, setSyncOpen] = useState(false);
+  const syncPanelId = useId();
+  const syncSectionRef = useRef<HTMLDivElement>(null);
+  const mounted = useRef(false);
+  const request = useRef(0);
+  const stopPreview = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    const relay = relayClientRef;
-    if (!relay) {
-      setState({ kind: "error", message: "请先连接 Relay 服务器" });
-      return;
+  const appId = draft.appId ?? config?.appId ?? "";
+  const ak = draft.openApiAccessKeyId ?? config?.openApiAccessKeyId ?? "";
+  const speaker = draft.speaker ?? config?.speaker ?? DOUBAO_DEFAULT_SPEAKER;
+  const speechStyle = draft.speechStyle ?? config?.speechStyle ?? DOUBAO_DEFAULT_SPEECH_STYLE;
+  const speakerGender = draft.speakerGender ?? config?.speakerGender ?? "female";
+  const effectiveGender = resolveDoubaoSpeakerGender(speaker.trim(), speakerGender);
+  const speechStyles = getDoubaoSpeechStyles(effectiveGender);
+  const selectedStyle = speechStyles.find((item) => item.value === speechStyle);
+  const tokenSaved = config?.hasAccessToken && !draft.clearCredentials;
+  const skSaved = config?.hasOpenApiSecretKey && !draft.clearOpenApiCredentials;
+  const personal = [...custom];
+  // Keep the current selection in sync with the submitted ID even if refreshing
+  // fails, changes accounts or returns a list that no longer contains it.
+  for (const id of [config?.speaker, manual ? undefined : speaker]) {
+    if (id && !isDoubaoOfficialVoice(id) && !personal.some((v) => v.value === id)) {
+      personal.push({ value: id, label: id, source: "custom" });
     }
-    let cancelled = false;
-    setState({ kind: "loading" });
-    void relay
-      .requestVoiceConfig()
-      .then((result) => {
-        if (cancelled) return;
-        if (result.error || !result.config) {
-          setState({ kind: "error", message: result.error ?? "读取语音设置失败" });
-          return;
-        }
-        setConfig(result.config);
-        setSavedRegion(result.config.region);
-        setTurnIdleSecondsInput(String(result.config.turnIdleSeconds));
-        setApiKey("");
-        setClearApiKey(false);
-        setConfigLoaded(true);
-        setState({ kind: "idle" });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        setState({
-          kind: "error",
-          message: err instanceof Error ? err.message : "读取语音设置失败",
-        });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  }
+  const selectedVoice = manual
+    ? undefined
+    : [...personal, ...DOUBAO_OFFICIAL_VOICES].find((v) => v.value === speaker);
+  const validSpeaker = isValidDoubaoSpeaker(speaker.trim());
+  const busy = mode !== "idle";
 
-  useEffect(() => {
-    const relay = relayClientRef;
-    if (!relay || !configLoaded) return;
-    let cancelled = false;
-    setLoadingVoices(true);
-    const fallback = () => {
-      if (cancelled) return;
-      setCapabilities({
-        ...createBundledBailianVoiceCapabilities(),
-        customVoicesUnavailable: true,
-      });
-    };
-    void relay
-      .requestVoiceCapabilities({ region: config.region, ...catalogRequest })
-      .then((result) => {
-        if (cancelled) return;
-        if (result.error || !result.capabilities) fallback();
-        else setCapabilities(result.capabilities);
-      })
-      .catch(fallback)
-      .finally(() => {
-        if (!cancelled) setLoadingVoices(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [config.region, configLoaded, catalogRequest]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      stopTestPlayback();
-      clearSaveFeedbackTimer();
-    };
-  }, []);
-
-  const statusText = useMemo<string | null>(() => {
-    if (state.kind === "loading") return "读取中...";
-    if (state.kind === "saving") return "保存中...";
-    if (state.kind === "testing") return "正在测试语音合成";
-    if (state.kind === "playingTest") return "正在播放测试音频";
-    if (state.kind === "testPassed") return "测试通过";
-    if (state.kind === "saved") return "已保存";
-    if (state.kind === "error") return state.message;
-    return null;
-  }, [state]);
-
-  const busy =
-    state.kind === "saving" ||
-    state.kind === "loading" ||
-    state.kind === "testing" ||
-    state.kind === "playingTest";
-  const hasSavedApiKey = config.configured && !config.apiKeyFromEnv;
-  const keyChanged = apiKey.trim() !== (catalogRequest.apiKey ?? "");
-  const hideAccountVoices =
-    clearApiKey || (keyChanged && (config.configured || Boolean(catalogRequest.apiKey)));
-  const compatibleTtsVoices = useMemo(() => {
-    const voices = capabilities.ttsVoices.filter(
-      (voice) =>
-        voice.model === config.ttsModel && !(hideAccountVoices && voice.source === "custom"),
-    );
+  function edit(fields: VoiceConfigUpdate) {
+    setFeedback(undefined);
     if (
-      !hideAccountVoices &&
-      capabilities.customVoicesUnavailable &&
-      config.ttsModel === QWEN_TTS_PLUS &&
-      isQwenPlusCustomVoice(config.ttsVoice) &&
-      !voices.some((v) => v.value === config.ttsVoice)
+      fields.appId !== undefined ||
+      fields.accessToken !== undefined ||
+      fields.speaker !== undefined ||
+      fields.speechStyle !== undefined ||
+      fields.speakerGender !== undefined ||
+      fields.clearCredentials !== undefined
     ) {
-      voices.push({
-        value: config.ttsVoice,
-        label: "已选音色 · 暂未验证",
-        source: "custom",
-        model: config.ttsModel,
-      });
+      setTestFeedback(undefined);
     }
-    return voices;
-  }, [capabilities, config.ttsModel, config.ttsVoice, hideAccountVoices]);
-  const ttsVoice =
-    clearApiKey && isQwenPlusCustomVoice(config.ttsVoice)
-      ? QWEN_TTS_DEFAULT_VOICE
-      : config.ttsVoice;
-  const selectedTtsVoice = compatibleTtsVoices.some((voice) => voice.value === ttsVoice)
-    ? ttsVoice
-    : "";
-  const voiceCompatibilityMessage =
-    compatibleTtsVoices.length === 0
-      ? "当前模型暂无可用音色"
-      : selectedTtsVoice
-        ? null
-        : "当前音色不可用，请检查地域和密钥，或选择其他音色";
-  const parsedTurnIdleSeconds = useMemo(
-    () => parsePositiveInteger(turnIdleSecondsInput),
-    [turnIdleSecondsInput],
-  );
-  const turnIdleSecondsMessage = parsedTurnIdleSeconds ? null : "请输入正整数秒数";
-  const validationMessage = voiceCompatibilityMessage ?? turnIdleSecondsMessage;
-  const actionDisabled = busy || recording || Boolean(validationMessage);
-  const regionOptions: ChoiceOption[] = useMemo(
-    () => [
-      { value: "cn", label: "中国大陆" },
-      { value: "intl", label: "国际" },
-    ],
-    [],
-  );
-  const asrOptions = useMemo(
-    () => voiceOptionsWithCurrent(capabilities.asrModels, config.asrModel),
-    [capabilities.asrModels, config.asrModel],
-  );
-  const ttsVoiceOptions = useMemo(
-    () =>
-      [...compatibleTtsVoices]
-        .sort((a, b) => Number(a.source === "official") - Number(b.source === "official"))
-        .map((voice) => ({
-          value: voice.value,
-          label: voiceOptionLabel(voice),
-          group: voice.source === "custom" ? "我的音色" : "系统音色",
-        })),
-    [compatibleTtsVoices],
-  );
-
-  function keyStatus(): string | null {
-    if (!configLoaded) return state.kind === "error" ? "读取失败" : "读取中";
-    if (clearApiKey) return "待清空";
-    if (apiKey.trim()) return "待保存";
-    if (config.apiKeyFromEnv) return "来自环境变量";
-    return config.configured ? null : "未设置";
+    setDraft((current) => ({ ...current, ...fields }));
   }
 
-  function voiceHelp(): string | null {
-    if (clearApiKey) return null;
-    if (loadingVoices) return null;
-    if (keyChanged) {
-      return "点击“刷新音色”查看此密钥下已创建的音色。";
-    }
-    if (capabilities.customVoicesUnavailable) {
-      return "未能读取我的音色，请检查密钥和地域后刷新。系统音色仍可选择。";
-    }
-    if (voiceCompatibilityMessage) return voiceCompatibilityMessage;
-    if (!config.configured && !catalogRequest.apiKey) {
-      return "填写 API Key 后刷新，即可查看已创建的音色。";
-    }
-    return null;
+  function updateConfig(next: VoiceProviderConfig) {
+    setConfig(next);
+    useVoicePilotStore.getState().setConfigured(next.configured);
+    setDraft({});
+    setManual(false);
   }
 
-  function buildVoiceConfigUpdate(): VoiceConfigUpdate {
+  async function refresh(preview?: VoiceConfigUpdate) {
+    const seq = ++request.current;
+    setRefreshing(true);
+    setCatalogNotice("");
+    try {
+      const result = await relayClientRef?.requestVoiceCapabilities(preview);
+      if (!mounted.current || request.current !== seq) return;
+      const list = result?.capabilities;
+      const voices = list?.voices.filter((v) => v.source === "custom") ?? [];
+      setCustom(voices);
+      if (!list || list.customVoicesUnavailable) setCatalogNotice(unavailable);
+      else if (preview)
+        setCatalogNotice(
+          voices.length ? `已同步 ${voices.length} 个自定义音色。` : "没有可用的复刻音色。",
+        );
+    } catch {
+      if (mounted.current && request.current === seq) {
+        setCustom([]);
+        setCatalogNotice(unavailable);
+      }
+    } finally {
+      if (mounted.current && request.current === seq) setRefreshing(false);
+    }
+  }
+
+  useEffect(() => {
+    mounted.current = true;
+    let active = true;
+    void (async () => {
+      try {
+        const result = await relayClientRef?.requestVoiceConfig();
+        if (!active) return;
+        if (!result?.config) throw new Error(result?.error || "未连接 Relay");
+        updateConfig(result.config);
+        if (
+          result.config.openApiAccessKeyId &&
+          result.config.hasOpenApiSecretKey &&
+          result.config.appId
+        ) {
+          void refresh();
+        }
+      } catch {
+        if (active) setFeedback({ error: true, text: "语音设置读取失败，请检查连接后重新打开。" });
+      } finally {
+        if (active) setMode("idle");
+      }
+    })();
+    return () => {
+      active = false;
+      mounted.current = false;
+      stopPreview.current?.();
+    };
+  }, []);
+
+  function syncFields(): VoiceConfigUpdate {
+    if (draft.clearOpenApiCredentials) return { clearOpenApiCredentials: true };
     return {
-      ...(clearApiKey ? { clearApiKey: true } : {}),
-      ...(!clearApiKey && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-      region: config.region,
-      asrModel: config.asrModel.trim(),
-      ttsModel: config.ttsModel.trim(),
-      ttsVoice: ttsVoice.trim(),
-      turnIdleSeconds: parsedTurnIdleSeconds ?? DEFAULT_CONFIG.turnIdleSeconds,
+      ...(draft.openApiAccessKeyId !== undefined ? { openApiAccessKeyId: ak.trim() } : {}),
+      ...(draft.openApiSecretKey?.trim()
+        ? { openApiSecretKey: draft.openApiSecretKey.trim() }
+        : {}),
     };
   }
 
-  async function handleSave() {
-    if (busy) return;
-    if (validationMessage) {
-      setState({ kind: "error", message: validationMessage });
-      return;
-    }
-    const relay = relayClientRef;
-    if (!relay) {
-      setState({ kind: "error", message: "请先连接 Relay 服务器" });
-      return;
-    }
-    const update = buildVoiceConfigUpdate();
-    clearSaveFeedbackTimer();
-    setState({ kind: "saving" });
-    const saveStartedAt = performance.now();
+  function voiceFields(): VoiceConfigUpdate {
+    return {
+      provider: "volcengine-doubao",
+      speaker: speaker.trim(),
+      speechStyle,
+      speakerGender,
+      ...(draft.clearCredentials
+        ? { clearCredentials: true }
+        : {
+            ...(draft.appId !== undefined ? { appId: appId.trim() } : {}),
+            ...(draft.accessToken?.trim() ? { accessToken: draft.accessToken.trim() } : {}),
+          }),
+    };
+  }
+
+  async function save() {
+    if (busy || !config || !validSpeaker) return;
+    setMode("saving");
+    setFeedback(undefined);
     try {
-      const result = await relay.updateVoiceConfig(update);
-      if (!mountedRef.current) return;
-      const elapsedMs = performance.now() - saveStartedAt;
-      if (elapsedMs < MIN_SAVE_PENDING_MS) {
-        await sleep(MIN_SAVE_PENDING_MS - elapsedMs);
-      }
-      if (!mountedRef.current) return;
-      if (!result.success || result.error || !result.config) {
-        setState({ kind: "error", message: result.error ?? "保存语音设置失败" });
-        return;
-      }
-      setConfig(result.config);
-      setSavedRegion(result.config.region);
-      setTurnIdleSecondsInput(String(result.config.turnIdleSeconds));
-      setApiKey("");
-      setClearApiKey(false);
-      setState({ kind: "saved" });
-      saveFeedbackTimerRef.current = setTimeout(() => {
-        saveFeedbackTimerRef.current = null;
-        setState((current) => (current.kind === "saved" ? { kind: "idle" } : current));
-      }, SAVE_SUCCESS_HOLD_MS);
-      setCatalogRequest({});
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setState({ kind: "error", message: err instanceof Error ? err.message : "保存语音设置失败" });
+      const result = await relayClientRef?.updateVoiceConfig({ ...voiceFields(), ...syncFields() });
+      if (!mounted.current) return;
+      if (!result?.success || !result.config)
+        throw new Error(result?.error || "保存失败，请检查连接");
+      updateConfig(result.config);
+      setFeedback({ text: "已保存" });
+    } catch (error) {
+      if (mounted.current)
+        setFeedback({
+          error: true,
+          text: error instanceof Error ? error.message : "语音设置保存失败",
+        });
+    } finally {
+      if (mounted.current) setMode("idle");
     }
   }
 
-  async function handleTest() {
-    if (busy) return;
-    if (validationMessage) {
-      setState({ kind: "error", source: "test", message: validationMessage });
-      return;
-    }
-    const relay = relayClientRef;
-    if (!relay) {
-      setState({ kind: "error", source: "test", message: "请先连接 Relay 服务器" });
-      return;
-    }
-    let playback: PreparedTestPlayback;
+  async function test() {
+    if (busy || !config || !validSpeaker) return;
+    setMode("testing");
+    setTestFeedback(undefined);
     try {
-      playback = prepareTestPlayback();
-    } catch (err) {
-      setState({ kind: "error", source: "test", message: audioPlaybackErrorMessage(err) });
-      return;
-    }
-    setState({ kind: "testing" });
-    try {
-      const [result] = await Promise.all([
-        relay.testVoiceConfig(buildVoiceConfigUpdate()),
-        playback.ready,
+      const lease = voiceAudioSession.acquire("playback");
+      stopPreview.current = () => {
+        lease.release();
+        stopPreview.current = null;
+      };
+      const [context, result] = await Promise.all([
+        voicePlaybackContext.prepare(),
+        relayClientRef?.testVoiceConfig(voiceFields()),
       ]);
-      if (!result.success || result.error) {
-        stopTestPlayback();
-        setState({ kind: "error", source: "test", message: result.error ?? "语音配置测试失败" });
-        return;
+      if (!mounted.current) return;
+      if (!result?.success) throw new Error(result?.error || "语音测试失败，请检查配置");
+      if (
+        !result.audioBase64 ||
+        result.audioSampleRate !== 24000 ||
+        result.audioEncoding !== "pcm_s16le"
+      ) {
+        throw new Error("没有收到可播放的测试音频");
       }
-      const playbackMs = await playTestAudio(result, playback.context);
-      setState({ kind: "playingTest", transcript: result.transcript });
-      testPlaybackTimerRef.current = setTimeout(() => {
-        testPlaybackTimerRef.current = null;
-        stopTestPlayback();
-        setState({ kind: "testPassed", transcript: result.transcript });
-      }, playbackMs);
-    } catch (err) {
-      stopTestPlayback();
-      setState({ kind: "error", source: "test", message: audioPlaybackErrorMessage(err) });
-    }
-  }
-
-  function prepareTestPlayback(): PreparedTestPlayback {
-    stopTestPlayback();
-    const audioSessionLease = voiceAudioSession.acquire("playback");
-    testAudioSessionLeaseRef.current = audioSessionLease;
-    try {
-      const context = createAudioContext();
-      testAudioContextRef.current = context;
-      return {
-        context,
-        // Safari requires resume in the original user-activation task, before
-        // the Relay request has been awaited.
-        ready: ensureAudioContextRunning(context),
+      const audio = Uint8Array.from(atob(result.audioBase64), (char) => char.charCodeAt(0));
+      if (!audio.length || audio.length % 2) throw new Error("测试音频格式无效");
+      const player = new PcmStreamPlayer(context, result.audioSampleRate);
+      const duration = player.enqueue(audio);
+      setMode("playing");
+      const timer = setTimeout(() => {
+        stopPreview.current?.();
+        setMode("idle");
+        setTestFeedback({ text: "测试完成" });
+      }, duration + 50);
+      stopPreview.current = () => {
+        clearTimeout(timer);
+        player.stop();
+        lease.release();
+        stopPreview.current = null;
       };
     } catch (error) {
-      audioSessionLease.release();
-      testAudioSessionLeaseRef.current = null;
-      throw error;
+      if (!mounted.current) return;
+      stopPreview.current?.();
+      setMode("idle");
+      setTestFeedback({
+        error: true,
+        text: error instanceof Error ? error.message : "播放测试音频失败",
+      });
     }
   }
 
-  function stopTestPlayback(): void {
-    if (testPlaybackTimerRef.current) {
-      clearTimeout(testPlaybackTimerRef.current);
-      testPlaybackTimerRef.current = null;
-    }
-    testPlayerRef.current?.stop();
-    testPlayerRef.current = null;
-    void testAudioContextRef.current?.close();
-    testAudioContextRef.current = null;
-    testAudioSessionLeaseRef.current?.release();
-    testAudioSessionLeaseRef.current = null;
+  function resetCatalog() {
+    request.current++;
+    setCustom([]);
+    setCatalogNotice("");
+    setRefreshing(false);
   }
-
-  function clearSaveFeedbackTimer(): void {
-    if (!saveFeedbackTimerRef.current) return;
-    clearTimeout(saveFeedbackTimerRef.current);
-    saveFeedbackTimerRef.current = null;
-  }
-
-  async function playTestAudio(
-    result: {
-      audioBase64?: string;
-      audioSampleRate?: number;
-      audioEncoding?: string;
-    },
-    context: AudioContext,
-  ): Promise<number> {
-    if (!result.audioBase64) {
-      throw new Error("语音测试未返回可播放音频");
-    }
-    if (result.audioEncoding && result.audioEncoding !== "pcm_s16le") {
-      throw new Error("测试音频格式暂不支持");
-    }
-    const sampleRate = result.audioSampleRate ?? 24000;
-    const audio = decodeBase64Audio(result.audioBase64);
-    if (audio.byteLength === 0 || audio.byteLength % 2 !== 0) {
-      throw new Error("测试音频数据无效");
-    }
-    await ensureAudioContextRunning(context);
-    const player = new PcmStreamPlayer(context, sampleRate);
-    testPlayerRef.current = player;
-    player.enqueue(audio);
-    const durationMs = Math.ceil((audio.byteLength / 2 / sampleRate) * 1000);
-    return Math.max(MIN_TEST_PLAYBACK_MS, durationMs);
-  }
-
-  const testFeedback =
-    state.kind === "testing" ||
-    state.kind === "playingTest" ||
-    state.kind === "testPassed" ||
-    (state.kind === "error" && state.source === "test");
-  function clearTestFeedback() {
-    if (testFeedback && !busy) setState({ kind: "idle" });
-  }
-  const feedback = statusText ? (
-    <div
-      role={state.kind === "error" ? "alert" : "status"}
-      aria-live="polite"
-      className={
-        state.kind === "error"
-          ? "min-w-0 flex-1 wrap-anywhere text-sm text-destructive"
-          : "min-w-0 flex-1 text-sm text-muted-foreground"
-      }
-    >
-      {statusText}
-    </div>
-  ) : null;
 
   return (
     <form
@@ -617,7 +323,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
       autoComplete="off"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!recording) void handleSave();
+        void save();
       }}
     >
       <div
@@ -625,291 +331,374 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
         data-slot="voice-settings-body-frame"
       >
         <div
-          className="dev-render-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain pr-4 sm:pr-1"
-          data-slot="voice-settings-scroll"
           ref={scrollRef}
+          className="dev-render-scroll -my-1 -ml-1 min-h-0 flex-1 overflow-y-auto overscroll-contain py-1 pr-4 pl-1 sm:pr-1"
+          data-slot="voice-settings-scroll"
         >
-          <div className="space-y-4" data-slot="voice-settings-fields">
-            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-              <span className="text-sm font-medium">阿里云百炼</span>
-              <span className="text-xs text-muted-foreground">
-                {capabilities.ttsModels.find((model) => model.value === config.ttsModel)?.label}
-              </span>
+          <fieldset
+            className="min-w-0 space-y-4"
+            disabled={!config || busy}
+            data-slot="voice-settings-fields"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-medium">火山引擎 · 豆包实时语音</h3>
+              {config?.credentialsFromEnv && (
+                <span className="dev-voice-secondary text-xs">服务器已配置</span>
+              )}
             </div>
-            <FieldBlock
-              label={
-                <span className="flex items-center justify-between gap-2">
-                  <span>API Key</span>
-                  <span id={keyStatusId} className="text-xs font-normal" aria-live="polite">
-                    {keyStatus()}
-                  </span>
-                </span>
-              }
-              help={clearApiKey ? "点击「保存」后清空密钥。" : null}
-            >
-              <div className="flex min-w-0 gap-2">
-                <div className="relative min-w-0 flex-1">
-                  <KeyRound
-                    className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                  <input
-                    aria-label="阿里云百炼 API Key"
-                    aria-describedby={keyStatusId}
-                    type="password"
-                    name="dev-anywhere-bailian-api-key"
-                    autoComplete="off"
-                    disabled={!configLoaded || busy}
-                    placeholder={hasSavedApiKey && !clearApiKey ? "••••••••" : undefined}
-                    value={apiKey}
-                    onChange={(event) => {
-                      clearTestFeedback();
-                      setApiKey(event.target.value);
-                      if (!event.target.value.trim() && catalogRequest.apiKey) {
-                        setCapabilities(createBundledBailianVoiceCapabilities());
-                        setCatalogRequest({});
-                      }
-                      setClearApiKey(false);
-                    }}
-                    className={`${inputClassName} w-full pl-9 placeholder:tracking-wider placeholder:text-foreground/70`}
-                  />
-                </div>
-                {clearApiKey ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    className="min-h-11 shrink-0 px-3 md:h-9 md:min-h-0"
-                    disabled={busy}
-                    onClick={() => setClearApiKey(false)}
-                  >
-                    撤销
-                  </Button>
-                ) : hasSavedApiKey ? (
-                  <ClearCredentialDialog
-                    title="清空百炼 API Key？"
-                    description="点击「保存」后，此 Relay 上保存的密钥会被删除，所有连接的设备都会受影响。如果服务器没有备用密钥，语音功能将不可用。"
-                    onConfirm={() => {
-                      clearTestFeedback();
-                      setApiKey("");
-                      setClearApiKey(true);
-                      if (catalogRequest.apiKey) setCatalogRequest({});
-                    }}
-                  >
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="min-h-11 shrink-0 px-3 md:h-9 md:min-h-0"
-                      disabled={busy}
-                    >
-                      <Trash2 className="size-4" aria-hidden="true" />
-                      清空
-                    </Button>
-                  </ClearCredentialDialog>
-                ) : null}
-              </div>
-            </FieldBlock>
-
-            <ChoiceField
-              label="地域"
-              disabled={busy}
-              value={config.region}
-              options={regionOptions}
-              onChange={(value) => {
-                if (value === config.region) return;
-                clearTestFeedback();
-                setCatalogRequest({});
-                setCapabilities(createBundledBailianVoiceCapabilities());
-                setConfig((current) => ({
-                  ...current,
-                  region: value === "intl" ? "intl" : "cn",
-                  ttsVoice:
-                    current.ttsModel === QWEN_TTS_PLUS && isQwenPlusCustomVoice(current.ttsVoice)
-                      ? QWEN_TTS_DEFAULT_VOICE
-                      : current.ttsVoice,
-                }));
-              }}
-            />
-
-            <hr className="border-border/70" />
-            <ChoiceField
-              label="语音识别模型"
-              disabled={busy}
-              value={config.asrModel}
-              options={asrOptions}
-              onChange={(value) => {
-                clearTestFeedback();
-                setConfig((current) => ({ ...current, asrModel: value }));
-              }}
-            />
-
-            <hr className="border-border/70" />
-            <div data-slot="voice-settings-voice">
-              <ChoiceField
-                label="语音音色"
-                disabled={busy}
-                value={selectedTtsVoice}
-                options={ttsVoiceOptions}
-                placeholder={compatibleTtsVoices.length === 0 ? "暂无可用音色" : "请选择音色"}
-                onChange={(value) => {
-                  clearTestFeedback();
-                  setConfig((current) => ({ ...current, ttsVoice: value }));
+            <label className="block text-sm font-medium">
+              AppID
+              <input
+                className={field + " mt-2"}
+                value={appId}
+                inputMode="numeric"
+                autoCapitalize="off"
+                spellCheck={false}
+                onChange={(event) => {
+                  resetCatalog();
+                  edit({ appId: event.target.value, clearCredentials: false });
                 }}
-                action={
-                  <button
-                    type="button"
-                    className="-my-2 flex min-h-11 items-center gap-1.5 rounded px-1.5 text-sm text-foreground/80 hover:text-foreground disabled:opacity-60"
-                    disabled={
-                      loadingVoices || busy || clearApiKey || (!apiKey.trim() && !config.configured)
-                    }
-                    onClick={() => {
-                      if (keyChanged) setCapabilities(createBundledBailianVoiceCapabilities());
-                      setCatalogRequest(apiKey.trim() ? { apiKey: apiKey.trim() } : {});
-                    }}
-                  >
-                    <RefreshCw
-                      className={`size-3.5 ${loadingVoices ? "motion-safe:animate-spin" : ""}`}
-                      aria-hidden="true"
-                    />
-                    {loadingVoices ? "正在读取" : "刷新音色"}
-                  </button>
-                }
-                help={voiceHelp()}
               />
-
-              <div className="mt-2 flex min-w-0 items-center justify-end gap-3">
-                {testFeedback && feedback}
+            </label>
+            <CredentialField
+              label="Access Token"
+              value={draft.accessToken ?? ""}
+              placeholder={tokenSaved ? "••••••••" : ""}
+              onChange={(value) => edit({ accessToken: value, clearCredentials: false })}
+              onClear={
+                tokenSaved || draft.accessToken
+                  ? () => {
+                      resetCatalog();
+                      edit({ appId: "", accessToken: "", clearCredentials: true });
+                    }
+                  : undefined
+              }
+            />
+            {draft.clearCredentials && (
+              <p className="text-sm text-destructive">
+                保存后清空语音凭证{config?.credentialsFromEnv && "，服务器环境变量仍会生效"}
+              </p>
+            )}
+            <hr className="border-border" />
+            <div data-slot="voice-settings-voice" className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="doubao-speaker" className="text-sm font-medium">
+                  语音音色
+                </label>
+                <Button
+                  variant="ghost"
+                  type="button"
+                  disabled={refreshing}
+                  className="min-h-11 sm:min-h-9"
+                  onClick={() => void refresh({ appId: appId.trim(), ...syncFields() })}
+                >
+                  <RefreshCw
+                    aria-hidden="true"
+                    className={refreshing ? "motion-safe:animate-spin" : ""}
+                  />
+                  {refreshing ? "正在刷新" : "刷新音色"}
+                </Button>
+              </div>
+              <Select
+                value={manual ? manualId : speaker}
+                disabled={!config || busy}
+                onValueChange={(value) => {
+                  if (!value) return;
+                  setManual(value === manualId);
+                  edit({
+                    speaker:
+                      value === manualId ? (isDoubaoOfficialVoice(speaker) ? "" : speaker) : value,
+                  });
+                }}
+              >
+                <SelectTrigger id="doubao-speaker" aria-label="语音音色" className={selectTrigger}>
+                  <SelectValue>
+                    {manual ? (
+                      "手动填写音色 ID"
+                    ) : (
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          className={cn("truncate", selectedVoice?.description && "min-w-[2em]")}
+                        >
+                          {selectedVoice?.label ?? speaker}
+                        </span>
+                        {selectedVoice?.description && (
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {selectedVoice.description}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent position="popper">
+                  {personal.length > 0 && (
+                    <>
+                      <SelectGroup>
+                        <SelectLabel>我的音色</SelectLabel>
+                        {personal.map((v) => (
+                          <SelectItem
+                            key={v.value}
+                            value={v.value}
+                            description={v.description}
+                            className="min-h-11 sm:min-h-9"
+                          >
+                            {v.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                      <SelectSeparator />
+                    </>
+                  )}
+                  <SelectGroup>
+                    <SelectLabel>官方音色</SelectLabel>
+                    {DOUBAO_OFFICIAL_VOICES.map((v) => (
+                      <SelectItem
+                        key={v.value}
+                        value={v.value}
+                        description={v.description}
+                        className="min-h-11 sm:min-h-9"
+                      >
+                        {v.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                  <SelectSeparator />
+                  <SelectItem value={manualId} className="min-h-11 sm:min-h-9">
+                    手动填写音色 ID
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              {manual && (
+                <input
+                  className={field}
+                  aria-label="音色 ID"
+                  value={speaker}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  placeholder="S_… 或 ICL_…"
+                  maxLength={128}
+                  aria-invalid={!validSpeaker}
+                  onChange={(event) => edit({ speaker: event.target.value })}
+                />
+              )}
+              {manual && !validSpeaker && (
+                <p className="text-sm text-destructive">
+                  请输入有效的音色 ID，仅支持字母、数字和 . _ : -
+                </p>
+              )}
+              {catalogNotice && (
+                <p role="status" className="dev-voice-secondary text-sm">
+                  {catalogNotice}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2 pt-2">
+                <label htmlFor="doubao-speech-style" className="text-sm font-medium">
+                  播报语气
+                </label>
+                {!isDoubaoOfficialVoice(speaker.trim()) && (
+                  <div
+                    role="group"
+                    aria-label="复刻音色性别"
+                    className="inline-flex rounded-full bg-muted p-0.5"
+                  >
+                    {voiceSpeakerGenderValues.map((gender) => (
+                      <button
+                        key={gender}
+                        type="button"
+                        aria-pressed={speakerGender === gender}
+                        className="min-h-8 rounded-full px-3 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm"
+                        onClick={() => edit({ speakerGender: gender })}
+                      >
+                        {gender === "female" ? "女声" : "男声"}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <Select
+                value={speechStyle}
+                disabled={!config || busy}
+                onValueChange={(value) => {
+                  const item = speechStyles.find((style) => style.value === value);
+                  if (item) edit({ speechStyle: item.value });
+                }}
+              >
+                <SelectTrigger
+                  id="doubao-speech-style"
+                  aria-label="播报语气"
+                  className={selectTrigger}
+                >
+                  <SelectValue>{selectedStyle?.label}</SelectValue>
+                </SelectTrigger>
+                <SelectContent position="popper">
+                  {speechStyles.map((item) => (
+                    <SelectItem key={item.value} value={item.value} className="min-h-11 sm:min-h-9">
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <div
+                className="flex flex-wrap items-center gap-3 pt-1"
+                data-slot="voice-settings-test-row"
+              >
                 <Button
                   type="button"
                   variant="outline"
-                  className="min-h-11 px-4 sm:min-h-9"
-                  disabled={actionDisabled || clearApiKey}
-                  onClick={() => void handleTest()}
+                  className="min-h-11 shrink-0 sm:min-h-10"
+                  disabled={
+                    !validSpeaker || !appId.trim() || !(tokenSaved || draft.accessToken?.trim())
+                  }
+                  onClick={() => void test()}
                 >
-                  <Play className="size-4" aria-hidden="true" />
+                  <Play aria-hidden="true" />
                   测试
                 </Button>
+                {(mode === "testing" || mode === "playing") && (
+                  <span role="status" className="dev-voice-secondary text-sm">
+                    {mode === "testing" ? "正在生成测试音频…" : "正在播放测试音频"}
+                  </span>
+                )}
+                {mode === "idle" && testFeedback && (
+                  <p
+                    role={testFeedback.error ? "alert" : "status"}
+                    className={cn(
+                      "flex min-w-0 items-center gap-1 text-sm",
+                      testFeedback.error ? "text-destructive" : "dev-voice-secondary",
+                    )}
+                  >
+                    {!testFeedback.error && (
+                      <Check className="size-4 shrink-0" aria-hidden="true" />
+                    )}
+                    <span className="break-words">{testFeedback.text}</span>
+                  </p>
+                )}
               </div>
             </div>
-
-            <hr className="border-border/70" />
-            <FieldBlock label="结束停顿时间（秒）" help={turnIdleSecondsMessage}>
-              <input
-                aria-label="结束停顿时间（秒）"
-                type="number"
-                min={1}
-                step={1}
-                inputMode="numeric"
-                value={turnIdleSecondsInput}
-                onChange={(event) => setTurnIdleSecondsInput(event.target.value)}
-                className={`${inputClassName} w-full`}
-              />
-            </FieldBlock>
-            <hr className="border-border/70" />
-            <SpeakerOptions
-              settings={{
-                busy,
-                needsKey:
-                  !config.configured ||
-                  clearApiKey ||
-                  Boolean(apiKey.trim()) ||
-                  config.region !== savedRegion,
-                setRecording,
-              }}
-            />
-          </div>
+            <hr className="border-border" />
+            <div ref={syncSectionRef} className="text-sm">
+              <button
+                type="button"
+                aria-expanded={syncOpen}
+                aria-controls={syncPanelId}
+                data-slot="voice-settings-sync-toggle"
+                onClick={() => {
+                  const next = !syncOpen;
+                  setSyncOpen(next);
+                  if (next && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+                    requestAnimationFrame(() => {
+                      syncSectionRef.current?.scrollIntoView?.({ block: "nearest" });
+                    });
+                  }
+                }}
+                className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-2 rounded-md text-left font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span>同步我的复刻音色（可选）</span>
+                <ChevronDown
+                  className={cn(
+                    "size-4 shrink-0 transition-transform duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
+                    syncOpen && "rotate-180",
+                  )}
+                  aria-hidden="true"
+                />
+              </button>
+              <ExpandablePanel
+                id={syncPanelId}
+                open={syncOpen}
+                onEscape={() => setSyncOpen(false)}
+                onExpanded={() => {
+                  syncSectionRef.current?.scrollIntoView?.({
+                    behavior: "smooth",
+                    block: "nearest",
+                  });
+                }}
+                className="-mx-1 space-y-4 px-1 pt-1.5 pb-2"
+              >
+                <p className="dev-voice-secondary leading-relaxed">
+                  填写火山引擎 API 访问密钥后，点击「刷新音色」即可自动同步声音复刻列表。
+                </p>
+                {config?.openApiFromEnv && (
+                  <p className="dev-voice-secondary">同步凭证来自服务器环境变量</p>
+                )}
+                <label className="block font-medium">
+                  AccessKey ID
+                  <input
+                    className={field + " mt-2"}
+                    value={ak}
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    placeholder="AKLT…"
+                    onChange={(event) => {
+                      resetCatalog();
+                      edit({
+                        openApiAccessKeyId: event.target.value,
+                        clearOpenApiCredentials: false,
+                      });
+                    }}
+                  />
+                </label>
+                <CredentialField
+                  label="SecretAccessKey"
+                  value={draft.openApiSecretKey ?? ""}
+                  placeholder={skSaved ? "••••••••" : ""}
+                  onChange={(value) => {
+                    resetCatalog();
+                    edit({ openApiSecretKey: value, clearOpenApiCredentials: false });
+                  }}
+                  onClear={
+                    skSaved || draft.openApiSecretKey || ak
+                      ? () => {
+                          resetCatalog();
+                          edit({
+                            clearOpenApiCredentials: true,
+                            openApiAccessKeyId: "",
+                            openApiSecretKey: "",
+                          });
+                        }
+                      : undefined
+                  }
+                />
+                {draft.clearOpenApiCredentials && (
+                  <p className="text-destructive">
+                    保存后清空音色同步凭证{config?.openApiFromEnv && "，服务器环境变量仍会生效"}
+                  </p>
+                )}
+              </ExpandablePanel>
+            </div>
+          </fieldset>
         </div>
       </div>
-
-      <div
-        className="bg-background/95 px-4 pb-3.5 pt-0 backdrop-blur sm:px-5"
-        data-slot="voice-settings-footer"
-      >
+      <div className="px-4 pb-3.5 pt-0 sm:px-5" data-slot="voice-settings-footer">
         <div className="mr-4 border-t border-border/70" data-slot="voice-settings-footer-divider" />
-        <div className="mr-4 mt-3.5 flex items-center justify-end gap-2">
-          {!testFeedback && feedback}
-          <Button type="submit" className="min-h-11 sm:min-h-9" disabled={actionDisabled}>
-            <SaveIcon className="size-4" aria-hidden="true" />
-            {state.kind === "saving" ? "保存中..." : "保存"}
+        <div className="mr-4 mt-3 flex items-center justify-end gap-3">
+          {mode === "loading" && (
+            <span role="status" className="text-sm">
+              读取设置中…
+            </span>
+          )}
+          {feedback && (
+            <p
+              role={feedback.error ? "alert" : "status"}
+              className={
+                "flex min-w-0 items-center gap-1 text-sm " +
+                (feedback.error ? "text-destructive" : "dev-voice-secondary")
+              }
+            >
+              {!feedback.error && <Check className="size-4" aria-hidden="true" />}
+              {feedback.text}
+            </p>
+          )}
+          <Button
+            type="submit"
+            className="min-h-11 sm:min-h-10"
+            disabled={!config || busy || !validSpeaker}
+          >
+            <Save aria-hidden="true" />
+            {mode === "saving" ? "保存中…" : "保存"}
           </Button>
         </div>
       </div>
     </form>
   );
-}
-
-function decodeBase64Audio(base64: string): Uint8Array {
-  const binary = window.atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
-}
-
-function createAudioContext(): AudioContext {
-  const audioWindow = window as Window &
-    typeof globalThis & { webkitAudioContext?: AudioContextConstructor };
-  const Constructor = audioWindow.AudioContext ?? audioWindow.webkitAudioContext;
-  if (!Constructor) {
-    throw new Error("当前浏览器不支持音频播放");
-  }
-  return new Constructor();
-}
-
-async function ensureAudioContextRunning(context: AudioContext): Promise<void> {
-  if (context.state !== "running") {
-    try {
-      await context.resume();
-    } catch {
-      throw new Error("浏览器阻止了测试音频播放，请再次点击测试");
-    }
-  }
-  if (context.state !== "running") {
-    throw new Error("浏览器阻止了测试音频播放，请再次点击测试");
-  }
-}
-
-function audioPlaybackErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "语音配置测试失败";
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function parsePositiveInteger(value: string): number | null {
-  const trimmed = value.trim();
-  if (!/^[1-9]\d*$/.test(trimmed)) return null;
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed)) return null;
-  return parsed;
-}
-
-function voiceOptionsWithCurrent(options: VoiceOption[], currentValue: string): ChoiceOption[] {
-  const mapped = options.map((option) => ({
-    value: option.value,
-    label: voiceOptionLabel(option),
-  }));
-  if (!currentValue || mapped.some((option) => option.value === currentValue)) return mapped;
-  return [{ value: currentValue, label: currentValue }, ...mapped];
-}
-
-function splitOptionLabel(label: string): { title: string; detail: string | null } {
-  const parts = label
-    .split(" · ")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  if (parts.length <= 1) return { title: label, detail: null };
-  return { title: parts[0], detail: parts.slice(1).join(" · ") };
-}
-
-function voiceOptionLabel(option: VoiceOption): string {
-  if (!option.age) return option.label;
-  const ageLabel = `年龄 ${option.age}`;
-  if (option.label.includes(ageLabel)) return option.label;
-  const bareAgeSuffix = ` · ${option.age}`;
-  if (option.label.endsWith(bareAgeSuffix)) {
-    return `${option.label.slice(0, -bareAgeSuffix.length)} · ${ageLabel}`;
-  }
-  return `${option.label} · ${ageLabel}`;
 }

@@ -1,132 +1,169 @@
-# Voice Pilot 在音乐、导航和多人说话时的拾音
+# Voice Pilot 全双工实时语音
 
-**2026-12-13 实现更新**。0.17.0 采用[百炼实时说话人增强](../apps/relay/src/voice/speaker.ts)，默认关闭。浏览器可选保存录音，启用时录音会经 Relay 送往百炼。详见[使用说明](../README.md#voice-pilot)。下文记录 12 月 12 日的本地原型对照，数据不能用于推断线上增强效果。
+Voice Pilot 把口述内容交给当前会话的编程 Agent，再把 Agent 的回复读给你听。豆包负责语音识别和合成。配置火山引擎 API 访问密钥后，火山方舟还会润色口述内容、判断你是否说完，并识别审批、停止任务和临时调整语气的要求。聊天里保留完整的回复、代码、表格和 Diff。
 
-## 2026-12-12 调研记录
+## 开始一次对话
 
-建议保留百炼转写，优先在本机校验录入提示语。本轮只做原型和评估，未改变 Voice Pilot 的默认行为。
+1. 在 **设置 → Voice Pilot** 填写火山引擎语音应用的 AppID 和 Access Token。选择音色和播报语气，点 **测试** 试听“你好，豆包实时语音已就绪。”，满意后点 **保存**。需要语音审批或口语润色时，再填写[可选的 API 访问密钥](#凭证与音色)。
+2. 在聊天输入框旁点耳机按钮，首次使用时允许浏览器访问麦克风。底部的毛玻璃语音胶囊悬浮在聊天内容上方。两侧空白处仍可点击、选字和滚动，聊天列表或审批、Todo 托盘会在底部留出胶囊所需的空间。
+3. 开口后可以看到逐字更新的草稿。**取消** 和 **发送** 在口述和停顿时一直可见。启用方舟后，话没说完时会保留草稿，下一口气接着写。说完完整请求后，系统会静默提交，成功发出或入队时响一声短音。
+4. 想马上送出就点 **发送**。即使还在说话，也会等当前分句定稿后立即处理，保留最后几个字。想重说就点 **取消**，这会丢弃当前草稿和同一口气后续的识别结果。暂停时也能取消。已发给 Agent 的消息无法用这个按钮撤回。
+5. 等待 Agent 时，声波面板展开。开始输出正文、开始播报、向上滚动阅读或出现审批、Todo 卡片时，面板收成单行。可以点箭头调整大小。待处理卡片显示时，面板保持收起，方便直接操作卡片。
+6. 播报中可以开口打断。点声波区域暂停收音并清空播放，再点一次继续。**结束语音** 会释放麦克风，Agent 仍会继续执行。要中止任务，请点聊天中的 **停止响应** 或使用口头指令。
 
-**暂不默认开启目标说话人提取。** 在[本地对照实验](#5-本地对照实验)中，VoxLock 能减少导航和旁人插话造成的漏字、串词，却让带歌声的指令更难识别。桌面浏览器单线程也跟不上实时输入。
+启用方舟后，工具审批可以说“允许”“始终允许”或“拒绝”，编号选项可以说“选第二项”，多道题按提示逐题回答。Agent 执行中可以说“停一下”。如果只想改变这次回复的语气，可以说“读一下 README，用俏皮的语气总结”。中途的审批提示仍用日常语气，最终回复按要求播报一次，下轮恢复原设置。
 
-下一轮先在不同口音的真人朗读中测误录、误拒和自动重试，再用停车状态下的车内回放做盲测。对比同一手机扬声器、蓝牙车机和独立音源，分别记录末句遗漏、导航串词、纯背景误发、首字等待和连续运行时的积压。提取模型只进入可选实验。遇到过载时停止该次提取，保持原声纹过滤并给出声音提示，绝不静默放行未验证的录音。
+## 边听边看其他会话
 
-## 1. 干扰从哪里进入
+- 点 **浮窗** 返回会话列表，或直接从侧栏切到其他会话。浏览聊天、操作终端、查看模拟器预览或打开设置时，语音继续绑定原会话。浮窗标题标明指令会发往哪里。从列表重新进入原会话可以直接打字、看代码和 Diff。
+- 拖动页面内浮窗的声波或标题，松手后浮窗会吸附到屏幕边缘。浏览器记住停靠侧和相对高度。点声波或标题回到原会话的语音面板，右侧按钮可以就地暂停、继续、重试或结束语音。
+- 支持 [Document Picture-in-Picture](https://developer.chrome.com/docs/web-platform/document-picture-in-picture) 的桌面浏览器在点 **浮窗** 时优先打开置顶小窗。小窗显示会话、Agent 状态和最近两行草稿，也能直接点 **取消** 或 **发送**。关闭小窗会回到原会话并保留通话。浏览器不支持或拦截小窗时，页面内浮窗仍可用。
+- `AppShell` 只维护一路语音。切换页面时，`activeSessionId` 仍指向原会话，麦克风、播放上下文和 WebSocket 继续复用。要换到另一个会话说话，先结束当前语音。切换开发机、删除或终止原会话、页面触发 `pagehide` 时，系统会释放语音资源。
 
-[浏览器采集](../apps/web/src/voice/speech-capture.ts)请求单声道、回声消除、自动增益和降噪。[WebRTC VAD](../apps/web/src/voice/web-rtc-vad.ts) 按 16 kHz、20 ms 分帧，判断有没有人声。原型用 CAM++ 判断整段是否像录入者。长句累计 150 帧才检查前 80 帧，即约 3 秒后才有机会放行首批音频，短句在段末检查。
+## 凭证与音色
 
-通过检查后，[控制器](../apps/web/src/components/chat/voice-pilot-controller.tsx)把原帧编码为 μ-law，[Relay](../apps/relay/src/voice/asr-ws.ts) 解码为 PCM 后交给百炼。如果用户和导航在同一帧里说话，两者都会被送去识别。调高相似度阈值可能直接丢掉整段。Voice Pilot 的目标是把用户本人的话交给 Agent。可以先提取人声再转写，也可以由一个模型直接返回目标说话人的文字。两条路线都要检查最后送给 Agent 的内容。
+同一台 Relay 的客户端共享语音设置。可以在设置页保存，也可以通过 [Relay 环境变量](../apps/relay/README.md#voice-pilot) 提供默认值。
 
-## 2. 百炼和阿里云能复用什么
+| 环境变量                  | 默认值                       | 用途                                                |
+| ------------------------- | ---------------------------- | --------------------------------------------------- |
+| `VOLCENGINE_APP_ID`       | 未设置                       | 火山引擎语音应用的 AppID                            |
+| `VOLCENGINE_ACCESS_TOKEN` | 未设置                       | 语音识别与语音合成共用的访问令牌                    |
+| `VOLCENGINE_OPENAPI_AK`   | 未设置                       | 复刻音色同步和方舟临时令牌签发所用的 AccessKey ID   |
+| `VOLCENGINE_OPENAPI_SK`   | 未设置                       | 与 AccessKey ID 配对的 SecretAccessKey              |
+| `VOLCENGINE_SPEAKER`      | `zh_female_vv_uranus_bigtts` | 官方音色或复刻音色 ID                               |
+| `VOLCENGINE_RESOURCE_ID`  | `volc.seedasr.sauc.duration` | 流式语音识别资源，握手返回 `403` 时自动尝试其他资源 |
 
-### 只让用户配置一把 Key
+内置音色有 VV、小荷、云舟和小天。也可以手动输入复刻音色 ID。展开 **同步我的复刻音色（可选）** 填写两项 API 访问密钥后，Relay 会用同一对密钥签名调用两个接口。
 
-**可以保留现有的密钥设置。** [Relay](../apps/relay/src/voice/bailian-provider.ts) 已经拿同一把 Key 做合成与转写。百炼的 [API Key](https://help.aliyun.com/zh/model-studio/get-api-key) 有地域、业务空间和模型权限限制。只要原 Key 在对应地域能调用目标模型，就无需第二个服务账号。尚未验证任何用户的实际授权和账单。
+- **刷新音色** 通过 `ListMegaTTSTrainStatus` 查询当前 AppID 下可用的复刻音色，列在 **我的音色** 中。刷新失败时，仍可选官方音色或手动填写 ID。
+- 开始通话时，Relay 通过 `GetApiKey` 为 `doubao-seed-2-1-lite-260915` 申请临时令牌。令牌只缓存在内存中，无需另外填写方舟 API Key。音色同步和方舟调用各自需要对应的云端权限。
 
-| 路线                                                                                               | 交给 Agent 的内容                            | 取舍                                                                                                   |
-| -------------------------------------------------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| 本地提取 + 现有百炼转写                                                                            | 提取后音频的转写                             | 不加云凭证，录入样本可留在本机。第 5 节实测有算力和音乐场景的限制。                                    |
-| [Qwen-Audio 3.1 Realtime](https://help.aliyun.com/zh/model-studio/qwen-audio-realtime-user-guides) | 只取用户最终转写，丢弃环境音和模型回答       | 最值得做实时云端对照。官方说明能锁定说话人，但没有保证两人同时说话时，返回的转写会去掉干扰者的每个字。 |
-| [Qwen-Audio 3.1 Captioner](https://help.aliyun.com/zh/model-studio/audio-tagging)                  | 录完后分轨，在本机比对声纹，取匹配声道的文字 | 官方提供真正分开的音轨，适合检验上限。需要先上传整段混音并等待异步任务，不支持逐帧输入。               |
+**播报语气** 默认为自然原声。官方音色自动匹配性别，复刻音色默认为女声，可在设置里切换成男声。
 
-**录后分轨的接法。** 以北京地域为例，[Captioner HTTP API](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-captioner-http-api) 示例需同地域的业务空间 ID 和百炼 Key。通过可直接下载的公网 URL 提交不超过 5 分钟的单声道文件，开启 `audio_separation_enabled`。人数超限时任务可能成功却跳过分轨。仅在 `separated=true` 时从 `stems_wav` 读取多声道 WAV，按 `assignment` 映射说话人。声纹唯一匹配后可取其标注，或单独转写对应音轨。这样可以保留本机声纹，但会上传旁人的声音。
+| 音色 | 自然     | 温柔     | 俏皮     | 严肃     |
+| ---- | -------- | -------- | -------- | -------- |
+| 女声 | 自然原声 | 温柔甜美 | 俏皮撒娇 | 知性严肃 |
+| 男声 | 自然原声 | 温和儒雅 | 幽默讨喜 | 冷峻威严 |
 
-### 官方演示和评测的边界
+**测试** 使用尚未保存的选项合成一段试听音频。试听和保存都不用挂断通话。保存后的日常语气和复刻音色性别从下一次播报起生效。当前连接仍沿用启动时的音色 ID 和凭证，切换这两项后，重新开启语音即可使用新配置。
 
-[千问团队演示页](https://qwenaudio.github.io/qwen-audio-3.1-realtime/#demos)提供一段 [81 秒的多人对话录音](https://qwenaudio.github.io/qwen-audio-3.1-realtime/assets/demo/multiparty_stereo_2.mp3)。开头几个人互相聊天，助手在有人向它发问后才于约第 29 秒开口。约第 38 秒有人插话，助手等对方说完再接话。[车载助手演示](https://qwenaudio.github.io/qwen-audio-3.1-realtime/assets/agent/smart-cockpit.mp4)在约 1 分 40 秒开始处理多站点路线。这里的导航由助手执行，和独立导航软件同时播报的条件有区别。
+设置页保存的值优先于环境变量。语音凭证和 API 访问密钥可以分别清空，清空后恢复环境变量提供的默认值。浏览器能看到 AppID 和 AccessKey ID，只能查询 Access Token 和 SecretAccessKey 是否已配置。Relay 将手动保存的设置写入 `$DATA_DIR/voice-config.json`（`0600`），不会把环境变量中的密钥写入文件。读取旧配置时，原有的 `jupiter` 预设会映射到对应的 `uranus` 音色，已停用的 `auto` 语气会转成 `natural`。复刻音色 ID 保持不变。
 
-[阿里团队技术报告，第 15–16 页，表 10 和 11](https://arxiv.org/pdf/2609.25176#page=15)中，Full-Duplex-Bench v1.5 的背景人声响应率从 3.0 的 73% 降到 3.1 的 13%。内部多人交互测试中，3.1 有 96% 的会话通过全部判断点。这些指标衡量何时回应。报告未给出单独启用声纹增强的对照，也没有报告导航与用户同时发声时用户原话的字错率。不能将结果换算成 Voice Pilot 的过滤率。
+## 一条会话中的数据流
 
-### 实时方案还需验证什么
+浏览器和 Relay 之间共用一条双向 WebSocket。二进制帧传单声道 `pcm_s16le` 音频，上行为 16 kHz，下行为 24 kHz。JSON 文本帧传递控制指令、草稿、会话状态和处理结果。识别、口语整编、语音合成分别调用独立的服务。
 
-1. **注册与隐私。** [客户端协议](https://help.aliyun.com/zh/model-studio/fun-audiochat-client-events)要求通过公网可访问的 URL 读取预录语音。可由 Relay 在用户明确选择云端增强后提供短时有效的签名 HTTPS 地址，注册结束或超时即撤销并清除副本，避免引入额外存储账号。这会改变第 3 节的本机录入约定。[百炼临时文件](https://help.aliyun.com/zh/model-studio/get-temporary-file-url)返回 `oss://` 链接，尚未确认声纹注册能读取它。
-2. **区分用户原话和模型回答。** [服务端协议](https://help.aliyun.com/zh/model-studio/qwen-audio-realtime-server-events)分别返回用户转写、环境音转写和模型回答。只把确认有效的 `conversation.item.input_audio_transcription.completed` 的 `transcript` 交给 Agent，按会话和 `item_id` 去重。忽略环境音、被撤回的轮次和模型输出。`modalities: ["text"]` 仍可触发模型生成文字回答。[智能轮次模式](https://help.aliyun.com/zh/model-studio/audio-realtime-websocket-access)下未见能同时保留声纹增强、完全关闭推理的参数。丢弃回复不会自动免除[推理费用](https://help.aliyun.com/zh/model-studio/model-pricing)。
-3. **适配连接生命周期。** 本地用模拟 WebSocket 回放北京和新加坡两套配置，各测注册成功、失败。给[现有客户端](../apps/relay/src/voice/bailian-asr.ts)只换模型名时，四次都在 `session.updated` 后立即发送缓存音频，模拟注册失败后仍接受最终转写。现有客户端用于普通 ASR，不处理云端注册。接入时要同时等会话就绪和本次声纹注册成功，超时或失败应暂停并语音提示，重连后重新注册。还应适配增量事件、无效轮次撤回和结束流程，以免最后一句被截断。
-4. **决定是否采用。** 先用有权使用的测试样本对照现有链路，分别回放单人、仅导航、仅歌曲、两人同声与短句接续。直接记录有效转写的漏字、串入的背景词、最后一句完整性、停说到出字的时间和实际用量。另测只由背景声发出指令时能否拦住。实验期间禁用真实 Agent 执行和审批。上述模拟只验证客户端行为，尚未向云端发送录音。
+### 浏览器音频
 
-### 各类接口的差异
+- 点耳机按钮时，浏览器在同一次操作中申请屏幕常亮、准备播放上下文并请求麦克风权限。无法申请常亮时仍可通话。支持音频会话 API 的设备在通话期间保持 `play-and-record`，各轮之间复用麦克风。
+- 采集端请求单声道、回声消除、降噪和自动增益控制。浏览器优先用 AudioWorklet 处理音频，受限时回退到 ScriptProcessor。必要时先重采样到 16 kHz，再按 20 ms 分帧。每帧包含 320 个 16 位小端样本，共 640 字节。
+- `PcmStreamPlayer` 按播放时钟排队播放 24 kHz 音频。播报共用一个 `GainNode`，默认增益为 `0.32`（约 `-10 dB`），缓解手机通话声道最低一档仍然过响的问题。声波取自衰减前的样本。播报期间继续收音，收到 `user_speech_started` 时立即清空已排队的音频。
+- 只有 `submitChatInput` 成功提交或入队后，浏览器才会播放约 82 ms 的 `D5 → A5` 确认短音。短音直接输出到已运行的播放上下文，不经过语音增益节点，也不改变声波和播报状态。听到短音表示指令已经提交或入队，任务进度以聊天记录为准。
+- 暂停会禁用麦克风轨道、停止上传并清空播放。继续时复用原设备。暂停期间若识别连接因空闲断开，Relay 会在恢复时重连并再次发送 `ready`。
 
-- **现用转写**中，[Relay](../apps/relay/src/voice/bailian-asr.ts) 给 `qwen3-asr-flash-realtime` 设置了 `server_vad`、阈值 0.8 和静音 1200 ms。[客户端事件](https://help.aliyun.com/zh/model-studio/qwen-asr-realtime-client-events)支持调节灵敏度和断句，或设 `turn_detection: null` 后手动 `commit`。未见传入目标声纹的字段。更高的阈值可能漏掉轻声指令。
-- **其他转写模型**中，[Qwen-Audio 3.1 ASR Streaming / Message](https://help.aliyun.com/zh/model-studio/real-time-speech-recognition-user-guide) 可选手持近讲的 `near_meeting_16k` 或车载免提的 `far_field_meeting_16k`。切换需适配[任务事件和二进制音频](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-streaming-client-events)。[AnalyticDB + Fun-ASR](https://help.aliyun.com/zh/analyticdb/analyticdb-for-mysql/realtime-asr-and-voiceprint) 可异步返回逐句声纹匹配结果，无法据此还原混在同一句中的两路语音。
-- **双工对话**方案中，[Qwen-Audio 3.0 / 3.1 Realtime](https://help.aliyun.com/zh/model-studio/fun-audiochat-client-events) 在 `smart_turn` 或 `smart_turn_v2` 下支持说话人增强。首次 `session.update` 的 `turn_detection.voiceprint_audio_urls` 需提供最多 5 个公网可访问的 16 kHz PCM/WAV 地址。[注册失败时对话仍会继续](https://help.aliyun.com/zh/model-studio/audio-realtime-websocket-access)，若要锁定需等 `voiceprint_audio_list.completed`。未验证对输入转写的过滤效果。[IMS AI 实时互动](https://help.aliyun.com/zh/ims/developer-reference/api-ice-2020-11-09-struct-aiagentconfig) 也有显式上传和通话中自动注册两种模式。两者都需要重新评估录音出端和会话协议。
+### 系统媒体控制与回到前台
 
-## 3. 录入时先验证提示语
+- **Android Chrome** 在开启语音时循环播放一段本地生成、音量极低的 WAV，通过 [Media Session](https://developer.chrome.com/blog/media-session) 提供通知栏、锁屏和耳机上的播放、暂停、停止及设备支持的挂断操作。循环音频不含麦克风录音。结束语音时释放音频和媒体控制。锁屏可能显示会话标题。
+- **iOS 与 iPadOS** 不播放额外的循环音频。页面重新可见或获得焦点时，若没有手动暂停，浏览器会尝试恢复被挂起或[中断的音频上下文](https://developer.mozilla.org/en-US/docs/Web/API/BaseAudioContext/state)。约 400 ms 后麦克风轨道仍静音或已结束时，系统会尝试替换麦克风输入，保留原 WebSocket。若浏览器拦截自动恢复，请按提示点 **重试**。
+- 系统音频焦点、浏览器权限和省电策略会影响后台运行。页面被冻结或回收后，无法保证持续收音和播报。临时离开且不希望上传声音时，请主动暂停。
 
-调研时，原型录入逻辑只要求至少 90 帧判为语音（1.8 秒）且声纹向量有效，没校验朗读内容。导航先开口就可能被当成本人。当时的原型约定录入音频留在本机。
+### Relay 和编程 Agent
 
-1. 建议先在本机排除削波、有效语音太短、首尾两段 CAM++ 向量明显不一致的录音。若用于第 4 节的 VoxLock，至少留出 3 秒清晰独白。以提示音结束为录入起点，失败就清空重录。阈值需用不同设备和口音校准。
-2. 保持本机录入可试 [`@sherpaw/kws`](https://github.com/moeru-ai/sherpaw/blob/main/packages/kws/README.md) 在 Worker 中依次检测“接下来”“我的声音”“今天的工作”。预先按词表编码发音，段尾给检测器补静音，按命中顺序判定。[中英模型](https://huggingface.co/moeru-ai/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20)约 13.08 MB，另需[独立 WASM 运行库](https://github.com/moeru-ai/sherpaw)，均标注 Apache-2.0。关键词只能降低误录概率，无法逐字校验、排除重放或证明全程只有一人。
-3. 若用户明确同意将录入音频送到百炼，可复用现有 Relay 单独转写一次，去标点和空白后比较整句编辑距离和关键词顺序。仅用最终结果判断是否重录，禁止进入聊天和指令处理。按[模型公开单价](https://help.aliyun.com/zh/model-studio/qwen3-asr-flash-realtime)估算，5 秒录音在北京地域约 0.00165 元，在新加坡地域约 0.0033 元。此路径会改变现有隐私约定。
+**连接与识别**
 
-## 4. 本机处理方案
+浏览器先连接 `/voice/realtime`。仅当首次握手在 `open` 前失败时，才尝试一次兼容路径 `/voice/asr`。两条路径与 `/client` 共用客户端令牌和 Origin 检查。反向代理需转发 WebSocket Upgrade，详见[安装模板](../scripts/lib/install-relay-render.sh)。
 
-- 针对**音乐和环境声**，可探测 [`voiceIsolation` 浏览器约束](https://w3c.github.io/mediacapture-extensions/#voiceisolation-constraint)，用 `getSettings()` 确认实际启用情况。它偏向主导人声，无法指定录入者。[GTCRN WASM](https://github.com/sapphi-red/gtcrn-wasm) 可作为普通降噪对照，需 SIMD 及 16 kHz、256 样本的帧缓冲。GTCRN 的结果见第 5 节，系统语音隔离仍待真机验证。
-- 对于**旁人单独插话**，[说话人分段](https://github.com/moeru-ai/sherpaw)只标记谁何时发言。[Nomo-pVAD](https://github.com/tuya/nomo-pvad/blob/master/README.zh-CN.md) 每 160 ms 输出目标在说话的概率，可试验能否缩短放行等待。上游提供约 35 MB 的 PyTorch 权重，另需 ERes2NetV2，未见现成浏览器包。两者均不输出分离后的音频。
-- 针对**同时说话**，本次验证 [VoxLock](https://github.com/arbazsiddiqui/voxlock)。其[流式实现](https://github.com/arbazsiddiqui/voxlock/blob/main/voxlock/core.py)用 48,000 个单声道浮点样本注册，产生专用的 `enroll_n`、`k`、`v`，不能直接传 CAM++ 向量。用 `stream(sample)` 从首帧开始提取，避免 `live()` 在自动注册前直通原音。建议在 μ-law 编码前处理，按提取结果判断起止和声纹，异常时停止发送并提示重试。
+Relay 将约 100 ms 的麦克风音频合为一包，发往豆包流式语音识别 SAUC 的 `/api/v3/sauc/bigmodel_async`。首包指定 `codec=raw`、`enable_nonstream=true`、`result_type=full`。握手使用默认资源时，遇到 `403` 会依次尝试 `volc.seedasr.sauc.concurrent`、`volc.bigasr.sauc.duration` 和 `volc.bigasr.sauc.concurrent`，并在内存中记住可用资源。浏览器收到 `ready` 表示识别服务已就绪，方舟和语音合成的可用性需分别验证。
 
-### VoxLock 的浏览器成本
+第一遍识别结果实时更新草稿，第二遍负责分句定稿。每帧可能包含多个 `utterances`，Relay 只提交新定稿的分句，并把剩余部分合为临时草稿。若第二遍将某个分句撤回为空，当前分句的临时文字随之清空，前面已定稿的内容仍保留。
 
-[上游演示](https://github.com/arbazsiddiqui/voxlock/blob/main/demo/worker.js)使用 ONNX Runtime Web 的 WASM 后端。[两份权重](https://huggingface.co/arbazsiddiqui/voxlock/tree/main/onnx/v2)合计 FP16 约 47.5 MiB，默认 INT8 约 74 MiB，运行库另计。演示收到整段录音后按最多 100 个 8 ms 步长分批运算，非跨源隔离页面只用一个线程。实时接入需在 Worker 中跨块保留循环网络状态和重叠相加缓冲，结束时排空尾帧。
+**停顿、发送与取消**
 
-[作者实测](https://github.com/arbazsiddiqui/voxlock#performance)的 24 ms 仅为算法延迟。Xeon 单线程、原生 INT8、20/40/80 ms 输入块的实时率（计算时间除以音频时长）为 1.10/0.77/0.61。应在目标手机浏览器上测持续实时率、首字延迟、峰值内存及发热。用同一批中文短指令分别混入纯音乐、歌词、导航和另一位说话人，另测仅背景发声，统计本人漏字、背景串词和误触发次数。英文通话基准不能替代这组测试。
+识别端的停顿窗口为 800 ms。配置了 API 访问密钥时，Relay 关闭识别端的 `enable_ddc`，保留原话供方舟结合上下文判断。分句定稿后通常再等 550 ms。若 Agent 正在执行任务或等待审批，且累计文本不超过 12 个字符，等待时间缩短到 200 ms。再次开口会取消计时或正在进行的整编请求，将下一段话与草稿合并。
 
-### 分发条件
+点 **发送** 会发送 `flush_pending`，跳过额外等待，要求本轮立即处理。若当前分句还未定稿，Relay 会等到终帧到达再处理。点 **取消** 会发送 `discard_pending`，取消计时和正在进行的整编，清空累计草稿，并忽略同一分句余下的识别帧，下一句照常接收。
 
-[VoxLock 模型卡](https://huggingface.co/arbazsiddiqui/voxlock)和代码标注 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)，分发时附许可证、保留相关署名和 [NOTICE](https://github.com/arbazsiddiqui/voxlock/blob/main/NOTICE)，注明修改。运行库另保留 MIT 声明，演示录音中有非商业授权素材，不随包分发。
+**方舟如何处理口述**
 
-[REAL-TSE](https://github.com/REAL-TSE/wesep-real-tse) 明确第三方参数沿用上游许可。[WeSpeaker ECAPA 模型卡](https://huggingface.co/Wespeaker/wespeaker-voxceleb-ecapa-tdnn512)标注 Apache-2.0，[WeSpeaker 预训练说明](https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md#model-license)对 VoxCeleb 权重写明 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。发布前需核对所用版本并保留来源、作者、许可证链接和改动说明。
+Relay 将累计原话放在 `<transcript>` 中，向 `doubao-seed-2-1-lite-260915` 发起一次独立的 JSON 请求。浏览器通过 `session_context` 同步 Agent 是否忙碌（`agentBusy`）、当前待确认事项（`pendingApproval`）、是否正在播报（`ttsPlaying`）和最近一条完整回复（`lastAssistantText`）。回复不超过 800 个 Unicode 码点时完整保留，超过时保留首尾各 400 个码点，中间用省略号分隔。Relay 将这些信息和是否手动发送（`forceDispatch`）一起放入 `<context>`。
 
-## 5. 本地对照实验
+| 方舟返回的动作     | 后续处理                                                                                                                                     |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dispatch`         | 清理口吃、填充音、改口时放弃的片段和混入的导航提示，结合上下文修正明显的同音误识。保留原始诉求、背景和代码标识符，按普通聊天消息提交或入队。 |
+| `incomplete`       | 话还没说完，保留草稿等下一句。手动发送时跳过这项等待。                                                                                       |
+| `ignore`           | 丢弃环境音、无意义的声音或明确作废的内容，不提交给 Agent。                                                                                   |
+| `resolve_approval` | 根据当前审批、计划或编号选项作答。审批内容已经变化时，旧回答不会应用到新卡片。                                                               |
+| `abort_agent`      | 向仍在执行任务的原会话发送 `session_worker_abort`。                                                                                          |
 
-这些结果来自开发机上的独立实验，产品尚未接入候选模型。没有采集用户录音或调用百炼。浏览器和本地识别器收到的是数字混音，未覆盖车厢回声、车机扬声器、蓝牙麦克风、系统回声消除或真实手机的发热降频。
+未配置完整的 API 访问密钥时，Relay 开启识别端的 `enable_ddc`，普通分句定稿后等 1200 ms 合并后续口述，再直接转交识别原文。方舟请求超时（4 秒）、调用失败或返回格式无效时，也会回退到原文。空白和纯标点不会发出。回退时没有方舟的语义判停、口头审批、中止任务或语气识别，请用屏幕上的相应控件。
 
-### 5.1 首次录入
+**回复播报与打断**
 
-在 Chromium 151 和 WebKit 26.5 中运行 [Sherpa-ONNX 中英关键词模型](https://k2-fsa.github.io/sherpa/onnx/kws/pretrained_models/index.html)（2025-12-20 版）和 `@sherpaw/kws@0.3.0` 的 WASM 内核。每次提供 40 ms 单声道音频，结束补 1 秒静音用于排空，按顺序检查第 3 节的三个关键词。两个引擎结果一致。
+Agent 完成回复后，浏览器略去长代码块、链接地址和部分排版符号，通过 `agent_event` 把播报文本交给 Relay。超过 3600 个字符的回复只取首尾两段播报，聊天里的原文保持完整。审批提示、进度和 `speak_text` 提醒也通过豆包双向流式语音合成 2.0 的 `/api/v3/tts/bidirection` 播放。官方 `uranus` 音色使用 `seed-tts-2.0`，复刻音色使用 `seed-icl-2.0`。
 
-| 输入                                   | 三个关键词均按顺序命中 |
-| -------------------------------------- | ---------------------: |
-| 合成语音完整朗读提示语                 |                  4 / 4 |
-| 仅音乐 9 段、导航 1 段、其他话语 22 段 |                 0 / 32 |
-| 朗读和歌曲同时播放，歌曲低 10 dB       |                  4 / 4 |
-| 朗读和歌曲同时播放，两路等响           |                  4 / 4 |
-| 朗读和导航同时播放，导航低 10 dB       |                  3 / 4 |
-| 朗读和导航同时播放，两路等响           |                  2 / 4 |
+自然原声不加语气指令。其他三档按音色性别选择 `context_texts`，将它写入 `additions` 的 JSON 字符串。复刻音色还会分别调整语速，温柔、俏皮、严肃对应的 `speech_rate` 为 `-8`、`-6`、`6`。若方舟识别到本轮明确指定的 `tone`，Relay 只在播报本轮最终回复（`agent_event` 的 `result`）时使用一次。审批、进度和系统提醒不会提前消耗它。新请求没有指定语气时，上轮未使用的要求随之清除。
 
-这能防住本轮只播放背景声导致的误录，仍会放过混音。将录音对半分，再用现有 CAM++ 比较首尾，干净朗读的相似度为 0.826–0.903，等响导航叠加朗读为 0.664–0.838。两组重叠，单一阈值会误判。没有真人朗读同一句提示语的数据，口音、语速、停顿和部分命中仍待验证。
+播报中且没有待发草稿时，Relay 按去掉标点、符号和空白后的字数判断何时打断。只有一个字的中间结果不会打断播报，第二遍将它撤回为空时也会继续播放。若单字定稿，Relay 立即交给方舟判断，判为 `ignore` 时继续播报，其余动作才触发打断。达到两个字时立即打断。没有方舟时，含文字或数字的单字定稿会按原文处理。
 
-独立下载的关键词模型和 WASM 分别为 13.08 MB、12.48 MB。加上原型声纹资源约 40.62 MB，合计约 66.2 MB（解压后，未计 JS）。只在用户主动启用声纹时准备，模型全部就绪再播放提示音。录入失败时用声音提示重读，自动回到等待朗读状态，期间暂停发送音频。
+**隐私边界**
 
-### 5.2 同时说话与音乐
+麦克风采集的声音会先经 Relay 传到火山引擎，旁人的说话声也可能在过滤前上传。启用方舟时，原始转写和上述上下文也会发给方舟。合成服务会收到审批提示和精简后的回复。请使用可信的 Relay，公网部署启用 HTTPS/WSS，配置 `RELAY_CLIENT_TOKEN` 和 `ALLOWED_ORIGINS`。在 `ALLOWED_ORIGINS` 中填写允许访问的网页来源，用逗号分隔，值应与浏览器发送的 Origin 完全一致。配置后，缺失或不匹配的 Origin 会被拒绝。
 
-每个场景使用同一批 19 段话，共 133 组输入，每组走三条路径。对照组为现有声纹锁定。另两组分别在语音活动检测前加 VoxLock 或 GTCRN，后续都使用仓库里的 WebRTC VAD、CAM++ 声纹判断和 μ-law 编解码。收集每段通过的帧，按顺序拼接交给本地 [SenseVoice INT8](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)（2025-09-09，zh，ITN 开启）识别。未模拟线上断句和网络传输。
+**启用数据目录时，Relay 默认保存未暂停时的麦克风原声。** 命令行启动时，未设置 `DATA_DIR` 会使用 `~/.dev-anywhere/relay-data`。若不希望落盘，请在启动 Relay 时显式设置 `DATA_DIR=""`。这会一并关闭 Relay 其他状态的持久化，设置页保存的语音配置也只在内存中生效。已有文件不会自动删除。
 
-- **合成指令**使用 macOS 的 Tingting、Meijia、Reed、Flo 各读三条相同的中文指令，原稿共 252 字。按删除、插入、替换之和除以原稿总字数计算字错率，忽略标点、空白和大小写，空结果计全漏。数值越低越好。
-- **真人录音**使用 [Sherpa-ONNX 的说话人示例](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)，三人各用独立录音注册，剩余七条用于测试。没有人工标注，用同一识别器对干净音频的输出共 101 字作为参照，右三列只表示与干净转写的差异率，不能当作真实字错率。
-- **背景声**用另一段真人录音、系统合成的导航，以及 [librosa 示例音频](https://github.com/librosa/librosa/blob/main/librosa/util/example_data/index.json)中的 Karissa Hobbs《Let's Go Fishin'》和 Kevin MacLeod 演奏的《糖梅仙子之舞》。采样率 16 kHz，背景提前 1 秒开始并多播放 2 秒。等响指各自片段的均方根幅度相等，低 10 dB 指背景均方根幅度约为人声的 32%。这不对应车机的音量刻度。
+| 文件                                       | 记录内容与保留方式                                                                                                                                                |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `$DATA_DIR/voice-turns.ndjson`             | 文件权限 `0600`。记录分句原文、累计草稿和最终动作。录音可用时，`wavFile` 给出相对路径。达到 2 MiB 后在下次写入时轮转，保留一份 `.1` 旧日志。                      |
+| `$DATA_DIR/voice-captures/*.wav`           | 未暂停时客户端上传的 16 kHz 单声道 PCM 录音，不含合成服务返回的播放音轨。每次分句定稿和关闭连接时更新 WAV 头中的音频长度。                                        |
+| `$DATA_DIR/voice-captures/*.frames.ndjson` | 与录音文件名相同、扩展名不同的时间线。首行记录会话标识、标题、`dialogId`、开始时间和录音路径。后续按 `offsetMs` 记录含 `result` 的原始识别帧和 `copilot_action`。 |
 
-| 场景         | 合成 · 现有 | 合成 · VoxLock | 合成 · GTCRN | 真人 · 现有 | 真人 · VoxLock | 真人 · GTCRN |
-| ------------ | ----------: | -------------: | -----------: | ----------: | -------------: | -----------: |
-| 安静         |        2.4% |           1.6% |         2.4% |        0.0% |           0.0% |         7.9% |
-| 导航等响     |       59.9% |          33.7% |        52.4% |       96.0% |           9.9% |        94.1% |
-| 导航低 10 dB |       28.2% |          13.9% |        22.6% |       34.7% |           8.9% |        32.7% |
-| 另一人等响   |       89.7% |          19.0% |        84.5% |       93.1% |          16.8% |        95.0% |
-| 歌曲等响     |       18.7% |          36.9% |        33.3% |       35.6% |          53.5% |        70.3% |
-| 歌曲低 10 dB |        2.4% |           7.5% |         4.0% |        4.0% |           7.9% |         1.0% |
-| 纯音乐等响   |       15.5% |          21.8% |        22.2% |        9.9% |          10.9% |         2.0% |
+`$DATA_DIR/voice-captures/` 目录权限为 `0700`，两类文件均为 `0600`。每次开始新录音时，Relay 按修改时间从旧到新成对清理文件，最多保留最近 30 组，总大小不超过 64 MiB。清理时会跳过正在写入的录音，两次清理之间也可能暂时超出限额。磁盘写入失败不会中断语音。
 
-**导航和旁人同时说话时，VoxLock 的改善最明显。** 合成指令与另一人等响时，现有链路 12 条有 9 条没有转写结果，加 VoxLock 后 12 条都有结果。等响导航下仍有 33.7% 字错率，离可靠执行指令还有距离。
+**取消** 只丢弃待发草稿，无法撤回已经上传或保存的声音。分享日志前请移除会话标题、原话、审批内容和路径中的敏感信息。录音可能包含旁人的声音，请先确认可以分享。
 
-**歌声会让同一个模型产生反效果。** 额外对照中，绕过本地语音活动和声纹判断，直接对整段做相同编解码与转写，等响歌曲下合成指令字错率从原始混音的 9.5% 增至提取后的 16.7%。恢复两项判断后分别是 18.7% 和 36.9%。提取本身与后续筛选都有影响，尚未分解两项判断各自的贡献。GTCRN 在纯音乐场景对两批语料影响方向不同，也不适合默认全量启用。
+## 验收与排障
 
-### 5.3 浏览器能否跟上
+建议在独立测试会话里检查以下行为。
 
-音质实验使用 VoxLock 1.3.1 的原生 ONNX Runtime，FP16 v2 权重、80 ms 一块、显式指定独立的录入样本，逐段排空尾帧。一个 2.98 秒的参考样本末尾补零至 3 秒，仅用于对照实验。GTCRN 使用 `@sapphi-red/gtcrn-wasm@0.0.3`，每帧 256 个样本，补齐并校正一帧延迟。
+1. 先点 **测试** 确认音色，再从聊天输入框旁的耳机按钮开启语音。口述一句话，在说完前点 **取消**，确认该句不会重新出现。再试一次，中途点 **发送**，检查聊天记录里只出现一条完整消息。
+2. 启用方舟后，分两次说完一个请求，检查两段内容是否合并。指定本轮语气，中途用语音回答审批，确认最终回复使用指定语气，下一轮恢复日常语气。
+3. 播报中开口补充，检查旧音频是否停止。切到另一个会话，确认浮窗或置顶小窗仍绑定原会话。检查暂停、恢复、切回前台和结束语音后麦克风的状态。
 
-性能另用 [VoxLock 上游 Worker](https://github.com/arbazsiddiqui/voxlock/blob/ece71a250e31c13b9a02700d51f65c0b8a8eae1e/demo/worker.js) 和[同版模型](https://huggingface.co/arbazsiddiqui/voxlock/tree/1df3074af3359070ec1c08d9627f3a28d711b9b9/onnx/v2)测试。改成每批 10 步（80 ms），传入 3 秒参考音，整段输入已在内存。Apple M4 Pro，单段 5.26 秒，两次运行，计入录入推理和重建，排除下载及加载。表中为每秒音频所需的计算秒数，超过 1 会积压。
+在仓库根目录可运行以下定向测试。Relay 集成测试使用本地模拟服务，无需云端密钥。
 
-| 桌面浏览器引擎 |    单线程 | 跨源隔离、四线程 |
-| -------------- | --------: | ---------------: |
-| Chromium 151   |      1.30 |        0.44–0.45 |
-| WebKit 26.5    | 1.40–1.43 |        0.46–0.47 |
+```sh
+pnpm --filter @dev-anywhere/shared build
+pnpm --filter @dev-anywhere/shared test src/schemas/__tests__/voice.test.ts src/schemas/__tests__/voice-stream.test.ts
+pnpm --filter @dev-anywhere/relay test src/voice/ src/__tests__/integration/voice-ws-auth.test.ts
+pnpm --filter @dev-anywhere/web exec vitest run src/components/chat/voice-pilot-controller.test.tsx src/voice/pcm-stream-player.test.ts
+bash scripts/deploy/install-relay-render.test.sh
+```
 
-[ONNX Runtime Web 多线程](https://onnxruntime.ai/docs/tutorials/web/env-flags-and-session-options.html)依赖浏览器能力及跨源隔离。模型 49.84 MB，演示版 WASM 11.25 MB，叠加现有声纹和关键词资源，合计约 127 MB（解压后，未计 JS）。不能根据这台桌面机的结果承诺 iPhone、安卓手机或后台运行的实时性。
+移动端测试需要已就绪的 Android 模拟器，在仓库根目录执行 `pnpm test:mobile -- e2e/mobile/voice-pilot.spec.ts`。
+
+桌面布局测试使用浏览器的 AudioWorklet 和合成音源。启动独立的 Web 开发服务，将 `WEB_URL` 设为它的地址。以下两段命令均从仓库根目录开始执行。
+
+```sh
+cd apps/web
+WEB_BASE_URL="$WEB_URL" pnpm exec playwright test --project=layout e2e/layout/voice-pilot.spec.ts
+```
+
+端到端录音验收会向指定的 Agent 会话发送任务。使用独立测试会话和不含隐私的录音。启动 Vite 前设置 `DEV_ANYWHERE_VOICE_FIXTURE` 为录音的绝对路径。在开发环境中，浏览器通过 `?voice-fixture=default` 选用录音。生产构建默认关闭这个入口。确保测试 Relay、Proxy 和目标 JSON 会话在线，并将 `WEB_URL` 与 `TEST_SESSION_ID` 设为对应值。要一并验收跨会话浮窗，将 `DEV_ANYWHERE_VOICE_FIXTURE_OTHER_SESSION_ID` 设为同一开发机上的另一个测试会话 ID。
+
+```sh
+cd apps/web
+WEB_BASE_URL="$WEB_URL" DEV_ANYWHERE_REAL_VOICE_FIXTURE_SMOKE=1 \
+  DEV_ANYWHERE_VOICE_FIXTURE_SESSION_ID="$TEST_SESSION_ID" \
+  pnpm exec playwright test --project=device-pc-real e2e/pc/real-voice-fixture.spec.ts
+```
+
+在浏览器控制台执行 `window.__devAnywhereVoicePilotDiagnostics?.snapshot()` 可以查看事件时序。要核对某次误识别，可按会话 ID 和时间定位 `voice-turns.ndjson` 中的 `asr_final` 和 `copilot_action`，比较 `rawTranscript`、`accumulatedTranscript` 和派发动作的 `text`。再按 `wavFile` 找到录音和对应时间线，对照 `result.utterances` 中的 `definite` 和 `additions.source`，区分第一遍流式结果（`stream`）和第二遍定稿（`two_pass`）。
+
+| 现象                              | 优先检查                                                                                                                   |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| 试听正常，但无法开始听写          | **测试** 只验证合成。检查浏览器麦克风权限、识别资源授权、WebSocket 升级、Origin 和客户端令牌。                             |
+| 已有 `ready`，没有 `source-ready` | 检查浏览器的麦克风权限、音频上下文或测试录音地址。                                                                         |
+| 有 `transcript-final`，没有派发   | 查看是空分句、`incomplete` 还是 `ignore`。检查草稿、待决审批和聊天队列。                                                   |
+| 口头审批被当成聊天消息            | 检查当前会话是否有待决审批、两项 API 访问密钥是否齐全，以及方舟临时令牌和模型调用权限。                                    |
+| 没听到回复                        | 依次核对 `agent-result-sent`、`tts-started`、`first-pcm` 和 `tts-finished`，再检查音色对应的合成资源、系统音量和输出设备。 |
+| 回到前台后没有声音输入            | 查看 `microphone-restored` 或 `microphone-needs-gesture`。按面板提示点 **重试**，并检查系统麦克风权限。                    |

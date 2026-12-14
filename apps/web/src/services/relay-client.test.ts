@@ -1096,202 +1096,110 @@ describe("RelayClient request handling", () => {
     await expect(promise).resolves.toEqual({ provider: "kimi", agentCli });
   });
 
-  it("reads the relay-local Voice Pilot config", async () => {
+  const voiceConfig = {
+    provider: "volcengine-doubao",
+    configured: true,
+    appId: "example",
+    hasAccessToken: true,
+    openApiAccessKeyId: "test-ak",
+    hasOpenApiSecretKey: true,
+    speaker: "S_demo",
+    speakerGender: "female",
+    speechStyle: "natural",
+    botName: "小助",
+    resourceId: "volc.seedasr.sauc.duration",
+  };
+
+  it("serializes spoken question answers using the same array as the Cursor card", () => {
     const { relay, ws } = createClient();
-    const promise = relay.requestVoiceConfig();
-    const requestId = sentRequestId(ws);
-
-    ws.emit({
-      type: "voice_config_response",
-      requestId: "other-request",
-      config: {
-        provider: "aliyun-bailian",
-        configured: false,
-        region: "intl",
-        asrModel: "wrong-asr",
-        ttsModel: "wrong-tts",
-        ttsVoice: "wrong-voice",
-        turnIdleSeconds: 4,
+    relay.sendControl({
+      type: "tool_approve",
+      sessionId: "session",
+      payload: {
+        toolId: "request",
+        cursorAnswer: {
+          type: "ask_question",
+          outcome: "answered",
+          answers: { q: { selectedOptionIds: ["two"] } },
+        },
       },
     });
-    ws.emit({
-      type: "voice_config_response",
-      requestId,
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanlingxin_v3.1",
-        turnIdleSeconds: 5,
+    expect(JSON.parse(ws.sent[0])).toEqual({
+      type: "tool_approve",
+      sessionId: "session",
+      payload: {
+        toolId: "request",
+        cursorAnswer: {
+          type: "ask_question",
+          outcome: "answered",
+          answers: [{ questionId: "q", selectedOptionIds: ["two"] }],
+        },
       },
-    });
-
-    expect(JSON.parse(ws.sent[0] ?? "{}")).toMatchObject({
-      type: "voice_config_request",
-      requestId,
-    });
-    await expect(promise).resolves.toEqual({
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanlingxin_v3.1",
-        turnIdleSeconds: 5,
-      },
-      error: undefined,
-      errorCode: undefined,
     });
   });
 
-  it("updates the relay-local Voice Pilot config without expecting the api key back", async () => {
+  it("reads the matching relay-local Voice Pilot config", async () => {
     const { relay, ws } = createClient();
-    const promise = relay.updateVoiceConfig({
-      apiKey: "sk-secret",
-      region: "cn",
-      asrModel: "qwen3-asr-flash-realtime",
-      ttsModel: "qwen-audio-3.1-tts-plus",
-      ttsVoice: "xunanchuan_v3.1",
-      turnIdleSeconds: 5,
-    });
+    const promise = relay.requestVoiceConfig();
     const requestId = sentRequestId(ws);
+    ws.emit({
+      type: "voice_config_response",
+      requestId: "other-request",
+      config: { ...voiceConfig, configured: false },
+    });
+    ws.emit({ type: "voice_config_response", requestId, config: voiceConfig });
+    expect(JSON.parse(ws.sent[0])).toEqual({ type: "voice_config_request", requestId });
+    await expect(promise).resolves.toMatchObject({ config: voiceConfig });
+  });
 
+  it("saves voice settings without echoing secrets", async () => {
+    const { relay, ws } = createClient();
+    const config = { accessToken: "test-token", openApiSecretKey: "test-only" };
+    const promise = relay.updateVoiceConfig(config);
+    const requestId = sentRequestId(ws);
     ws.emit({
       type: "voice_config_update_response",
       requestId,
       success: true,
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "xunanchuan_v3.1",
-        turnIdleSeconds: 5,
-      },
+      config: voiceConfig,
     });
-
-    expect(JSON.parse(ws.sent[0] ?? "{}")).toMatchObject({
-      type: "voice_config_update",
-      requestId,
-      config: {
-        apiKey: "sk-secret",
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "xunanchuan_v3.1",
-        turnIdleSeconds: 5,
-      },
-    });
-    await expect(promise).resolves.toEqual({
-      success: true,
-      config: {
-        provider: "aliyun-bailian",
-        configured: true,
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "xunanchuan_v3.1",
-        turnIdleSeconds: 5,
-      },
-      error: undefined,
-      errorCode: undefined,
-    });
+    expect(JSON.parse(ws.sent[0])).toEqual({ type: "voice_config_update", requestId, config });
+    await expect(promise).resolves.toEqual({ success: true, config: voiceConfig });
   });
 
-  it("reads dynamic Voice Pilot capabilities from relay", async () => {
+  it("previews custom voices with temporary OpenAPI settings", async () => {
     const { relay, ws } = createClient();
-    const promise = relay.requestVoiceCapabilities({ region: "cn" });
+    const config = { appId: "demo", openApiAccessKeyId: "preview", openApiSecretKey: "test-only" };
+    const promise = relay.requestVoiceCapabilities(config);
     const requestId = sentRequestId(ws);
-
-    ws.emit({
-      type: "voice_capabilities_response",
-      requestId,
-      capabilities: {
-        asrModels: [{ value: "asr-dynamic", label: "Dynamic ASR", source: "official" }],
-        ttsModels: [{ value: "tts-dynamic", label: "Dynamic TTS", source: "official" }],
-        ttsVoices: [
-          {
-            value: "voice-dynamic",
-            label: "动态音色 · 女",
-            gender: "female",
-            model: "tts-dynamic",
-            source: "official",
-          },
-        ],
-        fetchedAt: 1760000000000,
-      },
-    });
-
-    expect(JSON.parse(ws.sent[0] ?? "{}")).toMatchObject({
+    const capabilities = {
+      voices: [{ value: "S_demo", label: "豆姐", source: "custom" }],
+      supportsCustomSpeaker: true,
+    };
+    ws.emit({ type: "voice_capabilities_response", requestId, capabilities });
+    expect(JSON.parse(ws.sent[0])).toEqual({
       type: "voice_capabilities_request",
       requestId,
-      region: "cn",
+      config,
     });
-    await expect(promise).resolves.toEqual({
-      capabilities: {
-        asrModels: [{ value: "asr-dynamic", label: "Dynamic ASR", source: "official" }],
-        ttsModels: [{ value: "tts-dynamic", label: "Dynamic TTS", source: "official" }],
-        ttsVoices: [
-          {
-            value: "voice-dynamic",
-            label: "动态音色 · 女",
-            gender: "female",
-            model: "tts-dynamic",
-            source: "official",
-          },
-        ],
-        fetchedAt: 1760000000000,
-      },
-      error: undefined,
-      errorCode: undefined,
-    });
+    await expect(promise).resolves.toMatchObject({ capabilities });
   });
 
-  it("tests the relay-local Voice Pilot config with unsaved form values", async () => {
+  it("tests unsaved voice settings and returns real PCM metadata", async () => {
     const { relay, ws } = createClient();
-    const promise = relay.testVoiceConfig({
-      apiKey: "sk-secret",
-      region: "cn",
-      asrModel: "qwen3-asr-flash-realtime",
-      ttsModel: "qwen-audio-3.1-tts-plus",
-      ttsVoice: "longanlingxin_v3.1",
-    });
+    const config = { appId: "demo", accessToken: "test-only", speaker: "ICL_zh_demo" };
+    const promise = relay.testVoiceConfig(config);
     const requestId = sentRequestId(ws);
-
-    ws.emit({
-      type: "voice_config_test_response",
-      requestId,
+    const result = {
       success: true,
       audioBase64: "AQI=",
-      audioSampleRate: 16000,
+      audioSampleRate: 24000,
       audioEncoding: "pcm_s16le",
-      transcript: "语音助手测试",
-    });
-
-    expect(JSON.parse(ws.sent[0] ?? "{}")).toMatchObject({
-      type: "voice_config_test",
-      requestId,
-      config: {
-        apiKey: "sk-secret",
-        region: "cn",
-        asrModel: "qwen3-asr-flash-realtime",
-        ttsModel: "qwen-audio-3.1-tts-plus",
-        ttsVoice: "longanlingxin_v3.1",
-      },
-    });
-    await expect(promise).resolves.toEqual({
-      success: true,
-      audioBase64: "AQI=",
-      audioSampleRate: 16000,
-      audioEncoding: "pcm_s16le",
-      transcript: "语音助手测试",
-      error: undefined,
-      errorCode: undefined,
-    });
+      transcript: "你好，豆包实时语音已就绪。",
+    };
+    ws.emit({ type: "voice_config_test_response", requestId, ...result });
+    expect(JSON.parse(ws.sent[0])).toEqual({ type: "voice_config_test", requestId, config });
+    await expect(promise).resolves.toEqual(result);
   });
 
   it("waits for matching session history responses", async () => {

@@ -10,7 +10,7 @@ export class VoicePlaybackContextManager {
   constructor(private readonly createContext: AudioContextFactory = createBrowserAudioContext) {}
 
   get(): AudioContext {
-    this.context ??= this.createContext();
+    if (!this.context || this.context.state === "closed") this.context = this.createContext();
     return this.context;
   }
 
@@ -20,24 +20,7 @@ export class VoicePlaybackContextManager {
       await context.resume();
     }
     if (context.state !== "running") {
-      throw new Error("浏览器未允许播放 Voice Pilot 提示音");
-    }
-    return context;
-  }
-
-  async reactivateAfterCapture(): Promise<AudioContext> {
-    const context = this.get();
-    if (context.state === "closed") {
-      throw new Error("Voice Pilot 播放上下文已关闭");
-    }
-    if (context.state === "running") {
-      await context.suspend();
-    }
-    if (context.state !== "running") {
-      await context.resume();
-    }
-    if (context.state !== "running") {
-      throw new Error("浏览器未能恢复 Voice Pilot 音频输出");
+      throw new Error("浏览器未允许播放实时语音");
     }
     return context;
   }

@@ -908,6 +908,7 @@ describe("phase-machine explicit proxy removal", () => {
           historyNextBefore: null,
           historyLoading: false,
           workingToolName: "",
+          thinkingRevision: 0,
           pendingApprovals: [],
           cursorTodos: [],
           quotedMessage: null,

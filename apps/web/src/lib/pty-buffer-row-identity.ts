@@ -1,6 +1,6 @@
 import type { IDisposable, IMarker, Terminal } from "@xterm/xterm";
 
-export interface PtyBufferRowIdentityTracker {
+interface PtyBufferRowIdentityTracker {
   getOffset: () => number;
   dispose: () => void;
 }

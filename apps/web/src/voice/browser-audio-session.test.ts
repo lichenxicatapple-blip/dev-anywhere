@@ -2,35 +2,17 @@ import { describe, expect, it } from "vitest";
 import { VoiceAudioSessionManager } from "./browser-audio-session";
 
 describe("VoiceAudioSessionManager", () => {
-  it("maps voice phases to browser audio routes and restores the original route", () => {
-    const session = { type: "auto" };
-    const manager = new VoiceAudioSessionManager(() => session);
-
-    const lease = manager.acquire("playback");
-    expect(session.type).toBe("playback");
-
-    lease.setMode("capture");
-    expect(session.type).toBe("play-and-record");
-
-    lease.release();
-    expect(session.type).toBe("auto");
-  });
-
-  it("lets the most recently active lease control the route", () => {
+  it("retains the capture route throughout duplex playback, including a settings preview", () => {
     const session = { type: "auto" };
     const manager = new VoiceAudioSessionManager(() => session);
     const capture = manager.acquire("capture");
-    const settingsTest = manager.acquire("playback");
-
-    expect(session.type).toBe("playback");
-
-    capture.setMode("capture");
     expect(session.type).toBe("play-and-record");
-
+    const preview = manager.acquire("playback");
+    expect(session.type).toBe("play-and-record");
+    capture.release();
     capture.release();
     expect(session.type).toBe("playback");
-
-    settingsTest.release();
+    preview.release();
     expect(session.type).toBe("auto");
   });
 
@@ -38,7 +20,6 @@ describe("VoiceAudioSessionManager", () => {
     const manager = new VoiceAudioSessionManager(() => null);
     const lease = manager.acquire("playback");
 
-    expect(() => lease.setMode("capture")).not.toThrow();
     expect(() => lease.release()).not.toThrow();
   });
 
@@ -58,7 +39,7 @@ describe("VoiceAudioSessionManager", () => {
     const lease = manager.acquire("playback");
     rejectCapture = true;
 
-    expect(() => lease.setMode("capture")).toThrow("浏览器无法切换语音音频模式");
+    expect(() => manager.acquire("capture")).toThrow("浏览器无法切换语音音频模式");
     expect(session.type).toBe("playback");
 
     lease.release();

@@ -25,7 +25,7 @@ type TombstoneRoute = {
 
 type SnapshotRoute = PendingRoute | TombstoneRoute;
 
-export type SnapshotRouteRegistration =
+type SnapshotRouteRegistration =
   | "registered"
   | "duplicate"
   | "retry_due"
@@ -33,13 +33,13 @@ export type SnapshotRouteRegistration =
   | "client_capacity_exceeded"
   | "capacity_exceeded";
 
-export type SnapshotRouteResolution =
+type SnapshotRouteResolution =
   | { kind: "matched"; clientWs: WebSocket }
   | { kind: "stale_proxy" }
   | { kind: "tombstone" }
   | { kind: "unmatched" };
 
-export interface PtySnapshotRouteRegistryOptions {
+interface PtySnapshotRouteRegistryOptions {
   maxEntries?: number;
   maxPendingPerClient?: number;
   retryForwardIntervalMs?: number;

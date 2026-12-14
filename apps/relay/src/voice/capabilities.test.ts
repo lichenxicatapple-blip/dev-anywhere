@@ -1,207 +1,99 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createVoiceConfigStore } from "./config-store.js";
-import { createBailianVoiceCapabilitiesProvider } from "./capabilities.js";
+import { DOUBAO_OFFICIAL_VOICES } from "@dev-anywhere/shared";
+import { readVoiceCapabilities } from "./capabilities.js";
 
-describe("Bailian voice capabilities provider", () => {
-  it("returns bundled official ASR, TTS, and voice options when no API key is configured", async () => {
-    const fetchImpl = vi.fn(async (url: string) => {
-      throw new Error(`unexpected URL ${url}`);
-    });
-    const provider = createBailianVoiceCapabilitiesProvider({
-      fetchImpl,
-      now: () => 1760000000000,
-    });
+const credentials = {
+  appId: "demo",
+  openApiAccessKeyId: "test-only-access",
+  openApiSecretKey: "test-only-signing",
+};
+const now = new Date("2025-01-02T03:04:05.123Z");
 
-    const capabilities = await provider.read({
-      provider: "aliyun-bailian",
-      region: "cn",
-      asrModel: "ignored-asr",
-      ttsModel: "ignored-tts",
-      ttsVoice: "ignored-voice",
-      turnIdleSeconds: 3,
-    });
-
-    expect(fetchImpl).not.toHaveBeenCalled();
-    expect(capabilities.asrModels).toContainEqual({
-      value: "qwen3-asr-flash-realtime",
-      label: "Qwen3 ASR Flash Realtime",
-      source: "official",
-    });
-    expect(capabilities.ttsModels).toEqual([
-      {
-        value: "qwen-audio-3.1-tts-plus",
-        label: "Qwen Audio 3.1 TTS Plus",
-        source: "official",
-      },
-    ]);
-    expect(capabilities.ttsVoices.map(({ value }) => value)).toEqual([
-      "longanlingxin_v3.1",
-      "xunanchuan_v3.1",
-      "longanhuan_v3.1",
-      "longanfengyue_v3.1",
-    ]);
-    expect(capabilities.fetchedAt).toBe(1760000000000);
-  });
-
-  it("shows private aliases only in Beijing and matches them by full ID after refresh", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "dev-anywhere-alias-"));
-    try {
-      const id = "qwen-audio-3.1-tts-plus-sample-123456";
-      writeFileSync(join(dataDir, "voice-aliases.json"), JSON.stringify({ "demo-v1": id }));
-      const config = createVoiceConfigStore().readSecret();
-      const fetchImpl = vi.fn(async () =>
-        Response.json({
-          output: {
-            voice_list: [
-              { voice_id: id, status: "OK", target_model: config.ttsModel },
-              { voice_id: id, status: "OK" },
-              { voice_id: id + "b", status: "OK" },
-              { voice_id: id + "c", status: "DEPLOYING" },
-              { voice_id: id + "d", status: "OK", target_model: "qwen-audio-3.1-tts-flash" },
-              { voice_id: "qwen-audio-3.1-tts-flash-other-123456", status: "OK" },
-              { voice_id: "unknown", status: "OK" },
-            ],
-          },
-        }),
-      );
-      const provider = createBailianVoiceCapabilitiesProvider({ dataDir, fetchImpl });
-      const local = await provider.read(config);
-      expect(
-        local.ttsVoices.filter((v) => v.model === config.ttsModel && v.source === "official"),
-      ).toHaveLength(4);
-      expect(local.ttsVoices).toContainEqual({
-        model: config.ttsModel,
-        label: "demo-v1 · 自定义 · 待验证",
-        source: "custom",
-        value: id,
+describe("Doubao voice catalog", () => {
+  it.each(["appId", "openApiAccessKeyId", "openApiSecretKey"])(
+    "stays offline without %s",
+    async (key) => {
+      const fetchImpl = vi.fn<typeof fetch>();
+      const config = { ...credentials, [key]: "" };
+      const result = await readVoiceCapabilities(config, { fetchImpl, now });
+      expect(result).toEqual({
+        voices: DOUBAO_OFFICIAL_VOICES,
+        supportsCustomSpeaker: true,
+        fetchedAt: now.getTime(),
       });
-      const international = await provider.read({ ...config, region: "intl" });
-      expect(international.ttsVoices.some((v) => v.value === id)).toBe(false);
+      result.voices.pop();
+      expect((await readVoiceCapabilities(config, { fetchImpl })).voices).toHaveLength(4);
       expect(fetchImpl).not.toHaveBeenCalled();
-      const current = await provider.read({ ...config, apiKey: "sk-test" });
-      expect(current.ttsVoices.filter((v) => v.source === "custom")).toEqual([
-        { model: config.ttsModel, label: "demo-v1 · 自定义", source: "custom", value: id },
-        {
-          model: config.ttsModel,
-          label: "sample-123456b · 自定义",
-          source: "custom",
-          value: id + "b",
-        },
-      ]);
-      fetchImpl.mockResolvedValueOnce(Response.json({ output: { voice_list: [] } }));
-      expect(
-        (await provider.read({ ...config, apiKey: "different" })).ttsVoices.some(
-          (v) => v.value === id,
-        ),
-      ).toBe(false);
-    } finally {
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 
-  it("paginates a workspace catalog before filtering by status and model", async () => {
-    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
-      const { input } = JSON.parse(String(init.body));
-      const voice_list =
-        input.page_index === 0
-          ? Array.from({ length: 100 }, () => ({ status: "DEPLOYING" }))
-          : [{ voice_id: "qwen-audio-3.1-tts-plus-test-abcdef", status: "OK" }];
-      return Response.json({ output: { voice_list } });
-    });
-    const provider = createBailianVoiceCapabilitiesProvider({
-      fetchImpl,
-      baseUrl: "https://workspace.cn-beijing.maas.aliyuncs.com/api/v1/",
-    });
-    const result = await provider.read({
-      ...createVoiceConfigStore().readSecret(),
-      apiKey: "sk-test",
-    });
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(fetchImpl.mock.calls[0][0]).toBe(
-      "https://workspace.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/tts/customization",
-    );
-    expect(result.ttsVoices.at(-1)).toMatchObject({
-      model: "qwen-audio-3.1-tts-plus",
-      source: "custom",
-      value: "qwen-audio-3.1-tts-plus-test-abcdef",
-    });
-  });
-
-  it("requests ready cloned and designed voices with the configured key", async () => {
-    const fetchImpl = vi.fn(async (_url: string, _init: RequestInit) =>
+  it("signs the exact JSON request and appends unique, usable custom voices", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       Response.json({
-        output: {
-          voice_list: [
-            {
-              voice_id: "qwen-audio-3.1-tts-plus-vd-review-abc123",
-              status: "OK",
-              voice_prompt: "沉稳的代码审查助手",
-            },
-            { voice_id: "qwen-audio-3.1-tts-plus-demo-abc123", status: "OK" },
-            { voice_id: "cosyvoice-v3.5-plus-myvoice-abc123", status: "OK" },
+        Result: {
+          Statuses: [
+            { SpeakerID: "S_demo", Alias: " 豆姐 ", State: "Active" },
+            { SpeakerID: "S_demo", State: "Active" },
+            { SpeakerID: "ICL_zh_example", Alias: " ", State: "Success" },
+            { SpeakerID: DOUBAO_OFFICIAL_VOICES[0].value, State: "Success" },
+            { SpeakerID: "not/valid", State: "Active" },
+            null,
+            {},
+            ...["Expired", "Reclaimed", "Training", "Unknown"].map((State) => ({
+              SpeakerID: "S_" + State,
+              State,
+            })),
           ],
         },
       }),
     );
-    const provider = createBailianVoiceCapabilitiesProvider({ fetchImpl });
-    const capabilities = await provider.read({
-      ...createVoiceConfigStore().readSecret(),
-      apiKey: "sk-test",
-    });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchImpl.mock.calls[0];
-    expect(url).toBe("https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization");
-    expect(init.method).toBe("POST");
-    expect(init.headers).toMatchObject({ Authorization: "Bearer sk-test" });
-    expect(JSON.parse(String(init.body))).toMatchObject({
-      model: "voice-enrollment",
-      input: { action: "list_voice" },
-    });
-    expect(capabilities.ttsVoices.filter((voice) => voice.source === "custom")).toEqual([
+    const result = await readVoiceCapabilities(credentials, { fetchImpl, now });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://open.volcengineapi.com/?Action=ListMegaTTSTrainStatus&Version=2023-11-07",
       {
-        value: "qwen-audio-3.1-tts-plus-vd-review-abc123",
-        label: "vd-review-abc123 · 自定义 · 沉稳的代码审查助手",
-        model: "qwen-audio-3.1-tts-plus",
-        source: "custom",
+        method: "POST",
+        body: '{"AppID":"demo"}',
+        redirect: "error",
+        signal: expect.any(AbortSignal),
+        headers: {
+          Host: "open.volcengineapi.com",
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Date": "20250102T030405Z",
+          "X-Content-Sha256": "6271eb5db6a1258633ee32e6f19bd579c22b9394553307b59b562f41e92d7ffc",
+          Authorization:
+            "HMAC-SHA256 Credential=test-only-access/20250102/cn-beijing/speech_saas_prod/request, SignedHeaders=content-type;host;x-content-sha256;x-date, Signature=bc935da9827de8e79856574717013420fa526bfbbcf19437aa616606e44cf7ce",
+        },
       },
-      {
-        value: "qwen-audio-3.1-tts-plus-demo-abc123",
-        label: "demo-abc123 · 自定义",
-        model: "qwen-audio-3.1-tts-plus",
-        source: "custom",
-      },
+    );
+    expect(result.voices).toEqual([
+      ...DOUBAO_OFFICIAL_VOICES,
+      { value: "S_demo", label: "豆姐", source: "custom" },
+      { value: "ICL_zh_example", label: "ICL_zh_example", source: "custom" },
     ]);
+    expect(result.customVoicesUnavailable).toBeUndefined();
   });
 
-  it("keeps bundled official choices when the custom voice API is unavailable", async () => {
-    const fetchImpl = vi.fn(async () => new Response("down", { status: 503 }));
-    const provider = createBailianVoiceCapabilitiesProvider({
-      fetchImpl,
-      now: () => 1760000000000,
-    });
-
-    const capabilities = await provider.read({
-      provider: "aliyun-bailian",
-      apiKey: "sk-test",
-      region: "cn",
-      asrModel: "ignored-asr",
-      ttsModel: "ignored-tts",
-      ttsVoice: "ignored-voice",
-      turnIdleSeconds: 3,
-    });
-
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(capabilities.customVoicesUnavailable).toBe(true);
-    expect(capabilities.ttsModels.length).toBeGreaterThan(0);
-    expect(capabilities.ttsVoices).toContainEqual({
-      value: "longanlingxin_v3.1",
-      label: "龙安灵心 · 女",
-      gender: "female",
-      model: "qwen-audio-3.1-tts-plus",
-      source: "official",
-    });
+  it("distinguishes empty lists from transport, metadata, HTTP and format errors", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ Result: { Statuses: [] } }))
+      .mockRejectedValueOnce(new Error("test-only-signing"))
+      .mockResolvedValueOnce(
+        Response.json({ ResponseMetadata: { Error: {} }, Result: { Statuses: [] } }),
+      )
+      .mockResolvedValueOnce(new Response("", { status: 403 }))
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(new Response("malformed"));
+    expect(
+      (await readVoiceCapabilities(credentials, { fetchImpl })).customVoicesUnavailable,
+    ).toBeUndefined();
+    for (let i = 0; i < 5; ++i) {
+      expect(await readVoiceCapabilities(credentials, { fetchImpl, now })).toEqual({
+        voices: DOUBAO_OFFICIAL_VOICES,
+        supportsCustomSpeaker: true,
+        fetchedAt: now.getTime(),
+        customVoicesUnavailable: true,
+      });
+    }
   });
 });

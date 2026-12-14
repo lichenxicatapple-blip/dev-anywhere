@@ -3,7 +3,7 @@ interface PtyTransportAttachSchedulerOptions {
   cancel?: (handle: number) => void;
 }
 
-export interface PtyTransportAttachScheduler {
+interface PtyTransportAttachScheduler {
   enqueue: (key: string, priority: "active" | "background", attach: () => void) => () => void;
   dispose: () => void;
 }

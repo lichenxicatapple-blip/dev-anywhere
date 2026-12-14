@@ -3,7 +3,7 @@ import type { RelayClient } from "@/services/relay-client";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
 
-export type SessionHistoryLoadResult =
+type SessionHistoryLoadResult =
   | { status: "loaded"; sessions: HistorySession[] }
   | { status: "failed"; error: unknown }
   | { status: "stale" }

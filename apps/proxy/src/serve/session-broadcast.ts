@@ -14,7 +14,7 @@ const ACTIVITY_STATUS_PUSH_INTERVAL_MS = 15_000;
 type SessionListEntry = SessionListPayload["sessions"][number];
 type SessionSyncEntry = ControlMessage<"session_sync">["sessions"][number];
 
-export function toSessionListPayload(s: SessionInfo): SessionListEntry {
+function toSessionListPayload(s: SessionInfo): SessionListEntry {
   const common = {
     sessionId: s.id,
     state: s.state,

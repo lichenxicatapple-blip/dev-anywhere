@@ -406,6 +406,20 @@ describe("MessageBubble", () => {
     expect(body?.style.fontSize).toBe("18px");
   });
 
+  it("opens a local file URI in the image preview on the first click", async () => {
+    const name = "JEPA-vs-Transformer-架构对比.png";
+    const text = "[" + name + "](file:///Users/cat/" + name + ")";
+    render(
+      <MediaPreviewProvider sessionId="s1">
+        <MessageBubble message={makeMessage({ role: "assistant", text })} />
+      </MediaPreviewProvider>,
+    );
+    const button = screen.getByRole("button", { name: "预览 /Users/cat/" + name });
+    expect(button).toHaveAttribute("data-slot", "inline-image-preview-link");
+    fireEvent.click(button);
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  });
+
   it("renders image preview links for local image paths", () => {
     render(
       <MediaPreviewProvider sessionId="s1">

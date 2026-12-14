@@ -1,13 +1,13 @@
-export type VoicePilotDiagnosticScope =
+type VoicePilotDiagnosticScope =
   | "runtime"
-  | "state-machine"
+  | "realtime"
   | "asr"
   | "capture"
   | "tts"
   | "playback"
   | "audio-session";
 
-export type VoicePilotDiagnosticDetails = Record<string, string | number | boolean | null>;
+type VoicePilotDiagnosticDetails = Record<string, string | number | boolean | null>;
 
 interface VoicePilotDiagnosticEvent {
   sequence: number;
@@ -21,7 +21,7 @@ interface VoicePilotDiagnosticEvent {
   details?: VoicePilotDiagnosticDetails;
 }
 
-export interface VoicePilotDiagnosticInput {
+interface VoicePilotDiagnosticInput {
   sessionId: string;
   scope: VoicePilotDiagnosticScope;
   event: string;

@@ -67,7 +67,7 @@ function readProtoVarint(root: Uint8Array, offset: number): { value: number; nex
   return null;
 }
 
-export function parseCursorRoot(root: Uint8Array): { blobIds: string[]; inlineJson: unknown[] } {
+function parseCursorRoot(root: Uint8Array): { blobIds: string[]; inlineJson: unknown[] } {
   const blobIds: string[] = [];
   const inlineJson: unknown[] = [];
   let offset = 0;
@@ -193,7 +193,7 @@ function cursorUserTextHasConversation(rawText: string): boolean {
   );
 }
 
-export function cursorRecordHasConversation(record: unknown): boolean {
+function cursorRecordHasConversation(record: unknown): boolean {
   const parsed = asRecord(record);
   if (!parsed || typeof parsed.role !== "string") return false;
   if (parsed.role === "assistant" || parsed.role === "tool") return true;
@@ -219,7 +219,7 @@ function appendConversationRecord(records: unknown[], seenIds: Set<string>, reco
   records.push(record);
 }
 
-export function readCursorConversationRecordsFromStore(storePath: string): unknown[] {
+function readCursorConversationRecordsFromStore(storePath: string): unknown[] {
   const db = openCursorStore(storePath);
   if (!db) return [];
   try {

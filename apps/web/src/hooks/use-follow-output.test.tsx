@@ -108,11 +108,19 @@ describe("useFollowOutput", () => {
   });
 
   it("keeps an explicit local-send follow locked until the user interacts", async () => {
-    const { getByTestId } = render(<FollowOutputHarness />);
+    let followStream!: () => void;
+    const { getByTestId } = render(
+      <FollowOutputHarness
+        onCallback={(callback) => {
+          followStream = callback;
+        }}
+      />,
+    );
     const scroll = getByTestId("scroll");
     fireEvent.click(getByTestId("lock-follow"));
 
     act(() => {
+      followStream();
       setScrollMetrics(scroll, { scrollTop: 100, clientHeight: 100, scrollHeight: 240 });
       scroll.dispatchEvent(new Event("scroll"));
     });

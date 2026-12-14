@@ -4,7 +4,7 @@ export type ProcessProbeResult =
   | { status: "permission-denied"; code: "EPERM"; message: string }
   | { status: "unknown"; code?: string; message: string };
 
-export function getErrnoCode(err: unknown): string | undefined {
+function getErrnoCode(err: unknown): string | undefined {
   if (err && typeof err === "object" && "code" in err) {
     const code = (err as NodeJS.ErrnoException).code;
     return typeof code === "string" ? code : undefined;

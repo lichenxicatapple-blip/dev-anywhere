@@ -9,4 +9,7 @@ unset NO_COLOR FORCE_COLOR
 # Unit tests must not inherit provider overrides from the developer's active shell/session.
 # Tests that exercise custom binaries set these variables explicitly inside their own process.
 unset CLAUDE_BIN CODEX_BIN KIMI_BIN CURSOR_BIN AGY_BIN GROK_BIN
+# Tests launched inside an Agent session must not inherit its delegation identity.
+unset DEV_ANYWHERE_DELEGATE_CONTEXT DEV_ANYWHERE_DELEGATE_SOCKET \
+  DEV_ANYWHERE_DELEGATE_SESSION DEV_ANYWHERE_DELEGATE_PROOF
 exec vitest run "$@"

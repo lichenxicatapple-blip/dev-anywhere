@@ -1,35 +1,80 @@
 import { z } from "zod";
 
-export const voiceProviderValues = ["aliyun-bailian"] as const;
-export const voiceRegionValues = ["cn", "intl"] as const;
+export const voiceProviderValues = ["volcengine-doubao"] as const;
 export const voiceOptionSourceValues = ["official", "custom"] as const;
 export const voiceOptionGenderValues = ["male", "female", "unknown"] as const;
+
+export const DOUBAO_DEFAULT_RESOURCE_ID = "volc.seedasr.sauc.duration";
+export const DOUBAO_DEFAULT_SPEAKER = "zh_female_vv_uranus_bigtts";
+export const DOUBAO_DEFAULT_BOT_NAME = "小助";
+
+export const voiceSpeechStyleValues = ["natural", "gentle", "playful", "serious"] as const;
+export type VoiceSpeechStyle = (typeof voiceSpeechStyleValues)[number];
+export const DOUBAO_DEFAULT_SPEECH_STYLE: VoiceSpeechStyle = "natural";
+export const voiceSpeakerGenderValues = ["female", "male"] as const;
+export type VoiceSpeakerGender = (typeof voiceSpeakerGenderValues)[number];
+
+type SpeechStyleOption = { value: VoiceSpeechStyle; label: string };
+const naturalStyle: SpeechStyleOption = {
+  value: "natural",
+  label: "自然原声",
+};
+const stylesByGender: Record<VoiceSpeakerGender, readonly SpeechStyleOption[]> = {
+  female: [
+    naturalStyle,
+    { value: "gentle", label: "温柔甜美" },
+    { value: "playful", label: "俏皮撒娇" },
+    { value: "serious", label: "知性严肃" },
+  ],
+  male: [
+    naturalStyle,
+    { value: "gentle", label: "温和儒雅" },
+    { value: "playful", label: "幽默讨喜" },
+    { value: "serious", label: "冷峻威严" },
+  ],
+};
+
+export function getDoubaoSpeechStyles(gender: VoiceSpeakerGender) {
+  return stylesByGender[gender];
+}
+
+export const DOUBAO_SPEECH_STYLES = getDoubaoSpeechStyles("female");
 
 export const VoiceProviderConfigSchema = z.object({
   provider: z.enum(voiceProviderValues),
   configured: z.boolean(),
-  apiKeyFromEnv: z.boolean().optional(),
-  region: z.enum(voiceRegionValues),
-  asrModel: z.string().min(1),
-  ttsModel: z.string().min(1),
-  ttsVoice: z.string().min(1),
-  turnIdleSeconds: z.number().int().positive().safe().default(3),
-  // 密钥及其写入操作不属于可公开的配置描述。
-  apiKey: z.never().optional(),
-  clearApiKey: z.never().optional(),
+  credentialsFromEnv: z.boolean().optional(),
+  appId: z.string(),
+  hasAccessToken: z.boolean(),
+  openApiAccessKeyId: z.string().default(""),
+  hasOpenApiSecretKey: z.boolean().default(false),
+  openApiFromEnv: z.boolean().optional(),
+  openApiSecretKey: z.never().optional(),
+  clearOpenApiCredentials: z.never().optional(),
+  speaker: z.string().min(1),
+  speakerGender: z.enum(voiceSpeakerGenderValues).default("female"),
+  speechStyle: z.enum(voiceSpeechStyleValues).default(DOUBAO_DEFAULT_SPEECH_STYLE),
+  botName: z.string().min(1),
+  resourceId: z.string().min(1),
+  accessToken: z.never().optional(),
+  clearCredentials: z.never().optional(),
 });
 export type VoiceProviderConfig = z.infer<typeof VoiceProviderConfigSchema>;
 
 export const VoiceConfigUpdateSchema = z
   .object({
     provider: z.enum(voiceProviderValues).optional(),
-    apiKey: z.string().min(1).optional(),
-    clearApiKey: z.boolean().optional(),
-    region: z.enum(voiceRegionValues).optional(),
-    asrModel: z.string().min(1).optional(),
-    ttsModel: z.string().min(1).optional(),
-    ttsVoice: z.string().min(1).optional(),
-    turnIdleSeconds: z.number().int().positive().safe().optional(),
+    appId: z.string().trim().optional(),
+    accessToken: z.string().trim().min(1).optional(),
+    clearCredentials: z.boolean().optional(),
+    openApiAccessKeyId: z.string().trim().optional(),
+    openApiSecretKey: z.string().trim().min(1).optional(),
+    clearOpenApiCredentials: z.boolean().optional(),
+    speakerGender: z.enum(voiceSpeakerGenderValues).optional(),
+    speechStyle: z.enum(voiceSpeechStyleValues).optional(),
+    speaker: z.string().trim().min(1).max(128).optional(),
+    botName: z.string().trim().min(1).max(24).optional(),
+    resourceId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 export type VoiceConfigUpdate = z.infer<typeof VoiceConfigUpdateSchema>;
@@ -39,74 +84,69 @@ export const VoiceOptionSchema = z.object({
   label: z.string().min(1),
   description: z.string().min(1).optional(),
   gender: z.enum(voiceOptionGenderValues).optional(),
-  age: z.string().min(1).optional(),
-  model: z.string().min(1).optional(),
   source: z.enum(voiceOptionSourceValues),
 });
 export type VoiceOption = z.infer<typeof VoiceOptionSchema>;
 
-export const VoiceCapabilitiesSchema = z.object({
-  asrModels: z.array(VoiceOptionSchema),
-  ttsModels: z.array(VoiceOptionSchema),
-  ttsVoices: z.array(VoiceOptionSchema),
-  customVoicesUnavailable: z.boolean().optional(),
-  fetchedAt: z.number().optional(),
-});
-export type VoiceCapabilities = z.infer<typeof VoiceCapabilitiesSchema>;
-
-// Official snapshot from Alibaba Cloud Bailian docs, captured 2026-05-18.
-// Alibaba does not currently expose a clean API-key-scoped catalog endpoint for these system models.
-const BUNDLED_BAILIAN_ASR_MODELS: VoiceOption[] = [
+export const DOUBAO_OFFICIAL_VOICES: VoiceOption[] = [
   {
-    value: "qwen3-asr-flash-realtime",
-    label: "Qwen3 ASR Flash Realtime",
+    value: DOUBAO_DEFAULT_SPEAKER,
+    label: "VV",
+    description: "灵动女声",
+    gender: "female",
     source: "official",
   },
   {
-    value: "qwen3-asr-flash-realtime-2026-02-10",
-    label: "Qwen3 ASR Flash Realtime · 2026-02-10",
+    value: "zh_female_xiaohe_uranus_bigtts",
+    label: "小荷",
+    description: "温柔女声",
+    gender: "female",
     source: "official",
   },
   {
-    value: "qwen3-asr-flash-realtime-2025-10-27",
-    label: "Qwen3 ASR Flash Realtime · 2025-10-27",
+    value: "zh_male_m191_uranus_bigtts",
+    label: "云舟",
+    description: "沉稳男声",
+    gender: "male",
+    source: "official",
+  },
+  {
+    value: "zh_male_taocheng_uranus_bigtts",
+    label: "小天",
+    description: "清爽男声",
+    gender: "male",
     source: "official",
   },
 ];
 
-export const QWEN_TTS_PLUS = "qwen-audio-3.1-tts-plus";
-export const QWEN_TTS_DEFAULT_VOICE = "longanlingxin_v3.1";
-
-// https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list
-const QWEN_PLUS_VOICES: VoiceOption[] = (
-  [
-    { value: QWEN_TTS_DEFAULT_VOICE, label: "龙安灵心 · 女", gender: "female" },
-    { value: "xunanchuan_v3.1", label: "许南川 · 男", gender: "male" },
-    { value: "longanhuan_v3.1", label: "龙安欢 · 女", gender: "female" },
-    { value: "longanfengyue_v3.1", label: "龙安风悦 · 女", gender: "female" },
-  ] as const
-).map((voice) => ({ ...voice, model: QWEN_TTS_PLUS, source: "official" }));
-
-export function isQwenPlusCustomVoice(voice: string): boolean {
-  const prefix = QWEN_TTS_PLUS + "-";
-  return (
-    voice.startsWith(prefix) && /^[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)+$/.test(voice.slice(prefix.length))
-  );
+export function resolveDoubaoSpeakerGender(
+  speaker: string,
+  fallback: VoiceSpeakerGender = "female",
+): VoiceSpeakerGender {
+  const gender = DOUBAO_OFFICIAL_VOICES.find((v) => v.value === speaker)?.gender;
+  return gender === "male" || gender === "female" ? gender : fallback;
 }
 
-export function isQwenPlusVoice(voice: string): boolean {
-  return QWEN_PLUS_VOICES.some((option) => option.value === voice) || isQwenPlusCustomVoice(voice);
+export function isDoubaoOfficialVoice(speaker: string): boolean {
+  return DOUBAO_OFFICIAL_VOICES.some((voice) => voice.value === speaker);
 }
 
-function cloneVoiceOption(option: VoiceOption): VoiceOption {
-  return { ...option };
+export function isValidDoubaoSpeaker(speaker: string): boolean {
+  return isDoubaoOfficialVoice(speaker) || /^[A-Za-z0-9._:-]{1,128}$/.test(speaker);
 }
 
-export function createBundledBailianVoiceCapabilities(fetchedAt?: number): VoiceCapabilities {
+export const VoiceCapabilitiesSchema = z.object({
+  voices: z.array(VoiceOptionSchema),
+  supportsCustomSpeaker: z.boolean().default(true),
+  fetchedAt: z.number().optional(),
+  customVoicesUnavailable: z.boolean().optional(),
+});
+export type VoiceCapabilities = z.infer<typeof VoiceCapabilitiesSchema>;
+
+export function createBundledDoubaoVoiceCapabilities(fetchedAt?: number): VoiceCapabilities {
   return {
-    asrModels: BUNDLED_BAILIAN_ASR_MODELS.map(cloneVoiceOption),
-    ttsModels: [{ value: QWEN_TTS_PLUS, label: "Qwen Audio 3.1 TTS Plus", source: "official" }],
-    ttsVoices: QWEN_PLUS_VOICES.map(cloneVoiceOption),
-    ...(typeof fetchedAt === "number" ? { fetchedAt } : {}),
+    voices: DOUBAO_OFFICIAL_VOICES.map((voice) => ({ ...voice })),
+    supportsCustomSpeaker: true,
+    ...(fetchedAt === undefined ? {} : { fetchedAt }),
   };
 }

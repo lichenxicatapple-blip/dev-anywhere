@@ -217,6 +217,34 @@ describe("summarizeClaudeToolActivity", () => {
     );
   });
 
+  it("summarizes ACP and Antigravity tool payloads cleanly in Chinese", () => {
+    expect(
+      summarizeClaudeToolActivity("read_file", {
+        Path: "/Users/demo/docs/report.md",
+      }),
+    ).toBe("读取文件：/Users/demo/docs/report.md");
+    expect(
+      summarizeClaudeToolActivity("Read", {
+        locations: [{ path: "/Users/demo/notes/summary.md" }],
+      }),
+    ).toBe("读取文件：/Users/demo/notes/summary.md");
+    expect(
+      summarizeClaudeToolActivity("search_web", {
+        query: "Minima M4 technical report",
+      }),
+    ).toBe("网页搜索：Minima M4 technical report");
+    expect(
+      summarizeClaudeToolActivity("run_command", {
+        CommandLine: "pnpm test",
+      }),
+    ).toBe("运行命令：pnpm test");
+    expect(
+      summarizeClaudeToolActivity("Fetch", {
+        url: "https://example.com/report",
+      }),
+    ).toBe("读取网页：https://example.com/report");
+  });
+
   it("keeps generic tool parameters available behind the shared detail disclosure", () => {
     expect(
       getClaudeToolActivityDetails("wait", {

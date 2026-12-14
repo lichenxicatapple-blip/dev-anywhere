@@ -11,13 +11,9 @@ import {
   type ChangeEvent,
   type DragEvent as ReactDragEvent,
 } from "react";
-import { ImageIcon, Paperclip, Upload } from "lucide-react";
+import { Headphones, ImageIcon, Paperclip, Upload } from "lucide-react";
 import { VisuallyHidden } from "radix-ui";
-import {
-  isCompactCommandText,
-  MESSAGE_ENVELOPE_VERSION,
-  type CommandEntry,
-} from "@dev-anywhere/shared";
+import { isCompactCommandText, type CommandEntry } from "@dev-anywhere/shared";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -41,7 +37,9 @@ import { InputAttachmentPreview } from "./input-attachment-preview";
 import type { PickerHandle } from "./picker-handle";
 import { getEffectiveChatContentFontSize } from "@/lib/chat-font-size";
 import { getClipboardFiles } from "@/lib/clipboard-image";
-import { showCompactStartToast } from "@/lib/compact-toast";
+import { useVoicePilotControls } from "@/voice/voice-pilot-context";
+import { useVoicePilotStore } from "@/voice/voice-pilot-store";
+import { submitChatInput } from "./submit-chat-input";
 import { getUploadPickerPolicy } from "@/lib/upload-picker-policy";
 import { toast } from "@/components/toast";
 
@@ -52,6 +50,9 @@ interface InputBarProps {
 let draftAttachmentSequence = 0;
 
 export function InputBar({ sessionId }: InputBarProps) {
+  const voice = useVoicePilotControls();
+  const activeVoiceId = useVoicePilotStore((s) => s.activeSessionId);
+  const voiceElsewhere = activeVoiceId !== null && activeVoiceId !== sessionId;
   const uploadPickerPolicy = getUploadPickerPolicy();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const slashPickerRef = useRef<PickerHandle>(null);
@@ -62,8 +63,6 @@ export function InputBar({ sessionId }: InputBarProps) {
   const changePendingAttachmentUploads = useChatStore((s) => s.changePendingAttachmentUploads);
   const removeDraftAttachment = useChatStore((s) => s.removeDraftAttachment);
   const clearDraftAttachments = useChatStore((s) => s.clearDraftAttachments);
-  const requestFollowLatest = useChatStore((s) => s.requestFollowLatest);
-  const addUserMessage = useChatStore((s) => s.addUserMessage);
   const chatContentFontSize = useAppStore((s) => s.chatContentFontSize);
   const forceHardwareInput = useAppStore((s) => s.inputModePreference === "hardware");
   const nativeTouchEditingSurface = useMediaQuery("(pointer: coarse), (hover: none)");
@@ -76,7 +75,6 @@ export function InputBar({ sessionId }: InputBarProps) {
   const sessionState = useSessionStore(
     (s) => s.sessions.find((x) => x.sessionId === sessionId)?.state,
   );
-  const updateSessionState = useSessionStore((s) => s.updateSessionState);
   // 桌面 placeholder 带物理键盘快捷键提示, 手机软键盘上没 Shift / 方向键, 且 320px 会折两行
   const isDesktop = useMediaQuery("(min-width: 768px)");
   const submitOnPlainEnter = (isDesktop || forceHardwareInput) && !touchEditingSurface;
@@ -144,66 +142,14 @@ export function InputBar({ sessionId }: InputBarProps) {
   const queueDraft = useCallback(() => {
     if (!canQueue || useChatStore.getState().bySessionId[sessionId]?.pendingAttachmentUploads)
       return;
-    const now = Date.now();
-    const messageId = `${sessionId}-user-${now}`;
-    addUserMessage(sessionId, {
-      id: messageId,
-      role: "user",
-      text: submissionText,
-      isPartial: false,
-      timestamp: now,
-      toolCalls: [],
-      deliveryStatus: "queued",
-    });
-    requestFollowLatest(sessionId);
-    clearComposer();
-  }, [canQueue, submissionText, sessionId, addUserMessage, requestFollowLatest, clearComposer]);
+    if (submitChatInput(sessionId, submissionText, true)) clearComposer();
+  }, [canQueue, sessionId, submissionText, clearComposer]);
 
   const send = useCallback(() => {
-    // 只负责真正发给 relay 的路径；form submit / Enter / 按钮先走 submitDraft 分流。
-    // working 中的普通输入应由 queueDraft 入队，不应绕到这里直接发送。
     if (!canSend || useChatStore.getState().bySessionId[sessionId]?.pendingAttachmentUploads)
       return;
-    if (!submissionText) return;
-    const relay = relayClientRef;
-    if (!relay) return;
-    const now = Date.now();
-    const messageId = `${sessionId}-user-${now}`;
-    const isCompactCommand = isCompactCommandText(submissionText);
-    if (!isCompactCommand) {
-      // 乐观入 store: 立即显示 user bubble + working 态, echo 回来时 dispatcher 不重复追加
-      addUserMessage(sessionId, {
-        id: messageId,
-        role: "user",
-        text: submissionText,
-        isPartial: false,
-        timestamp: now,
-        toolCalls: [],
-      });
-      requestFollowLatest(sessionId);
-    }
-    // 乐观翻 session.state：proxy 20~50ms 内会回 session_status 覆写（包括万一没被接受的降级态）
-    updateSessionState(sessionId, isCompactCommand ? "compacting" : "working", now);
-    if (isCompactCommand) showCompactStartToast(sessionId);
-    relay.sendEnvelope({
-      type: "user_input",
-      sessionId,
-      payload: { text: submissionText, messageId },
-      seq: 0,
-      timestamp: now,
-      source: "client",
-      version: MESSAGE_ENVELOPE_VERSION,
-    });
-    clearComposer();
-  }, [
-    canSend,
-    submissionText,
-    sessionId,
-    addUserMessage,
-    requestFollowLatest,
-    updateSessionState,
-    clearComposer,
-  ]);
+    if (submitChatInput(sessionId, submissionText, false)) clearComposer();
+  }, [canSend, sessionId, submissionText, clearComposer]);
 
   const submitDraft = useCallback(() => {
     if (canSend) {
@@ -438,6 +384,21 @@ export function InputBar({ sessionId }: InputBarProps) {
                 fileInputRef.current?.click();
               }}
             />
+            {activeVoiceId !== sessionId && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-11 data-[occupied=true]:text-muted-foreground md:size-9"
+                aria-label="开启实时语音"
+                data-occupied={voiceElsewhere || undefined}
+                title={voiceElsewhere ? "其他会话正在使用实时语音" : "开启实时语音"}
+                data-slot="input-voice-pilot-button"
+                onClick={() => voice?.start(sessionId)}
+              >
+                <Headphones className="size-5" aria-hidden="true" />
+              </Button>
+            )}
             <SendButton
               isWorking={isWorking}
               canSend={canSend}

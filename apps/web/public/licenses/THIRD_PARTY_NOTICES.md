@@ -65,11 +65,3 @@ See [lobe-icons-MIT.txt](./lobe-icons-MIT.txt).
 
 These licenses apply to their respective components. DEV Anywhere's own source
 code remains available under the MIT license.
-
-## Local voice commands
-
-The web app ships the Sherpa-ONNX WebAssembly keyword spotter, ONNX Runtime and
-the Zipformer zh-en 3M (2025-12-20) model from
-[ptmaker-kws-zh-en 1.0.1](https://www.npmjs.com/package/ptmaker-kws-zh-en/v/1.0.1).
-See the [Apache 2.0 license](./sherpa-onnx-Apache-2.0.txt) and
-[third-party notices](./ptmaker-kws-notices.txt).

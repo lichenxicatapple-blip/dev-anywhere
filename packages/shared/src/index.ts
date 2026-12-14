@@ -79,21 +79,30 @@ export {
   VoiceCapabilitiesSchema,
   VoiceOptionSchema,
   VoiceProviderConfigSchema,
-  createBundledBailianVoiceCapabilities,
-  QWEN_TTS_PLUS,
-  QWEN_TTS_DEFAULT_VOICE,
-  isQwenPlusCustomVoice,
-  isQwenPlusVoice,
+  DOUBAO_DEFAULT_RESOURCE_ID,
+  DOUBAO_DEFAULT_SPEAKER,
+  DOUBAO_DEFAULT_SPEECH_STYLE,
+  DOUBAO_SPEECH_STYLES,
+  voiceSpeechStyleValues,
+  voiceSpeakerGenderValues,
+  getDoubaoSpeechStyles,
+  resolveDoubaoSpeakerGender,
+  DOUBAO_DEFAULT_BOT_NAME,
+  DOUBAO_OFFICIAL_VOICES,
+  createBundledDoubaoVoiceCapabilities,
+  isDoubaoOfficialVoice,
+  isValidDoubaoSpeaker,
   voiceOptionGenderValues,
   voiceOptionSourceValues,
   voiceProviderValues,
-  voiceRegionValues,
 } from "./schemas/voice.js";
 export type {
   VoiceCapabilities,
   VoiceConfigUpdate,
   VoiceOption,
   VoiceProviderConfig,
+  VoiceSpeechStyle,
+  VoiceSpeakerGender,
 } from "./schemas/voice.js";
 export { PreviewScopeSchema } from "./schemas/preview-scope.js";
 export type { PreviewScope } from "./schemas/preview-scope.js";
@@ -171,18 +180,16 @@ export type {
   WebPreviewTunnelStatus,
 } from "./schemas/web-preview.js";
 export {
-  VoiceAsrAudioEncodingSchema,
-  VoiceAsrClientMessageSchema,
-  VoiceAsrServerMessageSchema,
-  VoiceAsrStartMessageSchema,
-  VoiceAsrStopMessageSchema,
+  VoiceRealtimeClientMessageSchema,
+  VoiceRealtimeServerMessageSchema,
+  VoiceCopilotActionSchema,
+  voiceTtsToneValues,
 } from "./schemas/voice-stream.js";
 export type {
-  VoiceAsrAudioEncoding,
-  VoiceAsrClientMessage,
-  VoiceAsrServerMessage,
-  VoiceAsrStartMessage,
-  VoiceAsrStopMessage,
+  VoiceRealtimeClientMessage,
+  VoiceRealtimeServerMessage,
+  VoiceCopilotAction,
+  VoiceTtsTone,
 } from "./schemas/voice-stream.js";
 
 // types
@@ -335,7 +342,6 @@ export type {
 } from "./device-preview-frame.js";
 
 export { voicePilotMessageId, isVoicePilotMessage } from "./voice-pilot-message.js";
-export { decodeMuLawToPcm16, encodePcm16ToMuLaw } from "./voice-audio-codec.js";
 
 // FSM helper (createFSM / defineFSM)
 export { createFSM, defineFSM } from "./state-machine.js";

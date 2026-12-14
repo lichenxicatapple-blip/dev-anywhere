@@ -46,32 +46,31 @@ describe("loadRelayRuntimeEnv", () => {
     expect(env.chaos.delayMs).toBe(50);
   });
 
-  it("accepts a server-only DashScope key and a secure Beijing workspace URL", () => {
+  it("trims server credentials and keeps them separate from voice defaults", () => {
     const env = loadRelayRuntimeEnv({
-      DASHSCOPE_API_KEY: " sk-beijing ",
-      DASHSCOPE_TTS_BASE_URL: "https://workspace.cn-beijing.maas.aliyuncs.com/api/v1/",
+      VOLCENGINE_APP_ID: " demo ",
+      VOLCENGINE_ACCESS_TOKEN: " test-only ",
+      VOLCENGINE_OPENAPI_AK: " test-ak ",
+      VOLCENGINE_OPENAPI_SK: " test-sk ",
+      VOLCENGINE_SPEAKER: " S_demo ",
+      VOLCENGINE_RESOURCE_ID: " example.resource ",
     });
-    expect(env.voiceApiKey).toBe("sk-beijing");
-    expect(env.voiceTtsBaseUrl).toBe("https://workspace.cn-beijing.maas.aliyuncs.com/api/v1");
-    expect(env.voiceDefaults).not.toHaveProperty("apiKey");
-    expect(() =>
-      loadRelayRuntimeEnv({ DASHSCOPE_TTS_BASE_URL: "http://bad.example/api/v1" }),
-    ).toThrow("HTTPS");
+    expect(env.voiceAppId).toBe("demo");
+    expect(env.voiceAccessToken).toBe("test-only");
+    expect(env.voiceOpenApiAccessKeyId).toBe("test-ak");
+    expect(env.voiceOpenApiSecretKey).toBe("test-sk");
+    expect(env.voiceDefaults).toEqual({ speaker: "S_demo", resourceId: "example.resource" });
   });
 
-  it("reads optional Bailian voice defaults", () => {
+  it("ignores blank credentials and speaker overrides", () => {
     const env = loadRelayRuntimeEnv({
-      BAILIAN_REGION: "intl",
-      BAILIAN_ASR_MODEL: "qwen3-asr-flash-realtime-2026-02-10",
-      BAILIAN_TTS_MODEL: "qwen-audio-3.1-tts-plus",
-      BAILIAN_TTS_VOICE: "longanlingxin_v3.1",
+      VOLCENGINE_APP_ID: " ",
+      VOLCENGINE_ACCESS_TOKEN: " ",
+      VOLCENGINE_SPEAKER: "",
+      VOLCENGINE_RESOURCE_ID: " ",
     });
-
-    expect(env.voiceDefaults).toEqual({
-      region: "intl",
-      asrModel: "qwen3-asr-flash-realtime-2026-02-10",
-      ttsModel: "qwen-audio-3.1-tts-plus",
-      ttsVoice: "longanlingxin_v3.1",
-    });
+    expect(env.voiceAppId).toBeUndefined();
+    expect(env.voiceAccessToken).toBeUndefined();
+    expect(env.voiceDefaults).toEqual({});
   });
 });

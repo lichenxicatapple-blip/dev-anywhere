@@ -27,28 +27,16 @@ describe("VoicePlaybackContextManager", () => {
     } as unknown as AudioContext;
     const manager = new VoicePlaybackContextManager(() => context);
 
-    await expect(manager.prepare()).rejects.toThrow("浏览器未允许播放 Voice Pilot 提示音");
+    await expect(manager.prepare()).rejects.toThrow("浏览器未允许播放实时语音");
   });
 
-  it("reattaches a running playback context after microphone capture ends", async () => {
-    const calls: string[] = [];
-    let state = "running";
-    const context = {
-      get state() {
-        return state;
-      },
-      async suspend() {
-        calls.push("suspend");
-        state = "suspended";
-      },
-      async resume() {
-        calls.push("resume");
-        state = "running";
-      },
-    } as unknown as AudioContext;
-    const manager = new VoicePlaybackContextManager(() => context);
-
-    await expect(manager.reactivateAfterCapture()).resolves.toBe(context);
-    expect(calls).toEqual(["suspend", "resume"]);
+  it("replaces a closed context on a later activation", async () => {
+    const closed = { state: "closed" } as AudioContext;
+    const running = { state: "running" } as AudioContext;
+    const manager = new VoicePlaybackContextManager(
+      vi.fn().mockReturnValueOnce(closed).mockReturnValue(running),
+    );
+    expect(manager.get()).toBe(closed);
+    await expect(manager.prepare()).resolves.toBe(running);
   });
 });

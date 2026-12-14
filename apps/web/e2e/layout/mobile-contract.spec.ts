@@ -298,7 +298,7 @@ test.describe("mobile UX contract", () => {
     await expect(page.getByRole("heading", { name: "设置 Voice Pilot" })).toBeVisible();
     await expectTouchTarget(dialog.locator('[data-slot="voice-settings-back"]'));
     const voiceGroup = dialog.locator('[data-slot="voice-settings-voice"]');
-    const voice = voiceGroup.getByRole("button", { name: "语音音色" });
+    const voice = voiceGroup.getByRole("combobox", { name: "语音音色" });
     const testButton = voiceGroup.getByRole("button", { name: "测试", exact: true });
     await expectTouchTarget(testButton);
     await expectTouchTarget(dialog.getByRole("button", { name: "保存", exact: true }));
@@ -308,20 +308,31 @@ test.describe("mobile UX contract", () => {
     const voiceBox = await voice.boundingBox();
     const testBox = await testButton.boundingBox();
     expect(testBox!.y).toBeGreaterThanOrEqual(voiceBox!.y + voiceBox!.height);
-    expect(testBox!.x + testBox!.width).toBeCloseTo(voiceBox!.x + voiceBox!.width, 0);
+    await expectTouchTarget(voice);
+    await expectTouchTarget(voiceGroup.getByRole("button", { name: "刷新音色" }));
     await voice.click();
-    const selected = voiceGroup.getByRole("option", { selected: true });
-    const check = selected.locator("svg");
-    await expect(check).toBeVisible();
-    const checkBox = await check.boundingBox();
-    const arrowBox = await voice.locator("svg").boundingBox();
-    expect(checkBox!.x + checkBox!.width / 2).toBeCloseTo(arrowBox!.x + arrowBox!.width / 2, 0);
-    await selected.click();
-    await dialog.getByRole("switch", { name: "声纹锁定" }).click();
-    const record = dialog.getByRole("button", { name: "开始录音" });
-    await expectTouchTarget(record);
-    const recordBox = await record.boundingBox();
-    expect(recordBox!.x + recordBox!.width).toBeCloseTo(testBox!.x + testBox!.width, 0);
+    await expect(page.getByRole("option")).toHaveCount(5);
+    await page.getByRole("option", { name: "手动填写音色 ID" }).click();
+    await expectTouchTarget(dialog.getByLabel("音色 ID", { exact: true }));
+    await dialog.getByText("同步我的复刻音色（可选）").click();
+    await expectTouchTarget(dialog.getByLabel("AccessKey ID", { exact: true }));
+    const secret = dialog.getByLabel("SecretAccessKey", { exact: true });
+    await expectTouchTarget(secret);
+    await expect(secret).toBeInViewport({ ratio: 0.99 });
+    await dialog.getByLabel("AccessKey ID", { exact: true }).fill("demo-preview-id");
+    await secret.fill("demo-preview-secret");
+    await voiceGroup.getByRole("button", { name: "刷新音色" }).click();
+    await voice.click();
+    await page.getByRole("option", { name: "豆姐" }).click();
+    await expect(voice).toHaveText("豆姐");
+    await expect(dialog.getByLabel("音色 ID", { exact: true })).toHaveCount(0);
+    const messages = await sentFakeRelayMessages(page);
+    expect(messages.find((msg) => msg.type === "voice_capabilities_request")?.config).toEqual({
+      appId: "demo",
+      openApiAccessKeyId: "demo-preview-id",
+      openApiSecretKey: "demo-preview-secret",
+    });
+    expect(messages.some((msg) => msg.type === "voice_config_update")).toBe(false);
     await expectMobileInsetSurface(page, dialog, { requireTopInset: true });
   });
 
@@ -341,13 +352,10 @@ test.describe("mobile UX contract", () => {
     await expect(renameDialog).toBeHidden();
 
     await page.getByRole("button", { name: "会话操作" }).click();
-    await page.locator('[data-slot="chat-menu-voice-pilot-item"]').click();
-    const voiceDialog = page.locator('[data-slot="voice-pilot-wake-lock-dialog"]');
-    await expect(voiceDialog).toBeVisible();
-    await expectMobileInsetSurface(page, voiceDialog, { requireTopInset: true });
-    await expectTouchTarget(voiceDialog.locator('[data-slot="dialog-close"]'));
-    await expectTouchTarget(voiceDialog.getByRole("button", { name: "取消" }));
-    await expectTouchTarget(voiceDialog.getByRole("button", { name: "开启 Voice Pilot" }));
+    await expect(page.locator('[data-slot="chat-overflow-menu"]')).toBeVisible();
+    await expect(page.locator('[data-slot="chat-menu-voice-pilot-item"]')).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expectTouchTarget(page.locator('[data-slot="input-voice-pilot-button"]'));
   });
 
   test("mobile landscape settings dialog keeps close control inside the viewport", async ({

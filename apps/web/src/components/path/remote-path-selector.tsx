@@ -23,7 +23,7 @@ import {
 
 export type RemotePathSelectionKind = "file" | "directory" | "file-or-directory";
 
-export interface RemotePathSelectorProps {
+interface RemotePathSelectorProps {
   value: string;
   onValueChange: (path: string) => void;
   selectionKind: RemotePathSelectionKind;

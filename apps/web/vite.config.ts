@@ -135,9 +135,56 @@ function voiceFixturePlugin(): Plugin {
   };
 }
 
+// Keep reusable code in cache when the application shell changes. Let Rollup
+// include transitive dependencies, including the CJS helpers shared by libraries.
+function manualChunks(id: string) {
+  if (id.includes("commonjsHelpers")) return "interop";
+  if (id.includes("/packages/shared/dist/")) return "protocol";
+  if (id.includes("/node_modules/")) {
+    if (id.includes("/@xterm/")) return "terminal";
+    if (id.includes("/highlight.js/")) return "syntax";
+    if (id.includes("/zod/")) return "protocol";
+    if (/\/(react|react-dom|scheduler|react-router|zustand)\//.test(id)) return "react";
+    if (
+      /\/(@radix-ui|lucide-react|tailwind-merge|sonner|react-zoom-pan-pinch|cmdk|@tanstack)\//.test(
+        id,
+      )
+    )
+      return "ui";
+    if (/\/(react-markdown|remark-gfm|lowlight|rehype-highlight|hast-util-to-text)\//.test(id))
+      return "markdown";
+    return;
+  }
+
+  const file = id.split("/web/src/")[1];
+  if (!file) return;
+  // Keep router-dependent controllers with the app. The voice session imports
+  // the agent, which reaches every page through the Relay setup hook.
+  if (
+    [
+      "lib/router.tsx",
+      "lib/ansi-keys.ts",
+      "lib/pty-input.ts",
+      "voice/voice-pilot-agent.ts",
+      "voice/voice-pilot-session.ts",
+    ].includes(file)
+  )
+    return;
+  if (file.startsWith("voice/")) return "voice";
+  if (
+    /^(lib|stores|components\/ui)\//.test(file) ||
+    /^services\/(relay-client|preview-controller|device-preview-h264-player|websocket)/.test(
+      file,
+    ) ||
+    /^components\/chat\/use-pty-(selection|touch)/.test(file)
+  )
+    return "runtime";
+}
+
 export default defineConfig({
   build: {
     target: BROWSER_TARGETS,
+    rollupOptions: { output: { manualChunks } },
   },
   // The optional worker is not discovered by Vite's initial dependency scan.
   // Prebundle it at startup so the first HEIC preview does not reload the page.
@@ -180,12 +227,7 @@ export default defineConfig({
       },
       workbox: {
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
-        // Keep optional codecs and the local voice model out of initial app downloads.
-        globIgnores: [
-          "**/heic-preview.worker-*.js",
-          "**/sherpa-onnx-*",
-          "**/voice-keyword.worker-*.js",
-        ],
+        globIgnores: ["**/heic-preview.worker-*.js"],
         importScripts: ["notification-sw.js", "direct-download-sw.js"],
         navigateFallback: "/index.html",
         // relay 接口不进 SPA 兜底, 避免 SW 把 WS 握手/API 错导到 index.html
@@ -200,15 +242,6 @@ export default defineConfig({
         ],
         // 字体走 runtime cache: 体积大, 变更少, 不预缓存免占包
         runtimeCaching: [
-          {
-            urlPattern: ({ url, sameOrigin }) =>
-              sameOrigin && /^\/assets\/(sherpa-onnx-|voice-keyword\.worker-)/.test(url.pathname),
-            handler: "CacheFirst",
-            options: {
-              cacheName: "dev-anywhere-voice-keywords",
-              expiration: { maxEntries: 10, purgeOnQuotaError: true },
-            },
-          },
           {
             urlPattern: /^\/fonts\/.*\.(woff2|woff|ttf|otf|css)$/,
             handler: "CacheFirst",

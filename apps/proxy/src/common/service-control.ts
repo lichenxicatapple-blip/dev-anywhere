@@ -61,8 +61,7 @@ const serviceStatusSchema = z
   });
 
 export type ServiceStatus = z.infer<typeof serviceStatusSchema>;
-export type ServiceInfo = z.infer<typeof serviceInfoSchema>;
-export type ServiceControlAction = "status" | "stop";
+type ServiceControlAction = "status" | "stop";
 
 const delegationInputSchema = z.union([
   z.object({
@@ -185,7 +184,7 @@ function requestControl<T>(
   });
 }
 
-export interface ServiceControlServerOptions {
+interface ServiceControlServerOptions {
   socketPath: string;
   getStatus(): ServiceStatus;
   onStop(): void;

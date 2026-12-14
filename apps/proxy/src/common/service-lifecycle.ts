@@ -7,11 +7,7 @@ import { acquireFileLock, tryAcquireFileLock } from "./file-lock.js";
 import { requestServiceControl, type ServiceStatus } from "./service-control.js";
 import { tryConnectSocket } from "./socket-connect.js";
 
-export type ServiceLifecycleErrorCode =
-  | "STOP_FAILED"
-  | "START_FAILED"
-  | "STOPPED"
-  | "UNSUPPORTED_SERVICE";
+type ServiceLifecycleErrorCode = "STOP_FAILED" | "START_FAILED" | "STOPPED" | "UNSUPPORTED_SERVICE";
 
 export class ServiceLifecycleError extends Error {
   recoveryToken?: string;

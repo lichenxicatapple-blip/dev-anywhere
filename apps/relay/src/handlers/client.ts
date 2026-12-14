@@ -20,7 +20,7 @@ import { parseMessage, routeClientMessage } from "../router.js";
 import type { RelayChaos } from "../chaos.js";
 import { handleVoiceConfigControl } from "../voice/client-controls.js";
 import type { VoiceConfigStore } from "../voice/config-store.js";
-import type { VoiceProviderRegistry } from "../voice/provider.js";
+import type { VoiceProvider } from "../voice/provider.js";
 import { startRelayProxyLatencyProbe } from "../latency-probes.js";
 import type { RemoteFileBridge } from "../remote-file-bridge.js";
 import type { PtySnapshotRouteRegistry } from "../pty-snapshot-route-registry.js";
@@ -658,7 +658,7 @@ export function handleClientConnection(
   devicePreviewBridge: DevicePreviewBridge,
   chaos?: RelayChaos,
   voiceConfigStore?: VoiceConfigStore,
-  voiceProviders?: VoiceProviderRegistry,
+  voiceProvider?: VoiceProvider,
   remoteFileBridge?: RemoteFileBridge,
   connectionInfo: ClientConnectionInfo = {},
   clientAdmissionTimeoutMs = DEFAULT_CLIENT_ADMISSION_TIMEOUT_MS,
@@ -1048,7 +1048,8 @@ export function handleClientConnection(
 
       if (
         voiceConfigStore &&
-        handleVoiceConfigControl(msg, clientWs, voiceConfigStore, logger, voiceProviders)
+        voiceProvider &&
+        handleVoiceConfigControl(msg, clientWs, voiceConfigStore, logger, voiceProvider)
       ) {
         return;
       }
@@ -1388,7 +1389,7 @@ export function handleClientConnection(
     const isRegistrationAttempt = registrationAdmission.kind !== "not_client_registration";
     const logContext = {
       error: result.error,
-      raw: raw.slice(0, 200),
+      bytes: Buffer.byteLength(raw),
       ...(registrationAdmission.kind !== "not_client_registration" &&
       registrationAdmission.clientId !== undefined
         ? { clientId: registrationAdmission.clientId }
@@ -1399,7 +1400,7 @@ export function handleClientConnection(
       JSON.stringify({
         type: "relay_error",
         code: RelayErrorCode.INVALID_MESSAGE,
-        message: `${result.error} | raw: ${raw.slice(0, 200)}`,
+        message: result.error,
       }),
     );
     if (isRegistrationAttempt || !clientWs.clientId) {

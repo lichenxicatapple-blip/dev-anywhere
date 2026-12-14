@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export interface RemoteFileByteRange {
+interface RemoteFileByteRange {
   start: number;
   end: number;
 }

@@ -71,8 +71,6 @@ interface AppStoreState {
   setCloudflareFileTransferEnabled: (enabled: boolean) => void;
   fileTransferThresholdBytes: number;
   setFileTransferThresholdBytes: (bytes: number) => void;
-  voiceSpeakerLock: boolean;
-  setVoiceSpeakerLock: (enabled: boolean) => void;
   latencyMonitorEnabled: boolean;
   sessionIdleNotificationsEnabled: boolean;
   inputModePreference: InputModePreference;
@@ -214,11 +212,6 @@ export const useAppStore = create<AppStoreState>()(
       cloudflareFileTransferEnabled:
         readStorageValue("local", STORAGE_KEYS.cloudflareFileTransferEnabled) === "1",
       fileTransferThresholdBytes: loadFileTransferThresholdBytes(),
-      voiceSpeakerLock: readStorageValue("local", STORAGE_KEYS.voiceSpeakerLock) === "1",
-      setVoiceSpeakerLock: (enabled) => {
-        writeStorageValue("local", STORAGE_KEYS.voiceSpeakerLock, enabled ? "1" : "0");
-        set({ voiceSpeakerLock: enabled });
-      },
       latencyMonitorEnabled: loadLatencyMonitorEnabled(),
       sessionIdleNotificationsEnabled: loadSessionIdleNotificationsEnabled(),
       inputModePreference: loadInputModePreference(),

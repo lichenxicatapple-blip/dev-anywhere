@@ -61,7 +61,7 @@ interface ScrcpyVideoInstallation {
   serverPath: string;
 }
 
-export interface ScrcpyVideoCapability {
+interface ScrcpyVideoCapability {
   available: boolean;
   version?: string;
   serverPath?: string;

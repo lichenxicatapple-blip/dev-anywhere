@@ -1,18 +1,25 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["scripts/dev/validate-profile.mjs"],
-  "ignoreBinaries": ["scripts/dev/restart.sh", "scripts/dev/health.sh"],
-  "ignore": ["scripts/lib/resolve-dev-profile.mjs"],
   "workspaces": {
+    ".": {
+      "entry": [
+        "scripts/dev/validate-profile.mjs",
+        "scripts/lib/resolve-dev-profile.mjs",
+        "scripts/release/check-auto-update.mjs"
+      ]
+    },
+    "apps/proxy": {
+      "entry": ["scripts/verify-auto-update.ts"]
+    },
     "apps/relay": {
       "entry": ["scripts/verify-relay.ts"],
-      "ignoreDependencies": ["pino", "zod"]
+      "ignoreDependencies": ["pino"]
     },
     "apps/web": {
       "entry": [
         "e2e/**/*.{ts,d.ts,mjs}",
         "public/notification-sw.js",
-        "src/types/echogarden-fvad-wasm.d.ts",
+        "public/direct-download-sw.js",
         "src/types/jmuxer.d.ts"
       ],
       "ignore": ["src/components/ui/**"]

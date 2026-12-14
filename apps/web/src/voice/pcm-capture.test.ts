@@ -1,64 +1,32 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { createPcmCapture, floatToInt16Pcm } from "./pcm-capture";
+import { describe, expect, it, vi } from "vitest";
+import { createPcmFramer } from "./pcm-capture";
 
-describe("floatToInt16Pcm", () => {
-  it("clamps and converts float samples into little-endian 16-bit PCM", () => {
-    const pcm = floatToInt16Pcm(new Float32Array([-2, -1, 0, 0.5, 1, 2]));
-    expect(Array.from(new Int16Array(pcm.buffer))).toEqual([
-      -32768, -32768, 0, 16383, 32767, 32767,
-    ]);
-  });
-});
+describe("20 ms PCM16 framer", () => {
+  it.each([16000, 44100, 48000])(
+    "converts a second at %i Hz into 50 complete frames across 128-sample boundaries",
+    (rate) => {
+      const emit = vi.fn();
+      const push = createPcmFramer(rate, emit);
+      const input = new Float32Array(rate).fill(0.5);
+      for (let i = 0; i < rate; i += 128) push(input.subarray(i, i + 128));
+      expect(emit).toHaveBeenCalledTimes(50);
+      for (const [frame] of emit.mock.calls) {
+        expect(frame.pcm).toHaveLength(640);
+        expect(frame.activityLevel).toBeCloseTo(0.5);
+        expect(Array.from(frame.pcm.slice(0, 2))).toEqual([255, 63]);
+      }
+    },
+  );
 
-describe("createPcmCapture", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("resumes the AudioContext before returning the microphone capture", async () => {
-    const stopTrack = vi.fn();
-    const disconnectSource = vi.fn();
-    const disconnectProcessor = vi.fn();
-    const closeContext = vi.fn().mockResolvedValue(undefined);
-    const resumeContext = vi.fn().mockResolvedValue(undefined);
-
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: {
-        getUserMedia: vi.fn(async () => ({
-          getTracks: () => [{ stop: stopTrack }],
-        })),
-      },
-    });
-    vi.stubGlobal(
-      "AudioContext",
-      class {
-        state = "suspended";
-        destination = {};
-        resume = resumeContext;
-        close = closeContext;
-        createMediaStreamSource = vi.fn(() => ({
-          connect: vi.fn(),
-          disconnect: disconnectSource,
-        }));
-        createScriptProcessor = vi.fn(() => ({
-          connect: vi.fn(),
-          disconnect: disconnectProcessor,
-          onaudioprocess: null,
-        }));
-      },
-    );
-
-    const capture = await createPcmCapture(vi.fn(), { sampleRate: 16000 });
-
-    expect(resumeContext).toHaveBeenCalledTimes(1);
-    await capture.stop();
-    expect(disconnectProcessor).toHaveBeenCalledTimes(1);
-    expect(disconnectSource).toHaveBeenCalledTimes(1);
-    expect(stopTrack).toHaveBeenCalledTimes(1);
-    expect(closeContext).toHaveBeenCalledTimes(1);
-
-    await capture.stop();
-    expect(closeContext).toHaveBeenCalledTimes(1);
+  it("clamps and writes signed, little-endian samples and measures RMS", () => {
+    const emit = vi.fn();
+    const push = createPcmFramer(16000, emit);
+    push(new Float32Array([-2, 2]));
+    push(new Float32Array(317));
+    expect(emit).not.toHaveBeenCalled();
+    push(new Float32Array(1));
+    const frame = emit.mock.calls[0][0];
+    expect(Array.from(frame.pcm.slice(0, 6))).toEqual([0, 128, 255, 127, 0, 0]);
+    expect(frame.activityLevel).toBeCloseTo(Math.sqrt(2 / 320));
   });
 });

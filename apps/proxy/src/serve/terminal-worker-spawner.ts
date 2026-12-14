@@ -3,7 +3,7 @@ import { serviceLogger } from "../common/logger.js";
 import { PROFILE_NAME } from "../common/paths.js";
 import type { TerminalWorkerBootstrap, TerminalWorkerCliArgs } from "../terminal-worker-args.js";
 
-export interface TerminalWorkerStartOptions extends Omit<TerminalWorkerBootstrap, "args"> {
+interface TerminalWorkerStartOptions extends Omit<TerminalWorkerBootstrap, "args"> {
   sessionId: string;
   args?: string[];
   env?: NodeJS.ProcessEnv;

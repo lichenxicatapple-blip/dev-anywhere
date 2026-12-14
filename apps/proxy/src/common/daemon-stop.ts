@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { probeProcess, type ProcessProbeResult } from "./process-probe.js";
 
-export type ProcessExitWaitResult = "exited" | "timed-out" | "unverifiable";
+type ProcessExitWaitResult = "exited" | "timed-out" | "unverifiable";
 
 export async function waitForProcessExit(
   pid: number,

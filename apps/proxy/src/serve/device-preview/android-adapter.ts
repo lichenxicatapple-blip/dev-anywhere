@@ -67,7 +67,7 @@ interface ListedDevice {
   modelHint?: string;
 }
 
-export class AndroidEmulatorAdapterError extends Error {
+class AndroidEmulatorAdapterError extends Error {
   constructor(
     readonly code:
       | "adb-unavailable"

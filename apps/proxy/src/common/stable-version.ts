@@ -1,4 +1,4 @@
-export interface StableVersion {
+interface StableVersion {
   major: number;
   minor: number;
   patch: number;

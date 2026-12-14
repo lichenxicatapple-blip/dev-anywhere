@@ -65,9 +65,14 @@ export function useFollowOutput(
     // "离底"; 这不是用户主动回拉, 应继续 pin 底部。
     const ro = new ResizeObserver(preservePinnedBottom);
     ro.observe(el);
-    for (const child of Array.from(el.children)) ro.observe(child);
+    // The voice dock changes only bottom padding. Observe the whole box so a
+    // change in clearance alone also pins the last message before paint.
+    const observeContent = () => {
+      for (const child of Array.from(el.children)) ro.observe(child, { box: "border-box" });
+    };
+    observeContent();
     const mo = new MutationObserver(() => {
-      for (const child of Array.from(el.children)) ro.observe(child);
+      observeContent();
       preservePinnedBottom();
     });
     mo.observe(el, { childList: true });
@@ -83,7 +88,9 @@ export function useFollowOutput(
 
   const scrollToBottom = useCallback(
     (options: ScrollToBottomOptions = {}) => {
-      forceFollowRef.current = options.lockUntilUserInteraction === true;
+      // A normal stream update must not release a local-submit follow lock.
+      if (options.lockUntilUserInteraction !== undefined)
+        forceFollowRef.current = options.lockUntilUserInteraction;
       if (!el) return;
       el.scrollTop = el.scrollHeight;
       isAtBottomRef.current = true;

@@ -8,7 +8,7 @@ import {
   normalizeProcessEnvironment,
 } from "./executable.js";
 
-export interface CommandLaunch {
+interface CommandLaunch {
   command: string;
   args: string[];
   env: NodeJS.ProcessEnv;

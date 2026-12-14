@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import type { SessionHistoryMessage } from "@dev-anywhere/shared";
 import { AcpRpcError, AcpSession } from "../../providers/acp-session.js";
+import { normalizeAntigravityHistoryCwd } from "../../providers/antigravity.js";
 import { serviceLogger } from "../../common/logger.js";
 import { asRecord } from "./files.js";
 import { SAFE_SESSION_ID_PATTERN, type NativeHistorySession } from "./types.js";
@@ -28,7 +29,8 @@ export async function scanAcpHistory(
         {
           provider,
           id: session.sessionId,
-          projectDir: session.cwd,
+          projectDir:
+            provider === "antigravity" ? normalizeAntigravityHistoryCwd(session.cwd) : session.cwd,
           title: typeof session.title === "string" ? session.title : undefined,
           updatedAt,
           kind: "unknown",

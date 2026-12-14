@@ -11,7 +11,7 @@ const AGENT_CLI_INVOCATION_NAMES = new Set([
   "grok",
 ]);
 
-export function providerFromCliName(name: string | undefined): ProviderId | undefined {
+function providerFromCliName(name: string | undefined): ProviderId | undefined {
   if (name === "claude" || name === "codex" || name === "kimi" || name === "grok") return name;
   if (name === "antigravity" || name === "agy") return "antigravity";
   if (name === "cursor" || name === "agent") return "cursor";

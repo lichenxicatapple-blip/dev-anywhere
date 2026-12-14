@@ -3,7 +3,6 @@ import {
   buildMessage,
   MessageEnvelopeSchema,
   isCompactCommandText,
-  isVoicePilotMessage,
   type ControlMessage,
   type Envelope,
   type DelegationResult,
@@ -18,9 +17,8 @@ import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 import type { WorkerRegistry } from "./worker-registry.js";
 
-import { VOICE_TURN_PREFIX } from "./voice-turn-context.js";
-
 interface RelayInputHandlersDeps {
+  platform?: NodeJS.Platform;
   sessionManager: SessionManager;
   workerRegistry: WorkerRegistry;
   relayConnection: RelayConnection;
@@ -51,10 +49,7 @@ export class RelayInputHandlers {
       // 没有 onTurnResult / onChannelBroken 回到 IDLE，session 会卡 WORKING 直到 60s reaper。
       const sent = this.deps.workerRegistry.send(sessionId, {
         type: "worker_input",
-        content:
-          !isCompactCommand && isVoicePilotMessage(sessionId, msg.payload.messageId)
-            ? VOICE_TURN_PREFIX + text
-            : text,
+        content: text,
       });
       if (!sent) {
         serviceLogger.warn({ sessionId }, "Remote input dropped: JSON worker socket not available");
@@ -116,9 +111,13 @@ export class RelayInputHandlers {
     }
     const socket = this.deps.terminalSockets.get(sessionId);
     if (!socket?.writable) return "target_unavailable";
-    // A single IPC frame is written in arrival order. Keeps the paste and its Enter together.
     const paste = text.replace(/\r\n|\n/g, "\r");
-    socket.write(serializeRawPtyInput(sessionId, `\x1b[200~${paste}\x1b[201~\r`));
+    // ConPTY can deliver a paste as rapid keystrokes. Codex then absorbs Enter
+    // as a newline. End flushes the paste without adding text. Keep the entire
+    // submission in one IPC frame so concurrent delegations cannot interleave.
+    const platform = this.deps.platform ?? process.platform;
+    const submit = platform === "win32" && session.provider === "codex" ? "\x1b[F\r" : "\r";
+    socket.write(serializeRawPtyInput(sessionId, `\x1b[200~${paste}\x1b[201~${submit}`));
     return "delivered";
   }
 

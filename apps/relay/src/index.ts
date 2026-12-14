@@ -23,8 +23,12 @@ Environment:
   DATA_DIR             Relay persistence directory; empty disables persistence
   LOG_LEVEL            Log level (default: info)
   HEARTBEAT_INTERVAL   Proxy/client heartbeat interval in ms (default: 30000)
-  DASHSCOPE_API_KEY    Default Bailian key for Voice Pilot
-  DASHSCOPE_TTS_BASE_URL  Optional Beijing workspace HTTPS API base ending in /api/v1
+  VOLCENGINE_APP_ID        Voice Pilot application ID
+  VOLCENGINE_ACCESS_TOKEN  Server-side Doubao access token
+  VOLCENGINE_OPENAPI_AK    Optional OpenAPI access key ID for voice sync and Ark cleanup
+  VOLCENGINE_OPENAPI_SK    Optional OpenAPI signing secret for voice sync and Ark cleanup
+  VOLCENGINE_SPEAKER       Optional official or custom speaker ID
+  VOLCENGINE_RESOURCE_ID   Doubao ASR resource (default: volc.seedasr.sauc.duration)
 `);
 }
 
@@ -56,8 +60,10 @@ const relay = createRelayServer({
   allowedOrigins: env.allowedOrigins,
   chaos: env.chaos,
   voiceDefaults: env.voiceDefaults,
-  voiceApiKey: env.voiceApiKey,
-  voiceTtsBaseUrl: env.voiceTtsBaseUrl,
+  voiceAppId: env.voiceAppId,
+  voiceAccessToken: env.voiceAccessToken,
+  voiceOpenApiAccessKeyId: env.voiceOpenApiAccessKeyId,
+  voiceOpenApiSecretKey: env.voiceOpenApiSecretKey,
 });
 
 relay.httpServer.listen(env.port, () => {

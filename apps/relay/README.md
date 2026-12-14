@@ -28,27 +28,33 @@ Open `http://localhost:3100/` to load the bundled Web client.
 
 ## Endpoints
 
-| Path                                         | Purpose                                             |
-| -------------------------------------------- | --------------------------------------------------- |
-| `/`                                          | Bundled Web/PWA client and SPA routes               |
-| `/health`                                    | HTTP GET — health probe                             |
-| `/status`                                    | HTTP GET — proxy/client counts                      |
-| `/api/*`                                     | HTTP API, remote files, and uploads                 |
-| `/proxy`                                     | WS — proxy daemon connection                        |
-| `/client`                                    | WS — Web/PWA client connection                      |
-| `/voice/asr`, `/voice/tts`, `/voice/speaker` | WS — speech recognition, synthesis and speaker lock |
-| `/voice/reference/<random>.wav`              | GET — temporary speaker recording                   |
+| Path                            | Purpose                                                 |
+| ------------------------------- | ------------------------------------------------------- |
+| `/`                             | Bundled Web/PWA client and SPA routes                   |
+| `/health`                       | HTTP GET — health probe                                 |
+| `/status`                       | HTTP GET — proxy/client counts                          |
+| `/api/*`                        | HTTP API, remote files, and uploads                     |
+| `/proxy`                        | WS — proxy daemon connection                            |
+| `/client`                       | WS — Web/PWA client connection                          |
+| `/voice/realtime`, `/voice/asr` | WS — duplex Voice Pilot session and compatibility alias |
 
 ## Environment variables
 
-| Variable             | Default                         | Notes                                              |
-| -------------------- | ------------------------------- | -------------------------------------------------- |
-| `PORT`               | `3100`                          | HTTP + WSS listen port                             |
-| `DATA_DIR`           | `~/.dev-anywhere/relay-data`    | Persistent state. Set to empty string to disable.  |
-| `HEARTBEAT_INTERVAL` | `30000` (ms)                    | WS ping cadence                                    |
-| `RELAY_PROXY_TOKEN`  | unset (open `/proxy` endpoint)  | When set, `/proxy` rejects connections without it  |
-| `RELAY_CLIENT_TOKEN` | unset (open `/client` endpoint) | When set, `/client` rejects connections without it |
-| `LOG_LEVEL`          | `info`                          | pino log level                                     |
+| Variable                  | Default                        | Notes                                                                                     |
+| ------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------- |
+| `PORT`                    | `3100`                         | HTTP + WSS listen port                                                                    |
+| `DATA_DIR`                | `~/.dev-anywhere/relay-data`   | Persistent state. Set to empty string to disable.                                         |
+| `HEARTBEAT_INTERVAL`      | `30000` (ms)                   | WS ping cadence                                                                           |
+| `RELAY_PROXY_TOKEN`       | unset (open `/proxy` endpoint) | When set, `/proxy` rejects connections without it                                         |
+| `RELAY_CLIENT_TOKEN`      | unset                          | Protects `/client` and both voice WebSocket paths                                         |
+| `ALLOWED_ORIGINS`         | unset                          | Comma-separated browser origins allowed to upgrade                                        |
+| `VOLCENGINE_APP_ID`       | unset                          | Volcengine speech application ID                                                          |
+| `VOLCENGINE_ACCESS_TOKEN` | unset                          | Server-side speech access token                                                           |
+| `VOLCENGINE_OPENAPI_AK`   | unset                          | Optional Volcengine OpenAPI access key ID for cloned voice sync and Ark speech polishing  |
+| `VOLCENGINE_OPENAPI_SK`   | unset                          | Optional Volcengine OpenAPI signing secret for cloned voice sync and Ark speech polishing |
+| `VOLCENGINE_SPEAKER`      | `zh_female_vv_uranus_bigtts`   | Official or custom cloned speaker ID                                                      |
+| `VOLCENGINE_RESOURCE_ID`  | `volc.seedasr.sauc.duration`   | Streaming ASR resource ID (falls back to `volc.bigasr.sauc.duration` on `403`)            |
+| `LOG_LEVEL`               | `info`                         | pino log level                                                                            |
 
 **Production warning:** always set both `RELAY_PROXY_TOKEN` and `RELAY_CLIENT_TOKEN`. Without a client token, anyone who can reach the relay can connect to `/client`, list proxies, and attempt to bind to a proxy.
 
@@ -56,23 +62,24 @@ For the bundled web client, open the app URL, then paste `RELAY_CLIENT_TOKEN` in
 
 ## Voice Pilot
 
-Set `DASHSCOPE_API_KEY` on the Relay for a server-side Bailian key. A key saved in Voice Pilot takes precedence. Clearing the saved key restores the environment key. The Relay never copies the environment key into `voice-config.json` or returns it to the browser. Voice settings and access to the configured account are shared by clients of this Relay.
+Set `VOLCENGINE_APP_ID` and `VOLCENGINE_ACCESS_TOKEN` together on the Relay or enter them in **Settings → Voice Pilot**. All clients on the same Relay share these settings. The coding agent answers the user. The Relay handles speech in three stages.
 
-Live playback uses the Qwen WebSocket endpoint at `/api-ws/v1/inference` and forwards 24 kHz mono PCM frames to the browser. If streaming is unavailable before the first audio frame, Relay can fall back to HTTP synthesis. Voice previews also use HTTP.
+1. **Transcription.** Doubao streaming ASR (SAUC `bigmodel_async`) returns live drafts and a second pass over each finalized segment. With the default configuration, a `403` during the handshake makes the Relay try `volc.seedasr.sauc.concurrent`, `volc.bigasr.sauc.duration`, then `volc.bigasr.sauc.concurrent`. The Relay remembers the working resource for that app and resource ID in memory.
+2. **Optional speech polishing and intent classification.** The Relay uses `VOLCENGINE_OPENAPI_AK` and `VOLCENGINE_OPENAPI_SK` to sign `GetApiKey` and cache a temporary Ark token in memory. Each request to `doubao-seed-2-1-lite-260915` contains the current transcript and a small amount of session context, including up to 800 code points from the latest completed agent reply and any pending approval. No separate Ark API key is required. Without the key pair, the Relay waits 1,200 ms after a finalized segment for more speech and forwards the transcript directly. Use the on-screen controls for approvals and stopping tasks in this mode.
+3. **Readback.** Doubao bidirectional streaming TTS 2.0 uses `seed-tts-2.0` for the four official `uranus` voices and `seed-icl-2.0` for cloned voices. Choose a daily tone from natural (default), gentle, playful, or serious. Official voices supply their own gender. For a clone, select female or male to adapt the tone labels and synthesis instructions. A spoken tone request applies once to the final reply for that turn. Approval prompts and progress updates use the daily tone.
 
-Optional speaker lock uses the same key for phrase verification and Qwen Audio 3.1 Realtime Flash. Forward WebSocket upgrades for `/voice/speaker` with the original Host and Origin. Bailian also needs public HTTPS GET access to `/voice/reference/<random>.wav`. Disable caching and access logs on this route. The random URL grants access to the recording until registration completes, the connection closes or the 25-second lease expires. Relay holds the WAV in memory only. The bundled installer configures both routes. Clients can opt into storing the original recording in browser IndexedDB for reuse.
+The same optional OpenAPI credentials sign `ListMegaTTSTrainStatus` for the current AppID. Refreshing the voice list shows active or successfully trained clones. The bundled voices and manual speaker IDs also work without OpenAPI credentials. **测试** previews the draft settings without saving them.
 
-For Beijing, Qwen synthesis and custom voice discovery use `https://dashscope.aliyuncs.com/api/v1` by default. If your workspace requires a dedicated endpoint, set `DASHSCOPE_TTS_BASE_URL` to `https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/api/v1`. Choose a key with access to the same workspace as the voice.
+Saved settings take precedence over environment defaults. You can clear the two credential pairs independently to restore their environment values. Clients can see the AppID, access key ID, and whether each secret is set. The Relay never returns either secret to clients. It writes saved settings to `$DATA_DIR/voice-config.json` (`0600`) and keeps environment secrets out of the file. On read, old `jupiter` presets map to their `uranus` equivalents and the retired `auto` tone becomes `natural`. Custom speaker IDs are preserved.
 
-Voice Pilot lists ready voices for the selected model. To display local VoiceCloner names for Beijing Qwen Audio 3.1 TTS Plus voices, optionally put a JSON object mapping aliases to full voice IDs in `$DATA_DIR/voice-aliases.json` on the Relay.
+**Transport and access.** Forward WebSocket upgrades for `/voice/realtime`. The legacy path `/voice/asr` accepts the same duplex protocol. JSON text frames carry controls, transcripts, and actions. Binary frames carry mono `pcm_s16le` at 16 kHz upstream and 24 kHz downstream. Use HTTPS/WSS, protect both paths with `RELAY_CLIENT_TOKEN`, and set `ALLOWED_ORIGINS` to the exact browser origins you trust. When the list is configured, the Relay rejects missing or unlisted origins.
 
-```json
-{
-  "demo-v1": "qwen-audio-3.1-tts-plus-demo-0123456789abcdef0123456789abcdef"
-}
-```
+**Recordings and privacy.** Microphone audio, including bystander speech, can reach Volcengine before filtering. The Relay also sends approval prompts and condensed replies for synthesis. With a data directory enabled, the Relay records unpaused microphone audio by default. Discarding a draft does not erase audio already recorded.
 
-Without a key, local aliases appear as unverified. When a key is available, refresh the list to match aliases against the account catalog. Only the full ID goes to Bailian.
+- `$DATA_DIR/voice-turns.ndjson` (`0600`) links transcripts and actions to the relative `wavFile` path when available. At 2 MiB the Relay rotates the log on the next write and keeps one previous file (`.1`).
+- `$DATA_DIR/voice-captures/` (`0700`) contains paired 16 kHz `.wav` recordings and `.frames.ndjson` timelines (`0600`). At the start of each capture, the Relay prunes the oldest inactive pairs to keep up to 30 pairs and 64 MiB in total. Active captures can temporarily exceed these limits.
+
+The CLI defaults to `~/.dev-anywhere/relay-data`. Set `DATA_DIR=""` explicitly to disable disk persistence for the Relay, including voice settings and recordings. This leaves existing files in place. See the [duplex audio guide](../../docs/VOICE-PILOT-AUDIO.md) for verification and troubleshooting.
 
 ## TLS
 

@@ -1,13 +1,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
-export type ReconnectAttemptResult = "connected" | "retry" | "stop";
+type ReconnectAttemptResult = "connected" | "retry" | "stop";
 
-export interface ReconnectRunRequest {
+interface ReconnectRunRequest {
   attempt: (attempt: number) => Promise<ReconnectAttemptResult>;
   shouldStop: () => boolean;
 }
 
-export interface ReconnectRunHandle {
+interface ReconnectRunHandle {
   started: boolean;
   completion: Promise<void>;
 }

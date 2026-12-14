@@ -24,8 +24,8 @@ interface EdgeAutoscrollDelta {
   dy: number;
 }
 
-export const DEFAULT_EDGE_AUTOSCROLL_PX = 28;
-export const DEFAULT_EDGE_AUTOSCROLL_MAX_SPEED_PX = 14;
+const DEFAULT_EDGE_AUTOSCROLL_PX = 28;
+const DEFAULT_EDGE_AUTOSCROLL_MAX_SPEED_PX = 14;
 
 // Keep the existing 60 Hz speed without tying selection travel to the rendering rate.
 // Carry subpixels between frames because some browsers round scrollTop/scrollLeft writes.

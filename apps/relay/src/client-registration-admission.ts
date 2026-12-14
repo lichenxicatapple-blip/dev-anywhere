@@ -4,7 +4,7 @@ import {
   type RelayProtocolRejectReasonType,
 } from "@dev-anywhere/shared";
 
-export type ClientRegistrationAdmission =
+type ClientRegistrationAdmission =
   | { kind: "not_client_registration" }
   | { kind: "unversioned_client_registration"; clientId?: string }
   | {

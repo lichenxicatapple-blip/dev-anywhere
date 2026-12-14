@@ -11,7 +11,7 @@ const MAX_DIAGNOSTIC_LINES = 8;
 const MAX_DIAGNOSTIC_LINE_CHARS = 512;
 const MAX_DIAGNOSTIC_CHARS = 2_048;
 
-export interface CodexActiveWriterError {
+interface CodexActiveWriterError {
   threadId: string;
 }
 

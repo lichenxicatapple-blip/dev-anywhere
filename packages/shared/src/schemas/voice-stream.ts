@@ -1,52 +1,86 @@
 import { z } from "zod";
 
-export const VoiceAsrAudioEncodingSchema = z.enum(["pcm_s16le", "mulaw"]);
-
-export const VoiceAsrStartMessageSchema = z.object({
-  type: z.literal("start"),
-  sessionId: z.string().min(1),
-  attemptId: z.string().min(1),
-  sampleRate: z.number().int().positive(),
-  encoding: VoiceAsrAudioEncodingSchema,
-});
-
-export const VoiceAsrStopMessageSchema = z.object({
-  type: z.literal("stop"),
-  attemptId: z.string().min(1),
-});
-
-export const VoiceAsrClientMessageSchema = z.discriminatedUnion("type", [
-  VoiceAsrStartMessageSchema,
-  VoiceAsrStopMessageSchema,
-]);
-
-export const VoiceAsrServerMessageSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("ready"), attemptId: z.string().min(1) }),
+// Text frames carry these controls. Binary frames carry mono PCM s16le (16 kHz up, 24 kHz down).
+export const VoiceRealtimeClientMessageSchema = z.discriminatedUnion("type", [
   z.object({
-    type: z.literal("audio_ack"),
-    attemptId: z.string().min(1),
-    encodedBytes: z.number().int().nonnegative(),
-    pcmBytes: z.number().int().nonnegative(),
-    chunks: z.number().int().nonnegative(),
+    type: z.literal("start"),
+    sessionId: z.string().min(1),
+    sessionTitle: z.string().optional(),
   }),
-  z.object({ type: z.literal("partial"), attemptId: z.string().min(1), text: z.string() }),
-  z.object({ type: z.literal("final"), attemptId: z.string().min(1), text: z.string() }),
   z.object({
-    type: z.literal("closed"),
-    attemptId: z.string().min(1),
-    code: z.number().int().optional(),
-    reason: z.string().optional(),
+    type: z.literal("session_context"),
+    agentBusy: z.boolean(),
+    pendingApproval: z.string().nullable(),
+    lastAssistantText: z.string().nullable().optional(),
+    ttsPlaying: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("agent_event"),
+    kind: z.enum(["result", "approval", "progress"]),
+    content: z.string(),
+  }),
+  z.object({ type: z.literal("speak_text"), content: z.string() }),
+  z.object({ type: z.literal("pause") }),
+  z.object({ type: z.literal("resume") }),
+  z.object({ type: z.literal("flush_pending") }),
+  z.object({ type: z.literal("discard_pending") }),
+  z.object({ type: z.literal("stop") }),
+]);
+export type VoiceRealtimeClientMessage = z.infer<typeof VoiceRealtimeClientMessageSchema>;
+
+export const voiceTtsToneValues = ["natural", "gentle", "playful", "serious"] as const;
+export type VoiceTtsTone = (typeof voiceTtsToneValues)[number];
+const tone = z.enum(voiceTtsToneValues).optional();
+
+export const VoiceCopilotActionSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("ignore"), transcript: z.string(), tone }),
+  z.object({ kind: z.literal("dispatch"), text: z.string(), rawTranscript: z.string(), tone }),
+  z.object({ kind: z.literal("abort_agent") }),
+  z.object({
+    kind: z.literal("resolve_approval"),
+    decision: z.enum(["approve", "approve_always", "deny"]),
+    optionIndex: z.number().int().min(1).max(20).optional(),
+  }),
+  z.object({ kind: z.literal("chat") }),
+]);
+export type VoiceCopilotAction = z.infer<typeof VoiceCopilotActionSchema>;
+
+const questionId = z.string().optional();
+const replyId = z.string().optional();
+
+export const VoiceRealtimeServerMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("ready"), dialogId: z.string(), speaker: z.string() }),
+  z.object({ type: z.literal("user_speech_started"), questionId, interrupted: z.boolean() }),
+  z.object({
+    type: z.literal("user_transcript"),
+    questionId,
+    text: z.string(),
+    final: z.boolean(),
+  }),
+  z.object({ type: z.literal("user_speech_ended"), questionId }),
+  z.object({
+    type: z.literal("assistant_text"),
+    replyId,
+    questionId,
+    delta: z.string(),
+    text: z.string(),
+    final: z.boolean(),
+  }),
+  z.object({ type: z.literal("tts_started"), replyId }),
+  z.object({ type: z.literal("tts_finished"), replyId }),
+  z.object({
+    type: z.literal("copilot_action"),
+    replyId,
+    questionId,
+    action: VoiceCopilotActionSchema,
   }),
   z.object({
     type: z.literal("error"),
-    attemptId: z.string().min(1),
-    error: z.string().optional(),
-    errorCode: z.string().optional(),
+    error: z.string(),
+    errorCode: z
+      .enum(["not_configured", "auth_failed", "upstream_error", "connection_lost"])
+      .optional(),
+    recoverable: z.boolean().optional(),
   }),
 ]);
-
-export type VoiceAsrAudioEncoding = z.infer<typeof VoiceAsrAudioEncodingSchema>;
-export type VoiceAsrStartMessage = z.infer<typeof VoiceAsrStartMessageSchema>;
-export type VoiceAsrStopMessage = z.infer<typeof VoiceAsrStopMessageSchema>;
-export type VoiceAsrClientMessage = z.infer<typeof VoiceAsrClientMessageSchema>;
-export type VoiceAsrServerMessage = z.infer<typeof VoiceAsrServerMessageSchema>;
+export type VoiceRealtimeServerMessage = z.infer<typeof VoiceRealtimeServerMessageSchema>;

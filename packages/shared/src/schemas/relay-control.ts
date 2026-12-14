@@ -20,7 +20,6 @@ import {
   VoiceCapabilitiesSchema,
   VoiceConfigUpdateSchema,
   VoiceProviderConfigSchema,
-  voiceRegionValues,
 } from "./voice.js";
 import { RelayErrorCode } from "../constants/relay-errors.js";
 import { ControlErrorCode } from "../constants/control-errors.js";
@@ -1092,8 +1091,7 @@ const relayControlDefinitions = [
   }),
   control("voice_capabilities_request", {
     ...RequestIdShape,
-    region: z.enum(voiceRegionValues).optional(),
-    apiKey: z.string().min(1).optional(),
+    config: VoiceConfigUpdateSchema.optional(),
   }),
   control("voice_capabilities_response", {
     ...RequestIdShape,

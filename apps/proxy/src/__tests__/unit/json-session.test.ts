@@ -305,7 +305,7 @@ describe("JsonSession", () => {
       );
 
       // 读取所有写入
-      const allData = mockChild.mockStdin.read();
+      const allData = mockChild.mockStdin.read(mockChild.mockStdin.readableLength);
       const lines = allData
         .toString()
         .split("\n")

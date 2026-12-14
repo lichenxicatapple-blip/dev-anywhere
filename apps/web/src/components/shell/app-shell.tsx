@@ -10,6 +10,7 @@ import { RelayUnavailableState } from "@/components/shell/relay-unavailable-stat
 import { RelayInteractionBoundary } from "@/components/shell/relay-interaction-boundary";
 import { Toaster, toast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
+import { VoicePilotController } from "@/components/chat/voice-pilot-controller";
 import { PtyAutoYesController } from "@/components/chat/pty-auto-yes-controller";
 import { PtyKeepAliveProvider } from "@/components/chat/pty-keepalive-provider";
 import { ProxyIdentity } from "@/components/proxy/proxy-identity";
@@ -31,6 +32,14 @@ import {
 import { isStandaloneDisplayMode } from "@/lib/browser-support";
 
 export function AppShell() {
+  return (
+    <VoicePilotController>
+      <AppShellContents />
+    </VoicePilotController>
+  );
+}
+
+function AppShellContents() {
   useVisualViewportHeightVar();
   useDocumentScrollLock();
   const location = useLocation();

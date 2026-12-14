@@ -2,7 +2,7 @@ import type { IBufferLine, IBufferRange, Terminal } from "@xterm/xterm";
 import { getRenderedPtyHistoryProjectionRange } from "./pty-history-projection";
 import type { PtySelectionBufferPoint, PtySelectionRange } from "./pty-managed-selection-state";
 
-export interface PtyManagedSelectionOverlayOptions {
+interface PtyManagedSelectionOverlayOptions {
   terminal: Terminal;
   container: HTMLElement;
   selectionBackground?: string;

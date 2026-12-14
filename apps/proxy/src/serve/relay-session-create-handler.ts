@@ -26,6 +26,7 @@ import {
 import { findClosestAncestorPid } from "../common/process-ancestry.js";
 import {
   AntigravityPermissionModeUnsupportedError,
+  normalizeAntigravityHistoryCwd,
   resolveAntigravityAcpMode,
 } from "../providers/antigravity.js";
 import type { ProviderHookContext, ProviderId } from "../providers/index.js";
@@ -182,7 +183,7 @@ export class RelaySessionCreateHandler {
       return;
     }
 
-    const { requestId, cwd } = msg;
+    const { requestId } = msg;
     const provider = msg.provider;
     const mode = msg.mode;
     const permissionMode = msg.permissionMode;
@@ -350,6 +351,10 @@ export class RelaySessionCreateHandler {
       }
     }
 
+    const cwd =
+      provider === "antigravity" && resumeSessionId
+        ? normalizeAntigravityHistoryCwd(msg.cwd)
+        : msg.cwd;
     const cwdError = validateSessionCwd(cwd);
     if (cwdError) {
       this.deps.relaySend(

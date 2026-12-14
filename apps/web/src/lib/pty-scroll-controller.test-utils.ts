@@ -88,7 +88,7 @@ type PtyScrollTestTerminal = Terminal & {
   };
 };
 
-export interface PtyScrollTestMarker {
+interface PtyScrollTestMarker {
   line: number;
   isDisposed: boolean;
   dispose: ReturnType<typeof vi.fn>;

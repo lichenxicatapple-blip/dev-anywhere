@@ -68,7 +68,7 @@ type PtySessionClaimCommon = {
   sessionId?: string;
 };
 
-export type PtySessionClaim =
+type PtySessionClaim =
   | (PtySessionClaimCommon & {
       kind: "agent";
       provider: ProviderId;
@@ -80,7 +80,7 @@ export type PtySessionClaim =
       ptyOwner: "proxy-hosted";
     });
 
-export interface PtySessionClaimResult {
+interface PtySessionClaimResult {
   session: SessionInfo;
   source: "created" | "active" | "pending";
 }

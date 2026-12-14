@@ -13,6 +13,13 @@ export class AntigravityPermissionModeUnsupportedError extends Error {
   }
 }
 
+export function normalizeAntigravityHistoryCwd(cwd: string): string {
+  if (process.platform !== "win32") return cwd;
+  // ACP can return /D:/work. Resolving it on C: produces C:\D:\work, which
+  // older clients may still send back. Keep the actual absolute drive path.
+  return cwd.replace(/^(?:[a-z]:)?[\\/](?=[a-z]:[\\/])/i, "");
+}
+
 export function resolveAntigravityAcpMode(permissionMode?: string): string {
   switch (permissionMode) {
     case undefined:

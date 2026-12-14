@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 
-export interface WindowsProcess {
+interface WindowsProcess {
   pid: number;
   parentPid: number;
   commandLine: string | null;

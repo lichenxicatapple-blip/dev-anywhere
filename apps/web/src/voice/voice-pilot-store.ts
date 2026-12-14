@@ -1,234 +1,100 @@
-import type { KeywordStatus } from "./voice-keywords";
-import type { SpeakerState } from "./speaker-lock";
 import { create } from "zustand";
-import { devtools } from "zustand/middleware";
 import { VOICE_WAVEFORM_BIN_CAPACITY, type PcmWaveformBin } from "./pcm-waveform";
 
-export type VoicePilotPhase =
-  | "idle"
-  | "starting"
-  | "suspended"
-  | "standby"
-  | "listening"
-  | "submitting"
-  | "waiting"
-  | "speaking"
-  | "approval"
-  | "error";
+export type VoicePilotPhase = "idle" | "connecting" | "listening" | "speaking" | "paused" | "error";
 
 export interface VoicePilotState {
   enabled: boolean;
-  closeNoticePending: boolean;
-  speaker: SpeakerState;
+  viewMode: "expanded" | "minimized";
   phase: VoicePilotPhase;
-  error: string | null;
-  lastSpokenText: string;
-  approvalRequestId: string | null;
+  userTranscript: string;
+  userTranscriptFinal: boolean;
+  silentHold: boolean;
+  compact: boolean;
+  pendingDispatch: { text: string; rawTranscript: string } | null;
   activityLevel: number;
   waveform: PcmWaveformBin[];
-  wakeStatus: KeywordStatus;
-  pauseRequestSeq: number;
-  resumeRequestSeq: number;
-}
-
-interface VoicePilotStoreState {
-  bySessionId: Record<string, VoicePilotState>;
-  enable: (sessionId: string, speakerLock?: boolean) => void;
-  setSpeaker: (sessionId: string, speaker: SpeakerState) => void;
-  disable: (sessionId: string) => void;
-  markCloseNotified: (sessionId: string) => void;
-  setWakeStatus: (sessionId: string, status: KeywordStatus) => void;
-  requestPause: (sessionId: string) => void;
-  requestResume: (sessionId: string) => void;
-  setPhase: (sessionId: string, phase: VoicePilotPhase) => void;
-  setError: (sessionId: string, error: string) => void;
-  clearError: (sessionId: string) => void;
-  setLastSpokenText: (sessionId: string, text: string) => void;
-  setApproval: (sessionId: string, requestId: string | null) => void;
-  setActivityLevel: (sessionId: string, level: number) => void;
-  appendWaveform: (sessionId: string, bins: PcmWaveformBin[]) => void;
-  clearWaveform: (sessionId: string) => void;
-  resetAll: () => void;
+  error: string | null;
 }
 
 export const DEFAULT_VOICE_PILOT_STATE: VoicePilotState = {
   enabled: false,
-  closeNoticePending: false,
-  speaker: "off",
+  viewMode: "expanded",
   phase: "idle",
-  error: null,
-  lastSpokenText: "",
-  approvalRequestId: null,
+  userTranscript: "",
+  userTranscriptFinal: false,
+  silentHold: false,
+  compact: false,
+  pendingDispatch: null,
   activityLevel: 0,
   waveform: [],
-  wakeStatus: "loading",
-  pauseRequestSeq: 0,
-  resumeRequestSeq: 0,
+  error: null,
 };
 
-function clampActivityLevel(level: number): number {
-  if (!Number.isFinite(level)) return 0;
-  return Math.max(0, Math.min(1, level));
+interface VoicePilotStore {
+  activeSessionId: string | null;
+  bySessionId: Record<string, VoicePilotState>;
+  configured: boolean | null;
+  setConfigured(value: boolean | null): void;
+  patch(sessionId: string, changes: Partial<VoicePilotState>): void;
+  setCompact(sessionId: string, compact: boolean): void;
+  meter(sessionId: string, level: number, bins: PcmWaveformBin[]): void;
+  clear(sessionId: string): void;
+  resetAll(): void;
 }
 
-function ensureSession(
-  state: VoicePilotStoreState,
-  sessionId: string,
-  update: (current: VoicePilotState) => VoicePilotState,
-): Partial<VoicePilotStoreState> {
-  const current = state.bySessionId[sessionId] ?? DEFAULT_VOICE_PILOT_STATE;
+export const useVoicePilotStore = create<VoicePilotStore>((set, get) => {
+  // PCM runs independently of React. Each control-state snapshot owns its own
+  // bounded buffer, so a new session can never write into the default or old one.
+  let samples: Pick<VoicePilotState, "activityLevel" | "waveform">;
   return {
-    bySessionId: {
-      ...state.bySessionId,
-      [sessionId]: update(current),
+    activeSessionId: null,
+    bySessionId: {},
+    configured: null,
+    setConfigured: (configured) => set({ configured }),
+    patch: (id, changes) =>
+      set((state) => {
+        // Only a start may claim the slot. Late callbacks cannot revive a closed session.
+        if (state.activeSessionId !== id && (state.activeSessionId || !changes.enabled))
+          return state;
+        const next = { ...(state.bySessionId[id] ?? DEFAULT_VOICE_PILOT_STATE), ...changes };
+        if (!next.enabled) return { activeSessionId: null, bySessionId: {} };
+        const buffer = {
+          waveform: next.waveform.slice(-VOICE_WAVEFORM_BIN_CAPACITY),
+          activityLevel: next.activityLevel,
+        };
+        samples = buffer;
+        const pilot = {
+          ...next,
+          waveform: buffer.waveform,
+          get activityLevel() {
+            return buffer.activityLevel;
+          },
+        };
+        return { activeSessionId: id, bySessionId: { [id]: pilot } };
+      }),
+    setCompact(id, compact) {
+      const pilot = get().bySessionId[id];
+      if (pilot && pilot.compact !== compact) get().patch(id, { compact });
     },
+    meter(id, level, bins) {
+      const state = get().bySessionId[id];
+      if (!state?.enabled || state.phase === "paused" || state.phase === "error") return;
+      samples.activityLevel = Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0;
+      const history = samples.waveform;
+      const overflow = history.length + bins.length - VOICE_WAVEFORM_BIN_CAPACITY;
+      if (overflow > 0) {
+        history.copyWithin(0, overflow);
+        history.length = Math.max(0, history.length - overflow);
+      }
+      for (let i = Math.max(0, bins.length - VOICE_WAVEFORM_BIN_CAPACITY); i < bins.length; i++) {
+        history.push(bins[i]);
+      }
+    },
+    clear: (id) =>
+      set((state) =>
+        state.activeSessionId === id ? { bySessionId: {}, activeSessionId: null } : state,
+      ),
+    resetAll: () => set({ activeSessionId: null, bySessionId: {}, configured: null }),
   };
-}
-
-export const useVoicePilotStore = create<VoicePilotStoreState>()(
-  devtools(
-    (set) => ({
-      bySessionId: {},
-
-      enable: (sessionId, speakerLock = false) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            enabled: true,
-            wakeStatus: "loading",
-            speaker: speakerLock ? "loading" : "off",
-            closeNoticePending: false,
-            phase: "starting",
-            error: null,
-            waveform: [],
-          })),
-        ),
-
-      disable: (sessionId) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            enabled: false,
-            speaker: "off",
-            closeNoticePending:
-              current.closeNoticePending ||
-              (current.enabled &&
-                current.phase !== "starting" &&
-                !["failed", "loading", "initializing", "retrying"].includes(current.speaker)),
-            phase: "idle",
-            error: null,
-            approvalRequestId: null,
-            activityLevel: 0,
-            waveform: [],
-          })),
-        ),
-
-      setSpeaker: (sessionId, speaker) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) =>
-            current.enabled ? { ...current, speaker } : current,
-          ),
-        ),
-
-      markCloseNotified: (sessionId) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({ ...current, closeNoticePending: false })),
-        ),
-
-      setWakeStatus: (sessionId, wakeStatus) =>
-        set((state) => ensureSession(state, sessionId, (current) => ({ ...current, wakeStatus }))),
-
-      requestPause: (sessionId) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            pauseRequestSeq: current.pauseRequestSeq + 1,
-          })),
-        ),
-
-      requestResume: (sessionId) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            resumeRequestSeq: current.resumeRequestSeq + 1,
-          })),
-        ),
-
-      setPhase: (sessionId, phase) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            phase,
-            wakeStatus:
-              phase === "standby" && current.phase !== phase ? "loading" : current.wakeStatus,
-            error: phase === "error" ? current.error : null,
-          })),
-        ),
-
-      setError: (sessionId, error) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            phase: "error",
-            error,
-            activityLevel: 0,
-            waveform: [],
-          })),
-        ),
-
-      clearError: (sessionId) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            error: null,
-            phase: current.enabled && current.phase === "error" ? "starting" : current.phase,
-          })),
-        ),
-
-      setLastSpokenText: (sessionId, text) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            lastSpokenText: text,
-          })),
-        ),
-
-      setApproval: (sessionId, requestId) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            approvalRequestId: requestId,
-          })),
-        ),
-
-      setActivityLevel: (sessionId, level) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            activityLevel: clampActivityLevel(level),
-          })),
-        ),
-
-      appendWaveform: (sessionId, bins) => {
-        if (bins.length === 0) return;
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            waveform: [...current.waveform, ...bins].slice(-VOICE_WAVEFORM_BIN_CAPACITY),
-          })),
-        );
-      },
-
-      clearWaveform: (sessionId) =>
-        set((state) =>
-          ensureSession(state, sessionId, (current) => ({
-            ...current,
-            waveform: [],
-          })),
-        ),
-
-      resetAll: () => set({ bySessionId: {} }),
-    }),
-    { name: "voice-pilot-store" },
-  ),
-);
+});
