@@ -108,7 +108,7 @@ test.describe("L4 mobile / Voice Pilot", () => {
     ]);
   });
 
-  test("a held draft survives one noisy breath and can still be sent manually", async ({
+  test("a held draft survives a retracted noise segment and can still be sent manually", async ({
     emuPage: page,
   }) => {
     await openVoiceChat(page, mobileBaseUrl, "voice-recovery-sess");
@@ -118,11 +118,19 @@ test.describe("L4 mobile / Voice Pilot", () => {
     await page.evaluate(() => {
       const voice = window.__devAnywhereE2E!.voice;
       voice.emit({ type: "user_speech_started", interrupted: false });
-      voice.emit({ type: "user_transcript", text: "喵", final: true });
-      voice.emit({ type: "copilot_action", action: { kind: "ignore", transcript: "喵" } });
+      voice.emit({ type: "user_transcript", text: "喵", final: false });
+    });
+    const draft = stage.locator('[data-slot="voice-pilot-user-transcript"]');
+    await expect(draft).toContainText("喵");
+    await page.evaluate(() => {
+      const voice = window.__devAnywhereE2E!.voice;
+      // A withdrawn segment leaves the earlier draft pending. Ignore discards the whole turn.
+      voice.emit({ type: "user_transcript", text: "", final: true });
+      voice.emit({ type: "user_speech_ended" });
+      voice.emit({ type: "copilot_action", action: { kind: "chat" } });
     });
     await expect(stage).toHaveAttribute("data-dock-mode", "draft");
-    await expect(stage.locator('[data-slot="voice-pilot-user-transcript"]')).toHaveText(text);
+    await expect(draft).toHaveText(text);
     await expect(stage).not.toContainText(/环境音|喵/);
     await touchControl(stage.locator('[data-slot="voice-pilot-send-held"]'));
     await expect
