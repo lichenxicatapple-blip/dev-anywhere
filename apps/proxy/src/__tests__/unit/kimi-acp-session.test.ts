@@ -70,6 +70,8 @@ describe("AcpSession", () => {
 
   beforeEach(async () => {
     vi.stubEnv("KIMI_BIN", "kimi");
+    vi.stubEnv("AGY_BIN", "agy");
+    vi.stubEnv("GROK_BIN", "grok");
     mockChild = createChildProcessFake();
     const { spawn } = await import("node:child_process");
     vi.mocked(spawn).mockClear();
