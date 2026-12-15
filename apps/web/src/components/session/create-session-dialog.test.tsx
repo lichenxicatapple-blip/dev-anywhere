@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode, useState } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -138,11 +139,11 @@ function testMatchMedia(query: string): MediaQueryList {
   } as MediaQueryList;
 }
 
-function dialogElement(open = true) {
+function dialogElement(open = true, onOpenChange: (open: boolean) => void = vi.fn()) {
   return (
     <MemoryRouter>
       <TooltipProvider>
-        <CreateSessionDialog open={open} onOpenChange={vi.fn()} />
+        <CreateSessionDialog open={open} onOpenChange={onOpenChange} />
       </TooltipProvider>
     </MemoryRouter>
   );
@@ -150,6 +151,58 @@ function dialogElement(open = true) {
 
 function renderDialog() {
   return render(dialogElement());
+}
+
+function ControlledDialog() {
+  const [open, setOpen] = useState(true);
+  return (
+    <>
+      <button onClick={() => setOpen(true)}>重新打开</button>
+      {dialogElement(open, setOpen)}
+    </>
+  );
+}
+
+function renderCodexDraft() {
+  // Radix Presence keeps a live computed style from mount through animationend.
+  const getStyle = window.getComputedStyle;
+  vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+    const style = getStyle(element, pseudo);
+    if (element.matches('[data-slot="create-session-dialog"]')) {
+      Object.defineProperty(style, "animationName", {
+        get: () => (element.getAttribute("data-state") === "closed" ? "exit" : "none"),
+      });
+    }
+    return style;
+  });
+  useFileStore.setState({
+    homePath: "/home/dev",
+    agentCli: {
+      ...availableAgentCli,
+      claude: { available: false, error: "claude not found in PATH" },
+    },
+  });
+  render(
+    <StrictMode>
+      <ControlledDialog />
+    </StrictMode>,
+  );
+  selectAgentCli("Codex");
+  fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/srv/project" } });
+  return screen.getByRole("dialog");
+}
+
+function reopenAfterExit(dialog: HTMLElement) {
+  fireEvent(dialog, Object.assign(new Event("animationend"), { animationName: "exit" }));
+  expect(dialog).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "重新打开" }));
+  expect(screen.getByRole("dialog", { name: "新建会话" })).toBeInTheDocument();
+}
+
+function openBypassConfirmation() {
+  fireEvent.click(screen.getByRole("combobox", { name: "权限模式" }));
+  fireEvent.click(screen.getByRole("option", { name: "跳过全部审批" }));
+  fireEvent.click(screen.getByRole("button", { name: "创建" }));
 }
 
 function selectAgentCli(
@@ -292,6 +345,84 @@ describe("CreateSessionDialog", () => {
     rerender(dialogElement(false));
     rerender(dialogElement());
     expect(screen.getByLabelText("工作目录")).toHaveValue("/home/dev/my-project");
+  });
+
+  it.each([
+    ["desktop", true],
+    ["desktop", false],
+    ["mobile", true],
+    ["mobile", false],
+  ] as const)(
+    "keeps the Codex view through %s exit (bypass: %s) and resets on reopen",
+    async (viewport, bypass) => {
+      testViewport = viewport;
+      createSession.mockResolvedValueOnce({
+        success: true,
+        kind: "agent",
+        sessionId: "created",
+        mode: "pty",
+        provider: "codex",
+        ptyOwner: "proxy-hosted",
+        cwd: "/srv/project",
+        lastActive: 1,
+      });
+      const dialog = renderCodexDraft();
+      if (bypass) openBypassConfirmation();
+      fireEvent.click(screen.getByRole("button", { name: bypass ? "确认" : "创建" }));
+      await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/chat/created?mode=pty"));
+
+      expect(dialog).toBeInTheDocument();
+      expect(dialog).toHaveAttribute("data-state", "closed");
+      expect(dialog).not.toHaveTextContent("claude not found in PATH");
+      expect(within(dialog).getByRole("button", { name: "创建中..." })).toBeDisabled();
+      if (bypass) {
+        expect(dialog).toHaveAccessibleName("跳过全部审批？");
+        expect(dialog).toHaveTextContent("Codex 将不再请求工具审批。");
+        expect(dialog).not.toHaveTextContent("Claude Code");
+        expect(within(dialog).queryByLabelText("工作目录")).toBeNull();
+      } else {
+        expect(within(dialog).getByRole("combobox", { name: "Agent CLI" })).toHaveTextContent(
+          /^Codex$/,
+        );
+        expect(within(dialog).getByLabelText("工作目录")).toHaveValue("/srv/project");
+      }
+
+      reopenAfterExit(dialog);
+      expect(screen.getByRole("combobox", { name: "Agent CLI" })).toHaveTextContent("Claude Code");
+      expect(screen.getByLabelText("工作目录")).toHaveValue("/home/dev");
+      expect(screen.getByRole("combobox", { name: "权限模式" })).toHaveTextContent("严格审批");
+      expect(screen.getByRole("button", { name: "创建" })).toBeDisabled();
+    },
+  );
+
+  it("keeps a dismissed confirmation through exit and reopens the editable draft", () => {
+    const dialog = renderCodexDraft();
+    openBypassConfirmation();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute("data-state", "closed");
+    expect(dialog).toHaveAccessibleName("跳过全部审批？");
+    reopenAfterExit(dialog);
+    expect(screen.getByRole("combobox", { name: "Agent CLI" })).toHaveTextContent("Codex");
+    expect(screen.getByLabelText("工作目录")).toHaveValue("/srv/project");
+    expect(screen.getByRole("combobox", { name: "权限模式" })).toHaveTextContent("跳过全部审批");
+    expect(screen.getByRole("button", { name: "创建" })).toBeEnabled();
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("returns to the editable Codex draft if confirmed creation fails", async () => {
+    createSession.mockResolvedValueOnce({
+      success: false,
+      errorCode: "PATH_NOT_FOUND",
+      error: "工作目录不存在或不可访问: /srv/project",
+    });
+    renderCodexDraft();
+    openBypassConfirmation();
+    fireEvent.click(screen.getByRole("button", { name: "确认" }));
+    expect(await screen.findByText("工作目录不存在")).toBeInTheDocument();
+    expect(screen.getByLabelText("工作目录")).toHaveValue("/srv/project");
+    expect(screen.getByRole("button", { name: "创建" })).toBeEnabled();
+    expect(navigateMock).not.toHaveBeenCalled();
   });
 
   it("resets a draft when the Relay changes even if the proxy ID is reused", async () => {
@@ -1041,7 +1172,7 @@ describe("CreateSessionDialog", () => {
   // 用户在 createSession 还没回应前关闭弹窗（按 Esc / 切到其他界面）。dialog 受控关闭后
   // submitSessionCreate 仍把 promise resolve 后的成功路径走完，最严重的副作用是 navigate
   // 强行把 user 带去 /chat/<sessionId>——已经放弃创建却被路由劫持。
-  it("does not navigate to /chat/<id> when the dialog has been closed mid-flight", async () => {
+  it("resets a late successful draft on reopen without navigating after dismissal", async () => {
     type CreateResolve = (value: unknown) => void;
     let resolveCreate: CreateResolve = () => {};
     createSession.mockReturnValue(
@@ -1056,17 +1187,8 @@ describe("CreateSessionDialog", () => {
       agentCli: availableAgentCli,
     });
 
-    function ControlledDialog({ open }: { open: boolean }) {
-      return (
-        <MemoryRouter>
-          <TooltipProvider>
-            <CreateSessionDialog open={open} onOpenChange={vi.fn()} />
-          </TooltipProvider>
-        </MemoryRouter>
-      );
-    }
-
-    const { rerender, getByRole } = render(<ControlledDialog open />);
+    const { rerender, getByRole } = renderDialog();
+    fireEvent.change(screen.getByLabelText("名称（可选）"), { target: { value: "旧草稿" } });
     fireEvent.click(getByRole("button", { name: "创建" }));
 
     await waitFor(() => {
@@ -1074,7 +1196,7 @@ describe("CreateSessionDialog", () => {
     });
 
     // 用户关掉 dialog（受控 prop 翻 false，等价于 Esc / 父级关闭）
-    rerender(<ControlledDialog open={false} />);
+    rerender(dialogElement(false));
 
     // 此时后端才回应创建成功
     resolveCreate({
@@ -1095,5 +1217,33 @@ describe("CreateSessionDialog", () => {
     });
 
     expect(navigateMock).not.toHaveBeenCalled();
+    rerender(dialogElement());
+    expect(screen.getByLabelText("名称（可选）")).toHaveValue("");
+    expect(getByRole("button", { name: "创建" })).toBeEnabled();
+  });
+
+  it("does not carry a pending reset into another machine's draft", async () => {
+    useFileStore.setState({ homePath: "/home/dev", agentCli: availableAgentCli });
+    createSession.mockResolvedValueOnce({
+      success: true,
+      kind: "agent",
+      sessionId: "first",
+      mode: "json",
+      provider: "claude",
+      cwd: "/home/dev",
+      lastActive: 1,
+    });
+    render(<ControlledDialog />);
+    fireEvent.click(screen.getByRole("button", { name: "创建" }));
+    await waitFor(() => expect(navigateMock).toHaveBeenCalled());
+    act(() => {
+      useAppStore.getState().setProxy("proxy-2", "Second machine");
+      useFileStore.setState({ homePath: "/Users/dev", agentCli: availableAgentCli });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重新打开" }));
+    fireEvent.change(screen.getByLabelText("工作目录"), { target: { value: "/Users/dev/new" } });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByRole("button", { name: "重新打开" }));
+    expect(screen.getByLabelText("工作目录")).toHaveValue("/Users/dev/new");
   });
 });

@@ -82,6 +82,25 @@ function expandHistory(container: HTMLElement) {
   fireEvent.click(screen.getByRole("button", { name: /project/ }));
 }
 
+function simulateDialogExit() {
+  // Presence reads the same computed style object again when the dialog closes.
+  const getStyle = window.getComputedStyle;
+  vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+    const style = getStyle(element, pseudo);
+    if (element.matches('[role="dialog"]')) {
+      Object.defineProperty(style, "animationName", {
+        get: () => (element.getAttribute("data-state") === "closed" ? "exit" : "none"),
+      });
+    }
+    return style;
+  });
+}
+
+function finishDialogExit(dialog: HTMLElement) {
+  fireEvent(dialog, Object.assign(new Event("animationend"), { animationName: "exit" }));
+  expect(dialog).not.toBeInTheDocument();
+}
+
 describe("HistoryList", () => {
   beforeEach(() => {
     useFileStore.setState({ homePath: "/Users/dev" });
@@ -106,6 +125,7 @@ describe("HistoryList", () => {
 
   afterEach(async () => {
     cleanup();
+    vi.restoreAllMocks();
     // Radix FocusScope restores focus in a zero-delay unmount callback. Let it
     // finish while this test file's jsdom realm is still active; otherwise a
     // parallel file can replace global CustomEvent before the callback runs.
@@ -113,6 +133,7 @@ describe("HistoryList", () => {
   });
 
   it("allows cancelling a single delete from the history row menu", async () => {
+    simulateDialogExit();
     const { container } = renderHistoryList([
       {
         id: "codex-1",
@@ -127,10 +148,39 @@ describe("HistoryList", () => {
     menu.focus();
     fireEvent.keyDown(menu, { key: "Enter" });
     fireEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
-    expect(await screen.findByRole("dialog", { name: "删除会话？" })).toBeVisible();
+    const dialog = await screen.findByRole("dialog", { name: "删除会话？" });
+    expect(dialog).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute("data-state", "closed");
+    expect(dialog).toHaveAccessibleName("删除会话？");
+    expect(dialog).toHaveTextContent("需要保留的会话");
+    finishDialogExit(dialog);
     expect(trashSessionHistory).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "恢复会话：需要保留的会话" })).toBeVisible();
+  });
+
+  it("retains the selected count until the batch deletion dialog has exited", () => {
+    simulateDialogExit();
+    const { container } = renderHistoryList(
+      ["第一条", "第二条"].map((title) => ({
+        id: title,
+        title,
+        projectDir: "/Users/dev/project",
+        updatedAt: 1,
+        provider: "codex",
+      })),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "批量删除" }));
+    fireEvent.click(screen.getByRole("button", { name: "全选" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除所选（2）" }));
+    const dialog = screen.getByRole("dialog", { name: "删除 2 条会话？" });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute("data-state", "closed");
+    expect(dialog).toHaveAccessibleName("删除 2 条会话？");
+    finishDialogExit(dialog);
+    expect(container.querySelector('[data-slot="history-trash-selected"]')).toBeEnabled();
   });
 
   it("requires confirmation and keeps failed sessions after a batch move to the trash", async () => {
@@ -756,6 +806,7 @@ describe("HistoryList", () => {
   });
 
   it("requires confirmation when restoring Chat with Bypass", async () => {
+    simulateDialogExit();
     const { container } = renderHistoryList([
       {
         id: "claude-history-chat-bypass",
@@ -773,6 +824,7 @@ describe("HistoryList", () => {
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
 
     expect(createSession).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "跳过全部审批？" });
     fireEvent.click(screen.getByRole("button", { name: "确认" }));
 
     await waitFor(() => {
@@ -785,5 +837,21 @@ describe("HistoryList", () => {
         permissionMode: "bypassPermissions",
       });
     });
+    await waitFor(() => expect(dialog).toHaveAttribute("data-state", "closed"));
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAccessibleName("跳过全部审批？");
+    expect(dialog).toHaveTextContent("聊天跳过审批");
+    expect(dialog).toHaveTextContent("Claude Code 将不再请求工具审批。");
+    finishDialogExit(dialog);
+
+    fireEvent.click(screen.getByRole("button", { name: "恢复会话：聊天跳过审批" }));
+    const reopened = screen.getByRole("dialog", { name: "恢复会话" });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(reopened).toBeInTheDocument();
+    expect(reopened).toHaveAttribute("data-state", "closed");
+    expect(reopened).toHaveTextContent("聊天跳过审批");
+    expect(screen.getByRole("radio", { name: "聊天" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "终端" })).not.toBeChecked();
+    finishDialogExit(reopened);
   });
 });

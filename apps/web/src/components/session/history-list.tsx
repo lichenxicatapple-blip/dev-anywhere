@@ -63,6 +63,16 @@ type RestorePermissionMode = "default" | "auto" | "acceptEdits" | "plan" | "bypa
 const historyKey = (session: Pick<HistorySession, "id" | "provider">) =>
   `${session.provider}:${session.id}`;
 
+// Closing clears the action target immediately. Keep the last open view for Radix's
+// exit animation, including the busy button if the operation just succeeded.
+function useDialogSnapshot<T>(target: T | null, busy: boolean) {
+  const [snapshot, setSnapshot] = useState({ target, busy });
+  if (target !== null && (target !== snapshot.target || busy !== snapshot.busy)) {
+    setSnapshot({ target, busy });
+  }
+  return snapshot;
+}
+
 export function HistoryList({ now }: HistoryListProps) {
   const homePath = useFileStore((s) => s.homePath);
   const historySessions = useSessionStore((s) => s.historySessions);
@@ -324,9 +334,7 @@ export function HistoryList({ now }: HistoryListProps) {
     ? historySessions.filter((session) => selection.keys.has(historyKey(session)))
     : [];
   const historyLoading = historyLoadStatus === "loading";
-  const restoreModes = restoreTarget
-    ? availableRestoreModes(historySessionProvider(restoreTarget))
-    : [];
+  const { target: trash, busy: deleting } = useDialogSnapshot(trashTarget, trashing);
 
   return (
     <div data-slot="history-list" className="flex flex-col">
@@ -557,54 +565,52 @@ export function HistoryList({ now }: HistoryListProps) {
         <DialogContent data-slot="history-trash-dialog">
           <DialogHeader>
             <DialogTitle>
-              {trashTarget?.errors
+              {trash?.errors
                 ? "未能删除以下会话"
-                : trashTarget?.sessions.length === 1
+                : trash?.sessions.length === 1
                   ? "删除会话？"
-                  : `删除 ${trashTarget?.sessions.length ?? 0} 条会话？`}
+                  : `删除 ${trash?.sessions.length ?? 0} 条会话？`}
             </DialogTitle>
             <DialogDescription>删除会将 Agent 的本机历史移入开发机的系统回收站。</DialogDescription>
           </DialogHeader>
-          {trashTarget?.errors ? (
+          {trash?.errors ? (
             <ul className="max-h-48 space-y-2 overflow-y-auto text-sm" role="list">
-              {trashTarget.sessions.map((session) => (
+              {trash.sessions.map((session) => (
                 <li key={historyKey(session)}>
                   <span className="block truncate">{session.title}</span>
                   <span className="text-muted-foreground">
-                    {trashTarget.errors?.get(historyKey(session))}
+                    {trash.errors?.get(historyKey(session))}
                   </span>
                 </li>
               ))}
             </ul>
           ) : (
-            trashTarget?.sessions.length === 1 && (
-              <p className="truncate text-sm">{trashTarget.sessions[0]?.title}</p>
+            trash?.sessions.length === 1 && (
+              <p className="truncate text-sm">{trash.sessions[0]?.title}</p>
             )
           )}
           <DialogFooter>
             <Button
               type="button"
               variant="ghost"
-              disabled={trashing}
+              disabled={deleting}
               onClick={() => setTrashTarget(null)}
             >
-              {trashTarget?.errors ? "关闭" : "取消"}
+              {trash?.errors ? "关闭" : "取消"}
             </Button>
             <Button
               type="button"
               variant="destructive"
-              disabled={trashing}
+              disabled={deleting}
               onClick={() => void handleTrash()}
             >
-              {trashing ? "正在删除..." : trashTarget?.errors ? "重试" : "移入回收站"}
+              {deleting ? "正在删除..." : trash?.errors ? "重试" : "移入回收站"}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
       <HistoryRestoreDialog
         session={restoreTarget}
-        open={restoreTarget !== null}
-        modes={restoreModes}
         mode={restoreMode}
         permissionMode={restorePermissionMode}
         submitting={resumingId !== null}
@@ -660,20 +666,16 @@ function defaultRestorePermissionMode(session: HistorySession): RestorePermissio
 }
 
 function HistoryRestoreDialog({
-  session,
-  open,
-  modes,
+  session: target,
   mode,
   permissionMode,
-  submitting,
+  submitting: busy,
   onOpenChange,
   onModeChange,
   onPermissionModeChange,
   onConfirm,
 }: {
   session: HistorySession | null;
-  open: boolean;
-  modes: RestoreMode[];
   mode: RestoreMode;
   permissionMode: RestorePermissionMode;
   submitting: boolean;
@@ -682,10 +684,14 @@ function HistoryRestoreDialog({
   onPermissionModeChange: (mode: RestorePermissionMode) => void;
   onConfirm: () => void;
 }) {
+  const open = target !== null;
+  const { target: session, busy: submitting } = useDialogSnapshot(target, busy);
+  const [previousTarget, setPreviousTarget] = useState(target);
   const [confirmingBypass, setConfirmingBypass] = useState(false);
   const destructiveConfirm = permissionMode === "bypassPermissions";
   const isDesktop = useMediaQuery("(min-width: 768px)");
   const provider = session ? historySessionProvider(session) : null;
+  const modes = provider ? availableRestoreModes(provider) : [];
   const isCodex = provider === "codex";
   const isKimi = provider === "kimi";
   const isCursor = provider === "cursor";
@@ -693,9 +699,10 @@ function HistoryRestoreDialog({
   const isGrok = provider === "grok";
   const bypassTitle = isGrok ? "自动批准工具？" : "跳过全部审批？";
 
-  useEffect(() => {
-    if (!open) setConfirmingBypass(false);
-  }, [open]);
+  if (target !== previousTarget) {
+    setPreviousTarget(target);
+    if (open) setConfirmingBypass(false);
+  }
 
   const controls = confirmingBypass ? (
     <BypassPermissionWarning provider={provider} />

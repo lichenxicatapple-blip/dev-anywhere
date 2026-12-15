@@ -1,6 +1,6 @@
 // 新建会话入口：选择工作目录、交互方式和开发机上的 Agent CLI。
 // 终端模式由开发机 proxy 托管真实 CLI；聊天模式保留结构化消息流。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { useSessionStore } from "@/stores/session-store";
@@ -54,14 +54,29 @@ interface CreateSessionDialogProps {
 export function CreateSessionDialog(props: CreateSessionDialogProps) {
   const proxyId = useAppStore((s) => s.selectedProxyId);
   const relayUrl = useAppStore((s) => s.relayUrl);
-  // Draft paths belong to one machine. Closing/reopening on that machine preserves the
-  // draft, while switching machines also resets nested path pickers and CLI path edits.
+  const machine = JSON.stringify([relayUrl, proxyId]);
+  const [createdOn, setCreatedOn] = useState<string | null>(null);
+  const [previousOpen, setPreviousOpen] = useState(props.open);
+  const [resetEpoch, setResetEpoch] = useState(0);
+
+  // Radix keeps the closing form mounted. Replace it (including path pickers) only
+  // when reopening after success. Unsubmitted drafts stay local to their machine.
+  if (createdOn !== null && createdOn !== machine) setCreatedOn(null);
+  if (previousOpen !== props.open) {
+    setPreviousOpen(props.open);
+    if (props.open && createdOn === machine) {
+      setResetEpoch(resetEpoch + 1);
+      setCreatedOn(null);
+    }
+  }
+
   return (
     <CreateSessionForm
-      key={JSON.stringify([relayUrl, proxyId])}
+      key={`${machine}:${resetEpoch}`}
       {...props}
       proxyId={proxyId}
       relayUrl={relayUrl}
+      onCreated={() => setCreatedOn(machine)}
     />
   );
 }
@@ -71,9 +86,11 @@ function CreateSessionForm({
   onOpenChange,
   proxyId,
   relayUrl,
-}: CreateSessionDialogProps & { proxyId: string | null; relayUrl: string }) {
+  onCreated,
+}: CreateSessionDialogProps & { proxyId: string | null; relayUrl: string; onCreated: () => void }) {
+  const homePath = useFileStore((s) => s.homePath);
   const [name, setName] = useState("");
-  const [cwd, setCwd] = useState("");
+  const [cwd, setCwd] = useState(open ? homePath : "");
   const [provider, setProvider] = useState<ProviderId>("claude");
   const [mode, setMode] = useState<SessionMode>("pty");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("default");
@@ -83,12 +100,13 @@ function CreateSessionForm({
   const [cliPathDraftProvider, setCliPathDraftProvider] = useState<ProviderId | null>(null);
   const [cliPathDraft, setCliPathDraft] = useState("");
   const [savingCliPath, setSavingCliPath] = useState(false);
-  // open=false 时把 latestOpen.current 同步翻 false，submitSessionCreate 在 await 后据此跳过
-  // 路由跳转——否则用户在创建中关掉弹窗会被强制带去 /chat/<id>，等同界面被劫持。
   const latestOpen = useRef(open);
-  latestOpen.current = open;
+  useLayoutEffect(() => {
+    // Preserve the confirmation on exit, but always reopen a cancelled draft for editing.
+    if (open && !latestOpen.current) setConfirmingBypass(false);
+    latestOpen.current = open;
+  }, [open]);
   const navigate = useNavigate();
-  const homePath = useFileStore((s) => s.homePath);
   const agentCli = useFileStore((s) => s.agentCli);
   const isDesktop = useMediaQuery("(min-width: 768px)");
   const mounted = useRef(true);
@@ -132,19 +150,6 @@ function CreateSessionForm({
     };
   }, [open, homePath, agentCli, isCurrentMachine]);
 
-  function resetForm() {
-    setName("");
-    setCwd("");
-    setProvider("claude");
-    setMode("pty");
-    setPermissionMode("default");
-    setConfirmingBypass(false);
-    setMissingCwd(null);
-    setCliPathDraftProvider(null);
-    setCliPathDraft("");
-    setSavingCliPath(false);
-  }
-
   function handleSubmit() {
     if (permissionMode === "bypassPermissions") {
       setConfirmingBypass(true);
@@ -154,8 +159,8 @@ function CreateSessionForm({
   }
 
   async function handleConfirmBypass() {
-    await handleSubmitSessionCreate();
-    if (isCurrentMachine() && latestOpen.current) setConfirmingBypass(false);
+    const created = await handleSubmitSessionCreate();
+    if (!created && isCurrentMachine() && latestOpen.current) setConfirmingBypass(false);
   }
 
   const permissionOptions =
@@ -185,7 +190,8 @@ function CreateSessionForm({
     if (normalized !== permissionMode) setPermissionMode(normalized);
   }
 
-  async function handleSubmitSessionCreate(cwdOverride?: string) {
+  async function handleSubmitSessionCreate(cwdOverride?: string): Promise<boolean> {
+    let created = false;
     setMissingCwd(null);
     setSubmitting(true);
     try {
@@ -200,29 +206,25 @@ function CreateSessionForm({
           mode,
         },
       });
-      if (!isCurrentMachine()) return;
+      created = result.type === "success";
+      if (!isCurrentMachine()) return created;
       if (result.type === "success") {
         useSessionStore.getState().addSession(result.session);
-        // session 已建好就该入 store（其他地方刷新会看到），但若用户已关闭弹窗就别再
-        // 强行 navigate / 重置表单——他们已经放弃了这次创建，路由跳转是反预期的。
-        if (!latestOpen.current) {
-          return;
-        }
+        onCreated();
+        // A late success still clears the draft on reopen, without forcing navigation.
+        if (!latestOpen.current) return true;
         onOpenChange(false);
-        resetForm();
         navigate(result.route);
-        return;
+        return true;
       }
 
       if (result.type === "missing_cwd") {
         setMissingCwd(result.path);
       }
       toast.error(result.message);
-      if (result.type === "validation_error" || result.type === "relay_missing") {
-        return;
-      }
+      return false;
     } finally {
-      if (isCurrentMachine()) setSubmitting(false);
+      if (!created && isCurrentMachine()) setSubmitting(false);
     }
   }
 
@@ -463,6 +465,7 @@ function CreateSessionForm({
       <Sheet open={open} onOpenChange={onOpenChange}>
         <SheetContent
           side="bottom"
+          aria-describedby={undefined}
           className="inset-x-2 max-h-[calc(100dvh-0.75rem)] w-auto overflow-x-hidden overflow-y-auto rounded-t-xl border bg-background px-4 pb-[max(theme(spacing.4),env(safe-area-inset-bottom))] pt-3"
           data-slot="create-session-dialog"
           focusSurfaceOnOpen
@@ -479,6 +482,7 @@ function CreateSessionForm({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
+        aria-describedby={undefined}
         className="!w-[calc(100vw-2rem)] !max-w-none max-h-[calc(100dvh-2rem)] overflow-y-auto sm:!w-[44rem]"
         data-slot="create-session-dialog"
         focusSurfaceOnOpen
