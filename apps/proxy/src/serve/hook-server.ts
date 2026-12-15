@@ -3,6 +3,11 @@ import type { AddressInfo } from "node:net";
 import { createScopedApprovalRequestIdFactory } from "../common/approval-request-id.js";
 import { serviceLogger } from "../common/logger.js";
 import { HookRegistry, type HookProviderId } from "./hook-registry.js";
+import {
+  claudeQuestionDecision,
+  parseClaudeAskQuestionInput,
+} from "../providers/label-questions.js";
+import type { CursorPrompt } from "@dev-anywhere/shared";
 import { PermissionBroker } from "./permission-broker.js";
 import { asProvider, asRecord, toolNameFromPayload } from "./hook-payload-helpers.js";
 
@@ -21,6 +26,7 @@ export interface AuthenticatedHookEvent {
   provider: HookProviderId;
   event: string;
   requestId?: string;
+  cursorPrompt?: CursorPrompt;
   payload: Record<string, unknown>;
 }
 
@@ -174,20 +180,36 @@ export class HookServer {
     const toolName = toolNameFromPayload(event.payload);
     const input = asRecord(event.payload.input ?? event.payload.tool_input);
 
-    this.options.onEvent?.({ ...event, requestId });
+    const cursorPrompt =
+      event.provider === "claude"
+        ? parseClaudeAskQuestionInput(toolName, input, event.payload.tool_use_id)
+        : undefined;
+    this.options.onEvent?.({ ...event, requestId, ...(cursorPrompt ? { cursorPrompt } : {}) });
     const decision = await this.options.permissionBroker.request({
       requestId,
       sessionId: event.sessionId,
       provider: event.provider,
       toolName,
       input,
+      ...(cursorPrompt ? { cursorPrompt } : {}),
     });
-    this.writeJson(res, 200, this.toProviderDecision(event.event, decision));
+    const response = cursorPrompt
+      ? claudeQuestionDecision(
+          input,
+          cursorPrompt,
+          decision.behavior === "allow" ? decision.cursorAnswer : undefined,
+        )
+      : decision;
+    this.writeJson(res, 200, this.toProviderDecision(event.event, response));
   }
 
   private toProviderDecision(
     eventName: string,
-    decision: { behavior: "allow" | "deny"; message?: string },
+    decision: {
+      behavior: "allow" | "deny";
+      message?: string;
+      updatedInput?: Record<string, unknown>;
+    },
   ): object {
     if (eventName === "PreToolUse") {
       return {
@@ -202,7 +224,11 @@ export class HookServer {
     return {
       hookSpecificOutput: {
         hookEventName: "PermissionRequest",
-        decision,
+        decision: {
+          behavior: decision.behavior,
+          ...(decision.message !== undefined ? { message: decision.message } : {}),
+          ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}),
+        },
       },
     };
   }

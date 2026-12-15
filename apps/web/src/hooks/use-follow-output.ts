@@ -29,17 +29,25 @@ export function useFollowOutput(
   useEffect(() => {
     if (!el) return;
     forceFollowRef.current = false;
+    let previousHeight = el.clientHeight;
     const setBottomState = (next: boolean) => {
+      previousHeight = el.clientHeight;
       isAtBottomRef.current = next;
       setIsAtBottom(next);
     };
     const compute = () => {
-      if (forceFollowRef.current) {
+      // A scroll event can arrive before ResizeObserver. If the old viewport
+      // still reached the bottom, the new gap came from the tray, not a scroll up.
+      const threshold = thresholdRef.current;
+      const pinnedBeforeShrink =
+        isAtBottomRef.current &&
+        el.clientHeight < previousHeight &&
+        el.scrollTop + previousHeight >= el.scrollHeight - threshold;
+      if (forceFollowRef.current || pinnedBeforeShrink) {
         el.scrollTop = el.scrollHeight;
         setBottomState(true);
         return;
       }
-      const threshold = thresholdRef.current;
       setBottomState(el.scrollTop + el.clientHeight >= el.scrollHeight - threshold);
     };
     const preservePinnedBottom = () => {

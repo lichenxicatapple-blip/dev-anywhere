@@ -142,6 +142,83 @@ describe("CursorAcpSession", () => {
     await expect(session.waitUntilReady()).resolves.toBe("mode-session");
   });
 
+  it("keeps native models authoritative on load and live config updates without replaying stale commands", async () => {
+    const onUpdate = vi.fn();
+    const session = new CursorAcpSession({ resumeSessionId: "cursor-1", onUpdate });
+    session.start();
+    writeStdout({
+      id: readStdinLines()[0].id,
+      result: { protocolVersion: 1, authMethods: [{ id: "cursor_login" }] },
+    });
+    writeStdout({ id: (await waitForStdinLines())[0].id, result: {} });
+    const [load] = await waitForStdinLines();
+    writeStdout({
+      method: "session/update",
+      params: {
+        sessionId: "cursor-1",
+        update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+      },
+    });
+    writeStdout({
+      id: load.id,
+      result: {
+        _meta: { availableCommands: [{ name: "stale" }] },
+        models: {
+          currentModelId: "a",
+          availableModels: [
+            { modelId: "a", name: "Alpha" },
+            { modelId: "b", name: "Beta" },
+          ],
+        },
+      },
+    });
+    writeStdout({ id: (await waitForStdinLines())[0].id, result: {} });
+    await session.waitUntilReady();
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+    expect(session.getControls()).toMatchObject({
+      currentModelId: "a",
+      models: [
+        { id: "a", label: "Alpha" },
+        { id: "b", label: "Beta" },
+      ],
+      canCompact: false,
+    });
+    const change = session.setModel("b");
+    const [request] = await waitForStdinLines();
+    expect(request).toMatchObject({
+      method: "session/set_model",
+      params: { sessionId: "cursor-1", modelId: "b" },
+    });
+    writeStdout({ id: request.id, result: {} });
+    await change;
+    expect(session.getControls().currentModelId).toBe("b");
+    writeStdout({
+      method: "session/update",
+      params: {
+        sessionId: "cursor-1",
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions: [
+            {
+              type: "select",
+              id: "model",
+              currentValue: "a",
+              options: [{ value: "a", name: "Alternate" }],
+            },
+          ],
+        },
+      },
+    });
+    await waitForCondition(
+      () => session.getControls().currentModelId === "a",
+      "model update not observed",
+    );
+    expect(session.getControls().models).toMatchObject([
+      { id: "a", label: "Alpha" },
+      { id: "b", label: "Beta" },
+    ]);
+  });
+
   it("fails startup instead of creating a new session when session/load fails", async () => {
     const notifications: string[] = [];
     const session = new CursorAcpSession({
@@ -231,6 +308,15 @@ describe("CursorAcpSession", () => {
         },
       },
     });
+    writeStdout({
+      method: "cursor/create_plan",
+      id: "other-plan",
+      params: { sessionId: "another-session", plan: "Wrong session" },
+    });
+    expect((await waitForStdinLines())[0]).toMatchObject({
+      id: "other-plan",
+      result: { outcome: { outcome: "cancelled" } },
+    });
     expect(extensions).toEqual(["ask_question"]);
     expect(session.getCursorSessionId()).toBe("cursor-session-1");
   });
@@ -296,5 +382,57 @@ describe("CursorAcpSession", () => {
       id: "permission-hyphen",
       result: { outcome: { outcome: "selected", optionId: "allow-once" } },
     });
+  });
+  it("allows native compact on resumed Cursor sessions and first checks outstanding questions", async () => {
+    const onPromptComplete = vi.fn();
+    const session = await makeReady({
+      resumeSessionId: "resumed",
+      onPromptComplete,
+      onExtensionRequest: ({ signal }) =>
+        new Promise((resolve) =>
+          signal.addEventListener("abort", () => resolve({ cancelled: true })),
+        ),
+    });
+    writeStdout({
+      method: "session/update",
+      params: {
+        sessionId: "resumed",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "/compact" }],
+        },
+      },
+    });
+    await waitForCondition(() => session.getControls().canCompact, "missing compact");
+    writeStdout({ method: "cursor/create_plan", id: "plan", params: { plan: "A" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    await expect(session.compact()).rejects.toThrow("请在会话空闲时压缩上下文");
+    writeStdout({ method: "$/cancelRequest", params: { id: "plan" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    await session.compact();
+    const [turn] = await waitForStdinLines();
+    expect(turn).toMatchObject({
+      method: "session/prompt",
+      params: { sessionId: "resumed", prompt: [{ type: "text", text: "/compact" }] },
+    });
+    await expect(session.compact()).rejects.toThrow("请在会话空闲时压缩上下文");
+    writeStdout({ id: turn.id, result: { stopReason: "end_turn" } });
+    await waitForCondition(() => onPromptComplete.mock.calls.length === 1, "missing completion");
+  });
+
+  it("refuses to send /compact as a new Cursor chat's first message", async () => {
+    const session = await makeReady();
+    writeStdout({
+      method: "session/update",
+      params: {
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact" }],
+        },
+      },
+    });
+    await waitForCondition(() => session.getControls().canCompact, "missing compact");
+    await expect(session.compact()).rejects.toThrow("当前还没有可压缩的对话历史");
+    expect(readStdinLines()).toEqual([]);
   });
 });

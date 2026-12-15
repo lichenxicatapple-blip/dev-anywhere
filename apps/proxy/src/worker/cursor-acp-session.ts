@@ -1,5 +1,10 @@
+import { SessionControlError } from "../common/session-control-error.js";
+import { AcpPromptQueue } from "../providers/acp-prompt-queue.js";
+import { InteractiveRequests, type ExtensionHandler } from "../providers/interactive-requests.js";
+import { cursorExtension } from "../providers/cursor-acp-extensions.js";
+import { AcpSessionControls } from "../providers/acp-session-controls.js";
 import type { ChildProcess } from "node:child_process";
-import type { CursorAnswer, CursorPrompt } from "@dev-anywhere/shared";
+export type { ExtensionDecision as CursorAcpExtensionDecision } from "../providers/interactive-requests.js";
 import { spawnCommand } from "../common/command-launch.js";
 import { terminateOwnedProcessTree } from "../common/process-termination.js";
 import { LineBuffer } from "../ipc/line-buffer.js";
@@ -39,17 +44,6 @@ export interface CursorAcpPermissionDecision {
   message?: string;
 }
 
-export interface CursorAcpExtensionRequest {
-  requestId: CursorAcpJsonRpcId;
-  sessionId: string;
-  prompt: CursorPrompt;
-}
-
-export interface CursorAcpExtensionDecision {
-  cancelled?: boolean;
-  answer?: CursorAnswer;
-}
-
 export interface CursorAcpPromptResult {
   stopReason?: string;
   [key: string]: unknown;
@@ -63,15 +57,15 @@ export interface CursorAcpSessionOptions {
   requestTimeoutMs?: number;
   promptTimeoutMs?: number;
   cancelAcknowledgeTimeoutMs?: number;
+  onControlsChange?: () => void;
   onUpdate?: (params: Record<string, unknown>) => void;
   onNotification?: (method: string, params: Record<string, unknown>) => void;
   onPermissionRequest?: (
     request: CursorAcpPermissionRequest,
+    signal: AbortSignal,
   ) => Promise<CursorAcpPermissionDecision> | CursorAcpPermissionDecision;
-  onExtensionRequest?: (
-    request: CursorAcpExtensionRequest,
-  ) => Promise<CursorAcpExtensionDecision> | CursorAcpExtensionDecision;
-  onPromptStart?: () => void;
+  onExtensionRequest?: ExtensionHandler;
+  onPromptStart?: (compact: boolean) => void;
   onPromptComplete?: (result: CursorAcpPromptResult) => void;
   onPromptError?: (error: Error) => void;
   onSessionId?: (sessionId: string) => void;
@@ -93,16 +87,6 @@ interface ActivePrompt {
   cancelSettleTimer?: NodeJS.Timeout;
 }
 
-interface PendingPermission {
-  request: CursorAcpPermissionRequest;
-  responded: boolean;
-}
-
-interface PendingExtension {
-  request: CursorAcpExtensionRequest;
-  responded: boolean;
-}
-
 const CLIENT_INFO = {
   name: "dev-anywhere",
   title: "Dev Anywhere",
@@ -118,11 +102,6 @@ export const CURSOR_ACP_AUTH_REQUIRED_MESSAGE =
 const denyPermission = (): CursorAcpPermissionDecision => ({
   behavior: "deny",
   message: "Tool use denied by default policy. Remote approval is not configured.",
-});
-
-const cancelExtension = (): CursorAcpExtensionDecision => ({
-  cancelled: true,
-  answer: { type: "ask_question", outcome: "cancelled" },
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -238,97 +217,6 @@ function advertisedAuthMethods(result: unknown): string[] {
   });
 }
 
-function parseAskQuestionPrompt(params: Record<string, unknown>): CursorPrompt | null {
-  if (!Array.isArray(params.questions)) return null;
-  const questions = params.questions.flatMap((candidate) => {
-    if (
-      !isRecord(candidate) ||
-      typeof candidate.id !== "string" ||
-      typeof candidate.prompt !== "string"
-    ) {
-      return [];
-    }
-    if (!Array.isArray(candidate.options)) return [];
-    const options = candidate.options.flatMap((option) => {
-      if (!isRecord(option) || typeof option.id !== "string" || typeof option.label !== "string") {
-        return [];
-      }
-      return [{ id: option.id, label: option.label }];
-    });
-    if (options.length === 0) return [];
-    return [
-      {
-        id: candidate.id,
-        prompt: candidate.prompt,
-        options,
-        ...(candidate.allowMultiple === true ? { allowMultiple: true } : {}),
-      },
-    ];
-  });
-  if (questions.length === 0) return null;
-  return {
-    type: "ask_question",
-    ...(typeof params.toolCallId === "string" ? { toolCallId: params.toolCallId } : {}),
-    ...(typeof params.title === "string" ? { title: params.title } : {}),
-    questions,
-  };
-}
-
-type CursorTodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
-
-function parseTodoStatus(value: unknown): CursorTodoStatus {
-  if (
-    value === "pending" ||
-    value === "in_progress" ||
-    value === "completed" ||
-    value === "cancelled"
-  ) {
-    return value;
-  }
-  return "pending";
-}
-
-function parseTodos(
-  value: unknown,
-): Array<{ id: string; content: string; status: CursorTodoStatus }> | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const todos = value.flatMap((candidate) => {
-    if (
-      !isRecord(candidate) ||
-      typeof candidate.id !== "string" ||
-      typeof candidate.content !== "string"
-    ) {
-      return [];
-    }
-    return [
-      { id: candidate.id, content: candidate.content, status: parseTodoStatus(candidate.status) },
-    ];
-  });
-  return todos.length ? todos : undefined;
-}
-
-function parseCreatePlanPrompt(params: Record<string, unknown>): CursorPrompt | null {
-  if (typeof params.plan !== "string") return null;
-  const todos = parseTodos(params.todos);
-  const phases = Array.isArray(params.phases)
-    ? params.phases.flatMap((candidate) => {
-        if (!isRecord(candidate) || typeof candidate.name !== "string") return [];
-        const phaseTodos = parseTodos(candidate.todos);
-        return phaseTodos ? [{ name: candidate.name, todos: phaseTodos }] : [];
-      })
-    : undefined;
-  return {
-    type: "create_plan",
-    ...(typeof params.toolCallId === "string" ? { toolCallId: params.toolCallId } : {}),
-    ...(typeof params.name === "string" ? { name: params.name } : {}),
-    ...(typeof params.overview === "string" ? { overview: params.overview } : {}),
-    plan: params.plan,
-    ...(todos ? { todos } : {}),
-    ...(typeof params.isProject === "boolean" ? { isProject: params.isProject } : {}),
-    ...(phases?.length ? { phases } : {}),
-  };
-}
-
 function wrapAuthError(error: Error): Error {
   const message = error.message.toLowerCase();
   if (
@@ -370,8 +258,7 @@ export class CursorAcpSession {
   private stderrTail = "";
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<CursorAcpJsonRpcId, PendingRequest>();
-  private readonly pendingPermissions = new Map<CursorAcpJsonRpcId, PendingPermission>();
-  private readonly pendingExtensions = new Map<CursorAcpJsonRpcId, PendingExtension>();
+  private readonly interactions: InteractiveRequests<CursorAcpPermissionRequest>;
   private readonly cancelledResponseIds = new Set<CursorAcpJsonRpcId>();
   private readonly toolCalls = new Map<string, Record<string, unknown>>();
   private sessionReady: Promise<string>;
@@ -383,7 +270,7 @@ export class CursorAcpSession {
   private transportFailure: Error | null = null;
   private sessionId: string | null = null;
   private activePrompt: ActivePrompt | null = null;
-  private promptQueue: Promise<void> = Promise.resolve();
+  private readonly prompts: AcpPromptQueue;
   private readonly workDir: string;
   private readonly resumeSessionId?: string;
   private readonly acpMode: CursorAcpMode;
@@ -391,15 +278,14 @@ export class CursorAcpSession {
   private readonly requestTimeoutMs: number;
   private readonly promptTimeoutMs: number;
   private readonly cancelAcknowledgeTimeoutMs: number;
+  private readonly controls: AcpSessionControls;
   private readonly onUpdate?: (params: Record<string, unknown>) => void;
   private readonly onNotification?: (method: string, params: Record<string, unknown>) => void;
   private readonly onPermissionRequest: (
     request: CursorAcpPermissionRequest,
+    signal: AbortSignal,
   ) => Promise<CursorAcpPermissionDecision> | CursorAcpPermissionDecision;
-  private readonly onExtensionRequest?: (
-    request: CursorAcpExtensionRequest,
-  ) => Promise<CursorAcpExtensionDecision> | CursorAcpExtensionDecision;
-  private readonly onPromptStart?: () => void;
+  private readonly onPromptStart?: (compact: boolean) => void;
   private readonly onPromptComplete?: (result: CursorAcpPromptResult) => void;
   private readonly onPromptError?: (error: Error) => void;
   private readonly onSessionId?: (sessionId: string) => void;
@@ -410,16 +296,20 @@ export class CursorAcpSession {
   constructor(options: CursorAcpSessionOptions = {}) {
     this.workDir = options.cwd ?? options.workDir ?? process.cwd();
     this.resumeSessionId = options.resumeSessionId;
+    this.prompts = new AcpPromptQueue(this.resumeSessionId, (content, compact) =>
+      this.runPrompt(content, compact),
+    );
     this.acpMode = resolveCursorAcpMode(options.permissionMode);
     this.autoApprovePermissions = cursorAcpAutoApprovesPermissions(options.permissionMode);
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.promptTimeoutMs = options.promptTimeoutMs ?? 0;
     this.cancelAcknowledgeTimeoutMs =
       options.cancelAcknowledgeTimeoutMs ?? DEFAULT_CANCEL_ACKNOWLEDGE_TIMEOUT_MS;
+    this.interactions = new InteractiveRequests(options.onExtensionRequest);
+    this.controls = new AcpSessionControls(options.onControlsChange);
     this.onUpdate = options.onUpdate;
     this.onNotification = options.onNotification;
     this.onPermissionRequest = options.onPermissionRequest ?? denyPermission;
-    this.onExtensionRequest = options.onExtensionRequest;
     this.onPromptStart = options.onPromptStart;
     this.onPromptComplete = options.onPromptComplete;
     this.onPromptError = options.onPromptError;
@@ -438,7 +328,7 @@ export class CursorAcpSession {
   }
 
   getPendingPermission(requestId: CursorAcpJsonRpcId): CursorAcpPermissionRequest | undefined {
-    return this.pendingPermissions.get(requestId)?.request;
+    return this.interactions.permission(requestId);
   }
 
   start(): number {
@@ -463,8 +353,30 @@ export class CursorAcpSession {
     return this.sessionReady;
   }
 
+  getControls() {
+    return this.controls.state;
+  }
+
+  async setModel(modelId: string, reasoningEffort?: string): Promise<void> {
+    if (!this.sessionId || this.prompts.busy || this.interactions.pendingCount)
+      throw new SessionControlError("请在会话空闲时切换模型");
+    await this.controls.setModel(this.sessionId, modelId, reasoningEffort, (method, params) =>
+      this.request(method, params),
+    );
+  }
+
   sendMessage(content: string): void {
-    this.promptQueue = this.promptQueue.then(() => this.runPrompt(content));
+    this.prompts.enqueue(content);
+  }
+
+  compact(): Promise<void> {
+    return this.prompts.compact(
+      this.controls.state.canCompact,
+      !this.sessionId ||
+        this.closed ||
+        !!this.transportFailure ||
+        this.interactions.pendingCount > 0,
+    );
   }
 
   async interruptCurrentTurn(): Promise<boolean> {
@@ -481,8 +393,7 @@ export class CursorAcpSession {
       activePrompt.cancelled = false;
       return false;
     }
-    this.cancelPendingPermissions();
-    this.cancelPendingExtensions();
+    this.interactions.cancelAll(true);
     if (this.cancelAcknowledgeTimeoutMs <= 0) {
       this.abortUnacknowledgedCancellation(activePrompt);
     } else {
@@ -500,6 +411,7 @@ export class CursorAcpSession {
     if (!this.child) throw new Error("Cursor ACP session has not been started");
     const sessionId = this.sessionId ?? (await this.sessionReady);
     await this.request("session/close", { sessionId });
+    this.interactions.cancelAll();
     this.closed = true;
   }
 
@@ -553,6 +465,7 @@ export class CursorAcpSession {
       clientInfo: CLIENT_INFO,
     });
 
+    this.controls.captureInitial(initializeResult);
     const authMethods = advertisedAuthMethods(initializeResult);
     if (authMethods.includes("cursor_login") || authMethods.length === 0) {
       try {
@@ -568,11 +481,12 @@ export class CursorAcpSession {
     if (this.resumeSessionId) {
       // 恢复失败就如实失败：静默新建会话会让页面继续显示旧历史，而模型已经没有旧上下文。
       try {
-        await this.request("session/load", {
+        const loaded = await this.request("session/load", {
           sessionId: this.resumeSessionId,
           cwd: this.workDir,
           mcpServers: [],
         });
+        this.controls.captureInitial(loaded);
       } catch (error) {
         throw new Error(`无法恢复 Cursor 会话 ${this.resumeSessionId}：${toError(error).message}`, {
           cause: error,
@@ -584,11 +498,15 @@ export class CursorAcpSession {
         cwd: this.workDir,
         mcpServers: [],
       });
+      this.controls.captureInitial(created);
       sessionId = this.sessionIdFromResult(created);
     }
     if (!sessionId) throw new Error("Cursor ACP session/new did not return a session id");
 
-    await this.request("session/set_mode", { sessionId, modeId: this.acpMode });
+    const mode = await this.request("session/set_mode", { sessionId, modeId: this.acpMode });
+    this.controls.captureInitial(mode);
+    const commands = this.controls.initialCommandUpdate(sessionId);
+    if (commands) this.onUpdate?.(commands);
     this.sessionId = sessionId;
     this.onSessionId?.(sessionId);
     this.resolveSessionReadyOnce(sessionId);
@@ -610,7 +528,7 @@ export class CursorAcpSession {
     return typeof result.sessionId === "string" ? result.sessionId : null;
   }
 
-  private async runPrompt(content: string): Promise<void> {
+  private async runPrompt(content: string, compact: boolean): Promise<boolean> {
     let prompt: ActivePrompt | null = null;
     try {
       const sessionId = await this.sessionReady;
@@ -618,7 +536,10 @@ export class CursorAcpSession {
       const currentPrompt: ActivePrompt = { cancelled: false };
       prompt = currentPrompt;
       this.activePrompt = currentPrompt;
-      this.invokeCallback(() => this.onPromptStart?.(), "session/prompt start callback failed");
+      this.invokeCallback(
+        () => this.onPromptStart?.(compact),
+        "session/prompt start callback failed",
+      );
       const result = await this.request(
         "session/prompt",
         {
@@ -630,13 +551,17 @@ export class CursorAcpSession {
           if (this.activePrompt === currentPrompt) currentPrompt.requestId = requestId;
         },
       );
+      this.interactions.cancelAll();
       if (!prompt.cancelled) {
+        const response = promptResult(result);
         this.invokeCallback(
-          () => this.onPromptComplete?.(promptResult(result)),
+          () => this.onPromptComplete?.(response),
           "session/prompt completion callback failed",
         );
+        return response.stopReason === "end_turn";
       }
     } catch (error) {
+      this.interactions.cancelAll();
       if (!prompt?.cancelled) {
         this.invokeCallback(
           () => this.onPromptError?.(toError(error)),
@@ -648,6 +573,7 @@ export class CursorAcpSession {
       if (this.activePrompt === prompt) this.activePrompt = null;
       this.toolCalls.clear();
     }
+    return false;
   }
 
   private request(
@@ -780,15 +706,25 @@ export class CursorAcpSession {
       if (oldest !== undefined) this.cancelledResponseIds.delete(oldest);
     }
     this.appendStderr(`${error.message}\n`);
-    this.cancelPendingPermissions();
-    this.cancelPendingExtensions();
+    this.interactions.cancelAll(true);
     pending.reject(error);
     if (this.child) terminateOwnedProcessTree(this.child, "SIGKILL");
   }
 
   private handleNotification(method: string, rawParams: unknown): void {
     const params = isRecord(rawParams) ? rawParams : {};
+    if (method === "$/cancel_request" || method === "$/cancelRequest") {
+      this.interactions.cancel(params.id ?? params.requestId);
+      return;
+    }
     if (method === "session/update") {
+      if (
+        this.sessionId &&
+        typeof params.sessionId === "string" &&
+        params.sessionId !== this.sessionId
+      )
+        return;
+      this.controls.update(params.update);
       this.trackToolCall(params);
       this.invokeCallback(() => this.onUpdate?.(params), "session/update callback failed");
     }
@@ -818,8 +754,26 @@ export class CursorAcpSession {
       void this.handlePermissionRequest(request.id, request.params);
       return;
     }
-    if (request.method === "cursor/ask_question" || request.method === "cursor/create_plan") {
-      void this.handleExtensionRequest(request.id, request.method, request.params);
+    const { id, method } = request;
+    const params = isRecord(request.params) ? request.params : {};
+    const respond = (result: Record<string, unknown>) => {
+      if (!this.writeLine({ jsonrpc: "2.0", id, result })) {
+        this.reportProtocolError(
+          new CursorAcpProtocolError(`Failed to respond to ${method} ${String(id)}`),
+        );
+      }
+    };
+    const sessionId =
+      typeof params.sessionId === "string" ? params.sessionId : (this.sessionId ?? "");
+    const cancelled =
+      this.transportFailure ||
+      this.activePrompt?.cancelled ||
+      this.closed ||
+      (this.sessionId && sessionId !== this.sessionId);
+    if (method === "cursor/ask_question" || method === "cursor/create_plan") {
+      const interaction = cursorExtension(method, params);
+      if (!interaction || cancelled) return respond({ outcome: { outcome: "cancelled" } });
+      void this.interactions.ask(id, sessionId, interaction, respond);
       return;
     }
     this.writeLine({
@@ -876,19 +830,22 @@ export class CursorAcpSession {
       return;
     }
 
-    const pending: PendingPermission = { request, responded: false };
-    this.pendingPermissions.set(id, pending);
+    const pending = this.interactions.begin(
+      id,
+      () => {
+        this.writeLine({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
+      },
+      request,
+    );
 
     let decision: CursorAcpPermissionDecision;
     try {
-      decision = await this.onPermissionRequest(request);
+      decision = await this.onPermissionRequest(request, pending.signal);
     } catch (error) {
       decision = { behavior: "deny", message: toError(error).message };
     }
 
-    if (pending.responded) return;
-    pending.responded = true;
-    this.pendingPermissions.delete(id);
+    if (!pending.finish()) return;
 
     const requestedOptionId =
       typeof decision.optionId === "string" && decision.optionId.trim().length > 0
@@ -925,130 +882,6 @@ export class CursorAcpSession {
     }
   }
 
-  private async handleExtensionRequest(
-    id: CursorAcpJsonRpcId,
-    method: "cursor/ask_question" | "cursor/create_plan",
-    rawParams: unknown,
-  ): Promise<void> {
-    const params = isRecord(rawParams) ? rawParams : {};
-    const prompt =
-      method === "cursor/ask_question"
-        ? parseAskQuestionPrompt(params)
-        : parseCreatePlanPrompt(params);
-    const cancelledResult =
-      method === "cursor/ask_question"
-        ? { outcome: { outcome: "cancelled" } }
-        : { outcome: { outcome: "cancelled" } };
-
-    if (!prompt) {
-      this.writeLine({
-        jsonrpc: "2.0",
-        id,
-        result: cancelledResult,
-      });
-      return;
-    }
-
-    if (this.transportFailure || this.activePrompt?.cancelled) {
-      this.writeLine({ jsonrpc: "2.0", id, result: cancelledResult });
-      return;
-    }
-
-    const request: CursorAcpExtensionRequest = {
-      requestId: id,
-      sessionId: typeof params.sessionId === "string" ? params.sessionId : (this.sessionId ?? ""),
-      prompt,
-    };
-    const pending: PendingExtension = { request, responded: false };
-    this.pendingExtensions.set(id, pending);
-
-    let decision: CursorAcpExtensionDecision;
-    try {
-      decision = this.onExtensionRequest
-        ? await this.onExtensionRequest(request)
-        : cancelExtension();
-    } catch (error) {
-      decision = {
-        cancelled: true,
-        answer:
-          method === "cursor/ask_question"
-            ? { type: "ask_question", outcome: "cancelled", reason: toError(error).message }
-            : { type: "create_plan", outcome: "cancelled", reason: toError(error).message },
-      };
-    }
-
-    if (pending.responded) return;
-    pending.responded = true;
-    this.pendingExtensions.delete(id);
-
-    const result = this.extensionResult(method, decision);
-    if (!this.writeLine({ jsonrpc: "2.0", id, result })) {
-      this.reportProtocolError(
-        new CursorAcpProtocolError(`Failed to respond to ${method} ${String(id)}`),
-      );
-    }
-  }
-
-  private extensionResult(
-    method: "cursor/ask_question" | "cursor/create_plan",
-    decision: CursorAcpExtensionDecision,
-  ): Record<string, unknown> {
-    if (decision.cancelled) {
-      return { outcome: { outcome: "cancelled" } };
-    }
-    const answer = decision.answer;
-    if (method === "cursor/ask_question") {
-      if (answer?.type !== "ask_question") return { outcome: { outcome: "cancelled" } };
-      if (answer.outcome === "answered") {
-        return {
-          outcome: {
-            outcome: "answered",
-            answers: answer.answers ?? [],
-          },
-        };
-      }
-      return {
-        outcome: {
-          outcome: answer.outcome,
-          ...(answer.reason ? { reason: answer.reason } : {}),
-        },
-      };
-    }
-    if (answer?.type !== "create_plan") return { outcome: { outcome: "cancelled" } };
-    return {
-      outcome: {
-        outcome: answer.outcome,
-        ...(answer.reason ? { reason: answer.reason } : {}),
-      },
-    };
-  }
-
-  private cancelPendingPermissions(): void {
-    for (const [id, pending] of this.pendingPermissions) {
-      if (pending.responded) continue;
-      pending.responded = true;
-      this.writeLine({
-        jsonrpc: "2.0",
-        id,
-        result: { outcome: { outcome: "cancelled" } },
-      });
-    }
-    this.pendingPermissions.clear();
-  }
-
-  private cancelPendingExtensions(): void {
-    for (const [id, pending] of this.pendingExtensions) {
-      if (pending.responded) continue;
-      pending.responded = true;
-      this.writeLine({
-        jsonrpc: "2.0",
-        id,
-        result: { outcome: { outcome: "cancelled" } },
-      });
-    }
-    this.pendingExtensions.clear();
-  }
-
   private setupStderrCollection(): void {
     const child = this.child;
     if (!child?.stderr) return;
@@ -1076,8 +909,6 @@ export class CursorAcpSession {
           : `Cursor ACP exited before ready (code ${exitCode})`,
       );
       this.rejectAllPendingRequests(error);
-      this.pendingPermissions.clear();
-      this.pendingExtensions.clear();
       this.rejectSessionReadyOnce(error);
       if (exitCode !== 0) this.onProcessError?.(error);
       this.reportExit(exitCode);
@@ -1118,6 +949,7 @@ export class CursorAcpSession {
   }
 
   private rejectAllPendingRequests(error: Error): void {
+    this.interactions.cancelAll();
     for (const pending of this.pendingRequests.values()) {
       if (pending.timeout) clearTimeout(pending.timeout);
       pending.reject(error);

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { mkdtemp, writeFile, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -200,21 +200,47 @@ describe("control-messages: dir_create", () => {
 });
 
 describe("control-messages: command list push", () => {
-  it("sends command_list_push with static commands", async () => {
+  it("discovers project commands only for Claude, including during refresh", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ctrl-commands-"));
+    await mkdir(join(cwd, ".claude", "commands"), { recursive: true });
+    await writeFile(join(cwd, ".claude", "commands", "project-only.md"), "A real skill");
     const sent: string[] = [];
-
-    const handlers = createControlMessageHandlers((d) => sent.push(d), createMockSessionManager());
-
-    await handlers.pushCommandList("sess-1", "/tmp");
-
-    const response = JSON.parse(sent[0]);
-    expect(response.type).toBe("command_list_push");
-    expect(response.sessionId).toBe("sess-1");
-    expect(Array.isArray(response.commands)).toBe(true);
-    expect(response.commands.length).toBeGreaterThan(0);
-    expect(response.commands[0]).toHaveProperty("name");
-    expect(response.commands[0]).toHaveProperty("description");
-    expect(response.commands[0]).toHaveProperty("source");
+    const handlers = createControlMessageHandlers(
+      (data) => sent.push(data),
+      createMockSessionManager(
+        (["claude", "codex", "cursor"] as const).map((provider) => ({
+          id: provider,
+          kind: "agent" as const,
+          mode: "json" as const,
+          provider,
+          state: SessionState.IDLE,
+          createdAt: 1,
+          updatedAt: 1,
+          cwd,
+          pid: 1,
+        })),
+      ),
+    );
+    vi.useFakeTimers();
+    try {
+      for (const id of ["codex", "cursor", "claude"]) await handlers.pushCommandList(id, cwd);
+      expect(sent).toHaveLength(1);
+      expect(JSON.parse(sent[0])).toMatchObject({
+        type: "command_list_push",
+        sessionId: "claude",
+        commands: expect.arrayContaining([
+          { name: "/project-only", description: "A real skill", source: "project-command" },
+        ]),
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(sent).toHaveLength(2);
+      expect(JSON.parse(sent[1]).sessionId).toBe("claude");
+    } finally {
+      for (const id of ["codex", "cursor", "claude"]) handlers.cleanup(id);
+      vi.useRealTimers();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });
 
@@ -253,12 +279,18 @@ describe("control-messages: provider-aware session resources", () => {
     );
     const commands = [
       {
-        name: "/compact",
-        description: "Compact context",
+        name: "/review",
+        description: "Review project",
         argumentHint: "[instructions]",
         source: "kimi",
       },
     ];
+    const controls = {
+      models: [{ id: "k2", label: "K2" }],
+      currentModelId: "k2",
+      canCompact: false,
+    };
+    handlers.setSessionControls("kimi-1", controls);
     handlers.setProviderCommands("kimi-1", commands);
 
     await handlers.handleSessionResourcesRequest({
@@ -273,6 +305,7 @@ describe("control-messages: provider-aware session resources", () => {
       requestId: "resources-2",
       sessionId: "kimi-1",
       commands,
+      controls,
     });
     handlers.cleanup("kimi-1");
     await rm(tmpDir, { recursive: true, force: true });
@@ -458,18 +491,25 @@ describe("control-messages: reinitializeOnReconnect", () => {
       ]),
     );
 
+    const controls = { models: [], canCompact: false };
+    handlers.setSessionControls("kimi-1", controls);
     await handlers.pushFileTree("kimi-1", tmpDir);
     handlers.setProviderCommands("kimi-1", [
-      { name: "/help", description: "Show Kimi help", source: "kimi" },
+      { name: "/review", description: "Review project", source: "kimi" },
     ]);
     sent.length = 0;
     await handlers.reinitializeOnReconnect();
 
     const messages = sent.map((data) => JSON.parse(data));
     expect(messages).toContainEqual({
+      type: "session_controls_push",
+      sessionId: "kimi-1",
+      controls,
+    });
+    expect(messages).toContainEqual({
       type: "command_list_push",
       sessionId: "kimi-1",
-      commands: [{ name: "/help", description: "Show Kimi help", source: "kimi" }],
+      commands: [{ name: "/review", description: "Review project", source: "kimi" }],
     });
     expect(messages.some((message) => message.type === "file_tree_push")).toBe(true);
     handlers.cleanup("kimi-1");

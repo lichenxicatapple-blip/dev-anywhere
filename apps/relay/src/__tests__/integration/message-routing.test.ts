@@ -559,6 +559,29 @@ describe("Message routing integration", () => {
     expect(snapshotsAtB).toEqual([]);
   });
 
+  it("routes native session controls and responses without converting them to input", async () => {
+    const { proxy, client } = await setupBoundPair();
+    const controls = { models: [{ id: "opus", label: "Opus" }], canCompact: true };
+    const scope = { sessionId: "session-1", requestId: "control-1" };
+    for (const request of [
+      { type: "session_model_update", ...scope, modelId: "opus" },
+      { type: "session_compact_request", ...scope, requestId: "control-2" },
+    ]) {
+      const received = waitForMessage(proxy);
+      client.send(JSON.stringify(request));
+      expect(JSON.parse(await received)).toEqual(request);
+    }
+    for (const response of [
+      { type: "session_controls_push", sessionId: "session-1", controls },
+      { type: "session_model_update_response", ...scope, success: true, controls },
+      { type: "session_compact_response", ...scope, requestId: "control-2", success: true },
+    ]) {
+      const received = waitForMessage(client);
+      proxy.send(JSON.stringify(response));
+      expect(JSON.parse(await received)).toEqual(response);
+    }
+  });
+
   it("routes command_list_push from proxy to client", async () => {
     const { proxy, client } = await setupBoundPair();
 
@@ -567,14 +590,14 @@ describe("Message routing integration", () => {
       JSON.stringify({
         type: "command_list_push",
         sessionId: "session-1",
-        commands: [{ name: "/compact", description: "Compact", source: "builtin" }],
+        commands: [{ name: "/review", description: "Review", source: "codex-skill" }],
       }),
     );
 
     const received = JSON.parse(await msgPromise);
     expect(received.type).toBe("command_list_push");
     expect(received.sessionId).toBe("session-1");
-    expect(received.commands[0].name).toBe("/compact");
+    expect(received.commands[0].name).toBe("/review");
   });
 
   it("routes file_tree_push from proxy to client", async () => {

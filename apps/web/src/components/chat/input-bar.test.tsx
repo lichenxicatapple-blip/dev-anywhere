@@ -25,6 +25,8 @@ vi.mock("@/components/toast", () => ({
   toast: { error: toastError, loading: toastLoading, dismiss: toastDismiss },
 }));
 
+import { useCommandStore } from "@/stores/command-store";
+import { useAppStore } from "@/stores/app-store";
 import { InputBar } from "./input-bar";
 import { EMPTY_SLICE, useChatStore } from "@/stores/chat-store";
 import { useSessionStore } from "@/stores/session-store";
@@ -480,9 +482,12 @@ describe("InputBar attach file picker", () => {
   });
 });
 
-describe("InputBar compact command", () => {
+describe("InputBar slash commands", () => {
+  const previousMode = useAppStore.getState().inputModePreference;
   afterEach(() => {
     cleanup();
+    useAppStore.setState({ inputModePreference: previousMode });
+    useCommandStore.getState().clear();
     vi.unstubAllGlobals();
   });
 
@@ -498,6 +503,8 @@ describe("InputBar compact command", () => {
     sendEnvelope.mockReset();
     toastLoading.mockReset();
     toastLoading.mockReturnValue("loading-id");
+    useAppStore.setState({ inputModePreference: "hardware" });
+    useCommandStore.getState().setActiveSession("s1");
     useChatStore.setState({
       bySessionId: {
         s1: { ...EMPTY_SLICE, inputDraft: "/compact" },
@@ -518,7 +525,41 @@ describe("InputBar compact command", () => {
     });
   });
 
-  it("sends /compact without creating a visible user bubble", () => {
+  it("does not activate the picker or consume Escape when only another session has skills", () => {
+    useCommandStore
+      .getState()
+      .setSessionCommands("s2", [{ name: "/other", description: "", source: "kimi" }]);
+    const { getByLabelText, container } = render(<InputBar sessionId="s1" />);
+    const input = getByLabelText("输入聊天消息");
+    fireEvent.change(input, { target: { value: "/etc/hosts" } });
+    expect(container.querySelector('[data-slot="slash-command-picker"]')).toBeNull();
+    expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(true);
+    expect(input).toHaveValue("/etc/hosts");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(sendEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: expect.objectContaining({ text: "/etc/hosts" }) }),
+    );
+  });
+
+  it("submits unmatched slash input and keeps Enter for a matching skill", () => {
+    useCommandStore
+      .getState()
+      .setSessionCommands("s1", [{ name: "/review", description: "", source: "codex-skill" }]);
+    const { getByLabelText, container } = render(<InputBar sessionId="s1" />);
+    const input = getByLabelText("输入聊天消息");
+    fireEvent.change(input, { target: { value: "/rev" } });
+    expect(container.querySelector('[data-slot="slash-command-picker"]')).not.toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveValue("/review ");
+    expect(sendEnvelope).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "/no-match" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(sendEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: expect.objectContaining({ text: "/no-match" }) }),
+    );
+  });
+
+  it("sends /compact as a visible ordinary prompt without changing compact state", () => {
     const { getByLabelText } = render(<InputBar sessionId="s1" />);
 
     fireEvent.click(getByLabelText("发送"));
@@ -530,11 +571,13 @@ describe("InputBar compact command", () => {
         payload: expect.objectContaining({ text: "/compact" }),
       }),
     );
-    expect(useChatStore.getState().bySessionId.s1?.messages).toEqual([]);
+    expect(useChatStore.getState().bySessionId.s1?.messages).toEqual([
+      expect.objectContaining({ role: "user", text: "/compact" }),
+    ]);
     expect(useSessionStore.getState().sessions.find((s) => s.sessionId === "s1")?.state).toBe(
-      "compacting",
+      "working",
     );
-    expect(toastLoading).toHaveBeenCalledWith("正在压缩上下文...", { id: "compact-s1" });
+    expect(toastLoading).not.toHaveBeenCalled();
   });
 });
 

@@ -1,3 +1,10 @@
+import { IdSchema, isQuestionToolName } from "@dev-anywhere/shared";
+import { SessionControlError } from "../common/session-control-error.js";
+import { AcpPromptQueue } from "./acp-prompt-queue.js";
+import { parseElicitation } from "./acp-elicitation.js";
+import { InteractiveRequests, type ExtensionHandler } from "./interactive-requests.js";
+import { cursorExtension } from "./cursor-acp-extensions.js";
+import { AcpSessionControls } from "./acp-session-controls.js";
 import type { ChildProcess } from "node:child_process";
 import { spawnCommand } from "../common/command-launch.js";
 import { terminateOwnedProcessTree } from "../common/process-termination.js";
@@ -59,12 +66,15 @@ export interface AcpSessionOptions {
   requestTimeoutMs?: number;
   promptTimeoutMs?: number;
   cancelAcknowledgeTimeoutMs?: number;
+  onControlsChange?: () => void;
   onUpdate?: (params: Record<string, unknown>) => void;
   onNotification?: (method: string, params: Record<string, unknown>) => void;
   onPermissionRequest?: (
     request: AcpPermissionRequest,
+    signal: AbortSignal,
   ) => Promise<AcpPermissionDecision> | AcpPermissionDecision;
-  onPromptStart?: () => void;
+  onExtensionRequest?: ExtensionHandler;
+  onPromptStart?: (compact: boolean) => void;
   onPromptComplete?: (result: AcpPromptResult) => void;
   onPromptError?: (error: Error) => void;
   onSessionId?: (sessionId: string) => void;
@@ -84,11 +94,6 @@ interface ActivePrompt {
   cancelled: boolean;
   requestId?: AcpJsonRpcId;
   cancelSettleTimer?: NodeJS.Timeout;
-}
-
-interface PendingPermission {
-  request: AcpPermissionRequest;
-  responded: boolean;
 }
 
 const CLIENT_INFO = {
@@ -235,7 +240,7 @@ export class AcpSession {
   private stderrTail = "";
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<AcpJsonRpcId, PendingRequest>();
-  private readonly pendingPermissions = new Map<AcpJsonRpcId, PendingPermission>();
+  private readonly interactions: InteractiveRequests<AcpPermissionRequest>;
   private readonly cancelledResponseIds = new Set<AcpJsonRpcId>();
   private readonly toolCalls = new Map<string, Record<string, unknown>>();
   private sessionReady: Promise<string>;
@@ -247,7 +252,7 @@ export class AcpSession {
   private transportFailure: Error | null = null;
   private sessionId: string | null = null;
   private activePrompt: ActivePrompt | null = null;
-  private promptQueue: Promise<void> = Promise.resolve();
+  private readonly prompts: AcpPromptQueue;
   private readonly workDir: string;
   private readonly resumeSessionId?: string;
   private readonly provider: ProviderAdapter;
@@ -258,12 +263,14 @@ export class AcpSession {
   private readonly requestTimeoutMs: number;
   private readonly promptTimeoutMs: number;
   private readonly cancelAcknowledgeTimeoutMs: number;
+  private readonly controls: AcpSessionControls;
   private readonly onUpdate?: (params: Record<string, unknown>) => void;
   private readonly onNotification?: (method: string, params: Record<string, unknown>) => void;
   private readonly onPermissionRequest: (
     request: AcpPermissionRequest,
+    signal: AbortSignal,
   ) => Promise<AcpPermissionDecision> | AcpPermissionDecision;
-  private readonly onPromptStart?: () => void;
+  private readonly onPromptStart?: (compact: boolean) => void;
   private readonly onPromptComplete?: (result: AcpPromptResult) => void;
   private readonly onPromptError?: (error: Error) => void;
   private readonly onSessionId?: (sessionId: string) => void;
@@ -275,6 +282,9 @@ export class AcpSession {
     this.workDir = options.cwd ?? options.workDir ?? process.cwd();
     this.env = options.env ?? process.env;
     this.resumeSessionId = options.resumeSessionId;
+    this.prompts = new AcpPromptQueue(this.resumeSessionId, (content, compact) =>
+      this.runPrompt(content, compact),
+    );
     const { adapter, label, resolveMode } = ACP_PROVIDERS[options.provider ?? "kimi"];
     this.provider = adapter;
     this.label = label;
@@ -284,6 +294,8 @@ export class AcpSession {
     this.promptTimeoutMs = options.promptTimeoutMs ?? 0;
     this.cancelAcknowledgeTimeoutMs =
       options.cancelAcknowledgeTimeoutMs ?? DEFAULT_CANCEL_ACKNOWLEDGE_TIMEOUT_MS;
+    this.interactions = new InteractiveRequests(options.onExtensionRequest);
+    this.controls = new AcpSessionControls(options.onControlsChange);
     this.onUpdate = options.onUpdate;
     this.onNotification = options.onNotification;
     this.onPermissionRequest = options.onPermissionRequest ?? denyPermission;
@@ -305,7 +317,7 @@ export class AcpSession {
   }
 
   getPendingPermission(requestId: AcpJsonRpcId): AcpPermissionRequest | undefined {
-    return this.pendingPermissions.get(requestId)?.request;
+    return this.interactions.permission(requestId);
   }
 
   start(): number {
@@ -360,7 +372,12 @@ export class AcpSession {
   async loadHistory(sessionId: string): Promise<void> {
     await this.queryServer(async (capabilities) => {
       if (capabilities.loadSession !== true) return;
-      await this.request("session/load", { sessionId, cwd: this.workDir, mcpServers: [] });
+      const loaded = await this.request("session/load", {
+        sessionId,
+        cwd: this.workDir,
+        mcpServers: [],
+      });
+      this.controls.captureInitial(loaded);
     });
   }
 
@@ -381,8 +398,30 @@ export class AcpSession {
     return this.sessionReady;
   }
 
+  getControls() {
+    return this.controls.state;
+  }
+
+  async setModel(modelId: string, reasoningEffort?: string): Promise<void> {
+    if (!this.sessionId || this.prompts.busy || this.interactions.pendingCount)
+      throw new SessionControlError("请在会话空闲时切换模型");
+    await this.controls.setModel(this.sessionId, modelId, reasoningEffort, (method, params) =>
+      this.request(method, params),
+    );
+  }
+
   sendMessage(content: string): void {
-    this.promptQueue = this.promptQueue.then(() => this.runPrompt(content));
+    this.prompts.enqueue(content);
+  }
+
+  compact(): Promise<void> {
+    return this.prompts.compact(
+      this.controls.state.canCompact,
+      !this.sessionId ||
+        this.closed ||
+        !!this.transportFailure ||
+        this.interactions.pendingCount > 0,
+    );
   }
 
   async interruptCurrentTurn(): Promise<boolean> {
@@ -399,7 +438,7 @@ export class AcpSession {
       activePrompt.cancelled = false;
       return false;
     }
-    this.cancelPendingPermissions();
+    this.interactions.cancelAll(true);
     if (this.cancelAcknowledgeTimeoutMs <= 0) {
       this.abortUnacknowledgedCancellation(activePrompt);
     } else {
@@ -417,6 +456,7 @@ export class AcpSession {
     if (!this.child) throw new Error(`${this.label} session has not been started`);
     const sessionId = this.sessionId ?? (await this.sessionReady);
     await this.request("session/close", { sessionId });
+    this.interactions.cancelAll();
     this.closed = true;
   }
 
@@ -460,20 +500,24 @@ export class AcpSession {
     }
   }
 
-  private async initialize(): Promise<Record<string, unknown>> {
+  private async initialize(interactive = false): Promise<Record<string, unknown>> {
     const result = await this.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        ...(interactive && this.provider.id === "antigravity" && this.interactions.enabled
+          ? { elicitation: { form: {} } }
+          : {}),
       },
       clientInfo: CLIENT_INFO,
     });
+    this.controls.captureInitial(result);
     return isRecord(result) && isRecord(result.agentCapabilities) ? result.agentCapabilities : {};
   }
 
   private async initializeSession(): Promise<void> {
-    await this.initialize();
+    await this.initialize(true);
     const result = this.resumeSessionId
       ? await this.request("session/resume", {
           sessionId: this.resumeSessionId,
@@ -484,10 +528,14 @@ export class AcpSession {
           cwd: this.workDir,
           mcpServers: [],
         });
+    this.controls.captureInitial(result);
     const sessionId = this.resumeSessionId ?? this.sessionIdFromResult(result);
     if (!sessionId) throw new Error(`${this.label} session/new did not return a session id`);
 
-    await this.request("session/set_mode", { sessionId, modeId: this.acpMode });
+    const mode = await this.request("session/set_mode", { sessionId, modeId: this.acpMode });
+    this.controls.captureInitial(mode);
+    const commands = this.controls.initialCommandUpdate(sessionId);
+    if (commands) this.onUpdate?.(commands);
     this.sessionId = sessionId;
     this.onSessionId?.(sessionId);
     this.resolveSessionReadyOnce(sessionId);
@@ -498,7 +546,7 @@ export class AcpSession {
     return typeof result.sessionId === "string" ? result.sessionId : null;
   }
 
-  private async runPrompt(content: string): Promise<void> {
+  private async runPrompt(content: string, compact: boolean): Promise<boolean> {
     let prompt: ActivePrompt | null = null;
     try {
       const sessionId = await this.sessionReady;
@@ -506,7 +554,10 @@ export class AcpSession {
       const currentPrompt: ActivePrompt = { cancelled: false };
       prompt = currentPrompt;
       this.activePrompt = currentPrompt;
-      this.invokeCallback(() => this.onPromptStart?.(), "session/prompt start callback failed");
+      this.invokeCallback(
+        () => this.onPromptStart?.(compact),
+        "session/prompt start callback failed",
+      );
       const result = await this.request(
         "session/prompt",
         {
@@ -518,13 +569,17 @@ export class AcpSession {
           if (this.activePrompt === currentPrompt) currentPrompt.requestId = requestId;
         },
       );
+      this.interactions.cancelAll();
       if (!prompt.cancelled) {
+        const response = promptResult(result);
         this.invokeCallback(
-          () => this.onPromptComplete?.(promptResult(result)),
+          () => this.onPromptComplete?.(response),
           "session/prompt completion callback failed",
         );
+        return response.stopReason === "end_turn";
       }
     } catch (error) {
+      this.interactions.cancelAll();
       if (!prompt?.cancelled) {
         this.invokeCallback(
           () => this.onPromptError?.(toError(error)),
@@ -536,6 +591,7 @@ export class AcpSession {
       if (this.activePrompt === prompt) this.activePrompt = null;
       this.toolCalls.clear();
     }
+    return false;
   }
 
   private request(
@@ -667,7 +723,7 @@ export class AcpSession {
       if (oldest !== undefined) this.cancelledResponseIds.delete(oldest);
     }
     this.appendStderr(`${error.message}\n`);
-    this.cancelPendingPermissions();
+    this.interactions.cancelAll(true);
     pending.reject(error);
     // The old ACP process may still believe the cancelled prompt is live. Never let a queued
     // prompt or late permission request share that transport; a fresh session can safely resume
@@ -677,7 +733,18 @@ export class AcpSession {
 
   private handleNotification(method: string, rawParams: unknown): void {
     const params = isRecord(rawParams) ? rawParams : {};
+    if (method === "$/cancel_request" || method === "$/cancelRequest") {
+      this.interactions.cancel(params.id ?? params.requestId);
+      return;
+    }
     if (method === "session/update") {
+      if (
+        this.sessionId &&
+        typeof params.sessionId === "string" &&
+        params.sessionId !== this.sessionId
+      )
+        return;
+      this.controls.update(params.update);
       this.trackToolCall(params);
       this.invokeCallback(() => this.onUpdate?.(params), "session/update callback failed");
     }
@@ -691,7 +758,12 @@ export class AcpSession {
     if (!isRecord(params.update) || typeof params.update.toolCallId !== "string") return;
     const previous = this.toolCalls.get(params.update.toolCallId) ?? {};
     const next = { ...previous, ...params.update };
-    if (next.status === "completed" || next.status === "failed") {
+    if (
+      next.status === "completed" ||
+      next.status === "failed" ||
+      next.status === "cancelled" ||
+      next.status === "canceled"
+    ) {
       this.toolCalls.delete(params.update.toolCallId);
       return;
     }
@@ -705,6 +777,62 @@ export class AcpSession {
   }): void {
     if (request.method === "session/request_permission") {
       void this.handlePermissionRequest(request.id, request.params);
+      return;
+    }
+    const { id, method } = request;
+    const params = isRecord(request.params) ? request.params : {};
+    const respond = (result: Record<string, unknown>) => {
+      if (!this.writeLine({ jsonrpc: "2.0", id, result })) {
+        this.reportProtocolError(
+          new AcpProtocolError(`Failed to respond to ${method} ${String(id)}`),
+        );
+      }
+    };
+    const sessionId =
+      typeof params.sessionId === "string" ? params.sessionId : (this.sessionId ?? "");
+    const cancelled =
+      this.transportFailure ||
+      this.activePrompt?.cancelled ||
+      this.closed ||
+      (this.sessionId && sessionId !== this.sessionId);
+    if (
+      this.provider.id === "grok" &&
+      (method === "cursor/ask_question" || method === "cursor/create_plan")
+    ) {
+      const interaction = cursorExtension(method, params);
+      if (!interaction || cancelled) return respond({ outcome: { outcome: "cancelled" } });
+      void this.interactions.ask(id, sessionId, interaction, respond);
+      return;
+    }
+    if (
+      method === "elicitation/create" &&
+      this.provider.id === "antigravity" &&
+      this.interactions.enabled &&
+      this.sessionId
+    ) {
+      const interaction = parseElicitation(params);
+      if (!interaction) {
+        this.writeLine({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Unsupported elicitation form" },
+        });
+        return;
+      }
+      if (cancelled) return respond({ action: "cancel" });
+      // Antigravity can omit the tool ID on the form even though it already
+      // announced the call in session/update. The RPC ID belongs to the form.
+      if (!interaction.prompt.toolCallId) {
+        const call = [...this.toolCalls]
+          .reverse()
+          .find(
+            ([id, tool]) =>
+              (isQuestionToolName(tool.name) || isQuestionToolName(tool.title)) &&
+              IdSchema.safeParse(id).success,
+          );
+        if (call) interaction.prompt.toolCallId = call[0];
+      }
+      void this.interactions.ask(id, sessionId, interaction, respond);
       return;
     }
     this.writeLine({
@@ -753,19 +881,22 @@ export class AcpSession {
       });
       return;
     }
-    const pending: PendingPermission = { request, responded: false };
-    this.pendingPermissions.set(id, pending);
+    const pending = this.interactions.begin(
+      id,
+      () => {
+        this.writeLine({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
+      },
+      request,
+    );
 
     let decision: AcpPermissionDecision;
     try {
-      decision = await this.onPermissionRequest(request);
+      decision = await this.onPermissionRequest(request, pending.signal);
     } catch (error) {
       decision = { behavior: "deny", message: toError(error).message };
     }
 
-    if (pending.responded) return;
-    pending.responded = true;
-    this.pendingPermissions.delete(id);
+    if (!pending.finish()) return;
 
     const requestedOptionId =
       typeof decision.optionId === "string" && decision.optionId.trim().length > 0
@@ -781,8 +912,15 @@ export class AcpSession {
       decision.behavior === "deny"
         ? decision.behavior
         : undefined;
+    const explicitAnswer =
+      this.provider.id === "kimi" &&
+      request.toolName === "AskUserQuestion" &&
+      behavior === "allow_once" &&
+      explicitOption &&
+      !explicitOption.kind.startsWith("reject");
     const validExplicitOption =
-      explicitOption && (!behavior || optionMatchesBehavior(explicitOption, behavior))
+      explicitOption &&
+      (!behavior || explicitAnswer || optionMatchesBehavior(explicitOption, behavior))
         ? explicitOption
         : undefined;
     const option =
@@ -800,19 +938,6 @@ export class AcpSession {
         new AcpProtocolError(`Failed to respond to permission request ${String(id)}`),
       );
     }
-  }
-
-  private cancelPendingPermissions(): void {
-    for (const [id, pending] of this.pendingPermissions) {
-      if (pending.responded) continue;
-      pending.responded = true;
-      this.writeLine({
-        jsonrpc: "2.0",
-        id,
-        result: { outcome: { outcome: "cancelled" } },
-      });
-    }
-    this.pendingPermissions.clear();
   }
 
   private setupStderrCollection(): void {
@@ -842,7 +967,6 @@ export class AcpSession {
           : `${this.label} exited before ready (code ${exitCode})`,
       );
       this.rejectAllPendingRequests(error);
-      this.pendingPermissions.clear();
       this.rejectSessionReadyOnce(error);
       if (exitCode !== 0) this.onProcessError?.(error);
       this.reportExit(exitCode);
@@ -883,6 +1007,7 @@ export class AcpSession {
   }
 
   private rejectAllPendingRequests(error: Error): void {
+    this.interactions.cancelAll();
     for (const pending of this.pendingRequests.values()) {
       if (pending.timeout) clearTimeout(pending.timeout);
       pending.reject(error);

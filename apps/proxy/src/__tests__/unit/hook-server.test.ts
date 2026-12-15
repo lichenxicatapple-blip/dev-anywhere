@@ -281,4 +281,67 @@ describe("HookServer", () => {
       "Stop",
     ]);
   });
+  it.each(["answered", "skipped", "malformed"] as const)(
+    "passes only provider decision fields through the Claude permission hook (%s)",
+    async (scenario) => {
+      const events: AuthenticatedHookEvent[] = [];
+      const { registry, permissionBroker, url } = await createTestServer((event) =>
+        events.push(event),
+      );
+      const { token, sessionId, provider, marker } = registry.registerSession("s", "claude");
+      const input =
+        scenario === "malformed"
+          ? { questions: [{ question: "Color?", options: [] }] }
+          : {
+              questions: [
+                {
+                  question: "Color?",
+                  header: "Theme",
+                  options: [{ label: "Indigo" }, { label: "Amber" }],
+                },
+              ],
+            };
+      const response = fetch(url, {
+        method: "POST",
+        headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId,
+          provider,
+          marker,
+          event: "PermissionRequest",
+          requestId: "ask",
+          payload: { tool_name: "AskUserQuestion", tool_use_id: "toolu-ask", tool_input: input },
+        }),
+      });
+      await waitForPendingPermission(permissionBroker, "s");
+      const prompt = permissionBroker.get("ask")?.cursorPrompt;
+      if (scenario === "malformed") expect(prompt).toBeUndefined();
+      else
+        expect(prompt).toMatchObject({
+          type: "ask_question",
+          toolCallId: "toolu-ask",
+          questions: [{ id: "q-0", prompt: "Color?", allowOther: true }],
+        });
+      expect(events[0].cursorPrompt).toEqual(prompt);
+      permissionBroker.resolve("ask", {
+        behavior: scenario === "skipped" ? "deny" : "allow",
+        remember: true,
+        optionId: "native",
+        cursorAnswer: {
+          type: "ask_question",
+          outcome: scenario === "skipped" ? "skipped" : "answered",
+          answers: [{ questionId: "q-0", selectedOptionIds: [], freeText: " Violet " }],
+        },
+      });
+      const decision =
+        scenario === "malformed"
+          ? { behavior: "allow" }
+          : scenario === "skipped"
+            ? { behavior: "deny", message: "User skipped the question." }
+            : { behavior: "allow", updatedInput: { ...input, answers: { "Color?": "Violet" } } };
+      await expect((await response).json()).resolves.toEqual({
+        hookSpecificOutput: { hookEventName: "PermissionRequest", decision },
+      });
+    },
+  );
 });

@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { devtools } from "zustand/middleware";
 import type {
   ApprovalOption,
+  AssistantMessagePayload,
   CursorPrompt,
   CursorTodo,
   SessionHistoryMessage,
@@ -53,6 +54,7 @@ export interface ChatActivityInfo {
   durable: boolean;
   toolName?: string;
   details?: ChatActivityDetail[];
+  questionState?: "pending" | "resolved";
 }
 
 export interface ChatMessage {
@@ -111,10 +113,7 @@ export const EMPTY_SLICE: ChatSessionSlice = {
 interface ChatStoreState {
   bySessionId: Record<string, ChatSessionSlice>;
 
-  upsertAssistantSnapshot: (
-    sessionId: string,
-    snapshot: { turnId: string; revision: number; text: string; status: "streaming" | "completed" },
-  ) => void;
+  upsertAssistantSnapshot: (sessionId: string, snapshot: AssistantMessagePayload) => void;
   // 测试/本地注入辅助；线上消息只走 upsertAssistantSnapshot。
   appendAssistantText: (sessionId: string, text: string) => void;
   upsertActivityMessage: (sessionId: string, activity: ChatActivityInfo) => void;
@@ -307,7 +306,7 @@ export const useChatStore = create<ChatStoreState>()(
             }
             const newMsg: ChatMessage = {
               id: messageId,
-              role: "assistant",
+              role: snapshot.role ?? "assistant",
               text: snapshot.text,
               isPartial: snapshot.status === "streaming",
               timestamp: Date.now(),
@@ -342,8 +341,13 @@ export const useChatStore = create<ChatStoreState>()(
         set((state) =>
           updateSlice(state, sessionId, (slice) => {
             const messageId = activityMessageId(sessionId, activity.id);
-            const existingIndex = slice.messages.findIndex((m) => m.id === messageId);
+            const existingIndex = slice.messages.findIndex((m) => m.activity?.id === activity.id);
             if (existingIndex >= 0) {
+              // A provider may patch the original tool input after the form or its
+              // answer arrived. Such patches contain less information than either.
+              const questionState = slice.messages[existingIndex].activity?.questionState;
+              if (questionState === "resolved" || (questionState && !activity.questionState))
+                return slice;
               const next = slice.messages.slice();
               const existing = next[existingIndex];
               next[existingIndex] = {

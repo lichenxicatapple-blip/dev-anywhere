@@ -199,8 +199,13 @@ export * from "./types/index.js";
 export { buildMessage, serializeControl } from "./builders/index.js";
 
 // slash command helpers
-export { isCompactCommandText } from "./slash-commands.js";
-export { summarizeToolActivity } from "./tool-activity-summary.js";
+export { isControlSlashCommand } from "./slash-commands.js";
+export {
+  getToolQuestions,
+  isQuestionToolName,
+  summarizeQuestions,
+  summarizeToolActivity,
+} from "./tool-activity-summary.js";
 
 // relay control
 export {
@@ -215,6 +220,7 @@ export {
   FileSystemRootSchema,
   FileTreeGroupSchema,
   CommandEntrySchema,
+  SessionControlsStateSchema,
   HistorySessionSchema,
   SessionHistoryMessageSchema,
   RelayControlSchema,
@@ -240,6 +246,7 @@ export type {
   FileSystemRoot,
   FileTreeGroup,
   CommandEntry,
+  SessionControlsState,
   HistorySession,
   HistorySessionIdentity,
   SessionHistoryMessage,

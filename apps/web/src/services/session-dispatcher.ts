@@ -6,6 +6,7 @@
 // 未选 proxy 时短路, 避免跨 proxy 残留. 去重: chat-dispatcher 不消费这些类型, 无 race.
 import type { MessageEnvelope, RelayControlMessage } from "@dev-anywhere/shared";
 import { useSessionStore } from "@/stores/session-store";
+import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useAppStore } from "@/stores/app-store";
 import { registerDispatcher } from "./dispatcher-registry";
@@ -30,6 +31,7 @@ function handleSessionList(env: Extract<MessageEnvelope, { type: "session_list" 
   for (const sessionId of Object.keys(chatStore.bySessionId)) {
     if (!activeSessionIds.has(sessionId)) chatStore.clearSession(sessionId);
   }
+  useSessionControlsStore.getState().retainSessions(activeSessionIds);
   sessionStore.setSessions(env.payload.sessions, env.payload.recentExits ?? []);
 }
 

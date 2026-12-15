@@ -79,13 +79,13 @@ export class HookEventRouter {
       toolName?: string;
       toolInput?: Record<string, unknown>;
       hasPendingApprovals?: boolean;
+      continuesPrompt?: boolean;
     },
   ): void {
-    // Hook providers end a denied turn, while ACP uses reject options for both a tool denial and
-    // interactive answers such as "Skip". Kimi continues the same prompt after either outcome;
-    // prompt result/error/interruption is the only authority that returns it to IDLE.
+    // Skipping an interactive question can continue the same prompt until the real turn result.
     const waitsForApproval = context?.hasPendingApprovals === true;
-    const continuesPrompt = outcome === "allow" || provider === "kimi";
+    const continuesPrompt =
+      outcome === "allow" || provider === "kimi" || context?.continuesPrompt === true;
     this.deps.changeSessionState(
       sessionId,
       waitsForApproval
@@ -106,7 +106,7 @@ export class HookEventRouter {
         ? "waiting_permission"
         : outcome === "allow"
           ? "tool_use"
-          : provider === "kimi"
+          : continuesPrompt
             ? "thinking"
             : "idle",
       {
@@ -143,6 +143,7 @@ export class HookEventRouter {
         toolName,
         toolId: requestId,
         parameters: input,
+        ...(event.cursorPrompt ? { cursorPrompt: event.cursorPrompt } : {}),
       },
       "proxy",
     );

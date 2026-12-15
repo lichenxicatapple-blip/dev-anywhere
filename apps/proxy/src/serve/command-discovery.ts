@@ -2,63 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-interface CommandEntry {
-  name: string;
-  description: string;
-  argumentHint?: string;
-  source: string;
-}
-
-const REPL_BUILTINS: CommandEntry[] = [
-  { name: "/compact", description: "Compact conversation history", source: "builtin" },
-  { name: "/status", description: "Show session status", source: "builtin" },
-  { name: "/cost", description: "Show token usage and cost", source: "builtin" },
-  { name: "/clear", description: "Clear conversation history", source: "builtin" },
-  {
-    name: "/model",
-    description: "Switch AI model",
-    argumentHint: "model name (e.g., Haiku, Sonnet)",
-    source: "builtin",
-  },
-  { name: "/help", description: "Show available commands", source: "builtin" },
-  { name: "/memory", description: "Edit CLAUDE.md memory", source: "builtin" },
-  { name: "/review", description: "Review diff of changes", source: "builtin" },
-  { name: "/vim", description: "Enter vim mode", source: "builtin" },
-  { name: "/terminal-setup", description: "Configure terminal integration", source: "builtin" },
-  { name: "/permissions", description: "View and manage permissions", source: "builtin" },
-  { name: "/allowed-tools", description: "View allowed tools", source: "builtin" },
-  {
-    name: "/add-dir",
-    description: "Add working directory",
-    argumentHint: "directory path",
-    source: "builtin",
-  },
-  { name: "/init", description: "Initialize CLAUDE.md in project", source: "builtin" },
-  { name: "/listen", description: "Listen for multi-turn responses", source: "builtin" },
-  { name: "/pr-comments", description: "View PR comments", source: "builtin" },
-  { name: "/release-notes", description: "Generate release notes", source: "builtin" },
-  { name: "/ide", description: "Open IDE integration", source: "builtin" },
-];
-
-const COMMAND_BLACKLIST = new Set([
-  "/login",
-  "/logout",
-  "/config",
-  "/plugin",
-  "/mcp",
-  "/install",
-  "/setup-token",
-  "/doctor",
-  "/update",
-  "/upgrade",
-  "/memory",
-  "/vim",
-  "/terminal-setup",
-  "/permissions",
-  "/allowed-tools",
-  "/ide",
-  "/listen",
-]);
+import { isControlSlashCommand, type CommandEntry } from "@dev-anywhere/shared";
 
 interface DiscoverOptions {
   homeDir?: string;
@@ -182,7 +126,7 @@ function scanPluginDirs(homeDir: string): CommandEntry[] {
 /**
  * 发现所有可用的斜杠命令，合并多个来源并过滤黑名单
  *
- * 来源优先级: project > user > plugin > builtin
+ * 来源优先级: project > user > plugin
  * 同名命令按优先级高的保留
  */
 export async function discoverCommands(
@@ -191,7 +135,6 @@ export async function discoverCommands(
 ): Promise<CommandEntry[]> {
   const homeDir = options?.homeDir ?? homedir();
 
-  const builtins = REPL_BUILTINS.filter((c) => !COMMAND_BLACKLIST.has(c.name));
   const userSkills = scanSkillsDir(join(homeDir, ".claude", "skills"), "user-skill");
   const projectSkills = scanSkillsDir(join(workDir, ".claude", "skills"), "project-skill");
   const userCommands = scanCommandsDir(join(homeDir, ".claude", "commands"), "user-command");
@@ -200,20 +143,11 @@ export async function discoverCommands(
 
   // 按优先级从低到高合并，同名命令后者覆盖前者
   const commandMap = new Map<string, CommandEntry>();
-  for (const cmd of builtins) commandMap.set(cmd.name, cmd);
   for (const cmd of pluginCommands) commandMap.set(cmd.name, cmd);
   for (const cmd of userSkills) commandMap.set(cmd.name, cmd);
   for (const cmd of userCommands) commandMap.set(cmd.name, cmd);
   for (const cmd of projectSkills) commandMap.set(cmd.name, cmd);
   for (const cmd of projectCommands) commandMap.set(cmd.name, cmd);
 
-  // 再次过滤黑名单，防止外部来源引入黑名单命令
-  const result: CommandEntry[] = [];
-  for (const cmd of commandMap.values()) {
-    if (!COMMAND_BLACKLIST.has(cmd.name)) {
-      result.push(cmd);
-    }
-  }
-
-  return result;
+  return [...commandMap.values()].filter((cmd) => !isControlSlashCommand(cmd.name));
 }

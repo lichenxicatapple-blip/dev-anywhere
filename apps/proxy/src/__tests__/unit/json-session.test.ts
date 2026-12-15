@@ -121,6 +121,29 @@ describe("JsonSession", () => {
   });
 
   describe("event parsing", () => {
+    it.each(["stdout", "stderr"])(
+      "keeps the turn active on a user echo until local-command-%s",
+      async (stream) => {
+        const onEvent = vi.fn();
+        const session = new JsonSession({ onEvent });
+        session.start();
+        await session.sendMessage("/review");
+        function echo(content: string) {
+          mockChild.mockStdout.write(
+            JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n",
+          );
+        }
+        echo("/review");
+        echo("Review the current changes");
+        await waitForEvents(onEvent.mock.calls, 2);
+        await expect(session.setModel("default")).rejects.toThrow(/空闲/);
+        await expect(session.compact()).rejects.toThrow(/无法压缩/);
+        echo("<local-command-" + stream + ">done</local-command-" + stream + ">");
+        await waitForEvents(onEvent.mock.calls, 3);
+        await expect(session.setModel("default")).resolves.toBeUndefined();
+      },
+    );
+
     it("parses system init event and emits via onEvent", async () => {
       const events: StreamJsonEvent[] = [];
       const session = new JsonSession({
@@ -484,6 +507,73 @@ describe("JsonSession", () => {
       killSpy.mockRestore();
     });
 
+    it.each(["opus", "default"])(
+      "rotates an idle Claude child to %s without worker exit or duplicate flags",
+      async (modelId) => {
+        const { spawn } = await import("node:child_process");
+        const onExit = vi.fn();
+        const onControlsChange = vi.fn();
+        const session = new JsonSession({
+          onExit,
+          onControlsChange,
+          resumeSessionId: "old-history",
+          claudeArgs: ["--model", "haiku", "--model=sonnet", "--verbose"],
+        });
+        session.start();
+        mockChild.mockStdout.write(
+          JSON.stringify({
+            type: "system",
+            subtype: "init",
+            session_id: "live",
+            model: "claude-sonnet",
+          }) + "\n",
+        );
+        await waitForCondition(
+          () => session.getControls().resolvedModelLabel === "claude-sonnet",
+          "no init label",
+        );
+        expect(session.getControls()).toMatchObject({ currentModelId: "sonnet", canCompact: true });
+        expect(session.getControls().models.map((m) => m.id)).toEqual([
+          "default",
+          "sonnet",
+          "opus",
+          "haiku",
+        ]);
+        const previous = mockChild;
+        const probe = vi
+          .spyOn(process, "kill")
+          .mockImplementation(() => {
+            throw new Error("ESRCH");
+          })
+          .mockReturnValueOnce(true);
+        try {
+          const changed = session.setModel(modelId);
+          mockChild = createChildProcessFake();
+          previous.emit("exit", 130, "SIGINT");
+          previous.stdout!.emit("end");
+          await changed;
+          const args = vi.mocked(spawn).mock.calls[1][1] as string[];
+          expect(args).toContain("--verbose");
+          expect(args[args.indexOf("--resume") + 1]).toBe("live");
+          expect(args.filter((arg) => arg.startsWith("--model"))).toEqual(
+            modelId === "default" ? [] : ["--model"],
+          );
+          if (modelId !== "default") expect(args[args.indexOf("--model") + 1]).toBe("opus");
+          expect(session.getControls().currentModelId).toBe(modelId);
+          expect(session.getControls().resolvedModelLabel).toBeUndefined();
+          expect(onControlsChange).toHaveBeenCalledTimes(2);
+          expect(onExit).not.toHaveBeenCalled();
+          await session.compact();
+          expect(JSON.parse((await readStdinWhenReady()).toString()).message.content).toBe(
+            "/compact",
+          );
+          await expect(session.setModel("haiku")).rejects.toThrow(/空闲/);
+        } finally {
+          probe.mockRestore();
+        }
+      },
+    );
+
     it("interrupts the active turn without firing session exit and restarts Claude with resume", async () => {
       const { spawn } = await import("node:child_process");
       const exitCodes: number[] = [];
@@ -591,5 +681,124 @@ describe("JsonSession", () => {
       const session = new JsonSession();
       expect(session.isAlive()).toBe(false);
     });
+  });
+  it.each(["answered", "skipped", "cancelled"] as const)(
+    "handles Claude can_use_tool questions via stdio (%s)",
+    async (outcome) => {
+      const { ToolWhitelist, createRelayApprovalStrategy } =
+        await import("#src/worker/json-session.js");
+      const whitelist = new ToolWhitelist();
+      whitelist.add("AskUserQuestion");
+      const long = "very long".repeat(40);
+      const input = {
+        metadata: { source: "demo" },
+        questions: [
+          {
+            header: "UI",
+            question: "Color?",
+            options: [{ label: "Green" }, { label: long, description: "Detailed" }],
+          },
+          { question: "Tools?", multiSelect: true, options: [{ label: "A" }, { label: "B" }] },
+        ],
+      };
+      const forward = vi.fn(async () => ({
+        behavior: "allow" as const,
+        cursorAnswer: {
+          type: "ask_question" as const,
+          outcome,
+          answers: [
+            { questionId: "q-0", selectedOptionIds: ["opt-1"] },
+            { questionId: "q-1", selectedOptionIds: ["opt-0", "opt-1"], freeText: " C " },
+          ],
+        },
+      }));
+      const session = new JsonSession({
+        approvalStrategy: createRelayApprovalStrategy(whitelist, forward),
+      });
+      session.start();
+      mockChild.mockStdout.write(
+        JSON.stringify({
+          type: "control_request",
+          request_id: "req-ask",
+          request: {
+            subtype: "can_use_tool",
+            tool_name: "AskUserQuestion",
+            tool_use_id: "toolu-question",
+            input,
+          },
+        }) + "\n",
+      );
+      const response = JSON.parse((await readStdinWhenReady()).toString());
+      expect(forward).toHaveBeenCalledWith(
+        "AskUserQuestion",
+        input,
+        expect.objectContaining({
+          cursorPrompt: {
+            type: "ask_question",
+            toolCallId: "toolu-question",
+            questions: [
+              {
+                id: "q-0",
+                header: "UI",
+                prompt: "Color?",
+                allowMultiple: false,
+                allowOther: true,
+                options: [
+                  { id: "opt-0", label: "Green" },
+                  { id: "opt-1", label: long, description: "Detailed" },
+                ],
+              },
+              {
+                id: "q-1",
+                prompt: "Tools?",
+                allowMultiple: true,
+                allowOther: true,
+                options: [
+                  { id: "opt-0", label: "A" },
+                  { id: "opt-1", label: "B" },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      expect(response.response).toEqual({
+        subtype: "success",
+        request_id: "req-ask",
+        response:
+          outcome === "answered"
+            ? {
+                behavior: "allow",
+                updatedInput: { ...input, answers: { "Color?": long, "Tools?": "A, B, C" } },
+              }
+            : { behavior: "deny", message: "User skipped the question." },
+      });
+    },
+  );
+
+  it("drops a Claude control request when it is cancelled on stdio", async () => {
+    let signal: AbortSignal | undefined;
+    let finish!: () => void;
+    const session = new JsonSession({
+      approvalStrategy: (_name, _input, s) => {
+        signal = s;
+        return new Promise((resolve) => {
+          finish = () => resolve({ behavior: "allow" });
+        });
+      },
+    });
+    session.start();
+    const send = (event: unknown) => mockChild.mockStdout.write(JSON.stringify(event) + "\n");
+    send({
+      type: "control_request",
+      request_id: "req-q",
+      request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: {} },
+    });
+    await waitForCondition(() => !!signal, "no request");
+    send({ type: "control_cancel_request", request_id: "req-q" });
+    await waitForCondition(() => !!signal?.aborted, "no cancellation");
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockChild.mockStdin.readableLength).toBe(0);
   });
 });

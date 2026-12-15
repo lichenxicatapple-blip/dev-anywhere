@@ -1052,6 +1052,23 @@ describe("readSessionMessages", () => {
     expect(page.messages.filter((message) => message.role === "user")).toHaveLength(1);
   });
 
+  it("restores a standalone Cursor /compact as a system notice only", async () => {
+    writeCursorAcpSession(testDir, "c-compact", {
+      cwd: "/tmp/project",
+      title: "compact",
+      messages: [
+        { role: "user", content: "<user_query>/compact</user_query>" },
+        { role: "assistant", content: "/compact" },
+        { role: "user", content: "/compact other" },
+      ],
+    });
+    const page = await readSessionMessagesPage("c-compact", {}, "cursor");
+    expect(page.messages).toMatchObject([
+      { role: "system", text: "上下文已压缩" },
+      { role: "assistant", text: "/compact" },
+      { role: "user", text: "/compact other" },
+    ]);
+  });
   it("reads Cursor ACP transcripts from store.db conversation blobs", async () => {
     writeCursorAcpSession(testDir, "cursor-acp-history", {
       cwd: "/Users/dev/project",
@@ -1855,6 +1872,70 @@ describe("readSessionMessages", () => {
       expect(cursors).toEqual(expectedCursors);
     },
   );
+
+  it("restores only marked slash skills from adjacent native $skill history mirrors", async () => {
+    const text = "$审查 文件.ts";
+    const token = "/审查";
+    const item = {
+      type: "UserMessage",
+      content: [
+        {
+          type: "text",
+          text,
+          text_elements: [
+            { byte_range: { start: 0, end: Buffer.byteLength(token) }, placeholder: token },
+          ],
+        },
+        { type: "skill", name: "审查", path: "/tmp/skill/SKILL.md" },
+      ],
+    };
+    writeCodexConversation(
+      "codex-skill-history",
+      [
+        {
+          type: "response_item",
+          timestamp: 1000,
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text }],
+            internal_chat_message_metadata_passthrough: { turn_id: "t" },
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: 1001,
+          payload: { type: "item_completed", turn_id: "t", item },
+        },
+        {
+          type: "response_item",
+          timestamp: 1002,
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "<skill>injected SKILL.md</skill>" }],
+            internal_chat_message_metadata_passthrough: {
+              turn_id: "t",
+              content_item_kinds: ["skills.selected_skill_instructions"],
+            },
+          },
+        },
+        {
+          type: "event_msg",
+          timestamp: 1003,
+          payload: {
+            type: "item_completed",
+            turn_id: "t2",
+            item: { ...item, content: [{ type: "text", text }, item.content[1]] },
+          },
+        },
+      ].map((line) => JSON.stringify(line)),
+    );
+    const all = await readSessionMessages("codex-skill-history", "codex");
+    expect(all.map((message) => message.text)).toEqual(["/审查 文件.ts", text]);
+    const page = await readSessionMessagesPage("codex-skill-history", { limit: 2 }, "codex");
+    expect(page.messages.map((message) => message.text)).toEqual(["/审查 文件.ts", text]);
+  });
 
   it("does not merge Codex text across conflicting identities, phases or intervening records", async () => {
     const response = (id: string, turnId: string, phase = "final_answer") => ({

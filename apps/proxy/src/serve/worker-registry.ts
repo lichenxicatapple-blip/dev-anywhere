@@ -6,6 +6,9 @@ import { localIpcEndpointMayExist, removeLocalIpcEndpoint } from "../common/loca
 import type { ChildProcess } from "node:child_process";
 import {
   buildMessage,
+  ControlErrorCode,
+  type ControlMessage,
+  type SessionControlsState,
   serializeControl,
   SessionState,
   type ControlErrorCode as ControlErrorCodeType,
@@ -35,6 +38,7 @@ import { CursorAcpEventMapper } from "./cursor-acp-event-mapper.js";
 import { AcpEventMapper } from "./acp-event-mapper.js";
 import type { SessionManager } from "./session-manager.js";
 import type { RelayConnection } from "./relay-connection.js";
+import type { HookEventRouter } from "./hook-event-router.js";
 import type { JsonObserver } from "./json-observer.js";
 import type { ProviderHookContext, ProviderId } from "../providers/index.js";
 import type { PermissionBroker, PermissionDecision } from "./permission-broker.js";
@@ -50,8 +54,10 @@ interface WorkerRegistryDeps {
   relayConnection: RelayConnection;
   // JSON 观察通道状态机；forwardEvent / forwardApprovalRequest 据此推状态变迁
   jsonObserver: JsonObserver;
+  hookEventRouter?: Pick<HookEventRouter, "onPermissionResolved">;
   touchSessionActivity?: (sessionId: string) => boolean;
   getProviderEnv: () => NodeJS.ProcessEnv;
+  setSessionControls?: (sessionId: string, controls: SessionControlsState) => void;
   setProviderCommands?: (sessionId: string, commands: CommandEntry[]) => void;
   nextSeq?: (sessionId: string) => number;
   isManagedSessionProcess?: typeof isManagedSessionProcess;
@@ -68,6 +74,9 @@ interface SpawnOptions {
   streamDelta?: boolean;
   hook?: ProviderHookContext;
 }
+
+type SessionControl = ControlMessage<"session_model_update" | "session_compact_request">;
+type WorkerControlResponse = Extract<WorkerMessage, { type: "worker_control_response" }>;
 
 interface ReadyWaiter {
   resolve: () => void;
@@ -151,6 +160,14 @@ function parseCompactCommandOutcome(content: string): CompactCommandOutcome | nu
 // - worker_event 路由、worker_approval_request 转发、worker_exit 清理都在内部闭环
 export class WorkerRegistry {
   private sockets = new Map<string, Socket>();
+  // Capabilities belong to this negotiated socket, never to a reused session id.
+  private readonly controlSockets = new WeakSet<Socket>();
+  private readonly compactSupport = new WeakMap<Socket, boolean>();
+  private readonly pendingControls = new Map<
+    string,
+    { request: SessionControl; timer: NodeJS.Timeout }
+  >();
+  private readonly completedCompactions = new Map<string, string | undefined>();
   private children = new Map<string, ChildProcess>();
   private providers = new Map<string, ProviderId>();
   private readySessions = new Set<string>();
@@ -317,6 +334,7 @@ export class WorkerRegistry {
       sock.once("error", onConnectError);
       sock.once("connect", () => {
         sock.off("error", onConnectError);
+        this.dropControl(sessionId);
         this.sockets.set(sessionId, sock);
         this.readySessions.delete(sessionId);
         let protocolAccepted = false;
@@ -349,6 +367,7 @@ export class WorkerRegistry {
                   return;
                 }
                 protocolAccepted = true;
+                if (msg.capabilities?.sessionControls === true) this.controlSockets.add(sock);
                 negotiatedProvider = msg.provider;
                 serviceLogger.debug(
                   { sessionId, workerPid: msg.pid, protocolVersion: msg.protocolVersion },
@@ -368,6 +387,8 @@ export class WorkerRegistry {
               if (
                 msg.type === "serve_protocol_hello" ||
                 msg.type === "worker_input" ||
+                msg.type === "worker_set_model" ||
+                msg.type === "worker_compact" ||
                 msg.type === "worker_stop" ||
                 msg.type === "worker_interrupt" ||
                 msg.type === "worker_approval_response" ||
@@ -441,6 +462,11 @@ export class WorkerRegistry {
                 );
                 return;
               }
+              if (
+                (msg.type === "worker_control_response" || msg.type === "worker_controls_push") &&
+                !this.controlSockets.has(sock)
+              )
+                return;
               this.handleWorkerMessage(sessionId, msg);
             } catch (err) {
               serviceLogger.error(
@@ -564,6 +590,7 @@ export class WorkerRegistry {
   delete(sessionId: string): void {
     this.children.delete(sessionId);
     this.providers.delete(sessionId);
+    this.dropControl(sessionId);
     this.sockets.delete(sessionId);
     this.readySessions.delete(sessionId);
     this.pendingNativeSessions.delete(sessionId);
@@ -581,6 +608,7 @@ export class WorkerRegistry {
     const child = this.children.get(sessionId);
     const sock = this.sockets.get(sessionId);
     sock?.destroy();
+    this.dropControl(sessionId);
     this.sockets.delete(sessionId);
     this.readySessions.delete(sessionId);
     this.pendingNativeSessions.delete(sessionId);
@@ -603,14 +631,139 @@ export class WorkerRegistry {
   send(sessionId: string, msg: WorkerMessage): boolean {
     const sock = this.sockets.get(sessionId);
     if (!this.readySessions.has(sessionId) || !sock?.writable) return false;
+    if (
+      (msg.type === "worker_set_model" || msg.type === "worker_compact") &&
+      !this.controlSockets.has(sock)
+    )
+      return false;
     sock.write(serializeWorkerMsg(msg));
     return true;
+  }
+
+  requestControl(request: SessionControl): void {
+    const { sessionId, requestId } = request;
+    const session = this.deps.sessionManager.getSession(sessionId);
+    const socket = this.sockets.get(sessionId);
+    if (!session || session.state === SessionState.TERMINATED) {
+      return this.respondControl(request, "会话不存在或已结束", ControlErrorCode.SESSION_NOT_FOUND);
+    }
+    if (
+      session.mode !== "json" ||
+      !socket ||
+      !this.controlSockets.has(socket) ||
+      (request.type === "session_compact_request" &&
+        !(
+          this.compactSupport.get(socket) ??
+          (session.provider === "claude" || session.provider === "codex")
+        ))
+    ) {
+      return this.respondControl(
+        request,
+        "当前会话不支持此操作，请重新创建或恢复会话",
+        ControlErrorCode.PROVIDER_UNSUPPORTED,
+      );
+    }
+    if (session.state !== SessionState.IDLE || this.pendingControls.has(sessionId)) {
+      return this.respondControl(
+        request,
+        "请在会话空闲时重试",
+        ControlErrorCode.OPERATION_CONFLICT,
+      );
+    }
+    const sent = this.send(
+      sessionId,
+      request.type === "session_model_update"
+        ? {
+            type: "worker_set_model",
+            requestId,
+            modelId: request.modelId,
+            reasoningEffort: request.reasoningEffort,
+          }
+        : { type: "worker_compact", requestId },
+    );
+    if (!sent) return this.respondControl(request, "会话连接不可用");
+    const timer = setTimeout(() => {
+      this.finishControl(sessionId, "会话操作超时，请重试");
+    }, 25_000);
+    timer.unref();
+    this.pendingControls.set(sessionId, { request, timer });
+    if (request.type === "session_compact_request") {
+      this.completedCompactions.delete(sessionId);
+      this.deps.jsonObserver.onTurnStart(sessionId, { compacting: true });
+    }
+  }
+
+  private respondControl(
+    request: SessionControl,
+    error?: string,
+    errorCode: ControlErrorCodeType = ControlErrorCode.UNKNOWN,
+    controls?: SessionControlsState,
+  ): void {
+    const fields = {
+      sessionId: request.sessionId,
+      requestId: request.requestId,
+      success: !error,
+      ...(error ? { error, errorCode } : {}),
+    };
+    this.deps.relayConnection.sendRaw(
+      serializeControl(
+        request.type === "session_model_update"
+          ? { type: "session_model_update_response", ...fields, controls }
+          : { type: "session_compact_response", ...fields },
+      ),
+    );
+  }
+
+  private finishControl(sessionId: string, error?: string, controls?: SessionControlsState): void {
+    const pending = this.pendingControls.get(sessionId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingControls.delete(sessionId);
+    if (error && pending.request.type === "session_compact_request") {
+      // Advance the client's completion version before the rejected request can report the same error.
+      this.sendCompactTurnResult(sessionId, {
+        success: false,
+        message: "上下文压缩失败：" + error,
+        compactStartFailed: true,
+      });
+    }
+    this.respondControl(pending.request, error, ControlErrorCode.UNKNOWN, controls);
+  }
+
+  private dropControl(sessionId: string): void {
+    this.completedCompactions.delete(sessionId);
+    this.finishControl(sessionId, "会话连接已断开");
+  }
+
+  private cacheControls(sessionId: string, controls: SessionControlsState): void {
+    const socket = this.sockets.get(sessionId);
+    if (socket) this.compactSupport.set(socket, controls.canCompact);
+    this.deps.setSessionControls?.(sessionId, controls);
+  }
+
+  private handleControlResponse(sessionId: string, response: WorkerControlResponse): void {
+    const request = this.pendingControls.get(sessionId)?.request;
+    if (
+      !request ||
+      response.requestId !== request.requestId ||
+      response.action !== (request.type === "session_model_update" ? "set_model" : "compact")
+    )
+      return;
+    if (response.success && response.controls) this.cacheControls(sessionId, response.controls);
+    this.finishControl(
+      sessionId,
+      response.success ? undefined : response.error || "操作失败",
+      response.controls,
+    );
   }
 
   destroyAll(): void {
     for (const [, ws] of this.sockets) {
       ws.destroy();
     }
+    for (const { timer } of this.pendingControls.values()) clearTimeout(timer);
+    this.pendingControls.clear();
+    this.completedCompactions.clear();
     this.sockets.clear();
     this.providers.clear();
     this.readySessions.clear();
@@ -625,6 +778,30 @@ export class WorkerRegistry {
 
   private handleWorkerMessage(sessionId: string, msg: WorkerMessage): void {
     switch (msg.type) {
+      case "worker_controls_push": {
+        this.cacheControls(sessionId, msg.controls);
+        this.deps.relayConnection.sendRaw(
+          serializeControl({
+            type: "session_controls_push",
+            sessionId,
+            controls: msg.controls,
+          }),
+        );
+        if (msg.commands) {
+          this.deps.setProviderCommands?.(sessionId, msg.commands);
+          this.deps.relayConnection.sendRaw(
+            serializeControl({
+              type: "command_list_push",
+              sessionId,
+              commands: msg.commands,
+            }),
+          );
+        }
+        break;
+      }
+      case "worker_control_response":
+        this.handleControlResponse(sessionId, msg);
+        break;
       case "worker_ready":
         this.startupFailures.delete(sessionId);
         if (msg.nativeSession) {
@@ -718,9 +895,43 @@ export class WorkerRegistry {
 
       case "worker_turn_started":
         this.interruptedCursorSessions.delete(sessionId);
-        this.deps.jsonObserver.onTurnStart(sessionId);
+        if (!this.isCompactingSession(sessionId)) {
+          if (msg.compact) this.deps.jsonObserver.onTurnStart(sessionId, { compacting: true });
+          else this.deps.jsonObserver.onTurnStart(sessionId);
+        }
         serviceLogger.debug({ sessionId }, "Queued JSON turn started");
         break;
+
+      case "worker_approval_cancelled": {
+        const pending = this.deps.permissionBroker.cancelWorkerRequest(sessionId, msg.requestId);
+        if (!pending) break;
+        const session = this.deps.sessionManager.getSession(sessionId);
+        if (session?.state === SessionState.WAITING_APPROVAL) {
+          this.deps.hookEventRouter?.onPermissionResolved(
+            sessionId,
+            pending.provider,
+            msg.requestId,
+            "deny",
+            {
+              toolName: pending.toolName,
+              toolInput: pending.input,
+              hasPendingApprovals: this.deps.permissionBroker.listSession(sessionId).length > 0,
+              continuesPrompt: true,
+            },
+          );
+        }
+        this.deps.relayConnection.sendRaw(
+          serializeControl({
+            type: "permission_decision_result",
+            sessionId,
+            requestId: msg.requestId,
+            outcome: "deny",
+            delivered: true,
+            message: msg.reason ?? "Provider cancelled the request.",
+          }),
+        );
+        break;
+      }
 
       case "worker_approval_request":
         this.forwardApprovalRequest(sessionId, msg);
@@ -901,6 +1112,7 @@ export class WorkerRegistry {
     const session = this.deps.sessionManager.getSession(sessionId);
     const error = new WorkerStartupError("Worker IPC protocol handshake rejected");
 
+    this.dropControl(sessionId);
     this.sockets.delete(sessionId);
     this.children.delete(sessionId);
     this.providers.delete(sessionId);
@@ -977,6 +1189,7 @@ export class WorkerRegistry {
   // worker 连接断开或异常时的统一清理入口。仅记录一份，不再区分 close vs error 语义。
   private onDisconnect(sessionId: string, socket: Socket): void {
     if (this.sockets.get(sessionId) !== socket) return;
+    this.dropControl(sessionId);
     this.sockets.delete(sessionId);
     this.readySessions.delete(sessionId);
     this.rejectReadyWaiters(new Error(`Worker disconnected before ready: ${sessionId}`), sessionId);
@@ -1129,8 +1342,29 @@ export class WorkerRegistry {
       }
       return;
     }
+    const params = asRecord(event.params);
+    if (event.method === "turn/completed" && this.completedCompactions.has(sessionId)) {
+      const finishedId = this.completedCompactions.get(sessionId);
+      const turnId = asRecord(params.turn).id;
+      if (
+        (finishedId && finishedId === turnId) ||
+        ((!turnId || !finishedId) &&
+          this.deps.sessionManager.getSession(sessionId)?.state === SessionState.IDLE)
+      ) {
+        this.completedCompactions.delete(sessionId);
+        return;
+      }
+    }
     for (const mapped of mapCodexAppServerEvent(sessionId, seq, event)) {
-      if (mapped.kind === "assistant_text") {
+      if (mapped.kind === "compacted") {
+        // Codex can emit both notifications and a final turn/completed. Automatic
+        // compaction during a regular turn must not finish that turn.
+        if (!this.isCompactingSession(sessionId)) return;
+        if (mapped.turnId && this.completedCompactions.get(sessionId) === mapped.turnId) return;
+        this.completedCompactions.set(sessionId, mapped.turnId);
+        this.finishCompact(sessionId, seq, { success: true, message: "上下文压缩完成。" });
+        return;
+      } else if (mapped.kind === "assistant_text") {
         this.appendAssistantSnapshot(sessionId, seq, mapped.text, mapped.turnId);
         forwardedActivity = true;
       } else if (mapped.kind === "envelope") {
@@ -1306,6 +1540,15 @@ export class WorkerRegistry {
     if (!this.isCompactingSession(sessionId)) return false;
     const outcome = parseCompactCommandOutcome(content);
     if (!outcome) return false;
+    this.finishCompact(sessionId, seq, outcome);
+    return true;
+  }
+
+  private finishCompact(sessionId: string, seq: number, outcome: CompactCommandOutcome): void {
+    // A fast provider may finish before replying to the start RPC. Acknowledge
+    // the request first, so a late start response cannot put the UI back to busy.
+    if (this.pendingControls.get(sessionId)?.request.type === "session_compact_request")
+      this.finishControl(sessionId);
     this.deps.relayConnection.sendEnvelope(
       buildMessage(
         "assistant_message",
@@ -1320,22 +1563,25 @@ export class WorkerRegistry {
         "proxy",
       ),
     );
-    this.sendCompactTurnResult(sessionId, outcome.success, outcome.message);
+    this.sendCompactTurnResult(sessionId, outcome);
     serviceLogger[outcome.success ? "info" : "warn"](
       { sessionId, success: outcome.success },
       "Compact command completed",
     );
-    return true;
   }
 
-  private sendCompactTurnResult(sessionId: string, success: boolean, result?: string): void {
+  private sendCompactTurnResult(
+    sessionId: string,
+    { success, message, compactStartFailed }: CompactCommandOutcome & { compactStartFailed?: true },
+  ): void {
     this.deps.relayConnection.sendRaw(
       serializeControl({
         type: "turn_result",
         sessionId,
         success,
         isError: !success,
-        ...(result ? { result } : {}),
+        result: message,
+        compactStartFailed,
       }),
     );
     this.deps.jsonObserver.onTurnResult(sessionId);

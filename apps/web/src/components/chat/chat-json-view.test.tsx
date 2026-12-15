@@ -40,10 +40,13 @@ function mount() {
   // jsdom has no layout. Model the browser's actual scroll range, including the
   // dock padding outside the virtual rows, and clamp scrollTop on every write.
   let clearance = 76;
+  let trayHeight = 160;
   let top = 0;
   Object.defineProperties(list, {
-    clientHeight: { value: 400 },
-    scrollHeight: { get: () => rows.height + clearance },
+    clientHeight: {
+      get: () => 400 - (list.parentElement?.dataset.voiceClearance === "tray" ? trayHeight : 0),
+    },
+    scrollHeight: { get: () => rows.height + (content.style.paddingBottom ? clearance : 0) },
     scrollTop: {
       get: () => top,
       set: (value: number) => {
@@ -58,6 +61,26 @@ function mount() {
     clearance = height;
     act(() => resizes.get(content)!());
   };
+  const openTray = () => {
+    act(() =>
+      chat().addApprovalRequest(id, {
+        requestId: "ask",
+        toolName: "AskQuestion",
+        status: "pending",
+        input: {},
+        cursorPrompt: {
+          type: "ask_question",
+          questions: [{ id: "q", prompt: "你想先了解哪一点？", options: [], allowOther: true }],
+        },
+      }),
+    );
+    return container.querySelector<HTMLElement>('[data-slot="chat-tray"]')!;
+  };
+  const resizeTray = (height: number, scrollFirst = false) => {
+    trayHeight = height;
+    if (scrollFirst) fireEvent.scroll(list);
+    act(() => resizes.get(list)!());
+  };
   const pinned = () => {
     fireEvent.scroll(list);
     expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBe(0);
@@ -65,7 +88,7 @@ function mount() {
   };
   settle();
   pinned();
-  return { list, button, resize, pinned };
+  return { list, button, resize, pinned, openTray, resizeTray };
 }
 
 describe("ChatJsonView output following", () => {
@@ -78,8 +101,8 @@ describe("ChatJsonView output following", () => {
       "ResizeObserver",
       class {
         constructor(private readonly callback: () => void) {}
-        observe(target: Element, options?: ResizeObserverOptions) {
-          if (options?.box === "border-box") resizes.set(target, this.callback);
+        observe(target: Element) {
+          resizes.set(target, this.callback);
         }
         disconnect() {}
       },
@@ -93,6 +116,39 @@ describe("ChatJsonView output following", () => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
+  it("pins the last line as the question tray opens and grows, even if scroll precedes resize", () => {
+    const { list, button, openTray, resizeTray, pinned } = mount();
+    const tray = openTray();
+    expect(tray).toHaveClass(
+      "max-h-[55%]",
+      "shrink-0",
+      "overflow-y-auto",
+      "border-t",
+      "border-border/60",
+      "bg-background/95",
+    );
+    expect(tray.style.marginBottom).toContain("--dev-voice-dock-clearance");
+    expect(list.scrollTop).toBe(rows.height - list.clientHeight);
+    pinned();
+    resizeTray(180);
+    pinned();
+    resizeTray(220, true);
+    pinned();
+    expect(button).toHaveAttribute("inert");
+    expect(rows.scrollToIndex).not.toHaveBeenCalled();
+  });
+
+  it("does not pull a reader back down when the question tray opens or grows", () => {
+    const { list, button, openTray, resizeTray } = mount();
+    list.scrollTop = 150;
+    fireEvent.scroll(list);
+    openTray();
+    resizeTray(220, true);
+    settle();
+    expect(list.scrollTop).toBe(150);
+    expect(button).not.toHaveAttribute("inert");
+  });
+
   it("keeps the real bottom pinned across streamed text, clearance-only changes and font remeasurement", () => {
     const { button, resize, pinned } = mount();
     const visibility = new MutationObserver(() => {});

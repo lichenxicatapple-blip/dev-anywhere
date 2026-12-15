@@ -1,4 +1,10 @@
-import { serializeControl, type ApprovalOption, type ControlMessage } from "@dev-anywhere/shared";
+import {
+  serializeControl,
+  type ApprovalOption,
+  type ControlMessage,
+  type CursorAnswer,
+  type CursorPrompt,
+} from "@dev-anywhere/shared";
 import { serviceLogger } from "../common/logger.js";
 import type { HookEventRouter } from "./hook-event-router.js";
 import type { PermissionBroker } from "./permission-broker.js";
@@ -10,6 +16,44 @@ interface RelayPermissionHandlersDeps {
   permissionBroker: PermissionBroker;
   hookEventRouter: HookEventRouter;
   workerRegistry: WorkerRegistry;
+}
+
+// Only the provider receives the original decision. Build the client copy
+// from known question IDs so neither secrets nor unrecognized fields leak.
+function publicQuestionAnswer(
+  prompt: CursorPrompt | undefined,
+  answer: CursorAnswer | undefined,
+): CursorAnswer | undefined {
+  if (prompt?.type !== "ask_question" || answer?.type !== "ask_question") return;
+  const { type, outcome, answers } = answer;
+  if (outcome !== "answered" || !answers) return { type, outcome };
+  return {
+    type,
+    outcome,
+    answers: prompt.questions.flatMap((question) => {
+      const entry = answers.find((item) => item.questionId === question.id);
+      if (!entry) return [];
+      const { questionId, selectedOptionIds, freeText } = entry;
+      if (question.secret) {
+        return [
+          {
+            questionId,
+            selectedOptionIds: [],
+            ...(freeText || selectedOptionIds.length ? { freeText: "••••••" } : {}),
+          },
+        ];
+      }
+      return [
+        {
+          questionId,
+          selectedOptionIds: selectedOptionIds.filter((id) =>
+            question.options.some((o) => o.id === id),
+          ),
+          ...(freeText !== undefined ? { freeText } : {}),
+        },
+      ];
+    }),
+  };
 }
 
 function decisionOptionId(payload: object): string | undefined {
@@ -64,7 +108,7 @@ export class RelayPermissionHandlers {
     if (
       !this.deps.permissionBroker.resolve(payload.toolId, {
         behavior: "allow",
-        ...(payload.whitelistTool ? { remember: true } : {}),
+        ...(payload.whitelistTool && !pending.cursorPrompt ? { remember: true } : {}),
         ...(optionId ? { optionId } : {}),
         ...(payload.cursorAnswer ? { cursorAnswer: payload.cursorAnswer } : {}),
       })
@@ -86,11 +130,12 @@ export class RelayPermissionHandlers {
       {
         toolName: pending.toolName,
         toolInput: pending.input,
+        ...(pending.cursorPrompt && pending.provider !== "claude" ? { continuesPrompt: true } : {}),
         ...(this.hasPendingApprovals(pending.sessionId) ? { hasPendingApprovals: true } : {}),
       },
     );
 
-    if (pending.source === "worker" && payload.whitelistTool) {
+    if (pending.source === "worker" && !pending.cursorPrompt && payload.whitelistTool) {
       const toolName = pending.toolName;
       if (toolName) {
         const whitelisted = this.deps.workerRegistry.send(pending.sessionId, {
@@ -105,7 +150,14 @@ export class RelayPermissionHandlers {
         }
       }
     }
-    this.pushPermissionDecisionResult(pending.sessionId, payload.toolId, "allow", true);
+    this.pushPermissionDecisionResult(
+      pending.sessionId,
+      payload.toolId,
+      "allow",
+      true,
+      undefined,
+      publicQuestionAnswer(pending.cursorPrompt, payload.cursorAnswer),
+    );
     serviceLogger.info(
       { sessionId, toolId: payload.toolId, whitelistTool: payload.whitelistTool },
       "Tool approved via relay",
@@ -161,10 +213,20 @@ export class RelayPermissionHandlers {
       {
         toolName: pending.toolName,
         toolInput: pending.input,
+        ...(pending.cursorPrompt && pending.provider !== "claude" ? { continuesPrompt: true } : {}),
         ...(this.hasPendingApprovals(pending.sessionId) ? { hasPendingApprovals: true } : {}),
       },
     );
-    this.pushPermissionDecisionResult(pending.sessionId, payload.toolId, "deny", true, reason);
+    this.pushPermissionDecisionResult(
+      pending.sessionId,
+      payload.toolId,
+      "deny",
+      true,
+      reason,
+      pending.cursorPrompt?.type === "ask_question"
+        ? { type: "ask_question", outcome: "skipped" }
+        : undefined,
+    );
     serviceLogger.info({ sessionId, toolId: payload.toolId }, "Tool denied via relay");
   }
 
@@ -202,6 +264,7 @@ export class RelayPermissionHandlers {
       {
         toolName: pending.toolName,
         toolInput: pending.input,
+        ...(pending.cursorPrompt && pending.provider !== "claude" ? { continuesPrompt: true } : {}),
         ...(this.hasPendingApprovals(pending.sessionId) ? { hasPendingApprovals: true } : {}),
       },
     );
@@ -222,6 +285,7 @@ export class RelayPermissionHandlers {
     outcome: "allow" | "deny",
     delivered: boolean,
     message?: string,
+    cursorAnswer?: CursorAnswer,
   ): void {
     this.deps.relaySend(
       serializeControl({
@@ -231,6 +295,7 @@ export class RelayPermissionHandlers {
         outcome,
         delivered,
         ...(message ? { message } : {}),
+        ...(cursorAnswer ? { cursorAnswer } : {}),
       }),
     );
   }

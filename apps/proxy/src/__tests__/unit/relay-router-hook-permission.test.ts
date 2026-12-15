@@ -358,4 +358,100 @@ describe("RelayRouter hook permission decisions", () => {
       delivered: true,
     });
   });
+  it("sends original answers to the provider but broadcasts only known, masked answers", async () => {
+    const permissionBroker = new PermissionBroker();
+    const sent: string[] = [];
+    const router = createRouter({
+      permissionBroker,
+      workerSend: vi.fn(),
+      hookResolved: vi.fn(),
+      sent,
+    });
+    const pending = permissionBroker.request({
+      sessionId: "s1",
+      requestId: "ask",
+      provider: "codex",
+      toolName: "AskQuestion",
+      input: {},
+      cursorPrompt: {
+        type: "ask_question",
+        questions: [
+          { id: "q", prompt: "配色", options: [{ id: "blue", label: "蓝色" }] },
+          { id: "secret", prompt: "密钥", secret: true, options: [] },
+        ],
+      },
+    });
+    const plain = { questionId: "q", selectedOptionIds: ["blue"], freeText: "深色" };
+    const cursorAnswer = {
+      type: "ask_question" as const,
+      outcome: "answered" as const,
+      answers: [
+        plain,
+        { questionId: "secret", selectedOptionIds: ["private-id"], freeText: "private-input" },
+        { questionId: "unknown", selectedOptionIds: [], freeText: "private-extra" },
+      ],
+    };
+    router.handle({
+      type: "tool_approve",
+      sessionId: "s1",
+      payload: { toolId: "ask", cursorAnswer },
+    });
+    await expect(pending).resolves.toEqual({ behavior: "allow", cursorAnswer });
+    expect(cursorAnswer.answers[1].freeText).toBe("private-input");
+    expect(sent.join("")).not.toContain("private-");
+    expect(JSON.parse(sent[0])).toMatchObject({
+      type: "permission_decision_result",
+      cursorAnswer: {
+        type: "ask_question",
+        outcome: "answered",
+        answers: [plain, { questionId: "secret", selectedOptionIds: [], freeText: "••••••" }],
+      },
+    });
+  });
+
+  it.each(["codex", "antigravity", "grok", "cursor", "kimi", "claude"] as const)(
+    "passes the proper turn continuation on interactive denial for %s",
+    (provider) => {
+      const permissionBroker = new PermissionBroker(),
+        hookResolved = vi.fn(),
+        decision = vi.fn();
+      const sent: string[] = [];
+      const router = createRouter({ permissionBroker, workerSend: vi.fn(), hookResolved, sent });
+      const cursorAnswer = { type: "ask_question" as const, outcome: "skipped" as const };
+      permissionBroker.registerWorkerRequest(
+        {
+          requestId: "rq",
+          sessionId: "s1",
+          provider,
+          toolName: "AskQuestion",
+          input: {},
+          cursorPrompt: {
+            type: "ask_question",
+            questions: [{ id: "q", prompt: "Choice", options: [] }],
+          },
+        },
+        decision,
+      );
+      router.handle({
+        type: "tool_deny",
+        sessionId: "s1",
+        payload: { toolId: "rq", ...(provider === "kimi" ? {} : { cursorAnswer }) },
+      });
+      expect(JSON.parse(sent[0])).toMatchObject({
+        type: "permission_decision_result",
+        cursorAnswer,
+      });
+      expect(decision).toHaveBeenCalledWith(
+        expect.objectContaining({
+          behavior: "deny",
+          ...(provider === "kimi" ? {} : { cursorAnswer }),
+        }),
+      );
+      expect(hookResolved).toHaveBeenCalledWith("s1", provider, "rq", "deny", {
+        toolName: "AskQuestion",
+        toolInput: {},
+        ...(provider === "claude" ? {} : { continuesPrompt: true }),
+      });
+    },
+  );
 });

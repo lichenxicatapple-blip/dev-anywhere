@@ -1,6 +1,11 @@
 import { readdir, mkdir } from "node:fs/promises";
 import { join, isAbsolute, normalize } from "node:path";
-import { ControlErrorCode, serializeControl, type CommandEntry } from "@dev-anywhere/shared";
+import {
+  ControlErrorCode,
+  serializeControl,
+  type CommandEntry,
+  type SessionControlsState,
+} from "@dev-anywhere/shared";
 import type { SessionManager } from "../session-manager.js";
 import { scanSessionHistory } from "../history/catalog.js";
 import { discoverCommands } from "../command-discovery.js";
@@ -25,6 +30,7 @@ export interface ControlMessageHandlers {
   }): Promise<void>;
   pushCommandList(sessionId: string, workDir: string): Promise<void>;
   setProviderCommands(sessionId: string, commands: CommandEntry[]): void;
+  setSessionControls(sessionId: string, controls: SessionControlsState): void;
   pushFileTree(sessionId: string, workDir: string): Promise<void>;
   reinitializeOnReconnect(): Promise<void>;
   cleanup(sessionId: string): void;
@@ -35,6 +41,7 @@ interface SessionResources {
   commandRefreshTimer?: NodeJS.Timeout;
   fileTreeWorkDir?: string;
   providerCommands?: CommandEntry[];
+  controls?: SessionControlsState;
 }
 
 // 命令刷新间隔 6 小时
@@ -145,8 +152,13 @@ export function createControlMessageHandlers(
       clearInterval(resources.commandRefreshTimer);
     }
     resources.commandRefreshTimer = setInterval(async () => {
+      const session = sessionManager.getSession(sessionId);
+      if (session?.provider !== "claude" || session.state === "terminated") {
+        clearInterval(resources.commandRefreshTimer);
+        return;
+      }
       try {
-        const commands = await discoverCommands(workDir);
+        const commands = await discoverCommands(session.cwd ?? workDir);
         send(
           serializeControl({
             type: "command_list_push",
@@ -288,7 +300,10 @@ export function createControlMessageHandlers(
     }): Promise<void> {
       const resources = getResources(msg.sessionId);
       resources.fileTreeWorkDir = msg.workDir;
-      if (msg.includeCommands === false) {
+      const claude =
+        msg.includeCommands !== false &&
+        sessionManager.getSession(msg.sessionId)?.provider === "claude";
+      if (!claude) {
         if (resources.commandRefreshTimer) clearInterval(resources.commandRefreshTimer);
         resources.commandRefreshTimer = undefined;
       } else {
@@ -296,12 +311,15 @@ export function createControlMessageHandlers(
       }
 
       const [commandsResult, groupsResult] = await Promise.allSettled([
-        msg.includeCommands === false
-          ? Promise.resolve(resources.providerCommands ?? [])
-          : discoverCommands(msg.workDir),
+        claude ? discoverCommands(msg.workDir) : Promise.resolve([]),
         getFileTree(msg.workDir),
       ]);
-      const commands = commandsResult.status === "fulfilled" ? commandsResult.value : [];
+      // Read the latest provider snapshot after file I/O, so a concurrent push cannot be undone.
+      const commands = !claude
+        ? (resources.providerCommands ?? [])
+        : commandsResult.status === "fulfilled"
+          ? commandsResult.value
+          : [];
       const groups = groupsResult.status === "fulfilled" ? groupsResult.value : [];
       const failedReason =
         commandsResult.status === "rejected"
@@ -313,6 +331,7 @@ export function createControlMessageHandlers(
       send(
         serializeControl({
           type: "session_resources_response",
+          controls: resources.controls,
           requestId: msg.requestId,
           sessionId: msg.sessionId,
           commands,
@@ -332,6 +351,7 @@ export function createControlMessageHandlers(
     },
 
     async pushCommandList(sessionId: string, workDir: string): Promise<void> {
+      if (sessionManager.getSession(sessionId)?.provider !== "claude") return;
       try {
         const commands = await discoverCommands(workDir);
         send(
@@ -348,6 +368,10 @@ export function createControlMessageHandlers(
 
       // 6 小时定时刷新
       scheduleCommandRefresh(sessionId, workDir);
+    },
+
+    setSessionControls(sessionId, controls) {
+      getResources(sessionId).controls = controls;
     },
 
     setProviderCommands(sessionId: string, commands: CommandEntry[]): void {
@@ -393,31 +417,29 @@ export function createControlMessageHandlers(
 
       for (const session of activeSessions) {
         const resources = sessionResources.get(session.id);
-        const workDir = resources?.fileTreeWorkDir;
-        if (
-          (session.provider === "kimi" || session.provider === "grok") &&
-          resources?.providerCommands
-        ) {
+        if (resources?.controls) {
+          send(
+            serializeControl({
+              type: "session_controls_push",
+              sessionId: session.id,
+              controls: resources.controls,
+            }),
+          );
+        }
+        if (session.kind === "agent" && session.provider === "claude" && session.cwd) {
+          await this.pushCommandList(session.id, session.cwd);
+        } else if (session.mode === "json") {
           send(
             serializeControl({
               type: "command_list_push",
               sessionId: session.id,
-              commands: resources.providerCommands,
+              commands: resources?.providerCommands ?? [],
             }),
           );
         }
+        const workDir = resources?.fileTreeWorkDir;
         if (workDir) {
           try {
-            if (session.provider !== "kimi" && session.provider !== "grok") {
-              const commands = await discoverCommands(workDir);
-              send(
-                serializeControl({
-                  type: "command_list_push",
-                  sessionId: session.id,
-                  commands,
-                }),
-              );
-            }
             const groups = await getFileTree(workDir);
             send(
               serializeControl({

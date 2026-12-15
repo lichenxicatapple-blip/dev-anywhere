@@ -256,6 +256,20 @@ describe("chat-store per-session", () => {
     ]);
   });
 
+  it("keeps compact notices as a single system message when a final snapshot is replayed", () => {
+    const notice = {
+      turnId: "compact-turn",
+      role: "system",
+      revision: 1,
+      status: "completed",
+      text: "上下文已压缩",
+    } as const;
+    useChatStore.getState().upsertAssistantSnapshot("s1", notice);
+    useChatStore.getState().upsertAssistantSnapshot("s1", notice);
+    expect(useChatStore.getState().bySessionId.s1.messages).toMatchObject([
+      { role: "system", text: "上下文已压缩" },
+    ]);
+  });
   it("keeps a replayed full snapshot while initial history loads", () => {
     useChatStore.getState().upsertAssistantSnapshot("s1", {
       turnId: "turn-active",

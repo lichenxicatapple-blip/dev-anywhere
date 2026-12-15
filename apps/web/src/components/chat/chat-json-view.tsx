@@ -710,6 +710,12 @@ export function ChatJsonView({
   const hasPendingApprovals = pendingApprovalQueue.length > 0;
   const hasTray = hasPendingApprovals || cursorTodos.length > 0;
 
+  // Pin in the same commit that moves the dock clearance to the tray.
+  // useFollowOutput observes subsequent changes in the scroll viewport.
+  useLayoutEffect(() => {
+    if (hasTray && isAtBottomSnapshot.current && !preservePrependRef.current) scrollToBottom();
+  }, [hasTray, scrollToBottom]);
+
   useEffect(() => {
     if (!isWorking) {
       stopPendingRef.current = false;
@@ -894,8 +900,9 @@ export function ChatJsonView({
       </div>
       {hasTray && (
         <div
+          data-slot="chat-tray"
           style={{ marginBottom: "var(--dev-voice-dock-clearance, 0px)" }}
-          className="dev-render-scroll dev-chat-rail-inset flex flex-col gap-2 overflow-x-hidden overflow-y-auto py-2"
+          className="dev-render-scroll dev-chat-rail-inset flex max-h-[55%] shrink-0 flex-col gap-2 overflow-x-hidden overflow-y-auto border-t border-border/60 bg-background/95 py-2"
           aria-live="polite"
         >
           {cursorTodos.length > 0 ? (

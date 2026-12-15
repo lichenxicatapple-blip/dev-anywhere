@@ -666,7 +666,7 @@ describe("RelayRouter input routing", () => {
     });
   });
 
-  it("does not echo native /compact as a visible JSON user message", () => {
+  it("echoes literal /compact as an ordinary JSON message", () => {
     const workerSend = vi.fn(() => true);
     const relay = createRelayConnectionFake();
     const jsonObserver = { onTurnStart: vi.fn() };
@@ -706,8 +706,13 @@ describe("RelayRouter input routing", () => {
       type: "worker_input",
       content: "/compact",
     });
-    expect(jsonObserver.onTurnStart).toHaveBeenCalledWith("s1", { compacting: true });
-    expect(relay.sendEnvelope).not.toHaveBeenCalled();
+    expect(jsonObserver.onTurnStart).toHaveBeenCalledWith("s1");
+    expect(relay.sendEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "user_input",
+        payload: { text: "/compact", messageId: "s1-user-client-1" },
+      }),
+    );
   });
 
   it("forwards Voice Pilot instructions unchanged to the worker and history", () => {
@@ -790,7 +795,7 @@ describe("RelayRouter input routing", () => {
     killSpy.mockRestore();
   });
 
-  it("marks JSON /compact user_input as compacting instead of ordinary working", () => {
+  it("treats a padded /compact prompt as ordinary working", () => {
     const workerSend = vi.fn(() => true);
     const jsonTurnStart = vi.fn();
     const router = createRouter({
@@ -809,7 +814,7 @@ describe("RelayRouter input routing", () => {
       payload: { text: " /compact " },
     });
 
-    expect(jsonTurnStart).toHaveBeenCalledWith("s1", { compacting: true });
+    expect(jsonTurnStart).toHaveBeenCalledWith("s1");
     expect(workerSend).toHaveBeenCalledWith("s1", {
       type: "worker_input",
       content: " /compact ",

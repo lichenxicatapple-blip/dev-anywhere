@@ -170,7 +170,7 @@ export class RelayResourceHandlers {
       sessionId: sid,
       requestId: msg.requestId,
       workDir: session.cwd,
-      includeCommands: session.provider === "claude" || session.provider === "codex",
+      includeCommands: session.provider === "claude",
     });
     serviceLogger.info({ sessionId: sid, cwd: session.cwd }, "Session resources requested");
   }

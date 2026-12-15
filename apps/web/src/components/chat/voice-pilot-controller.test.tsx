@@ -979,6 +979,42 @@ describe("spoken approvals", () => {
     });
   });
 
+  it.each([true, false])(
+    "requires screen input for secret or open questions (secret=%s)",
+    async (secret) => {
+      await start();
+      showApproval({
+        cursorPrompt: {
+          type: "ask_question",
+          title: "仅在屏幕显示的标题",
+          questions: [
+            {
+              ...question,
+              prompt: "仅在屏幕显示的题目",
+              secret,
+              options: secret ? question.options : [],
+            },
+          ],
+        },
+      });
+      const screenOnly = "请在屏幕上直接输入回答，或说跳过。";
+      expect(mock.send).toHaveBeenCalledWith({
+        type: "agent_event",
+        kind: "approval",
+        content: screenOnly,
+      });
+      approve(1);
+      expect(mock.control).not.toHaveBeenCalled();
+      expect(mock.send).toHaveBeenCalledWith({ type: "speak_text", content: screenOnly });
+      expect(JSON.stringify(mock.send.mock.calls)).not.toMatch(/仅在屏幕显示|第1项|云端/);
+      deny();
+      expect(mock.control).toHaveBeenCalledWith({
+        type: "tool_deny",
+        sessionId: "s1",
+        payload: { toolId: "request", cursorAnswer: { type: "ask_question", outcome: "skipped" } },
+      });
+    },
+  );
   it("asks multiple questions in sequence before submitting all answers together", async () => {
     await start();
     showApproval({

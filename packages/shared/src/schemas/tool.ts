@@ -35,9 +35,21 @@ export const CursorAskQuestionPromptSchema = z.object({
   questions: z.array(
     z.object({
       id: IdSchema,
+      header: z.string().optional(),
       prompt: z.string(),
-      options: z.array(z.object({ id: IdSchema, label: z.string() })),
+      options: z.array(
+        z.object({
+          id: IdSchema,
+          label: z.string(),
+          description: z.string().optional(),
+          recommended: z.boolean().optional(),
+        }),
+      ),
       allowMultiple: z.boolean().optional(),
+      allowOther: z.boolean().optional(),
+      otherPlaceholder: z.string().optional(),
+      optional: z.boolean().optional(),
+      secret: z.boolean().optional(),
     }),
   ),
 });
@@ -75,6 +87,7 @@ export const CursorAskQuestionAnswerSchema = z.object({
       z.object({
         questionId: IdSchema,
         selectedOptionIds: z.array(IdSchema),
+        freeText: z.string().optional(),
       }),
     )
     .optional(),

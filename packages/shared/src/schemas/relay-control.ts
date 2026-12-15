@@ -11,6 +11,7 @@ import {
 } from "./session.js";
 import {
   ApprovalOptionSchema,
+  CursorAnswerSchema,
   CursorPromptSchema,
   CursorSessionUiSchema,
   ToolApprovePayloadSchema,
@@ -149,6 +150,32 @@ export const CommandEntrySchema = z.object({
   source: z.string(),
 });
 export type CommandEntry = z.infer<typeof CommandEntrySchema>;
+
+export const SessionControlsStateSchema = z.object({
+  models: z.array(
+    z.object({
+      id: IdSchema,
+      label: z.string().min(1),
+      description: z.string().optional(),
+      isDefault: z.boolean().optional(),
+      defaultReasoningEffort: IdSchema.optional(),
+      reasoningEfforts: z
+        .array(
+          z.object({
+            value: IdSchema,
+            label: z.string().min(1),
+            description: z.string().optional(),
+          }),
+        )
+        .optional(),
+    }),
+  ),
+  currentModelId: IdSchema.optional(),
+  currentReasoningEffort: IdSchema.optional(),
+  resolvedModelLabel: z.string().optional(),
+  canCompact: z.boolean(),
+});
+export type SessionControlsState = z.infer<typeof SessionControlsStateSchema>;
 
 const HistorySessionIdentityShape = {
   id: z.string(),
@@ -1666,6 +1693,8 @@ const relayControlDefinitions = [
       sessionId: IdSchema,
       success: z.boolean(),
       isError: z.boolean(),
+      // 启动压缩被拒绝时只结束等待并提示，不添加助手回复。
+      compactStartFailed: z.literal(true).optional(),
       // stream-json result.result 是本轮最终文本。assistant_message 流丢失或 CLI 未发增量时，
       // Web 用它作为 JSON 模式兜底展示，避免 turn 已结束但界面空白。
       result: z.string().optional(),
@@ -1729,7 +1758,44 @@ const relayControlDefinitions = [
     "client_to_proxy",
   ),
 
-  // 客户端请求会话资源（命令列表 + 文件树），client -> proxy
+  control(
+    "session_controls_push",
+    { sessionId: IdSchema, controls: SessionControlsStateSchema },
+    "proxy_to_client",
+  ),
+  control(
+    "session_model_update",
+    {
+      ...RequiredRequestIdShape,
+      sessionId: IdSchema,
+      modelId: IdSchema,
+      reasoningEffort: IdSchema.optional(),
+    },
+    "client_to_proxy",
+  ),
+  control(
+    "session_model_update_response",
+    {
+      ...RequiredRequestIdShape,
+      sessionId: IdSchema,
+      success: z.boolean(),
+      controls: SessionControlsStateSchema.optional(),
+      ...RequestErrorShape,
+    },
+    "proxy_to_client",
+  ),
+  control(
+    "session_compact_request",
+    { ...RequiredRequestIdShape, sessionId: IdSchema },
+    "client_to_proxy",
+  ),
+  control(
+    "session_compact_response",
+    { ...RequiredRequestIdShape, sessionId: IdSchema, success: z.boolean(), ...RequestErrorShape },
+    "proxy_to_client",
+  ),
+
+  // 客户端请求会话资源（命令列表、模型控制和文件树），client -> proxy
   control(
     "session_resources_request",
     { ...RequiredRequestIdShape, sessionId: IdSchema },
@@ -1742,6 +1808,7 @@ const relayControlDefinitions = [
       ...RequestErrorShape,
       sessionId: IdSchema,
       commands: z.array(CommandEntrySchema),
+      controls: SessionControlsStateSchema.optional(),
       groups: z.array(FileTreeGroupSchema),
     },
     "proxy_to_client",
@@ -1784,6 +1851,7 @@ const relayControlDefinitions = [
       outcome: z.enum(["allow", "deny"]),
       delivered: z.boolean(),
       message: z.string().optional(),
+      cursorAnswer: CursorAnswerSchema.optional(),
     },
     "proxy_to_client",
   ),

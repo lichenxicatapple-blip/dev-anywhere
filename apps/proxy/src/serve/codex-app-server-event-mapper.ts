@@ -10,6 +10,7 @@ interface CodexFileChange {
 type MappedCodexAppServerEvent =
   | { kind: "assistant_text"; text: string; turnId?: string }
   | { kind: "envelope"; envelope: MessageEnvelope }
+  | { kind: "compacted"; turnId?: string }
   | { kind: "control"; raw: string; notifyTurnResult: boolean };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -77,6 +78,15 @@ export function mapCodexAppServerEvent(
   }
 
   const item = isRecord(params.item) ? params.item : null;
+
+  if (
+    method === "thread/compacted" ||
+    (method === "item/completed" && item?.type === "contextCompaction")
+  ) {
+    return [
+      { kind: "compacted", turnId: typeof params.turnId === "string" ? params.turnId : undefined },
+    ];
+  }
 
   if ((method === "item/started" || method === "item/completed") && item?.type === "fileChange") {
     const id = typeof item.id === "string" ? item.id : "";

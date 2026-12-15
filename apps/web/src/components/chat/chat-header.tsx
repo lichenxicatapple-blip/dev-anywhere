@@ -2,6 +2,8 @@
 import {
   ArrowLeft,
   Columns3,
+  Cpu,
+  Shrink,
   ImageIcon,
   Keyboard,
   Lightbulb,
@@ -18,7 +20,11 @@ import {
   Zap,
 } from "lucide-react";
 import { useRef, useState, type ChangeEvent, type ReactNode } from "react";
-import { PTY_INITIAL_MAX_COLS, PTY_INITIAL_MAX_ROWS } from "@dev-anywhere/shared";
+import {
+  PTY_INITIAL_MAX_COLS,
+  PTY_INITIAL_MAX_ROWS,
+  type SessionControlsState,
+} from "@dev-anywhere/shared";
 import { useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import {
@@ -52,6 +58,11 @@ import { useScreenWakeLockScope } from "@/hooks/use-screen-wake-lock";
 import { toast } from "@/components/toast";
 import { uploadFilesAndShowToast } from "@/lib/file-upload-payload";
 import { relayClientRef } from "@/hooks/use-relay-setup";
+import { useSessionControlsStore } from "@/stores/session-controls-store";
+import { useChatStore } from "@/stores/chat-store";
+import { effortLabel } from "@/lib/session-model";
+import { showCompactStartToast } from "@/lib/compact-toast";
+import { SessionModelPicker } from "./session-model-picker";
 import { SessionRenameDialog } from "@/components/session/session-rename-dialog";
 import { TerminalDimensionInput } from "./terminal-dimension-input";
 import { cn } from "@/lib/utils";
@@ -63,6 +74,18 @@ interface ChatHeaderProps {
   mode?: "json" | "pty";
   onFind: () => void;
   onResizeTerminal?: (action: PtyResizeAction) => void;
+}
+
+function modelSummary(controls: SessionControlsState): string {
+  const model = controls.models.find((entry) => entry.id === controls.currentModelId);
+  const effort = model?.reasoningEfforts?.find(
+    (entry) => entry.value === controls.currentReasoningEffort,
+  );
+  const label = model?.label ?? controls.currentModelId ?? "默认";
+  const detail = controls.currentReasoningEffort
+    ? effortLabel(controls.currentReasoningEffort, effort?.label)
+    : controls.resolvedModelLabel;
+  return detail && detail !== label ? [label, detail].join(" · ") : label;
 }
 
 function splitPtyTitle(title: string): { indicator?: string; label: string } {
@@ -225,6 +248,75 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
+  const controls = useSessionControlsStore((state) =>
+    !isPty && !isTerminalSession ? state.bySessionId[sessionId] : undefined,
+  );
+  const [modelPicker, setModelPicker] = useState<{ sessionId: string; keyboard: boolean } | null>(
+    null,
+  );
+  const modelPickerOpen = modelPicker?.sessionId === sessionId;
+  const [compactPending, setCompactPending] = useState<string | null>(null);
+  const controlsDisabled =
+    !connected || !proxyOnline || session?.state !== "idle" || compactPending === sessionId;
+
+  async function saveModel(modelId: string, reasoningEffort?: string) {
+    const relay = relayClientRef;
+    if (!relay || !controls || controlsDisabled) throw new Error("当前会话不可用");
+    // Plain models close immediately. Keep the menu and a reopened picker in sync
+    // without rolling back a newer selection or an authoritative provider push.
+    const preview = {
+      ...controls,
+      currentModelId: modelId,
+      currentReasoningEffort: reasoningEffort,
+      resolvedModelLabel:
+        modelId === controls.currentModelId ? controls.resolvedModelLabel : undefined,
+    };
+    const store = useSessionControlsStore.getState;
+    const isCurrent = () =>
+      relay === relayClientRef &&
+      selectedProxyId === useAppStore.getState().selectedProxyId &&
+      store().bySessionId[sessionId] === preview;
+    store().setControls(sessionId, preview);
+    try {
+      const snapshot = await relay.updateSessionModel(sessionId, modelId, reasoningEffort);
+      if (snapshot && isCurrent()) store().setControls(sessionId, snapshot);
+    } catch (error) {
+      if (isCurrent()) store().setControls(sessionId, controls);
+      throw error;
+    }
+  }
+
+  async function compactSession() {
+    const relay = relayClientRef;
+    if (!relay || controlsDisabled) return;
+    const completionVersion = () =>
+      useChatStore.getState().bySessionId[sessionId]?.turnCompletionVersion ?? 0;
+    const before = completionVersion();
+    setCompactPending(sessionId);
+    try {
+      await relay.compactSession(sessionId);
+      // A short compaction can already have completed while the acknowledgement was in flight.
+      if (
+        relay !== relayClientRef ||
+        selectedProxyId !== useAppStore.getState().selectedProxyId ||
+        before !== completionVersion()
+      )
+        return;
+      const store = useSessionStore.getState();
+      const current = store.sessions.find((entry) => entry.sessionId === sessionId);
+      if (current?.state === "idle") store.updateSessionState(sessionId, "compacting", Date.now());
+      else if (current?.state !== "compacting") return;
+      showCompactStartToast(sessionId);
+    } catch (err) {
+      if (
+        before === completionVersion() &&
+        selectedProxyId === useAppStore.getState().selectedProxyId
+      )
+        toast.error(err instanceof Error ? err.message : "压缩上下文失败");
+    } finally {
+      setCompactPending((pending) => (pending === sessionId ? null : pending));
+    }
+  }
 
   async function handleFilePicked(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const files = Array.from(event.target.files ?? []);
@@ -331,6 +423,8 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
             <DropdownMenuContent
               ref={menuContentRef}
               align="end"
+              // A fading menu can take focus back on pointerleave and dismiss the new popover.
+              inert={modelPickerOpen}
               className="w-max min-w-44 max-w-[calc(100vw-1rem)] data-[state=open]:animate-none"
               data-slot="chat-overflow-menu"
               onEscapeKeyDown={(event) => {
@@ -354,6 +448,8 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                 }
               }}
               onCloseAutoFocus={(event) => {
+                // Let the newly opened model panel take focus without the menu reclaiming it.
+                if (modelPickerOpen) event.preventDefault();
                 const previousInput = menuPtyFocusRef.current;
                 const closedByEscape = menuClosedByEscapeRef.current;
                 menuPtyFocusRef.current = null;
@@ -407,6 +503,39 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                 </ChatMenuIcon>
                 重命名
               </DropdownMenuItem>
+              {controls?.models.length ? (
+                <DropdownMenuItem
+                  className={menuItemClass}
+                  data-slot="chat-menu-model"
+                  disabled={controlsDisabled}
+                  onClick={(event) => {
+                    // Radix activates the item with .click() for Enter / Space.
+                    if (!controlsDisabled)
+                      setModelPicker({ sessionId, keyboard: event.detail === 0 });
+                  }}
+                >
+                  <ChatMenuIcon>
+                    <Cpu aria-hidden="true" />
+                  </ChatMenuIcon>
+                  <span className="shrink-0">模型</span>
+                  <span className="ml-auto max-w-[min(12rem,48vw)] truncate text-xs text-muted-foreground">
+                    {modelSummary(controls)}
+                  </span>
+                </DropdownMenuItem>
+              ) : null}
+              {controls?.canCompact && (
+                <DropdownMenuItem
+                  className={menuItemClass}
+                  data-slot="chat-menu-compact"
+                  disabled={controlsDisabled}
+                  onSelect={() => void compactSession()}
+                >
+                  <ChatMenuIcon>
+                    <Shrink aria-hidden="true" />
+                  </ChatMenuIcon>
+                  {session?.state === "compacting" ? "正在压缩上下文…" : "压缩上下文"}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuCheckboxItem
                 checked={screenWakeLockChecked}
                 className={cn(
@@ -703,6 +832,20 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
           </DropdownMenu>
         </div>
       </div>
+      {controls?.models.length ? (
+        <SessionModelPicker
+          key={sessionId}
+          open={modelPickerOpen}
+          keyboardOpen={modelPicker?.keyboard}
+          anchorRef={menuTriggerRef}
+          controls={controls}
+          disabled={controlsDisabled}
+          onOpenChange={(open) => {
+            if (!open) setModelPicker(null);
+          }}
+          onSave={saveModel}
+        />
+      ) : null}
       <SessionRenameDialog
         open={renameOpen}
         sessionId={sessionId}

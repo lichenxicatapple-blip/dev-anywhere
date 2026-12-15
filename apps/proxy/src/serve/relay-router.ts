@@ -276,6 +276,10 @@ export class RelayRouter {
       case "session_messages_request":
         this.historyHandlers.onSessionMessagesRequest(msg);
         return;
+      case "session_model_update":
+      case "session_compact_request":
+        this.deps.workerRegistry.requestControl(msg);
+        return;
       case "session_resources_request":
         this.resourceHandlers.onSessionResourcesRequest(msg);
         return;

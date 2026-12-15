@@ -1,10 +1,52 @@
 import { describe, expect, it } from "vitest";
 import {
   getClaudeToolActivityDetails,
+  getQuestionActivity,
   summarizeClaudeToolActivity,
 } from "./claude-activity-summary";
 
 describe("summarizeClaudeToolActivity", () => {
+  it("keeps the entire single question in the title and only the answer in the expanded view", () => {
+    const prompt = "这是一个需要完整阅读的提问。".repeat(6) + "你会怎么选？";
+    const question = { id: "q0", prompt, header: "方案", options: [{ id: "a", label: "继续" }] };
+    expect(getClaudeToolActivityDetails("AskQuestion", { questions: [question] })).toEqual([
+      { title: "选项", content: "1. 继续" },
+    ]);
+    expect(
+      getQuestionActivity(
+        { type: "ask_question", questions: [question] },
+        {
+          type: "ask_question",
+          outcome: "answered",
+          answers: [{ questionId: "q0", selectedOptionIds: ["a"] }],
+        },
+      ),
+    ).toEqual({ text: "提问：" + prompt, details: [{ title: "你的回答", content: "继续" }] });
+  });
+
+  it("shows the actual prompts and options without dumping tool input", () => {
+    expect(getClaudeToolActivityDetails("Run ask_question", { title: "Run ask_question" })).toEqual(
+      [],
+    );
+    expect(
+      getClaudeToolActivityDetails("Tool", {
+        questions: [
+          {
+            header: "配色",
+            question: "选哪种？",
+            options: [{ label: "蓝色", description: "冷色调" }, "红色"],
+          },
+          { prompt: "补充要求？", options: null },
+        ],
+        answers: { password: "hidden" },
+      }),
+    ).toEqual([
+      { title: "问题 1（配色）", content: "选哪种？" },
+      { title: "选项", content: "1. 蓝色  冷色调\n2. 红色" },
+      { title: "问题 2", content: "补充要求？" },
+    ]);
+  });
+
   it("summarizes Bash commands without leaking obvious secrets", () => {
     const summary = summarizeClaudeToolActivity("Bash", {
       command: "curl https://api.example.test -H 'Authorization: Bearer abc123' --token=secret",

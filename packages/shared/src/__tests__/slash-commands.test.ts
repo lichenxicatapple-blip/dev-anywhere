@@ -1,18 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { isCompactCommandText } from "../slash-commands.js";
+import { isControlSlashCommand } from "../slash-commands.js";
 
-describe("slash command helpers", () => {
-  it.each(["/compact", " /compact", "/compact now", "\t/compact\n"])(
-    "recognizes %s as a compact command",
-    (text) => {
-      expect(isCompactCommandText(text)).toBe(true);
-    },
-  );
-
-  it.each(["compact", "/compactly", "/compact-now", "please /compact"])(
-    "does not treat %s as a compact command",
-    (text) => {
-      expect(isCompactCommandText(text)).toBe(false);
-    },
+describe("slash command discovery", () => {
+  it.each([
+    "/model",
+    "compact",
+    " /STATUS ",
+    "/clear",
+    "/cost",
+    "/help",
+    "/feedback",
+    "/add-dir",
+    "/always-approve",
+    "/session-info",
+    "/context",
+    "/login",
+    "/permissions",
+    "/mcp",
+  ])("reserves terminal command %s", (name) => expect(isControlSlashCommand(name)).toBe(true));
+  it.each(["/compactly", "/model-check", "/review", "/plugin:help"])(
+    "keeps a distinct skill %s",
+    (name) => expect(isControlSlashCommand(name)).toBe(false),
   );
 });

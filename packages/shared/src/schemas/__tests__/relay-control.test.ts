@@ -809,6 +809,18 @@ describe("RelayControlSchema", () => {
     }
   });
 
+  it("preserves a rejected compact start on the terminal result", () => {
+    const failure = {
+      type: "turn_result",
+      sessionId: "sess-json",
+      success: false,
+      isError: true,
+      result: "上下文压缩失败：当前还没有可压缩的对话历史",
+      compactStartFailed: true,
+    };
+    expect(RelayControlSchema.parse(failure)).toEqual(failure);
+  });
+
   it("parses paginated session history messages", () => {
     expect(
       RelayControlSchema.parse({
@@ -1308,6 +1320,61 @@ describe("RelayControlSchema", () => {
     }
   });
 
+  it("keeps model and compaction controls scoped, directional and compatible with old resource snapshots", () => {
+    const controls = {
+      models: [
+        {
+          id: "a",
+          label: "Model A",
+          description: "test",
+          isDefault: true,
+          defaultReasoningEffort: "high",
+          reasoningEfforts: [{ value: "high", label: "High", description: "deeper" }],
+        },
+      ],
+      currentModelId: "a",
+      currentReasoningEffort: "high",
+      resolvedModelLabel: "Model A",
+      canCompact: true,
+    };
+    const scope = { sessionId: "s1", requestId: "req1" };
+    for (const request of [
+      { type: "session_model_update", ...scope, modelId: "a", reasoningEffort: "high" },
+      { type: "session_compact_request", ...scope },
+    ] as const) {
+      expect(RelayControlSchema.parse(request)).toEqual(request);
+      expect(isClientToProxyRelayControlType(request.type)).toBe(true);
+      expect(isProxyToClientRelayControlType(request.type)).toBe(false);
+      expect(RelayControlSchema.safeParse({ ...request, requestId: undefined }).success).toBe(
+        false,
+      );
+      expect(RelayControlSchema.safeParse({ ...request, sessionId: "" }).success).toBe(false);
+    }
+    for (const message of [
+      { type: "session_resources_response", ...scope, commands: [], groups: [], controls },
+      { type: "session_controls_push", sessionId: "s1", controls },
+      { type: "session_model_update_response", ...scope, success: true, controls },
+      {
+        type: "session_compact_response",
+        ...scope,
+        success: false,
+        errorCode: "PROVIDER_UNSUPPORTED",
+        error: "Unavailable",
+      },
+    ] as const) {
+      expect(RelayControlSchema.parse(message)).toEqual(message);
+      expect(isProxyToClientRelayControlType(message.type)).toBe(true);
+      expect(isClientToProxyRelayControlType(message.type)).toBe(false);
+    }
+    expect(
+      RelayControlSchema.safeParse({
+        type: "session_controls_push",
+        sessionId: "s1",
+        controls: { models: [] },
+      }).success,
+    ).toBe(false);
+  });
+
   it("parses session resources snapshots", () => {
     const result = RelayControlSchema.parse({
       type: "session_resources_response",
@@ -1377,6 +1444,25 @@ describe("RelayControlSchema", () => {
       expect(result.delivered).toBe(true);
       expect(result.message).toBe("No.");
     }
+  });
+
+  it("preserves optional question answers in permission results", () => {
+    const result = {
+      type: "permission_decision_result",
+      sessionId: "s1",
+      requestId: "req-1",
+      outcome: "allow",
+      delivered: true,
+      cursorAnswer: {
+        type: "ask_question",
+        outcome: "answered",
+        answers: [{ questionId: "q", selectedOptionIds: ["blue"], freeText: "也可以用紫色" }],
+      },
+    };
+    expect(RelayControlSchema.parse(result)).toEqual(result);
+    expect(
+      RelayControlSchema.safeParse({ ...result, cursorAnswer: { type: "invalid" } }).success,
+    ).toBe(false);
   });
 
   it("rejects agent_status with invalid phase", () => {

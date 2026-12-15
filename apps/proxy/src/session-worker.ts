@@ -1,3 +1,5 @@
+import { SessionControlError, sessionControlErrorMessage } from "./common/session-control-error.js";
+import { kimiQuestion } from "./providers/kimi-question.js";
 import { createServer, type Socket } from "node:net";
 import {
   prepareLocalIpcEndpoint,
@@ -11,12 +13,7 @@ import {
   type ClaudePermissionMode,
 } from "./worker/json-session.js";
 import { CodexAppServerSession } from "./worker/codex-app-server-session.js";
-import {
-  CursorAcpSession,
-  type CursorAcpExtensionDecision,
-  type CursorAcpPermissionDecision,
-  type CursorAcpPermissionOption,
-} from "./worker/cursor-acp-session.js";
+import { CursorAcpSession, type CursorAcpExtensionDecision } from "./worker/cursor-acp-session.js";
 import {
   AcpSession,
   AcpRpcError,
@@ -106,7 +103,7 @@ let latestAcpCommandEvent: Extract<WorkerMessage, { type: "worker_event" }> | nu
 let readyMessage: Extract<WorkerMessage, { type: "worker_ready" }> | null = null;
 let providerReady = false;
 let exiting = false;
-let acpTurnActive = false;
+let acpTurn: "chat" | "compact" | undefined;
 const seqCounter = new SeqCounter(sessionId);
 const whitelist = new ToolWhitelist();
 const nextApprovalRequestId = createApprovalRequestIdFactory(sessionId);
@@ -199,13 +196,14 @@ function replayServeState(socket: Socket | null): void {
   if (!providerReady || !readyMessage) return;
 
   socket.write(serializeWorkerMsg(readyMessage));
+  pushControls();
   const queuedAcpTurnStart = queuedServeMessages.some(
     (message) => message.type === "worker_turn_started",
   );
   // If start happened on the previous connection, restore WORKING before replaying chunks. When
   // start itself is queued, preserve backlog order (previous result -> next start -> next chunks).
-  if (isAcpProvider(provider) && acpTurnActive && !queuedAcpTurnStart) {
-    socket.write(serializeWorkerMsg({ type: "worker_turn_started" }));
+  if (isAcpProvider(provider) && acpTurn && !queuedAcpTurnStart) {
+    socket.write(serializeWorkerMsg(acpTurnStarted()));
   }
   flushQueuedServeMessages();
   if (latestAcpCommandEvent && socket.writable) {
@@ -230,12 +228,35 @@ function replayServeState(socket: Socket | null): void {
 const forwardToRelay = async (
   toolName: string,
   input: Record<string, unknown>,
-  options?: WorkerApprovalOption[],
-  cursorPrompt?: CursorPrompt,
+  {
+    options,
+    cursorPrompt,
+    signal,
+  }: {
+    options?: WorkerApprovalOption[];
+    cursorPrompt?: CursorPrompt;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<WorkerApprovalDecision> => {
+  if (signal?.aborted) return { behavior: "deny", cancelled: true };
   return new Promise((resolve) => {
     const requestId = nextApprovalRequestId();
-    pendingApprovals.set(requestId, { resolve, toolName, input, options, cursorPrompt });
+    const cancel = () => {
+      if (!pendingApprovals.delete(requestId)) return;
+      sendToServe({ type: "worker_approval_cancelled", requestId });
+      resolve({ behavior: "deny", cancelled: true });
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    pendingApprovals.set(requestId, {
+      resolve: (decision) => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(decision);
+      },
+      toolName,
+      input,
+      options,
+      cursorPrompt,
+    });
     sendToServe({
       type: "worker_approval_request",
       requestId,
@@ -269,10 +290,7 @@ function handleProviderEvent(event: Record<string, unknown>): void {
   });
 }
 
-function handleAcpEvent(
-  method: "session/update" | "session/prompt/result" | "session/prompt/error",
-  params: Record<string, unknown>,
-): void {
+function handleAcpEvent(method: string, params: Record<string, unknown>): void {
   handleProviderEvent({
     type: `${provider}_acp`,
     method,
@@ -280,13 +298,35 @@ function handleAcpEvent(
   });
 }
 
-function handleCursorEvent(method: string, params: Record<string, unknown>): void {
-  handleProviderEvent({ type: "cursor_acp", method, params });
+function acpTurnStarted(): WorkerMessage {
+  return { type: "worker_turn_started", ...(acpTurn === "compact" ? { compact: true } : {}) };
 }
 
-function workerApprovalOptions(
-  options: Array<AcpPermissionOption | CursorAcpPermissionOption>,
-): WorkerApprovalOption[] {
+function finishAcpTurn(
+  method: "session/prompt/result" | "session/prompt/error",
+  params: Record<string, unknown>,
+): void {
+  const compact = acpTurn === "compact";
+  acpTurn = undefined;
+  handleAcpEvent(method, compact ? { ...params, compact } : params);
+}
+
+const acpPromptCallbacks = {
+  onPromptStart(compact: boolean) {
+    acpTurn = compact ? "compact" : "chat";
+    sendToServe(acpTurnStarted());
+  },
+  onPromptComplete(response: Record<string, unknown>) {
+    finishAcpTurn("session/prompt/result", { response });
+  },
+  onPromptError(error: Error) {
+    finishAcpTurn("session/prompt/error", {
+      message: sanitizeProviderErrorTail(error.message) || "ACP prompt failed",
+    });
+  },
+};
+
+function workerApprovalOptions(options: AcpPermissionOption[]): WorkerApprovalOption[] {
   return options.flatMap((option) => {
     const kind = option.kind.replace(/-/g, "_");
     if (
@@ -301,39 +341,33 @@ function workerApprovalOptions(
   });
 }
 
-async function handleAcpPermissionRequest(request: {
-  toolName: string;
-  input: Record<string, unknown>;
-  options: AcpPermissionOption[];
-}): Promise<AcpPermissionDecision> {
+async function handleAcpPermissionRequest(
+  request: {
+    toolName: string;
+    input: Record<string, unknown>;
+    options: AcpPermissionOption[];
+    toolCall: Record<string, unknown>;
+  },
+  signal: AbortSignal,
+): Promise<AcpPermissionDecision> {
+  if (provider === "kimi" && request.toolName === "AskUserQuestion" && request.options.length) {
+    const question = kimiQuestion(request.input, request.options, request.toolCall.toolCallId);
+    const decision = await forwardToRelay(request.toolName, request.input, {
+      cursorPrompt: question.prompt,
+      signal,
+    });
+    if (decision.cancelled) return { cancelled: true };
+    return question.result(
+      decision.cursorAnswer ??
+        (decision.behavior === "deny" ? { type: "ask_question", outcome: "skipped" } : undefined),
+    );
+  }
   if (whitelist.has(request.toolName)) return { behavior: "allow_always" };
   const options = workerApprovalOptions(request.options);
-  const decision = await forwardToRelay(
-    request.toolName,
-    request.input,
-    options.length > 0 ? options : undefined,
-  );
-  if (decision.cancelled) return { cancelled: true };
-  return {
-    behavior:
-      decision.behavior === "deny" ? "deny" : decision.remember ? "allow_always" : "allow_once",
-    ...(decision.message ? { message: decision.message } : {}),
-    ...(decision.optionId ? { optionId: decision.optionId } : {}),
-  };
-}
-
-async function handleCursorPermissionRequest(request: {
-  toolName: string;
-  input: Record<string, unknown>;
-  options: CursorAcpPermissionOption[];
-}): Promise<CursorAcpPermissionDecision> {
-  if (whitelist.has(request.toolName)) return { behavior: "allow_always" };
-  const options = workerApprovalOptions(request.options);
-  const decision = await forwardToRelay(
-    request.toolName,
-    request.input,
-    options.length > 0 ? options : undefined,
-  );
+  const decision = await forwardToRelay(request.toolName, request.input, {
+    options: options.length > 0 ? options : undefined,
+    signal,
+  });
   if (decision.cancelled) return { cancelled: true };
   return {
     behavior:
@@ -345,9 +379,14 @@ async function handleCursorPermissionRequest(request: {
 
 async function handleCursorExtensionRequest(request: {
   prompt: CursorPrompt;
+  signal: AbortSignal;
 }): Promise<CursorAcpExtensionDecision> {
   const toolName = request.prompt.type === "ask_question" ? "AskQuestion" : "CreatePlan";
-  const decision = await forwardToRelay(toolName, {}, undefined, request.prompt);
+  const decision = await forwardToRelay(
+    toolName,
+    {},
+    { cursorPrompt: request.prompt, signal: request.signal },
+  );
   if (decision.cancelled) return { cancelled: true };
   if (decision.cursorAnswer) return { answer: decision.cursorAnswer };
   if (request.prompt.type === "create_plan") {
@@ -371,7 +410,7 @@ async function handleCursorExtensionRequest(request: {
 function handleProviderExit(code: number): void {
   if (exiting) return;
   exiting = true;
-  acpTurnActive = false;
+  acpTurn = undefined;
   whitelist.clear();
   const errorTail = code === 0 ? "" : sanitizeProviderErrorTail(session.getStderr());
   sendToServe({
@@ -386,6 +425,8 @@ function handleProviderExit(code: number): void {
 const session =
   provider === "codex"
     ? new CodexAppServerSession({
+        onExtensionRequest: handleCursorExtensionRequest,
+        onControlsChange: pushControls,
         cwd: workerCwd,
         resumeSessionId: workerResume,
         permissionMode: workerPermissionMode,
@@ -402,26 +443,15 @@ const session =
       })
     : isStandardAcpProvider(provider)
       ? new AcpSession({
+          onExtensionRequest: handleCursorExtensionRequest,
+          onControlsChange: pushControls,
           provider,
           cwd: workerCwd,
           resumeSessionId: workerResume,
           permissionMode: workerPermissionMode,
           onUpdate: (params) => handleAcpEvent("session/update", params),
           onPermissionRequest: handleAcpPermissionRequest,
-          onPromptStart: () => {
-            acpTurnActive = true;
-            sendToServe({ type: "worker_turn_started" });
-          },
-          onPromptComplete: (result) => {
-            acpTurnActive = false;
-            handleAcpEvent("session/prompt/result", { response: result });
-          },
-          onPromptError: (error) => {
-            acpTurnActive = false;
-            handleAcpEvent("session/prompt/error", {
-              message: sanitizeProviderErrorTail(error.message) || "ACP prompt failed",
-            });
-          },
+          ...acpPromptCallbacks,
           onSessionId: (nativeSessionId) => {
             sendToServe({
               type: "worker_native_session_id",
@@ -435,29 +465,17 @@ const session =
         })
       : provider === "cursor"
         ? new CursorAcpSession({
+            onControlsChange: pushControls,
             cwd: workerCwd,
             resumeSessionId: workerResume,
             permissionMode: workerPermissionMode,
-            onUpdate: (params) => handleCursorEvent("session/update", params),
+            onUpdate: (params) => handleAcpEvent("session/update", params),
             onNotification: (method, params) => {
-              if (method !== "session/update") handleCursorEvent(method, params);
+              if (method !== "session/update") handleAcpEvent(method, params);
             },
-            onPermissionRequest: handleCursorPermissionRequest,
+            onPermissionRequest: handleAcpPermissionRequest,
             onExtensionRequest: handleCursorExtensionRequest,
-            onPromptStart: () => {
-              acpTurnActive = true;
-              sendToServe({ type: "worker_turn_started" });
-            },
-            onPromptComplete: (result) => {
-              acpTurnActive = false;
-              handleCursorEvent("session/prompt/result", { response: result });
-            },
-            onPromptError: (error) => {
-              acpTurnActive = false;
-              handleCursorEvent("session/prompt/error", {
-                message: sanitizeProviderErrorTail(error.message) || "Cursor ACP prompt failed",
-              });
-            },
+            ...acpPromptCallbacks,
             onSessionId: (cursorSessionId) => {
               sendToServe({
                 type: "worker_native_session_id",
@@ -470,6 +488,7 @@ const session =
             onExit: handleProviderExit,
           })
         : new JsonSession({
+            onControlsChange: pushControls,
             claudeArgs: providerArgs,
             cwd: workerCwd,
             resumeSessionId: workerResume,
@@ -481,6 +500,74 @@ const session =
             onExit: handleProviderExit,
           });
 
+function pushControls(): void {
+  if (!providerReady || !serveSocket?.writable) return;
+  serveSocket.write(
+    serializeWorkerMsg({
+      type: "worker_controls_push",
+      controls: session.getControls(),
+      ...(session instanceof CodexAppServerSession ? { commands: session.getCommands() } : {}),
+    }),
+  );
+}
+
+type ControlRequest = Extract<WorkerMessage, { type: "worker_set_model" | "worker_compact" }>;
+let updatingModel: Promise<void> | undefined;
+
+async function handleControl(msg: ControlRequest, socket: Socket): Promise<void> {
+  const action = msg.type === "worker_set_model" ? "set_model" : "compact";
+  const respond = (error?: string) => {
+    if (serveSocket !== socket || !socket.writable) return;
+    socket.write(
+      serializeWorkerMsg({
+        type: "worker_control_response",
+        requestId: msg.requestId,
+        action,
+        success: !error,
+        ...(error ? { error } : { controls: session.getControls() }),
+      }),
+    );
+  };
+  try {
+    if (updatingModel || pendingApprovals.size || acpTurn)
+      throw new SessionControlError(
+        msg.type === "worker_compact" ? "请在会话空闲时压缩上下文" : "会话正忙，请稍后重试",
+      );
+    if (msg.type === "worker_set_model") {
+      updatingModel = session.setModel(msg.modelId, msg.reasoningEffort);
+      try {
+        await updatingModel;
+      } finally {
+        updatingModel = undefined;
+      }
+    } else {
+      await session.compact();
+    }
+    respond();
+  } catch (error) {
+    respond(sessionControlErrorMessage(error));
+  }
+}
+
+async function interruptWorkerTurn(): Promise<void> {
+  try {
+    if (!(await session.interruptCurrentTurn())) {
+      console.error(`[worker] interrupt requested but ${provider} had no active turn`);
+      return;
+    }
+    if (isAcpProvider(provider)) {
+      acpTurn = undefined;
+      rejectAllPendingApprovals("Turn interrupted", true);
+    }
+    sendToServe({ type: "worker_interrupted" });
+  } catch (error) {
+    // A rejected interrupt RPC can race with completion. Keep the worker alive
+    // for the provider's actual turn result instead of inventing an interruption.
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("[worker] interrupt failed:", sanitizeProviderErrorTail(message));
+  }
+}
+
 function handleServeConnection(socket: Socket): void {
   readServeConnection(socket, sessionId, {
     onAccepted: () => {
@@ -490,6 +577,7 @@ function handleServeConnection(socket: Socket): void {
       socket.write(
         serializeWorkerMsg({
           type: "worker_protocol_hello",
+          capabilities: { sessionControls: true },
           protocolVersion: WORKER_IPC_PROTOCOL_VERSION,
           sessionId,
           provider,
@@ -506,27 +594,21 @@ function handleServeConnection(socket: Socket): void {
         return;
       }
       switch (msg.type) {
+        case "worker_set_model":
+        case "worker_compact":
+          void handleControl(msg, socket);
+          break;
         case "worker_input":
-          session.sendMessage(msg.content);
+          // A different client can send while Claude is rotating its child.
+          if (updatingModel) {
+            const send = () => {
+              session.sendMessage(msg.content);
+            };
+            void updatingModel.then(send, send);
+          } else session.sendMessage(msg.content);
           break;
         case "worker_interrupt":
-          if (isAcpProvider(provider)) {
-            void session.interruptCurrentTurn().then((interrupted) => {
-              if (interrupted) {
-                acpTurnActive = false;
-                rejectAllPendingApprovals("Turn interrupted", true);
-                sendToServe({ type: "worker_interrupted" });
-              } else {
-                console.error(`[worker] interrupt requested but ${provider} had no active turn`);
-              }
-            });
-          } else {
-            rejectAllPendingApprovals("Turn interrupted");
-            void session.interruptCurrentTurn().then((interrupted) => {
-              if (interrupted) sendToServe({ type: "worker_interrupted" });
-              else console.error("[worker] interrupt requested but provider child was not running");
-            });
-          }
+          void interruptWorkerTurn();
           break;
         case "worker_stop":
           session.stop();

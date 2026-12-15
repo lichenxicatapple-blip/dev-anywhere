@@ -2,6 +2,7 @@ import type { RelayClient } from "@/services/relay-client";
 import { useAppStore } from "@/stores/app-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useCommandStore } from "@/stores/command-store";
+import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useFileStore } from "@/stores/file-store";
 import { useSessionStore } from "@/stores/session-store";
 import { previewController } from "@/services/preview-controller";
@@ -78,6 +79,7 @@ export function applyExplicitProxyRemovalState(proxyId: string, relay: RelayClie
 
   useSessionStore.getState().clearForProxyRemoval(proxyId);
   useFileStore.getState().prepareForProxySwitch();
+  useSessionControlsStore.getState().clear();
   useChatStore.getState().clearAllSessions();
   useCommandStore.getState().clear();
   clearLastChatRoute();

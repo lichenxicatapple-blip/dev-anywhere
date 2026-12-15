@@ -326,8 +326,8 @@ describe("WorkerRegistry Kimi ACP events", () => {
         event: acpUpdate("available_commands_update", {
           availableCommands: [
             {
-              name: "compact",
-              description: "Compact context",
+              name: "review",
+              description: "Review changes",
               input: { hint: "[instructions]" },
             },
           ],
@@ -348,8 +348,8 @@ describe("WorkerRegistry Kimi ACP events", () => {
       sessionId: "s1",
       commands: [
         {
-          name: "/compact",
-          description: "Compact context",
+          name: "/review",
+          description: "Review changes",
           argumentHint: "[instructions]",
           source: "kimi",
         },
@@ -357,8 +357,8 @@ describe("WorkerRegistry Kimi ACP events", () => {
     });
     expect(setProviderCommands).toHaveBeenCalledWith("s1", [
       {
-        name: "/compact",
-        description: "Compact context",
+        name: "/review",
+        description: "Review changes",
         argumentHint: "[instructions]",
         source: "kimi",
       },

@@ -1,3 +1,7 @@
+import { SessionControlError } from "../common/session-control-error.js";
+import { codexUserInput } from "../providers/label-questions.js";
+import { InteractiveRequests, type ExtensionHandler } from "../providers/interactive-requests.js";
+import { CodexSessionControls } from "./codex-session-controls.js";
 import type { ChildProcess } from "node:child_process";
 import { spawnCommand } from "../common/command-launch.js";
 import { terminateOwnedProcessTree } from "../common/process-termination.js";
@@ -16,6 +20,8 @@ interface CodexAppServerSessionOptions {
   permissionMode?: string;
   requestTimeoutMs?: number;
   approvalStrategy?: ApprovalStrategy;
+  onExtensionRequest?: ExtensionHandler;
+  onControlsChange?: () => void;
   onEvent?: (event: StreamJsonEvent) => void;
   onThreadId?: (threadId: string) => void;
   onExit?: (code: number) => void;
@@ -73,22 +79,34 @@ export class CodexAppServerSession {
   private threadReadySettled = false;
   private exitReported = false;
   private codexThreadId: string | null = null;
+  private readonly controls: CodexSessionControls;
+  private compacting = false;
   private activeTurnId: string | null = null;
+  private startingTurn?: symbol;
+  private lastFinishedTurnId?: string;
   private readonly workDir: string;
   private readonly resumeSessionId?: string;
   private readonly permissionMode?: string;
   private readonly requestTimeoutMs: number;
   private readonly approvalStrategy: ApprovalStrategy;
+  private readonly interactions: InteractiveRequests;
+  private interruptingTurnId?: string;
   private readonly onEvent?: (event: StreamJsonEvent) => void;
   private readonly onThreadId?: (threadId: string) => void;
   private readonly onExitCb?: (code: number) => void;
 
   constructor(options: CodexAppServerSessionOptions = {}) {
     this.workDir = options.cwd ?? options.workDir ?? process.cwd();
+    this.controls = new CodexSessionControls(
+      (method, params) => this.request(method, params),
+      this.workDir,
+      options.onControlsChange,
+    );
     this.resumeSessionId = options.resumeSessionId;
     this.permissionMode = options.permissionMode;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.approvalStrategy = options.approvalStrategy ?? denyAllStrategy;
+    this.interactions = new InteractiveRequests(options.onExtensionRequest);
     this.onEvent = options.onEvent;
     this.onThreadId = options.onThreadId;
     this.onExitCb = options.onExit;
@@ -122,21 +140,60 @@ export class CodexAppServerSession {
     return this.threadReady;
   }
 
+  getControls() {
+    return this.controls.state;
+  }
+
+  getCommands() {
+    return this.controls.commands;
+  }
+
+  private get busy(): boolean {
+    return !!(
+      this.startingTurn ||
+      this.activeTurnId ||
+      this.compacting ||
+      this.interactions.pendingCount
+    );
+  }
+
+  async setModel(modelId: string, reasoningEffort?: string): Promise<void> {
+    if (!this.codexThreadId || this.busy) throw new SessionControlError("请在会话空闲时切换模型");
+    await this.controls.setModel(this.codexThreadId, modelId, reasoningEffort);
+  }
+
+  async compact(): Promise<void> {
+    if (!this.codexThreadId || this.busy) throw new SessionControlError("请在会话空闲时压缩上下文");
+    this.compacting = true;
+    try {
+      await this.request("thread/compact/start", { threadId: this.codexThreadId });
+    } catch (error) {
+      this.compacting = false;
+      throw error;
+    }
+  }
+
   sendMessage(content: string): void {
+    const start = Symbol();
+    this.startingTurn = start;
     void this.threadReady
       .then((threadId) => {
         const permission = resolveCodexPermissionPolicy(this.permissionMode);
         return this.request("turn/start", {
           threadId,
-          input: [{ type: "text", text: content, text_elements: [] }],
+          input: this.controls.input(content),
           ...(permission.approvalPolicy ? { approvalPolicy: permission.approvalPolicy } : {}),
         }).then((result) => {
+          // A turn notification can arrive before the RPC promise resolves.
+          if (this.startingTurn !== start) return;
+          this.startingTurn = undefined;
           if (isRecord(result) && isRecord(result.turn) && typeof result.turn.id === "string") {
             this.activeTurnId = result.turn.id;
           }
         });
       })
       .catch(() => {
+        if (this.startingTurn === start) this.startingTurn = undefined;
         // Startup failure is surfaced through waitUntilReady / worker_ready; queued user input is dropped.
       });
   }
@@ -154,10 +211,16 @@ export class CodexAppServerSession {
 
   async interruptCurrentTurn(): Promise<boolean> {
     if (!this.codexThreadId || !this.activeTurnId) return false;
-    await this.request("turn/interrupt", {
-      threadId: this.codexThreadId,
-      turnId: this.activeTurnId,
-    });
+    const turnId = this.activeTurnId;
+    this.interruptingTurnId = turnId;
+    const interrupt = this.request("turn/interrupt", { threadId: this.codexThreadId, turnId });
+    this.interactions.cancelAll(true);
+    try {
+      await interrupt;
+    } catch (error) {
+      if (this.interruptingTurnId === turnId) this.interruptingTurnId = undefined;
+      throw error;
+    }
     return true;
   }
 
@@ -192,6 +255,7 @@ export class CodexAppServerSession {
     }
     this.codexThreadId = threadId;
     this.onThreadId?.(threadId);
+    this.controls.initialize(result);
     this.resolveThreadReadyOnce(threadId);
   }
 
@@ -200,6 +264,11 @@ export class CodexAppServerSession {
     return {
       ...extra,
       cwd: this.workDir,
+      // Codex 0.177 defaults to Plan-only questions. Opt in for this interactive
+      // thread without changing the user's CLI config or collaboration mode.
+      ...(this.interactions.enabled
+        ? { config: { "features.default_mode_request_user_input": true } }
+        : {}),
       ...(permission.approvalPolicy ? { approvalPolicy: permission.approvalPolicy } : {}),
       ...(permission.sandbox ? { sandbox: permission.sandbox } : {}),
       experimentalRawEvents: false,
@@ -264,10 +333,50 @@ export class CodexAppServerSession {
       return;
     }
     if (typeof message.method === "string") {
+      const params = isRecord(message.params) ? message.params : {};
+      if (message.method === "skills/changed") {
+        if (this.codexThreadId) void this.controls.refreshSkills();
+        return;
+      }
+      if (params.threadId && this.codexThreadId && params.threadId !== this.codexThreadId) return;
+      if (message.method === "serverRequest/resolved") {
+        this.interactions.cancel(params.requestId);
+        return;
+      }
+      const turn = isRecord(params.turn) ? params.turn : {};
+      if (message.method === "thread/settings/updated") {
+        this.controls.updateSettings(params.threadSettings);
+      } else if (message.method === "model/rerouted") {
+        this.controls.updateSettings({ model: params.toModel });
+      } else if (message.method === "turn/started" && typeof turn.id === "string") {
+        this.startingTurn = undefined;
+        this.activeTurnId = turn.id;
+        this.interruptingTurnId = undefined;
+      } else if (
+        message.method === "turn/completed" ||
+        (this.compacting &&
+          (message.method === "thread/compacted" ||
+            (message.method === "item/completed" &&
+              isRecord(params.item) &&
+              params.item.type === "contextCompaction")))
+      ) {
+        const id = message.method === "turn/completed" ? turn.id : params.turnId;
+        if (
+          typeof id === "string" &&
+          (id === this.lastFinishedTurnId || (this.activeTurnId && id !== this.activeTurnId))
+        )
+          return;
+        this.interactions.cancelAll();
+        this.interruptingTurnId = undefined;
+        this.lastFinishedTurnId = typeof id === "string" ? id : (this.activeTurnId ?? undefined);
+        this.startingTurn = undefined;
+        this.activeTurnId = null;
+        this.compacting = false;
+      }
       this.onEvent?.({
         type: "codex_app_server",
         method: message.method,
-        params: isRecord(message.params) ? message.params : {},
+        params,
       } as StreamJsonEvent);
     }
   }
@@ -286,6 +395,24 @@ export class CodexAppServerSession {
   }
 
   private handleServerRequest(request: { id: JsonRpcId; method: string; params?: unknown }): void {
+    if (request.method === "item/tool/requestUserInput") {
+      const params = isRecord(request.params) ? request.params : {};
+      const interaction = codexUserInput(params);
+      const respond = (result: Record<string, unknown>) => {
+        this.writeLine({ jsonrpc: "2.0", id: request.id, result });
+      };
+      if (
+        !interaction ||
+        this.interruptingTurnId ||
+        (params.threadId && this.codexThreadId && params.threadId !== this.codexThreadId) ||
+        (typeof params.turnId === "string" &&
+          (params.turnId === this.lastFinishedTurnId ||
+            (this.activeTurnId && params.turnId !== this.activeTurnId)))
+      )
+        return respond({ answers: {} });
+      void this.interactions.ask(request.id, this.codexThreadId ?? "", interaction, respond);
+      return;
+    }
     if (request.method === "item/commandExecution/requestApproval") {
       void this.handleApprovalRequest(request.id, "Bash", request.params, "item");
       return;
@@ -319,13 +446,15 @@ export class CodexAppServerSession {
     params: unknown,
     style: CodexApprovalStyle,
   ): Promise<void> {
+    const pending = this.interactions.begin(id);
     const input = normalizeApprovalInput(params);
     let decision: Awaited<ReturnType<ApprovalStrategy>>;
     try {
-      decision = await this.approvalStrategy(toolName, input);
+      decision = await this.approvalStrategy(toolName, input, pending.signal);
     } catch (err) {
       decision = { behavior: "deny", message: err instanceof Error ? err.message : String(err) };
     }
+    if (!pending.finish()) return;
     const allowed = decision.behavior === "allow";
     this.writeLine({
       jsonrpc: "2.0",
@@ -343,15 +472,17 @@ export class CodexAppServerSession {
   }
 
   private async handlePermissionsApprovalRequest(id: JsonRpcId, params: unknown): Promise<void> {
+    const pending = this.interactions.begin(id);
     const input = normalizeApprovalInput(params);
     let decision: Awaited<ReturnType<ApprovalStrategy>>;
     try {
-      decision = await this.approvalStrategy("Permissions", input);
+      decision = await this.approvalStrategy("Permissions", input, pending.signal);
     } catch (err) {
       decision = { behavior: "deny", message: err instanceof Error ? err.message : String(err) };
     }
 
     const requestedPermissions = isRecord(input.permissions) ? input.permissions : {};
+    if (!pending.finish()) return;
     const allowed = decision.behavior === "allow";
     this.writeLine({
       jsonrpc: "2.0",
@@ -414,6 +545,7 @@ export class CodexAppServerSession {
   }
 
   private rejectAllPendingRequests(err: Error): void {
+    this.interactions.cancelAll();
     for (const [, pending] of this.pendingRequests) {
       clearTimeout(pending.timeout);
       pending.reject(err);

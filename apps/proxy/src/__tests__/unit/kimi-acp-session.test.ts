@@ -1,3 +1,4 @@
+import { sessionControlErrorMessage } from "#src/common/session-control-error.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AcpPermissionDecision, AcpSessionOptions } from "#src/providers/acp-session.js";
 import { PROXY_VERSION } from "#src/version.js";
@@ -161,6 +162,120 @@ describe("AcpSession", () => {
     expect(session.getNativeSessionId()).toBe("existing-kimi-session");
     expect(sessionIds).toEqual(["existing-kimi-session"]);
   });
+
+  it.each([false, true])(
+    "reads native models and fallback commands, then follows ACP config changes (resume %s)",
+    async (resume) => {
+      const onUpdate = vi.fn();
+      const onControlsChange = vi.fn();
+      const session = new AcpSession({
+        resumeSessionId: resume ? "s" : undefined,
+        onUpdate,
+        onControlsChange,
+      });
+      session.start();
+      const [init] = readStdinLines();
+      writeStdout({
+        id: init.id,
+        result: { protocolVersion: 1, _meta: { availableCommands: [{ name: "review" }] } },
+      });
+      const [open] = await waitForStdinLines();
+      const model = {
+        type: "select",
+        id: "engine",
+        category: "model",
+        currentValue: "a",
+        options: [
+          {
+            group: "models",
+            name: "Models",
+            options: [
+              { value: "a", name: "A" },
+              { value: "b", name: "B" },
+            ],
+          },
+        ],
+      };
+      const effort = {
+        type: "select",
+        id: "effort",
+        category: "thought_level",
+        currentValue: "low",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      };
+      writeStdout({
+        id: open.id,
+        result: { sessionId: "s", configOptions: [model, effort], models: { availableModels: [] } },
+      });
+      const [mode] = await waitForStdinLines();
+      writeStdout({ id: mode.id, result: {} });
+      await session.waitUntilReady();
+      expect(onUpdate).toHaveBeenCalledWith({
+        sessionId: "s",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "review" }],
+        },
+      });
+      expect(session.getControls()).toMatchObject({
+        currentModelId: "a",
+        currentReasoningEffort: "low",
+        canCompact: false,
+        models: [
+          { id: "a", label: "A" },
+          { id: "b", label: "B", reasoningEfforts: [{ value: "low" }, { value: "high" }] },
+        ],
+      });
+      const change = session.setModel("b", "high");
+      const [first] = await waitForStdinLines();
+      expect(first).toMatchObject({
+        method: "session/set_config_option",
+        params: { sessionId: "s", configId: "engine", value: "b" },
+      });
+      writeStdout({
+        id: first.id,
+        result: {
+          configOptions: [
+            { ...model, currentValue: "b" },
+            { ...effort, id: "new_effort" },
+          ],
+        },
+      });
+      const [second] = await waitForStdinLines();
+      expect(second).toMatchObject({
+        method: "session/set_config_option",
+        params: { sessionId: "s", configId: "new_effort", value: "high" },
+      });
+      writeStdout({ id: second.id, result: {} });
+      await change;
+      expect(session.getControls()).toMatchObject({
+        currentModelId: "b",
+        currentReasoningEffort: "high",
+      });
+      writeStdout({
+        method: "session/update",
+        params: {
+          sessionId: "s",
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [
+              { ...model, category: undefined, id: "model" },
+              { ...effort, category: undefined, id: "reasoning_effort" },
+            ],
+          },
+        },
+      });
+      await waitForCondition(
+        () => session.getControls().currentModelId === "a",
+        "fresh settings missing",
+      );
+      expect(session.getControls().currentReasoningEffort).toBe("low");
+      expect(onControlsChange).toHaveBeenCalled();
+    },
+  );
 
   it("queues a prompt until ready, forwards raw updates, and reports final stop reason", async () => {
     const updates: Array<Record<string, unknown>> = [];
@@ -632,5 +747,341 @@ describe("AcpSession", () => {
     expect(session.getStderr()).toHaveLength(8_192);
     expect(session.getStderr()).not.toContain("prefix-");
     expect(session.getStderr()).toContain("-tail");
+  });
+  it.each(["antigravity", "grok"] as const)(
+    "compacts %s only with history and an idle prompt queue, without waiting for completion",
+    async (provider) => {
+      const onPromptComplete = vi.fn(),
+        onPromptStart = vi.fn(),
+        onPromptError = vi.fn();
+      const session = await makeReady({ provider, onPromptComplete, onPromptStart, onPromptError });
+      await expect(session.compact()).rejects.toThrow("当前会话不支持压缩上下文");
+      writeStdout({
+        method: "session/update",
+        params: {
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [{ name: "compact" }],
+          },
+        },
+      });
+      await waitForCondition(() => session.getControls().canCompact, "missing capability");
+      await expect(session.compact().catch(sessionControlErrorMessage)).resolves.toBe(
+        "当前还没有可压缩的对话历史",
+      );
+      session.sendMessage("first");
+      await expect(session.compact()).rejects.toThrow("请在会话空闲时压缩上下文");
+      const [first] = await waitForStdinLines();
+      writeStdout({ id: first.id, result: { stopReason: "end_turn" } });
+      await waitForCondition(
+        () => onPromptComplete.mock.calls.length === 1,
+        "first turn timed out",
+      );
+      await expect(session.compact()).resolves.toBeUndefined();
+      await expect(session.compact()).rejects.toThrow("请在会话空闲时压缩上下文");
+      const [compact] = await waitForStdinLines();
+      expect(compact).toMatchObject({
+        method: "session/prompt",
+        params: { prompt: [{ type: "text", text: "/compact" }] },
+      });
+      expect(onPromptStart.mock.calls).toEqual([[false], [true]]);
+      writeStdout({
+        id: compact.id,
+        error: { code: -32603, message: "Not enough context", data: { kind: "compact_failed" } },
+      });
+      await waitForCondition(
+        () => onPromptError.mock.calls.length === 1,
+        "missing compact failure",
+      );
+      await session.compact();
+      const [next] = await waitForStdinLines();
+      writeStdout({ id: next.id, result: { stopReason: "end_turn" } });
+      await waitForCondition(() => onPromptComplete.mock.calls.length === 2, "compact timed out");
+    },
+  );
+
+  it("forwards Grok questions and plans, cancels a pending plan on interruption, and ignores its late result", async () => {
+    let signal: AbortSignal | undefined;
+    let late!: () => void;
+    const session = await makeReady({
+      provider: "grok",
+      onExtensionRequest: ({ prompt, signal: s }) => {
+        if (prompt.type === "ask_question")
+          return {
+            answer: {
+              type: "ask_question",
+              outcome: "answered",
+              answers: [{ questionId: "theme", selectedOptionIds: ["indigo"] }],
+            },
+          };
+        signal = s;
+        return new Promise((resolve) => {
+          late = () => resolve({ answer: { type: "create_plan", outcome: "accepted" } });
+        });
+      },
+    });
+    session.sendMessage("plan");
+    const [turn] = await waitForStdinLines();
+    writeStdout({
+      method: "cursor/ask_question",
+      id: "ask",
+      params: {
+        questions: [
+          { id: "theme", prompt: "Theme?", options: [{ id: "indigo", label: "Indigo" }] },
+        ],
+      },
+    });
+    expect((await waitForStdinLines())[0]).toMatchObject({
+      id: "ask",
+      result: {
+        outcome: {
+          outcome: "answered",
+          answers: [{ questionId: "theme", selectedOptionIds: ["indigo"] }],
+        },
+      },
+    });
+    writeStdout({ method: "cursor/create_plan", id: "plan", params: { plan: "Write the demo." } });
+    await waitForCondition(() => !!signal, "no plan");
+    expect(await session.interruptCurrentTurn()).toBe(true);
+    expect(signal?.aborted).toBe(true);
+    expect(readStdinLines()).toContainEqual({
+      jsonrpc: "2.0",
+      id: "plan",
+      result: { outcome: { outcome: "cancelled" } },
+    });
+    late();
+    writeStdout({ id: turn.id, result: { stopReason: "cancelled" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(readStdinLines()).toEqual([]);
+  });
+
+  it("advertises Antigravity forms for interactive sessions and declines unsupported schema via RPC", async () => {
+    const onExtensionRequest = vi.fn(() => ({
+      answer: { type: "ask_question" as const, outcome: "skipped" as const },
+    }));
+    const session = new AcpSession({ provider: "antigravity", onExtensionRequest });
+    session.start();
+    const [init] = readStdinLines();
+    expect(init.params).toMatchObject({ clientCapabilities: { elicitation: { form: {} } } });
+    writeStdout({ id: init.id, result: { protocolVersion: 1 } });
+    const [start] = await waitForStdinLines();
+    writeStdout({ id: start.id, result: { sessionId: "agy1" } });
+    const [mode] = await waitForStdinLines();
+    writeStdout({ id: mode.id, result: {} });
+    await session.waitUntilReady();
+    for (const params of [
+      { mode: "url", url: "https://example.invalid" },
+      { requestedSchema: { type: "object", properties: { x: { type: "object" } } } },
+    ]) {
+      writeStdout({ id: 1, method: "elicitation/create", params });
+      expect((await waitForStdinLines())[0]).toMatchObject({ id: 1, error: { code: -32602 } });
+    }
+    expect(onExtensionRequest).not.toHaveBeenCalled();
+    writeStdout({
+      id: 2,
+      method: "elicitation/create",
+      params: {
+        requestedSchema: {
+          type: "object",
+          properties: { q1: { type: "string", title: "Which?" } },
+        },
+      },
+    });
+    expect((await waitForStdinLines())[0]).toMatchObject({ id: 2, result: { action: "decline" } });
+    expect(onExtensionRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("matches Antigravity forms to active ask_question calls without replacing explicit IDs", async () => {
+    const ids: Array<string | undefined> = [];
+    await makeReady({
+      provider: "antigravity",
+      onExtensionRequest: ({ prompt }) => {
+        ids.push(prompt.toolCallId);
+        return { answer: { type: "ask_question", outcome: "skipped" } };
+      },
+    });
+    const update = (toolCallId: string, title: string, status: string) =>
+      writeStdout({
+        method: "session/update",
+        params: { update: { sessionUpdate: "tool_call", toolCallId, title, status } },
+      });
+    const ask = async (toolCallId?: string) => {
+      writeStdout({
+        id: "rpc",
+        method: "elicitation/create",
+        params: {
+          toolCallId,
+          requestedSchema: {
+            type: "object",
+            properties: { q1: { type: "string", title: "Which?" } },
+          },
+        },
+      });
+      expect((await waitForStdinLines())[0]).toMatchObject({ result: { action: "decline" } });
+    };
+    update("active", "Run ask_question", "in_progress");
+    update("other", "Read file", "in_progress");
+    update("old", "ask_question", "completed");
+    await ask();
+    await ask("explicit");
+    update("active", "Run ask_question", "failed");
+    await ask();
+    expect(ids).toEqual(["active", "explicit", undefined]);
+  });
+
+  it.each(["$/cancel_request", "$/cancelRequest", "turn end", "interrupt", "exit"])(
+    "withdraws an Antigravity question on %s",
+    async (how) => {
+      let signal: AbortSignal | undefined;
+      let respond!: () => void;
+      const session = await makeReady({
+        provider: "antigravity",
+        onExtensionRequest: (req) => {
+          signal = req.signal;
+          return new Promise((resolve) => {
+            respond = () => resolve({ answer: { type: "ask_question", outcome: "skipped" } });
+          });
+        },
+      });
+      session.sendMessage("ask");
+      const [turn] = await waitForStdinLines();
+      writeStdout({
+        id: 0,
+        method: "elicitation/create",
+        params: {
+          mode: "form",
+          requestedSchema: {
+            type: "object",
+            properties: { q1: { type: "string", title: "Which?" } },
+          },
+        },
+      });
+      await waitForCondition(() => !!signal, "missing live form");
+      if (how === "interrupt") {
+        await session.interruptCurrentTurn();
+        expect(readStdinLines()).toContainEqual({
+          jsonrpc: "2.0",
+          id: 0,
+          result: { action: "cancel" },
+        });
+      } else if (how === "exit") mockChild.emit("exit", 0);
+      else if (how === "turn end") writeStdout({ id: turn.id, result: { stopReason: "end_turn" } });
+      else writeStdout({ method: how, params: { id: 0 } });
+      await waitForCondition(() => !!signal?.aborted, "form not withdrawn");
+      respond();
+      if (how !== "turn end" && how !== "exit")
+        writeStdout({ id: turn.id, result: { stopReason: "cancelled" } });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(readStdinLines()).toEqual([]);
+    },
+  );
+
+  it.each(["listSessions", "loadHistory"] as const)(
+    "never advertises elicitation for read-only %s calls",
+    async (method) => {
+      const session = new AcpSession({
+        provider: "antigravity",
+        onExtensionRequest: () => ({ cancelled: true }),
+      });
+      const read =
+        method === "listSessions" ? session.listSessions() : session.loadHistory("history");
+      const [init] = readStdinLines();
+      expect(init.params).not.toHaveProperty("clientCapabilities.elicitation");
+      writeStdout({ id: init.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      await read;
+    },
+  );
+
+  it("maps exact Kimi options, including long IDs and skip choices, through permission RPC", async () => {
+    const { kimiQuestion } = await import("#src/providers/kimi-question.js");
+    const longId = "choice-".repeat(60);
+    const decisions = ["answer", "skip", "skip", "skip"];
+    await makeReady({
+      provider: "kimi",
+      onPermissionRequest: (request) => {
+        const mapping = kimiQuestion(request.input, request.options, request.toolCall.toolCallId);
+        expect(mapping.prompt.toolCallId).toBe("kimi-tool");
+        const question = mapping.prompt.questions[0];
+        expect(question.prompt).toBe("Which color?");
+        expect(question.options[0].id.length).toBeLessThanOrEqual(256);
+        return mapping.result(
+          decisions.shift() === "answer"
+            ? {
+                type: "ask_question",
+                outcome: "answered",
+                answers: [{ questionId: question.id, selectedOptionIds: [question.options[0].id] }],
+              }
+            : { type: "ask_question", outcome: "skipped" },
+        );
+      },
+    });
+    const answer = { name: "Blue", kind: "allow_once", optionId: longId };
+    const skip = { name: "Skip", kind: "allow_once", optionId: "skip" };
+    const no = { name: "No", kind: "reject_once", optionId: "no" };
+    for (const [options, expected] of [
+      [[answer, skip], longId],
+      [[answer, skip, no], "no"],
+      [[answer, skip], "skip"],
+      [[answer], null],
+    ] as const) {
+      writeStdout({
+        method: "session/request_permission",
+        id: "k",
+        params: {
+          options,
+          toolCall: {
+            toolCallId: "kimi-tool",
+            title: "AskUserQuestion",
+            rawInput: { question: "Which color?" },
+          },
+        },
+      });
+      expect((await waitForStdinLines())[0]).toMatchObject({
+        id: "k",
+        result: {
+          outcome: expected
+            ? { outcome: "selected", optionId: expected }
+            : { outcome: "cancelled" },
+        },
+      });
+    }
+  });
+
+  it("reads Antigravity history without advertising forms and maps a standalone compact after joining chunks", async () => {
+    const { readAntigravityMessages } = await import("#src/serve/history/acp.js");
+    const history = readAntigravityMessages("h1", "/tmp", process.env);
+    const [init] = await waitForStdinLines();
+    expect(init.params).not.toHaveProperty("clientCapabilities.elicitation");
+    writeStdout({
+      id: init.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    const [load] = await waitForStdinLines();
+    for (const [sessionUpdate, text] of [
+      ["user_message_chunk", "/com"],
+      ["user_message_chunk", "pact"],
+      ["turn_completed", ""],
+      ["user_message_chunk", "继续"],
+      ["agent_message_chunk", "/compact"],
+      ["user_message_chunk", "/compact with text"],
+    ]) {
+      writeStdout({
+        method: "session/update",
+        params: { sessionId: "h1", update: { sessionUpdate, content: { type: "text", text } } },
+      });
+    }
+    writeStdout({ id: load.id, result: {} });
+    await expect(history).resolves.toEqual([
+      { role: "system", text: "上下文已压缩" },
+      { role: "user", text: "继续" },
+      { role: "assistant", text: "/compact" },
+      { role: "user", text: "/compact with text" },
+    ]);
+  });
+  it("does not expose arbitrary provider output via control errors", () => {
+    expect(sessionControlErrorMessage(new Error("这是用户输入"))).toBe("操作失败，请重试");
+    expect(sessionControlErrorMessage(new Error("RPC failed: token=demo"))).toBe(
+      "RPC failed: token=[REDACTED]",
+    );
   });
 });

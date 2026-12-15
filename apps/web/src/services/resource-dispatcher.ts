@@ -4,9 +4,10 @@
 import type { RelayControlMessage } from "@dev-anywhere/shared";
 import { useCommandStore } from "@/stores/command-store";
 import { useAppStore } from "@/stores/app-store";
+import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useFileStore } from "@/stores/file-store";
 import { registerDispatcher } from "./dispatcher-registry";
-import type { InboundMessage } from "./relay-client";
+import type { InboundMessage, SessionResourcesSnapshot } from "./relay-client";
 
 function handleCommandListPush(
   msg: Extract<RelayControlMessage, { type: "command_list_push" }>,
@@ -30,8 +31,20 @@ function applyFileTreeGroups(
   }
 }
 
+// Apply only after RelayClient has matched both requestId and sessionId.
+export function applySessionResources(snapshot: SessionResourcesSnapshot): void {
+  if (snapshot.error || snapshot.errorCode) return;
+  useSessionControlsStore.getState().setControls(snapshot.sessionId, snapshot.controls);
+  useCommandStore.getState().setSessionCommands(snapshot.sessionId, snapshot.commands);
+  useFileStore.getState().clearTree();
+  applyFileTreeGroups(snapshot.groups);
+}
+
 export function dispatchResourceMessage(msg: InboundMessage): void {
   switch (msg.type) {
+    case "session_controls_push":
+      useSessionControlsStore.getState().setControls(msg.sessionId, msg.controls);
+      break;
     case "command_list_push":
       handleCommandListPush(msg);
       break;

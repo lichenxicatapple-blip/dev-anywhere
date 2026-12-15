@@ -1,11 +1,45 @@
 import { describe, it, expect } from "vitest";
 import {
   ApprovalOptionSchema,
+  CursorPromptSchema,
+  CursorAnswerSchema,
   ToolUseRequestPayloadSchema,
   ToolApprovePayloadSchema,
   ToolDenyPayloadSchema,
   ToolResultPayloadSchema,
 } from "../tool.js";
+
+describe("interactive questions", () => {
+  it("keeps legacy prompts and preserves optional form fields and answers", () => {
+    const legacy = { id: "q1", prompt: "Continue?", options: [{ id: "yes", label: "Yes" }] };
+    const rich = {
+      ...legacy,
+      id: "q2",
+      header: "Theme",
+      options: [{ id: "opt-0", label: "Indigo", description: "Dark", recommended: true }],
+      allowOther: true,
+      otherPlaceholder: "Other theme",
+      allowMultiple: true,
+      optional: true,
+      secret: false,
+    };
+    const prompt = {
+      type: "ask_question",
+      questions: [legacy, rich, { id: "q3", prompt: "Value", secret: true, options: [] }],
+    };
+    expect(CursorPromptSchema.parse(prompt)).toEqual(prompt);
+    const answer = {
+      type: "ask_question",
+      outcome: "answered",
+      answers: [
+        { questionId: "q1", selectedOptionIds: ["yes"] },
+        { questionId: "q2", selectedOptionIds: ["opt-0"], freeText: "custom" },
+        { questionId: "q3", selectedOptionIds: [], freeText: "free" },
+      ],
+    };
+    expect(CursorAnswerSchema.parse(answer)).toEqual(answer);
+  });
+});
 
 describe("ApprovalOptionSchema", () => {
   it("parses each provider approval option kind", () => {

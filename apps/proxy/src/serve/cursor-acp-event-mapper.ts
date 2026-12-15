@@ -1,3 +1,5 @@
+import { acpPromptResult } from "./acp-prompt-result.js";
+import { acpCommands } from "../providers/acp-session-controls.js";
 import {
   buildMessage,
   serializeControl,
@@ -145,33 +147,6 @@ function eventParams(event: Record<string, unknown>): Record<string, unknown> {
   return isRecord(event.params) ? event.params : {};
 }
 
-function promptErrorMessage(params: Record<string, unknown>): string {
-  if (typeof params.message === "string" && params.message.trim()) return params.message;
-  if (isRecord(params.error) && typeof params.error.message === "string") {
-    return params.error.message;
-  }
-  return "Cursor ACP prompt failed";
-}
-
-function availableCommands(update: Record<string, unknown>): CommandEntry[] {
-  if (!Array.isArray(update.availableCommands)) return [];
-  return update.availableCommands.flatMap((candidate) => {
-    if (!isRecord(candidate) || typeof candidate.name !== "string") return [];
-    const rawName = candidate.name.trim();
-    if (!rawName) return [];
-    const input = isRecord(candidate.input) ? candidate.input : null;
-    const argumentHint = input && typeof input.hint === "string" ? input.hint : undefined;
-    return [
-      {
-        name: rawName.startsWith("/") ? rawName : `/${rawName}`,
-        description: typeof candidate.description === "string" ? candidate.description : "",
-        ...(argumentHint ? { argumentHint } : {}),
-        source: "cursor",
-      },
-    ];
-  });
-}
-
 function cursorTodos(
   value: unknown,
 ): NonNullable<Extract<CursorSessionUi, { kind: "todos" }>["todos"]> {
@@ -231,42 +206,9 @@ export class CursorAcpEventMapper {
     const method = typeof event.method === "string" ? event.method : "";
     const params = eventParams(event);
 
-    if (method === "session/prompt/result") {
+    if (method === "session/prompt/result" || method === "session/prompt/error") {
       this.finishTurn(sessionId);
-      const response = isRecord(params.response) ? params.response : params;
-      const stopReason = typeof response.stopReason === "string" ? response.stopReason : "unknown";
-      const success = stopReason === "end_turn";
-      return [
-        {
-          kind: "control",
-          raw: serializeControl({
-            type: "turn_result",
-            sessionId,
-            success,
-            isError: !success,
-            ...(!success ? { result: `Cursor ACP stopped: ${stopReason}` } : {}),
-          }),
-          notifyTurnResult: true,
-        },
-      ];
-    }
-
-    if (method === "session/prompt/error") {
-      this.finishTurn(sessionId);
-      const message = promptErrorMessage(params);
-      return [
-        {
-          kind: "control",
-          raw: serializeControl({
-            type: "turn_result",
-            sessionId,
-            success: false,
-            isError: true,
-            result: message,
-          }),
-          notifyTurnResult: true,
-        },
-      ];
+      return acpPromptResult(sessionId, seq, "Cursor", method, params);
     }
 
     if (method === "cursor/update_todos") {
@@ -410,7 +352,7 @@ export class CursorAcpEventMapper {
     }
 
     if (updateType === "available_commands_update") {
-      const commands = availableCommands(update);
+      const commands = acpCommands(update, "cursor");
       return [
         {
           kind: "control",

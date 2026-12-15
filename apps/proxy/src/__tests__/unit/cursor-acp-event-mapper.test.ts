@@ -11,6 +11,29 @@ function update(sessionUpdate: string, fields: Record<string, unknown>) {
 }
 
 describe("CursorAcpEventMapper", () => {
+  it("keeps real workflows and filters terminal commands in ACP updates", () => {
+    const mapper = new CursorAcpEventMapper();
+    const [event] = mapper.map(
+      "s1",
+      1,
+      update("available_commands_update", {
+        availableCommands: [
+          { name: "model" },
+          { name: "/clear" },
+          { name: "context" },
+          { name: "/HELP" },
+          { name: "review", description: "Review changes" },
+        ],
+      }),
+    );
+    if (event?.kind !== "control") throw new Error("expected commands");
+    expect(JSON.parse(event.raw)).toEqual({
+      type: "command_list_push",
+      sessionId: "s1",
+      commands: [{ name: "/review", description: "Review changes", source: "cursor" }],
+    });
+  });
+
   it("maps agent message chunks to assistant text snapshots", () => {
     const mapper = new CursorAcpEventMapper();
     expect(

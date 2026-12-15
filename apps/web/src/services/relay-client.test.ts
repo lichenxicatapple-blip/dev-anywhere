@@ -1120,7 +1120,7 @@ describe("RelayClient request handling", () => {
         cursorAnswer: {
           type: "ask_question",
           outcome: "answered",
-          answers: { q: { selectedOptionIds: ["two"] } },
+          answers: { q: { selectedOptionIds: ["two"], freeText: "另一个" } },
         },
       },
     });
@@ -1132,7 +1132,7 @@ describe("RelayClient request handling", () => {
         cursorAnswer: {
           type: "ask_question",
           outcome: "answered",
-          answers: [{ questionId: "q", selectedOptionIds: ["two"] }],
+          answers: [{ questionId: "q", selectedOptionIds: ["two"], freeText: "另一个" }],
         },
       },
     });
@@ -1352,6 +1352,56 @@ describe("RelayClient request handling", () => {
     ]);
   });
 
+  it("matches native control responses by request and session, including server refusals", async () => {
+    const { relay, ws } = createClient();
+    const promise = relay.updateSessionModel("s1", "astra", "high");
+    const requestId = sentRequestId(ws);
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({
+      type: "session_model_update",
+      requestId,
+      sessionId: "s1",
+      modelId: "astra",
+      reasoningEffort: "high",
+    });
+    const controls = {
+      models: [{ id: "astra", label: "Astra" }],
+      currentModelId: "astra",
+      canCompact: true,
+    };
+    const response = {
+      type: "session_model_update_response",
+      requestId,
+      sessionId: "s1",
+      success: true,
+      controls,
+    };
+    ws.emit({ ...response, sessionId: "s2", success: false });
+    ws.emit({ ...response, requestId: "stale", success: false });
+    ws.emit(response);
+    await expect(promise).resolves.toEqual(controls);
+    const compact = relay.compactSession("s1");
+    const compactId = sentRequestId(ws, 1);
+    expect(JSON.parse(ws.sent.at(-1)!)).toEqual({
+      type: "session_compact_request",
+      requestId: compactId,
+      sessionId: "s1",
+    });
+    ws.emit({
+      type: "session_compact_response",
+      requestId: compactId,
+      sessionId: "s2",
+      success: true,
+    });
+    ws.emit({
+      type: "session_compact_response",
+      requestId: compactId,
+      sessionId: "s1",
+      success: false,
+      error: "会话正忙",
+    });
+    await expect(compact).rejects.toThrow("会话正忙");
+  });
+
   it("waits for matching session resource snapshots", async () => {
     const { relay, ws } = createClient();
     const promise = relay.requestSessionResources("s1");
@@ -1375,13 +1425,15 @@ describe("RelayClient request handling", () => {
       type: "session_resources_response",
       requestId,
       sessionId: "s1",
-      commands: [{ name: "/init", description: "Initialize", source: "builtin" }],
+      commands: [{ name: "/review", description: "Review", source: "codex-skill" }],
+      controls: { models: [], canCompact: true },
       groups: [{ path: "/tmp", entries: [{ name: "src", isDir: true }] }],
     });
 
     await expect(promise).resolves.toEqual({
       sessionId: "s1",
-      commands: [{ name: "/init", description: "Initialize", source: "builtin" }],
+      commands: [{ name: "/review", description: "Review", source: "codex-skill" }],
+      controls: { models: [], canCompact: true },
       groups: [{ path: "/tmp", entries: [{ name: "src", isDir: true }] }],
       error: undefined,
       errorCode: undefined,

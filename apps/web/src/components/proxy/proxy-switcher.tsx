@@ -6,6 +6,7 @@ import { ChevronDown, Check, Loader2, MoreHorizontal, Trash2 } from "lucide-reac
 import { ControlErrorCode, type ProxyInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
+import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useFileStore } from "@/stores/file-store";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { toast } from "@/components/toast";
@@ -84,6 +85,7 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
       if (isChangingProxy) {
         useSessionStore.getState().prepareForProxySwitch(displayName);
         useFileStore.getState().prepareForProxySwitch();
+        useSessionControlsStore.getState().clear();
       }
       writeStorageValue("local", STORAGE_KEYS.proxyId, proxyId);
       useAppStore.getState().setProxy(proxyId, proxyName ?? null);

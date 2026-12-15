@@ -14,15 +14,24 @@ describe("command-discovery", () => {
     rmSync(TEST_DIR, { recursive: true, force: true });
   });
 
-  it("returns REPL builtin commands", async () => {
-    const commands = await discoverCommands(TEST_DIR);
-    const builtins = commands.filter((c) => c.source === "builtin");
-    expect(builtins.length).toBeGreaterThan(0);
-    const names = builtins.map((c) => c.name);
-    expect(names).toContain("/compact");
-    expect(names).toContain("/help");
-    expect(names).toContain("/status");
-    expect(names).toContain("/cost");
+  it("does not advertise terminal builtins, including names shadowed by project commands", async () => {
+    const directory = join(TEST_DIR, ".claude", "commands");
+    mkdirSync(directory, { recursive: true });
+    for (const name of [
+      "compact",
+      "model",
+      "clear",
+      "help",
+      "cost",
+      "context",
+      "status",
+      "add-dir",
+      "session-info",
+      "always-approve",
+    ]) {
+      writeFileSync(join(directory, name + ".md"), "Control");
+    }
+    expect(await discoverCommands(TEST_DIR, { homeDir: join(TEST_DIR, "home") })).toEqual([]);
   });
 
   it("scans user-level skills from ~/.claude/skills/*/SKILL.md", async () => {
@@ -119,11 +128,7 @@ More details here.
 
   it("handles missing directories gracefully", async () => {
     const nonExistentDir = join(TEST_DIR, "non-existent");
-    const commands = await discoverCommands(nonExistentDir);
-    // should still return at least builtins without throwing
-    expect(commands.length).toBeGreaterThan(0);
-    const builtins = commands.filter((c) => c.source === "builtin");
-    expect(builtins.length).toBeGreaterThan(0);
+    expect(await discoverCommands(nonExistentDir, { homeDir: nonExistentDir })).toEqual([]);
   });
 
   describe("parseSkillFrontmatter", () => {

@@ -47,7 +47,66 @@ function commandText(input: Record<string, unknown>): string {
   return asString(input.command) || asString(input.CommandLine) || asString(input.toolSummary);
 }
 
+export function isQuestionToolName(name: unknown): boolean {
+  return (
+    typeof name === "string" &&
+    /^(?:run\s+)?(?:ask_question|AskQuestion|AskUserQuestion|request_user_input|requestUserInput)$/iu.test(
+      name.trim(),
+    )
+  );
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+// A tool notification may arrive before the structured prompt. Keep only the
+// display fields, never defaults, answers or other raw tool parameters.
+export function getToolQuestions(toolName: string, input: Record<string, unknown>) {
+  const known = isQuestionToolName(toolName) || isQuestionToolName(input.title);
+  if (!known && !Array.isArray(input.questions)) return;
+  const items = Array.isArray(input.questions) ? input.questions : [input];
+  const questions = items.flatMap((item) => {
+    const q = record(item);
+    const prompt = (
+      asString(item) ||
+      asString(q.question) ||
+      asString(q.prompt) ||
+      asString(q.text)
+    ).trim();
+    if (!prompt) return [];
+    const options = Array.isArray(q.options)
+      ? q.options.flatMap((choice) => {
+          const option = record(choice);
+          const label = (
+            asString(choice) ||
+            asString(option.label) ||
+            asString(option.text)
+          ).trim();
+          return label ? [{ label, description: asString(option.description).trim() }] : [];
+        })
+      : [];
+    return [{ prompt, header: asString(q.header).trim(), options }];
+  });
+  return known || questions.length ? questions : undefined;
+}
+
+export function summarizeQuestions(questions: readonly { prompt: string }[]): string {
+  const first = redact(questions[0]?.prompt ?? "")
+    .split(/[\r\n]+/u)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" ");
+  const title = first ? `提问：${first}` : "提问";
+  const count = questions.length > 1 ? `（共 ${questions.length} 题）` : "";
+  return title + count;
+}
+
 export function summarizeToolActivity(toolName: string, input: Record<string, unknown>): string {
+  const questions = getToolQuestions(toolName, input);
+  if (questions) return summarizeQuestions(questions);
   switch (toolName) {
     case "Bash":
     case "run_command": {

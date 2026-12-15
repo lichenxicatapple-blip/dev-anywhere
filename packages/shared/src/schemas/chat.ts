@@ -12,6 +12,8 @@ export type UserInputPayload = z.infer<typeof UserInputPayloadSchema>;
 
 // 助手回复全文快照。相同 turnId 只接受更高 revision，避免重连后的重复与乱序覆盖。
 export const AssistantMessagePayloadSchema = z.object({
+  // A standalone provider notice uses the same ordered snapshot channel.
+  role: z.literal("system").optional(),
   turnId: z.string().min(1).max(256),
   revision: z.number().int().positive(),
   text: z.string(),

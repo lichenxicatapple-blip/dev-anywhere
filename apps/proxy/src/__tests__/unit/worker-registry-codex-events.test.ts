@@ -41,16 +41,21 @@ describe("WorkerRegistry Codex app-server events", () => {
       type: "worker_ready",
       pid: 123,
     },
+    sessionControls = false,
+    provider: "codex" | "grok" | "cursor" | "antigravity" = "codex",
   ) {
     const relay = createRelayConnectionFake();
-    const onTurnResult = vi.fn();
+    const permissionBroker = new PermissionBroker();
+    const onPermissionResolved = vi.fn();
+    const setSessionControls = vi.fn();
+    const setProviderCommands = vi.fn();
     const touchSessionActivity = vi.fn(() => true);
     const sessionManager = createSessionManagerFake([
       {
         id: "s1",
         kind: "agent",
         mode: "json",
-        provider: "codex",
+        provider,
         state: "idle",
         createdAt: 1,
         updatedAt: 1,
@@ -58,20 +63,266 @@ describe("WorkerRegistry Codex app-server events", () => {
         pid: 1,
       },
     ]);
+    const session = sessionManager.getSession("s1")!;
+    const onTurnResult = vi.fn(() => {
+      session.state = "idle";
+    });
     const registry = new WorkerRegistry({
       sessionManager,
-      permissionBroker: new PermissionBroker(),
+      setSessionControls,
+      setProviderCommands,
+      permissionBroker,
+      hookEventRouter: { onPermissionResolved },
       relayConnection: relay.relayConnection,
-      jsonObserver: createJsonObserverFake({ onTurnResult }),
+      jsonObserver: createJsonObserverFake({
+        onTurnResult,
+        onTurnStart: (_id, options) => {
+          session.state = options?.compacting ? "compacting" : "working";
+        },
+      }),
       touchSessionActivity,
       getProviderEnv: () => ({}),
     });
     const sock = await registry.connect("s1", sockPath);
     expect(sock).not.toBeNull();
-    acceptedSocket?.write(serializeWorkerHandshake("s1", 1, "codex", ready));
+    acceptedSocket?.write(
+      sessionControls
+        ? serializeWorkerMsg({
+            type: "worker_protocol_hello",
+            protocolVersion: 1,
+            provider,
+            pid: 1,
+            sessionId: "s1",
+            capabilities: { sessionControls: true },
+          }) + serializeWorkerMsg(ready)
+        : serializeWorkerHandshake("s1", 1, provider, ready),
+    );
     await registry.waitForReady("s1", 1_000);
-    return { relay, onTurnResult, sessionManager, touchSessionActivity };
+    return {
+      registry,
+      relay,
+      permissionBroker,
+      onPermissionResolved,
+      onTurnResult,
+      sessionManager,
+      touchSessionActivity,
+      session,
+      setSessionControls,
+      setProviderCommands,
+      socket: sock!,
+    };
   }
+
+  const compact = {
+    type: "session_compact_request",
+    sessionId: "s1",
+    requestId: "compact-1",
+  } as const;
+  const change = {
+    type: "session_model_update",
+    sessionId: "s1",
+    requestId: "model-1",
+    modelId: "astra",
+    reasoningEffort: "high",
+  } as const;
+
+  it("keeps v1 workers without capabilities alive, never writing either new IPC type", async () => {
+    const { registry, relay, socket, session } = await createConnectedRegistry();
+    expect(WORKER_IPC_PROTOCOL_VERSION).toBe(1);
+    const write = vi.spyOn(socket, "write");
+    registry.requestControl(change);
+    registry.requestControl(compact);
+    expect(registry.send("s1", { type: "worker_compact", requestId: "manual" })).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(session.state).toBe("idle");
+    expect(relay.raw.map((raw) => JSON.parse(raw))).toMatchObject([
+      { type: "session_model_update_response", success: false, errorCode: "PROVIDER_UNSUPPORTED" },
+      { type: "session_compact_response", success: false, errorCode: "PROVIDER_UNSUPPORTED" },
+    ]);
+    expect(registry.send("s1", { type: "worker_input", content: "hello" })).toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it("syncs native commands and settings, rejects busy requests and correlates replies", async () => {
+    const { registry, relay, socket, session, setSessionControls, setProviderCommands } =
+      await createConnectedRegistry(undefined, true);
+    const controls = { models: [{ id: "astra", label: "Astra" }], canCompact: true };
+    const commands = [{ name: "/run", source: "codex-skill", description: "Run" }];
+    acceptedSocket?.write(serializeWorkerMsg({ type: "worker_controls_push", controls, commands }));
+    await vi.waitFor(() => expect(setSessionControls).toHaveBeenCalledWith("s1", controls));
+    expect(setProviderCommands).toHaveBeenCalledWith("s1", commands);
+    expect(relay.raw.map((raw) => JSON.parse(raw))).toEqual([
+      { type: "session_controls_push", sessionId: "s1", controls },
+      { type: "command_list_push", sessionId: "s1", commands },
+    ]);
+    const write = vi.spyOn(socket, "write");
+    session.state = "working";
+    registry.requestControl(compact);
+    expect(write).not.toHaveBeenCalled();
+    expect(JSON.parse(relay.raw.pop()!)).toMatchObject({
+      success: false,
+      errorCode: "OPERATION_CONFLICT",
+    });
+    session.state = "idle";
+    registry.requestControl(change);
+    expect(JSON.parse(String(write.mock.calls[0][0]))).toEqual({
+      type: "worker_set_model",
+      requestId: "model-1",
+      modelId: "astra",
+      reasoningEffort: "high",
+    });
+    const response = {
+      type: "worker_control_response",
+      requestId: "model-1",
+      success: true,
+      action: "set_model",
+      controls: { ...controls, currentModelId: "astra" },
+    } as const;
+    acceptedSocket?.write(
+      serializeWorkerMsg({ ...response, requestId: "stale" }) +
+        serializeWorkerMsg({ ...response, action: "compact" }) +
+        serializeWorkerMsg(response),
+    );
+    await vi.waitFor(() => expect(relay.raw).toHaveLength(3));
+    expect(JSON.parse(relay.raw[2])).toMatchObject({
+      type: "session_model_update_response",
+      requestId: "model-1",
+      success: true,
+      controls: response.controls,
+    });
+    expect(setSessionControls).toHaveBeenLastCalledWith("s1", response.controls);
+  });
+
+  it.each([true, false])(
+    "finishes one Codex compaction once, even with both events (early ack %s)",
+    async (earlyAck) => {
+      const { registry, relay, session, onTurnResult, socket } = await createConnectedRegistry(
+        undefined,
+        true,
+      );
+      const write = vi.spyOn(socket, "write");
+      registry.requestControl(compact);
+      expect(session.state).toBe("compacting");
+      expect(JSON.parse(String(write.mock.calls[0][0]))).toEqual({
+        type: "worker_compact",
+        requestId: "compact-1",
+      });
+      const ack = serializeWorkerMsg({
+        type: "worker_control_response",
+        requestId: "compact-1",
+        action: "compact",
+        success: true,
+      });
+      const events = [
+        { method: "turn/started", params: { turn: { id: "turn-1" } } },
+        {
+          method: "item/completed",
+          params: { turnId: "turn-1", item: { type: "contextCompaction" } },
+        },
+        { method: "thread/compacted", params: { turnId: "turn-1" } },
+        { method: "turn/completed", params: { turn: { id: "turn-1", status: "completed" } } },
+      ];
+      if (!earlyAck) [events[1], events[2]] = [events[2], events[1]];
+      const frames = events
+        .map((event, seq) =>
+          serializeWorkerMsg({
+            type: "worker_event",
+            seq,
+            event: { type: "codex_app_server", ...event },
+          }),
+        )
+        .join("");
+      acceptedSocket?.write(earlyAck ? ack + frames : frames + ack);
+      await vi.waitFor(() => expect(onTurnResult).toHaveBeenCalledTimes(1));
+      expect(session.state).toBe("idle");
+      expect(relay.envelopes).toMatchObject([
+        { type: "assistant_message", payload: { text: "上下文压缩完成。", status: "completed" } },
+      ]);
+      expect(relay.raw.map((raw) => JSON.parse(raw))).toMatchObject([
+        { type: "session_compact_response", requestId: "compact-1", success: true },
+        { type: "turn_result", sessionId: "s1", success: true },
+      ]);
+    },
+  );
+
+  it("releases compacting immediately when the provider rejects the compact RPC", async () => {
+    const { registry, relay, session, onTurnResult } = await createConnectedRegistry(
+      undefined,
+      true,
+    );
+    registry.requestControl(compact);
+    acceptedSocket?.write(
+      serializeWorkerMsg({
+        type: "worker_control_response",
+        requestId: "compact-1",
+        action: "compact",
+        success: false,
+        error: "unsupported",
+      }),
+    );
+    await vi.waitFor(() => expect(onTurnResult).toHaveBeenCalledTimes(1));
+    expect(session.state).toBe("idle");
+    expect(relay.envelopes).toEqual([]);
+    expect(relay.raw.map((raw) => JSON.parse(raw))).toMatchObject([
+      {
+        type: "turn_result",
+        success: false,
+        isError: true,
+        compactStartFailed: true,
+        result: expect.stringContaining("unsupported"),
+      },
+      { type: "session_compact_response", success: false, error: "unsupported" },
+    ]);
+  });
+
+  it("starts each compaction with a clean turn ID even without the previous turn/completed", async () => {
+    const { registry, onTurnResult, session } = await createConnectedRegistry(undefined, true);
+    for (const seq of [1, 2]) {
+      registry.requestControl({ ...compact, requestId: "compact-" + seq });
+      expect(session.state).toBe("compacting");
+      acceptedSocket?.write(
+        serializeWorkerMsg({
+          type: "worker_event",
+          seq,
+          event: {
+            type: "codex_app_server",
+            method: "thread/compacted",
+            params: { turnId: "reused" },
+          },
+        }),
+      );
+      await vi.waitFor(() => expect(onTurnResult).toHaveBeenCalledTimes(seq));
+      expect(session.state).toBe("idle");
+    }
+  });
+
+  it("consumes only one matching trailing turn/completed for an untagged compaction", async () => {
+    const { registry, onTurnResult, relay } = await createConnectedRegistry(undefined, true);
+    registry.requestControl(compact);
+    const completed = { method: "turn/completed", params: { turn: { status: "completed" } } };
+    const frames = [
+      { method: "thread/compacted", params: {} },
+      completed,
+      { method: "turn/completed", params: { turn: { status: "failed", error: "next turn" } } },
+    ];
+    acceptedSocket?.write(
+      frames
+        .map((event, seq) =>
+          serializeWorkerMsg({
+            type: "worker_event",
+            seq,
+            event: { type: "codex_app_server", ...event },
+          }),
+        )
+        .join(""),
+    );
+    await vi.waitFor(() => expect(onTurnResult).toHaveBeenCalledTimes(2));
+    expect(relay.raw.map((raw) => JSON.parse(raw))).toMatchObject([
+      { type: "session_compact_response", success: true },
+      { type: "turn_result", success: true },
+      { type: "turn_result", success: false, result: "next turn" },
+    ]);
+  });
 
   it("only updates cwd from settings of the active Codex thread", async () => {
     const { sessionManager } = await createConnectedRegistry();
@@ -407,4 +658,138 @@ describe("WorkerRegistry Codex app-server events", () => {
     });
     expect(sessionManager.setHistorySessionId).not.toHaveBeenCalled();
   });
+  it("withdraws only the cancelled worker request without sending a stale response", async () => {
+    const { session, permissionBroker, onPermissionResolved, relay, socket } =
+      await createConnectedRegistry();
+    const write = vi.spyOn(socket, "write");
+    session.state = "waiting_approval";
+    for (const requestId of ["pending", "later"]) {
+      acceptedSocket?.write(
+        serializeWorkerMsg({
+          type: "worker_approval_request",
+          requestId,
+          toolName: "AskQuestion",
+          input: {},
+          cursorPrompt: {
+            type: "ask_question",
+            questions: [{ id: "q", prompt: "Reply?", secret: true, options: [] }],
+          },
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(permissionBroker.listSession("s1")).toHaveLength(2));
+    expect(permissionBroker.cancelWorkerRequest("other", "later")).toBeNull();
+    const cancel = serializeWorkerMsg({
+      type: "worker_approval_cancelled",
+      requestId: "pending",
+      reason: "resolved remotely",
+    });
+    acceptedSocket?.write(cancel + cancel);
+    await vi.waitFor(() => expect(permissionBroker.listSession("s1")).toHaveLength(1));
+    expect(onPermissionResolved).toHaveBeenCalledWith(
+      "s1",
+      "codex",
+      "pending",
+      "deny",
+      expect.objectContaining({
+        continuesPrompt: true,
+        hasPendingApprovals: true,
+      }),
+    );
+    expect(onPermissionResolved).toHaveBeenCalledTimes(1);
+    expect(relay.raw.map((line) => JSON.parse(line))).toMatchObject([
+      {
+        type: "permission_decision_result",
+        delivered: true,
+        outcome: "deny",
+        requestId: "pending",
+        message: "resolved remotely",
+      },
+    ]);
+    expect(write).not.toHaveBeenCalled();
+    acceptedSocket?.write(
+      serializeWorkerMsg({ type: "worker_approval_cancelled", requestId: "later" }),
+    );
+    await vi.waitFor(() => expect(permissionBroker.listSession("s1")).toHaveLength(0));
+    expect(onPermissionResolved).toHaveBeenLastCalledWith(
+      "s1",
+      "codex",
+      "later",
+      "deny",
+      expect.objectContaining({ continuesPrompt: true, hasPendingApprovals: false }),
+    );
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(["antigravity", "grok", "cursor"] as const)(
+    "keeps %s compacting until the tagged prompt finishes and respects capability withdrawal",
+    async (provider) => {
+      const { session, relay, onTurnResult, registry, setSessionControls } =
+        await createConnectedRegistry(undefined, true, provider);
+      registry.requestControl(compact);
+      expect(JSON.parse(relay.raw.at(-1)!)).toMatchObject({
+        type: "session_compact_response",
+        success: false,
+        errorCode: "PROVIDER_UNSUPPORTED",
+      });
+      const advertise = (canCompact: boolean) =>
+        acceptedSocket?.write(
+          serializeWorkerMsg({
+            type: "worker_controls_push",
+            controls: { models: [], canCompact },
+          }),
+        );
+      advertise(true);
+      await vi.waitFor(() =>
+        expect(setSessionControls).toHaveBeenCalledWith("s1", { models: [], canCompact: true }),
+      );
+      registry.requestControl(compact);
+      expect(session.state).toBe("compacting");
+      acceptedSocket?.write(
+        serializeWorkerMsg({ type: "worker_turn_started", compact: true }) +
+          serializeWorkerMsg({
+            type: "worker_control_response",
+            requestId: compact.requestId,
+            action: "compact",
+            success: true,
+          }),
+      );
+      await vi.waitFor(() =>
+        expect(JSON.parse(relay.raw.at(-1)!)).toMatchObject({
+          type: "session_compact_response",
+          success: true,
+        }),
+      );
+      expect(session.state).toBe("compacting");
+      acceptedSocket?.write(
+        serializeWorkerMsg({
+          type: "worker_event",
+          seq: 4,
+          event: {
+            type: provider + "_acp",
+            method: "session/prompt/result",
+            params: { compact: true, response: { stopReason: "end_turn" } },
+          },
+        }),
+      );
+      await vi.waitFor(() => expect(onTurnResult).toHaveBeenCalledTimes(1));
+      expect(session.state).toBe("idle");
+      expect(relay.envelopes).toMatchObject([
+        { type: "assistant_message", payload: { role: "system", text: "上下文已压缩" } },
+      ]);
+      expect(JSON.parse(relay.raw.at(-1)!)).toMatchObject({ type: "turn_result", success: true });
+      expect(relay.sendEnvelope.mock.invocationCallOrder[0]).toBeLessThan(
+        relay.sendRaw.mock.invocationCallOrder.at(-1)!,
+      );
+      advertise(false);
+      await vi.waitFor(() =>
+        expect(setSessionControls).toHaveBeenCalledWith("s1", { models: [], canCompact: false }),
+      );
+      registry.requestControl(compact);
+      expect(JSON.parse(relay.raw.at(-1)!)).toMatchObject({
+        type: "session_compact_response",
+        success: false,
+      });
+    },
+  );
 });

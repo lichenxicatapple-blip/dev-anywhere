@@ -1,7 +1,7 @@
 // 命令列表缓存：slash command 列表和更新时间
 import { create } from "zustand";
 import { devtools } from "zustand/middleware";
-import type { CommandEntry } from "@dev-anywhere/shared";
+import { isControlSlashCommand, type CommandEntry } from "@dev-anywhere/shared";
 
 interface CommandStoreState {
   commands: CommandEntry[];
@@ -29,14 +29,17 @@ export const useCommandStore = create<CommandStoreState>()(
           lastUpdated: Date.now(),
         })),
 
-      setSessionCommands: (sessionId, commands) =>
+      setSessionCommands: (sessionId, entries) => {
+        // Older proxies can still advertise terminal-only builtins.
+        const commands = entries.filter((entry) => !isControlSlashCommand(entry.name));
         set((state) => ({
           commandsBySessionId: {
             ...state.commandsBySessionId,
             [sessionId]: commands,
           },
           ...(state.activeSessionId === sessionId ? { commands, lastUpdated: Date.now() } : {}),
-        })),
+        }));
+      },
       clear: () =>
         set({
           commands: [],

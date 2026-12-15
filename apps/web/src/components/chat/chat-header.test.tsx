@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { uploadFile, toastError, toastInfo, toastLoading, toastSuccess, sendRawSpy, wakeLockState } =
@@ -18,8 +18,13 @@ const { uploadFile, toastError, toastInfo, toastLoading, toastSuccess, sendRawSp
     },
   }));
 
+const { updateSessionModel, compactSession } = vi.hoisted(() => ({
+  updateSessionModel: vi.fn(),
+  compactSession: vi.fn(),
+}));
+
 vi.mock("@/hooks/use-relay-setup", () => ({
-  relayClientRef: { uploadFile },
+  relayClientRef: { uploadFile, updateSessionModel, compactSession },
   wsManagerRef: null,
 }));
 
@@ -47,9 +52,12 @@ vi.mock("@/hooks/use-media-query", () => ({
 vi.mock("@/hooks/use-screen-wake-lock", () => ({
   useScreenWakeLockScope: () => wakeLockState,
 }));
+import { useSessionControlsStore } from "@/stores/session-controls-store";
+import { createChatMessageHandler } from "@/services/chat-dispatcher";
 import { ChatHeader } from "./chat-header";
 import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
 import { useAppStore } from "@/stores/app-store";
+import { useChatStore } from "@/stores/chat-store";
 import { useFileStore } from "@/stores/file-store";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 
@@ -60,6 +68,9 @@ describe("ChatHeader PTY upload menu", () => {
     useFileStore.setState({ homePath: "/Users/dev" });
     sessionStorage.clear();
     window.history.replaceState({}, "", "/");
+    useSessionControlsStore.getState().clear();
+    updateSessionModel.mockReset();
+    compactSession.mockReset();
     uploadFile.mockReset();
     uploadFile.mockResolvedValue({
       sessionId: "s1",
@@ -893,6 +904,221 @@ describe("ChatHeader PTY upload menu", () => {
       ],
     });
   }
+
+  const modelControls = {
+    models: [
+      { id: "a", label: "Astra", reasoningEfforts: [{ value: "high", label: "High" }] },
+      {
+        id: "b",
+        label: "Beta",
+        reasoningEfforts: [
+          { value: "low", label: "Low" },
+          { value: "medium", label: "Medium" },
+        ],
+        defaultReasoningEffort: "medium",
+      },
+      { id: "c", label: "Gamma" },
+    ],
+    currentModelId: "a",
+    currentReasoningEffort: "high",
+    canCompact: true,
+  };
+
+  async function openMenu() {
+    fireEvent.keyDown(screen.getByRole("button", { name: "会话操作" }), { key: "Enter" });
+    await screen.findByRole("menu");
+  }
+
+  it.each(["pointer", "keyboard"])("opens the slider with the %s focus style", async (mode) => {
+    setJsonSession();
+    useSessionControlsStore.getState().setControls("s1", {
+      ...modelControls,
+      currentModelId: "b",
+      currentReasoningEffort: "medium",
+    });
+    render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+    await openMenu();
+    const item = screen.getByRole("menuitem", { name: /模型.*Beta/ });
+    if (mode === "keyboard") fireEvent.keyDown(item, { key: "Enter" });
+    else fireEvent.click(item, { detail: 1 });
+    const slider = await screen.findByRole("slider", { name: "思考强度" });
+    expect(slider).toHaveFocus();
+    if (mode === "keyboard") expect(slider).toHaveClass("focus:ring-2");
+    else expect(slider).not.toHaveClass("focus:ring-2");
+  });
+
+  it("applies each selection immediately and shows localized model summaries", async () => {
+    setJsonSession();
+    useSessionControlsStore.getState().setControls("s1", modelControls);
+    updateSessionModel.mockImplementation(async (_id, currentModelId, currentReasoningEffort) => ({
+      ...modelControls,
+      currentModelId,
+      currentReasoningEffort,
+    }));
+    render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+    await openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /模型.*Astra.*高/ }));
+    await screen.findByRole("dialog", { name: "选择模型" });
+    expect(screen.queryByRole("slider")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Beta" }));
+    expect(updateSessionModel).toHaveBeenCalledExactlyOnceWith("s1", "b", "medium");
+    const slider = await screen.findByRole("slider", { name: "思考强度" });
+    expect(slider).toHaveAttribute("aria-valuetext", "中");
+    await waitFor(() => expect(slider).toHaveAttribute("aria-disabled", "false"));
+    await act(async () => fireEvent.keyDown(slider, { key: "ArrowLeft" }));
+    expect(updateSessionModel).toHaveBeenLastCalledWith("s1", "b", "low");
+    expect(slider).toHaveAttribute("aria-valuetext", "低");
+    fireEvent.keyDown(slider, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await openMenu();
+    expect(screen.getByRole("menuitem", { name: /模型.*Beta.*低/ })).toBeVisible();
+  });
+
+  it.each([false, true])(
+    "switches plain models immediately and only rolls back its own preview (push: %s)",
+    async (pushed) => {
+      setJsonSession();
+      const store = useSessionControlsStore.getState;
+      store().setControls("s1", modelControls);
+      let fail!: (error: Error) => void;
+      updateSessionModel.mockImplementation(
+        () =>
+          new Promise((_, reject) => {
+            fail = reject;
+          }),
+      );
+      render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+      await openMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: /模型.*Astra/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "Gamma" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(updateSessionModel).toHaveBeenCalledExactlyOnceWith("s1", "c", undefined);
+      expect(store().bySessionId.s1?.currentModelId).toBe("c");
+      const latest = pushed
+        ? { ...modelControls, currentModelId: "b", currentReasoningEffort: "low" }
+        : modelControls;
+      if (pushed) act(() => store().setControls("s1", latest));
+      await act(async () => fail(new Error("切换失败")));
+      expect(store().bySessionId.s1).toBe(latest);
+      expect(toastError).toHaveBeenCalledExactlyOnceWith("切换失败");
+    },
+  );
+
+  it("only exposes reported capabilities in JSON mode and shows Claude's resolved label", async () => {
+    setJsonSession();
+    const view = render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+    await openMenu();
+    expect(screen.queryByRole("menuitem", { name: /模型/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /压缩上下文/ })).toBeNull();
+    act(() =>
+      useSessionControlsStore.getState().setControls("s1", {
+        models: [{ id: "default", label: "默认" }],
+        currentModelId: "default",
+        resolvedModelLabel: "claude-sonnet",
+        canCompact: false,
+      }),
+    );
+    expect(screen.getByRole("menuitem", { name: /模型.*默认.*claude-sonnet/ })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /压缩上下文/ })).toBeNull();
+    view.rerender(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="pty" />);
+    expect(screen.queryByRole("menuitem", { name: /模型/ })).toBeNull();
+  });
+
+  it.each(["working", "offline", "disconnected"] as const)(
+    "disables both controls while %s",
+    async (state) => {
+      setJsonSession();
+      if (state === "working") useSessionStore.getState().updateSessionState("s1", "working");
+      else
+        useAppStore.setState(state === "offline" ? { proxyOnline: false } : { connected: false });
+      useSessionControlsStore.getState().setControls("s1", modelControls);
+      render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+      await openMenu();
+      expect(screen.getByRole("menuitem", { name: /模型/ })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(screen.getByRole("menuitem", { name: /压缩上下文/ })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+    },
+  );
+
+  it("enters compacting only on acknowledgement and returns to idle on turn_result", async () => {
+    setJsonSession();
+    useSessionControlsStore.getState().setControls("s1", { models: [], canCompact: true });
+    render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+    await openMenu();
+    expect(screen.queryByRole("menuitem", { name: /模型/ })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "压缩上下文" }));
+    await waitFor(() =>
+      expect(toastLoading).toHaveBeenCalledWith("正在压缩上下文...", { id: "compact-s1" }),
+    );
+    expect(compactSession).toHaveBeenCalledWith("s1");
+    expect(useSessionStore.getState().sessions[0].state).toBe("compacting");
+    await openMenu();
+    expect(screen.getByRole("menuitem", { name: "正在压缩上下文…" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    act(() =>
+      createChatMessageHandler(null)({
+        type: "turn_result",
+        sessionId: "s1",
+        success: true,
+        isError: false,
+      }),
+    );
+    expect(useSessionStore.getState().sessions[0].state).toBe("idle");
+    expect(toastSuccess).toHaveBeenCalledWith("上下文压缩完成", { id: "compact-s1" });
+  });
+
+  it("does not resurrect an already completed compact request on late acknowledgement", async () => {
+    setJsonSession();
+    useSessionControlsStore.getState().setControls("s1", modelControls);
+    compactSession.mockImplementation(async () => {
+      createChatMessageHandler(null)({
+        type: "turn_result",
+        sessionId: "s1",
+        success: true,
+        isError: false,
+      });
+    });
+    render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+    await openMenu();
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "压缩上下文" })));
+    expect(compactSession).toHaveBeenCalledWith("s1");
+    expect(toastLoading).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().sessions[0].state).toBe("idle");
+  });
+
+  it("shows only the terminal toast when a compact failure precedes the rejected request", async () => {
+    setJsonSession();
+    useChatStore.getState().clearSession("s1");
+    useSessionControlsStore.getState().setControls("s1", modelControls);
+    compactSession.mockImplementation(async () => {
+      useSessionStore.getState().updateSessionState("s1", "compacting");
+      createChatMessageHandler(null)({
+        type: "turn_result",
+        sessionId: "s1",
+        success: false,
+        isError: true,
+        compactStartFailed: true,
+        result: "上下文压缩失败：unsupported",
+      });
+      throw new Error("unsupported");
+    });
+    render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+    await openMenu();
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "压缩上下文" })));
+    expect(toastError).toHaveBeenCalledExactlyOnceWith("上下文压缩失败：unsupported", {
+      id: "compact-s1",
+    });
+    expect(useChatStore.getState().bySessionId.s1.messages).toEqual([]);
+    expect(toastLoading).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().sessions[0].state).toBe("idle");
+  });
 
   it("shows screen wake lock as controlled while Voice Pilot is running", async () => {
     setJsonSession();

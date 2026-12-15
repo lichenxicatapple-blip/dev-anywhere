@@ -338,12 +338,15 @@ export async function startService(options?: ServiceOptions): Promise<void> {
 
   // WorkerRegistry 建在 relay 之后、listener 之前；构造期订阅 envelope_dropped 事件
   const workerRegistry = new WorkerRegistry({
+    hookEventRouter: hookRuntime.hookEventRouter,
     sessionManager,
     permissionBroker,
     relayConnection,
     jsonObserver,
     touchSessionActivity: eventBridge.touchSessionActivity,
     getProviderEnv,
+    setSessionControls: (sessionId, controls) =>
+      controlHandlers.setSessionControls(sessionId, controls),
     setProviderCommands: (sessionId, commands) =>
       controlHandlers.setProviderCommands(sessionId, commands),
   });

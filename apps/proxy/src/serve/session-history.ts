@@ -8,6 +8,7 @@ import {
   type SessionHistoryMessage,
 } from "@dev-anywhere/shared";
 import { collectJsonlFiles, collectFilesNamed } from "./history/files.js";
+import { acpHistoryMessage, COMPACT_HISTORY_MARKER } from "./history/compact.js";
 import { readAntigravityMessages } from "./history/acp.js";
 import { readCursorConversationRecords } from "./history/cursor.js";
 import { readGrokHistoryMessages } from "./history/grok.js";
@@ -39,6 +40,7 @@ interface ExtractedMessage {
     id?: string;
     turnId?: string;
     phase?: string;
+    skillInput?: string;
   };
 }
 type ExtractedHistoryItem =
@@ -64,7 +66,6 @@ const HISTORY_READ_CHUNK_BYTES = 64 * 1024;
 const HISTORY_CURSOR_PREFIX = "b:";
 const CURSOR_INDEX_PREFIX = "i:";
 const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
-const COMPACT_HISTORY_MARKER = "上下文已压缩";
 
 function normalizeHistoryPageLimit(limit: unknown): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return DEFAULT_HISTORY_PAGE_LIMIT;
@@ -807,7 +808,7 @@ function collectCursorHistoryMessages(records: unknown[]): UnpositionedSessionMe
       if (item.message.role === "activity") {
         toolMessageIndexes.set(item.message.toolId, messages.length);
       }
-      messages.push(item.message);
+      messages.push(acpHistoryMessage(item.message));
     }
   }
   return messages;
@@ -841,6 +842,33 @@ async function readCursorSessionMessagesPage(
   return pageIndexedHistoryMessages(messages, options);
 }
 
+// Only our slash picker writes this placeholder alongside a structured skill.
+// Leave ordinary shell variables and native Codex $skill messages untouched.
+function codexSlashInput(content: unknown, text: string): string | undefined {
+  if (!Array.isArray(content) || !text.startsWith("$")) return;
+  const token = text.match(/^\$(\S+)/u)?.[1];
+  if (
+    !token ||
+    !content.some((block) => {
+      const skill = asRecord(block);
+      return skill?.type === "skill" && skill.name === token;
+    })
+  )
+    return;
+  const elements = asRecord(content[0])?.text_elements;
+  if (!Array.isArray(elements)) return;
+  const first = asRecord(elements[0]);
+  const range = asRecord(first?.byte_range ?? first?.byteRange);
+  const original = "/" + token;
+  if (
+    first?.placeholder === original &&
+    range?.start === 0 &&
+    range.end === Buffer.byteLength(original)
+  ) {
+    return "/" + text.slice(1);
+  }
+}
+
 function extractCodexMessage(
   payload: Record<string, unknown>,
   source: "response_item" | "event_msg",
@@ -849,11 +877,20 @@ function extractCodexMessage(
 ): ExtractedHistoryItem[] {
   const role = payload.role;
   if (role !== "user" && role !== "assistant") return [];
+  const metadata = asRecord(payload.internal_chat_message_metadata_passthrough);
+  const kinds = metadata?.content_item_kinds;
   const texts =
     typeof payload.content === "string"
       ? [payload.content]
       : Array.isArray(payload.content)
-        ? payload.content.flatMap((value) => {
+        ? payload.content.flatMap((value, index) => {
+            // Codex also records injected SKILL.md instructions as a user response_item.
+            if (
+              role === "user" &&
+              Array.isArray(kinds) &&
+              kinds[index] === "skills.selected_skill_instructions"
+            )
+              return [];
             const block = asRecord(value);
             return block &&
               (block.type === "input_text" ||
@@ -871,14 +908,16 @@ function extractCodexMessage(
     .filter(Boolean)
     .join("\n");
   if (!text) return [];
-  const metadata = asRecord(payload.internal_chat_message_metadata_passthrough);
   const messageTurnId = turnId ?? metadata?.turn_id;
+  const display =
+    role === "user" && source === "event_msg" ? codexSlashInput(payload.content, text) : undefined;
   return [
     {
       kind: "message",
-      message: { role, text, ...(timestamp !== undefined ? { timestamp } : {}) },
+      message: { role, text: display ?? text, ...(timestamp !== undefined ? { timestamp } : {}) },
       codex: {
         source,
+        ...(display ? { skillInput: text } : {}),
         ...(typeof payload.id === "string" ? { id: payload.id } : {}),
         ...(typeof messageTurnId === "string" ? { turnId: messageTurnId } : {}),
         ...(typeof payload.phase === "string" ? { phase: payload.phase } : {}),
@@ -900,12 +939,20 @@ function mergeCodexMessageCopies(
   const a = first?.codex;
   const b = second?.codex;
   if (!first || !second || !a || !b || a.source === b.source) return undefined;
-  if (first.message.role !== second.message.role || first.message.text !== second.message.text) {
+  if (
+    first.message.role !== second.message.role ||
+    (a.skillInput ?? first.message.text) !== (b.skillInput ?? second.message.text)
+  ) {
     return undefined;
   }
   if (a.turnId && b.turnId && a.turnId !== b.turnId) return undefined;
   if (a.phase && b.phase && a.phase !== b.phase) return undefined;
 
+  // The adjacent response_item contains only the expanded $skill text. Its timestamp can
+  // differ by a millisecond from the matching UserMessage, which carries the original token.
+  if (a.turnId && a.turnId === b.turnId && (a.skillInput || b.skillInput)) {
+    return a.skillInput ? first : second;
+  }
   const sameTimestamp =
     first.message.timestamp !== undefined && first.message.timestamp === second.message.timestamp;
   // Current UserMessage events have a different ID from their response_item copy, but

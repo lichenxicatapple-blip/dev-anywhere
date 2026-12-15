@@ -1,3 +1,4 @@
+import { acpHistoryMessage } from "./compact.js";
 import { homedir } from "node:os";
 import type { SessionHistoryMessage } from "@dev-anywhere/shared";
 import { AcpRpcError, AcpSession } from "../../providers/acp-session.js";
@@ -62,7 +63,7 @@ export async function readAntigravityMessages(
       if (params.sessionId !== sessionId) return;
       const update = asRecord(params.update);
       const type = update?.sessionUpdate;
-      if (type === "tool_call") chunkRole = undefined;
+      if (type === "tool_call" || type === "turn_completed") chunkRole = undefined;
       if (type !== "user_message_chunk" && type !== "agent_message_chunk") return;
       const content = asRecord(update?.content);
       if (content?.type !== "text" || typeof content.text !== "string" || !content.text) return;
@@ -77,5 +78,5 @@ export async function readAntigravityMessages(
     },
   });
   await client.loadHistory(sessionId);
-  return messages;
+  return messages.map(acpHistoryMessage);
 }

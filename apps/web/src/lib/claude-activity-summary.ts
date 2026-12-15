@@ -1,3 +1,9 @@
+import {
+  getToolQuestions,
+  summarizeQuestions,
+  type CursorAnswer,
+  type CursorPrompt,
+} from "@dev-anywhere/shared";
 import type { ChatActivityDetail } from "./chat-activity-detail";
 export { summarizeToolActivity as summarizeClaudeToolActivity } from "@dev-anywhere/shared";
 
@@ -174,10 +180,64 @@ function compactDetails(
   return details.filter((item): item is ClaudeToolActivityDetail => item !== null);
 }
 
+type QuestionPrompt = Extract<CursorPrompt, { type: "ask_question" }>;
+type QuestionAnswer = Extract<CursorAnswer, { type: "ask_question" }>;
+
+function questionDetails(
+  questions: readonly {
+    prompt: string;
+    header?: string;
+    options: readonly { label: string; description?: string }[];
+  }[],
+  answers?: string[],
+): ChatActivityDetail[] {
+  return questions.flatMap(({ prompt, header, options }, index) => {
+    const details: ChatActivityDetail[] = [];
+    if (questions.length > 1) {
+      const title = `问题 ${index + 1}${header ? `（${header}）` : ""}`;
+      details.push({ title, content: prompt });
+    }
+    if (answers) {
+      details.push({ title: "你的回答", content: answers[index] });
+    } else if (options.length) {
+      const content = options
+        .map(
+          ({ label, description }, i) =>
+            `${i + 1}. ${label}${description ? `  ${description}` : ""}`,
+        )
+        .join("\n");
+      details.push({ title: "选项", content });
+    }
+    return details;
+  });
+}
+
+export function getQuestionActivity(prompt: QuestionPrompt, answer?: QuestionAnswer) {
+  const answers =
+    answer &&
+    prompt.questions.map((question) => {
+      if (answer.outcome !== "answered") return "已跳过";
+      const entry = answer.answers?.find((item) => item.questionId === question.id);
+      if (!entry || (!entry.selectedOptionIds.length && !entry.freeText?.trim())) return "已跳过";
+      if (question.secret) return "••••••";
+      const labels = entry.selectedOptionIds.flatMap(
+        (id) => question.options.find((option) => option.id === id)?.label ?? [],
+      );
+      if (entry.freeText?.trim()) labels.push(entry.freeText.trim());
+      return labels.join("、") || "已跳过";
+    });
+  return {
+    text: summarizeQuestions(prompt.questions),
+    details: questionDetails(prompt.questions, answers),
+  };
+}
+
 export function getClaudeToolActivityDetails(
   toolName: string,
   input: Record<string, unknown>,
 ): ClaudeToolActivityDetail[] {
+  const questions = getToolQuestions(toolName, input);
+  if (questions) return questionDetails(questions);
   switch (toolName) {
     case "Write":
       return compactDetails([replacementDetail("新增内容", "", input.content)]);

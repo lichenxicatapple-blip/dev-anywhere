@@ -29,6 +29,7 @@ import type {
   RelayClientInfo,
   RelayControlMessage,
   RelayUploadReason,
+  SessionControlsState,
   TerminalShellOption,
   TunnelProvider,
   VoiceConfigUpdate,
@@ -68,7 +69,7 @@ export interface IndexedQuestionApproval {
     cursorAnswer: {
       type: "ask_question";
       outcome: "answered";
-      answers: Record<string, { selectedOptionIds: string[] }>;
+      answers: Record<string, { selectedOptionIds: string[]; freeText?: string }>;
     };
   };
 }
@@ -102,9 +103,10 @@ type SessionHistoryPage = {
   before?: string;
 };
 type AgentStatusSnapshot = Array<{ sessionId: string; payload: AgentStatusPayload }>;
-type SessionResourcesSnapshot = {
+export type SessionResourcesSnapshot = {
   sessionId: string;
   commands: CommandEntry[];
+  controls?: SessionControlsState;
   groups: FileTreeGroup[];
 } & RequestError;
 type RemoteFileUrlResponse = Extract<RelayControlMessage, { type: "remote_file_url_response" }>;
@@ -1726,6 +1728,49 @@ export class RelayClient {
     ).then((resp) => resp.statuses);
   }
 
+  async updateSessionModel(
+    sessionId: string,
+    modelId: string,
+    reasoningEffort?: string,
+    timeoutMs = 30_000,
+  ): Promise<SessionControlsState | undefined> {
+    const requestId = nextRequestId("session-model");
+    const response = await this.waitForMessage(
+      (msg): msg is Extract<RelayControlMessage, { type: "session_model_update_response" }> =>
+        msg.type === "session_model_update_response" &&
+        msg.requestId === requestId &&
+        msg.sessionId === sessionId,
+      () =>
+        this.sendControl({
+          type: "session_model_update",
+          requestId,
+          sessionId,
+          modelId,
+          reasoningEffort,
+        }),
+      "切换模型超时",
+      timeoutMs,
+      requestId,
+    );
+    if (!response.success) throw new Error(response.error || "切换模型失败");
+    return response.controls;
+  }
+
+  async compactSession(sessionId: string, timeoutMs = 30_000): Promise<void> {
+    const requestId = nextRequestId("session-compact");
+    const response = await this.waitForMessage(
+      (msg): msg is Extract<RelayControlMessage, { type: "session_compact_response" }> =>
+        msg.type === "session_compact_response" &&
+        msg.requestId === requestId &&
+        msg.sessionId === sessionId,
+      () => this.sendControl({ type: "session_compact_request", requestId, sessionId }),
+      "请求压缩上下文超时",
+      timeoutMs,
+      requestId,
+    );
+    if (!response.success) throw new Error(response.error || "压缩上下文失败");
+  }
+
   requestSessionResources(
     sessionId: string,
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -1750,6 +1795,7 @@ export class RelayClient {
     ).then((resp) => ({
       sessionId: resp.sessionId,
       commands: resp.commands,
+      controls: resp.controls,
       groups: resp.groups,
       error: resp.error,
       errorCode: resp.errorCode,

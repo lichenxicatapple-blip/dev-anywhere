@@ -60,7 +60,7 @@ function redactDiagnosticLine(line: string, home: string): string {
     .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
     .replace(
-      /((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)\s*[:=]\s*)["']?[^\s,"'}]+["']?/gi,
+      /((?:api[_-]?key|access[_-]?token|auth[_-]?token|\btoken|password|secret)\s*[:=]\s*)["']?[^\s,"'}]+["']?/gi,
       "$1[REDACTED]",
     )
     .replace(/(https?:\/\/[^\s:/@]+:)[^\s/@]+@/gi, "$1[REDACTED]@")

@@ -13,7 +13,8 @@ import {
 } from "react";
 import { Headphones, ImageIcon, Paperclip, Upload } from "lucide-react";
 import { VisuallyHidden } from "radix-ui";
-import { isCompactCommandText, type CommandEntry } from "@dev-anywhere/shared";
+import { useCommandStore } from "@/stores/command-store";
+import type { CommandEntry } from "@dev-anywhere/shared";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -87,16 +88,16 @@ export function InputBar({ sessionId }: InputBarProps) {
   const pendingApprovals = slice.pendingApprovals;
   const hasPendingApproval = pendingApprovals.some((a) => a.status === "pending");
 
-  const pickerMode = detectPickerMode(value);
+  const hasCommands = useCommandStore(
+    (state) => state.activeSessionId === sessionId && state.commands.length > 0,
+  );
+  const detectedMode = detectPickerMode(value);
+  const pickerMode = detectedMode === "slash" && !hasCommands ? "none" : detectedMode;
   const sendDisabled = computeSendDisabled(isBusy, pendingApprovals);
   const attachmentsUploading = slice.pendingAttachmentUploads > 0;
   const canSend = !attachmentsUploading && !sendDisabled && submissionText !== "";
   const canQueue =
-    !attachmentsUploading &&
-    isWorking &&
-    !hasPendingApproval &&
-    submissionText !== "" &&
-    !isCompactCommandText(submissionText);
+    !attachmentsUploading && isWorking && !hasPendingApproval && submissionText !== "";
 
   // 已插入的原子片段 (slash 命令 / @<路径>), 用于 backspace 整体删除
   const [insertedMentions, setInsertedMentions] = useState<string[]>([]);
@@ -186,7 +187,7 @@ export function InputBar({ sessionId }: InputBarProps) {
       // IME 组合输入中 (中日韩输入法候选栏), Enter 语义是"确认候选", 让输入法消化
       // 不拦截, 也不 preventDefault, 避免把候选残留在 textarea 里同时又发送
       if (e.nativeEvent.isComposing) return;
-      if (pickerMode === "none" && submitOnPlainEnter) {
+      if (pickerMode !== "file" && submitOnPlainEnter) {
         e.preventDefault();
         submitDraft();
       }

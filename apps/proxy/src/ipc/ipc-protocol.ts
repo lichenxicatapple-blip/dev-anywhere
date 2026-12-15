@@ -2,6 +2,8 @@ import { z } from "zod";
 import {
   ControlErrorCode,
   ApprovalOptionSchema,
+  SessionControlsStateSchema,
+  CommandEntrySchema,
   CursorAnswerSchema,
   CursorPromptSchema,
   encodeBinaryFrame,
@@ -236,6 +238,31 @@ export const WorkerMessageSchema = z.discriminatedUnion("type", [
     sessionId: z.string().min(1),
     provider: z.enum(providerValues),
     pid: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    capabilities: z.object({ sessionControls: z.boolean().optional() }).optional(),
+  }),
+
+  z.object({
+    type: z.literal("worker_controls_push"),
+    controls: SessionControlsStateSchema,
+    commands: z.array(CommandEntrySchema).optional(),
+  }),
+  z.object({
+    type: z.literal("worker_control_response"),
+    requestId: z.string().min(1),
+    action: z.enum(["set_model", "compact"]),
+    success: z.boolean(),
+    controls: SessionControlsStateSchema.optional(),
+    error: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("worker_set_model"),
+    requestId: z.string().min(1),
+    modelId: z.string().min(1),
+    reasoningEffort: z.string().min(1).optional(),
+  }),
+  z.object({
+    type: z.literal("worker_compact"),
+    requestId: z.string().min(1),
   }),
 
   // serve → worker: the worker also rejects a daemon from another IPC generation.
@@ -295,6 +322,13 @@ export const WorkerMessageSchema = z.discriminatedUnion("type", [
   // worker → serve: provider 真正开始执行一个排队中的 turn（区别于仅接收输入）。
   z.object({
     type: z.literal("worker_turn_started"),
+    compact: z.boolean().optional(),
+  }),
+
+  z.object({
+    type: z.literal("worker_approval_cancelled"),
+    requestId: z.string(),
+    reason: z.string().optional(),
   }),
 
   // worker → serve: 工具审批请求

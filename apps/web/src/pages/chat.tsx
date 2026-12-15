@@ -38,8 +38,7 @@ import {
   resolveChatStatusState,
   shouldShowPtyApprovalHint,
 } from "./chat-status";
-import { useCommandStore } from "@/stores/command-store";
-import { useFileStore } from "@/stores/file-store";
+import { applySessionResources } from "@/services/resource-dispatcher";
 import { useChatCommandSession } from "./use-chat-command-session";
 
 export function ChatPage() {
@@ -181,17 +180,11 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
     if (routeSessionEnded) return;
     const relay = relayClientRef;
     if (!relay) return;
+    let cancelled = false;
     void relay
       .requestSessionResources(id)
       .then((resources) => {
-        useCommandStore.getState().setSessionCommands(resources.sessionId, resources.commands);
-        const fileStore = useFileStore.getState();
-        fileStore.clearTree();
-        if (resources.groups.length === 0) return;
-        fileStore.setCwd(resources.groups[0].path);
-        for (const group of resources.groups) {
-          fileStore.setDirEntries(group.path, group.entries);
-        }
+        if (!cancelled) applySessionResources(resources);
       })
       .catch((err: unknown) => {
         console.error("[chat] requestSessionResources failed", { sessionId: id }, err);
@@ -199,6 +192,7 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
     void relay
       .requestAgentStatuses(id)
       .then((statuses) => {
+        if (cancelled) return;
         const sessionStore = useSessionStore.getState();
         for (const status of statuses) {
           sessionStore.setAgentStatus(status.sessionId, status.payload);
@@ -207,7 +201,10 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
       .catch((err: unknown) => {
         console.error("[chat] requestAgentStatuses failed", { sessionId: id }, err);
       });
-  }, [id, connected, proxyOnline, routeSessionEnded, isTerminalSession]);
+    return () => {
+      cancelled = true;
+    };
+  }, [id, connected, proxyOnline, selectedProxyId, routeSessionEnded, isTerminalSession]);
 
   // session 通过任何路径被终止 (用户主动终止 / 子进程退出广播) 后清掉上次 chat 路由记录,
   // 否则下次冷启动还会自动跳到一个已经不存在的 sessionId, 体验上多走一步。

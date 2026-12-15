@@ -3,7 +3,8 @@ import type { CommandEntry } from "@dev-anywhere/shared";
 import { useCommandStore } from "@/stores/command-store";
 import { useAppStore } from "@/stores/app-store";
 import { useFileStore } from "@/stores/file-store";
-import { dispatchResourceMessage } from "./resource-dispatcher";
+import { useSessionControlsStore } from "@/stores/session-controls-store";
+import { applySessionResources, dispatchResourceMessage } from "./resource-dispatcher";
 
 const unavailableAgentCli = {
   claude: { available: false },
@@ -20,6 +21,7 @@ function command(name: string): CommandEntry {
 
 describe("resource-dispatcher", () => {
   beforeEach(() => {
+    useSessionControlsStore.getState().clear();
     useCommandStore.setState(useCommandStore.getInitialState(), true);
     useFileStore.setState(useFileStore.getInitialState(), true);
     useAppStore.setState(useAppStore.getInitialState(), true);
@@ -97,6 +99,39 @@ describe("resource-dispatcher", () => {
 
     expect(useCommandStore.getState().commands.map((entry) => entry.name)).toEqual(["/s1"]);
     expect(useCommandStore.getState().commandsBySessionId.s2[0].name).toBe("/s2");
+  });
+
+  it("applies scoped model snapshots and live updates independently of other sessions", () => {
+    const controls = { models: [{ id: "a", label: "A" }], canCompact: true };
+    const snapshot = {
+      sessionId: "s1",
+      commands: [command("/help"), command("/review")],
+      groups: [],
+    };
+    applySessionResources({ ...snapshot, controls });
+    expect(useCommandStore.getState().commandsBySessionId.s1).toEqual([command("/review")]);
+    dispatchResourceMessage({
+      type: "session_controls_push",
+      sessionId: "s2",
+      controls: { models: [], canCompact: false },
+    });
+    dispatchResourceMessage({
+      type: "session_controls_push",
+      sessionId: "s1",
+      controls: { ...controls, currentModelId: "a" },
+    });
+    expect(useSessionControlsStore.getState().bySessionId).toEqual({
+      s1: { ...controls, currentModelId: "a" },
+      s2: { models: [], canCompact: false },
+    });
+    dispatchResourceMessage({
+      type: "session_resources_response",
+      requestId: "unmatched",
+      ...snapshot,
+    });
+    expect(useSessionControlsStore.getState().bySessionId.s1?.currentModelId).toBe("a");
+    applySessionResources(snapshot);
+    expect(useSessionControlsStore.getState().bySessionId.s1).toBeUndefined();
   });
 
   it("updates the visible list when a scoped push belongs to the active session", () => {

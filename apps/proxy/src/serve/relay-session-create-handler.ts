@@ -544,11 +544,7 @@ export class RelaySessionCreateHandler {
       { sessionId: session.id, cwd: options.sessionCwd },
       "JSON session created via relay",
     );
-    if (
-      options.provider !== "kimi" &&
-      options.provider !== "antigravity" &&
-      options.provider !== "grok"
-    ) {
+    if (options.provider === "claude") {
       this.deps.controlHandlers.pushCommandList(session.id, options.sessionCwd);
     }
     this.deps.broadcastSessionSync();
@@ -729,9 +725,7 @@ export class RelaySessionCreateHandler {
         ptyOwner: "proxy-hosted",
       }),
     );
-    // Command discovery currently reads Claude's built-ins and ~/.claude commands.
-    // Do not present that provider-specific list inside a Kimi terminal.
-    if (provider === "claude" || provider === "codex") {
+    if (provider === "claude") {
       this.deps.controlHandlers.pushCommandList(session.id, cwd);
     }
     this.deps.controlHandlers.pushFileTree(session.id, cwd);

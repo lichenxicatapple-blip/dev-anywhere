@@ -1,10 +1,7 @@
-import { useState } from "react";
-import type { CursorAnswer, CursorPrompt } from "@dev-anywhere/shared";
+import { usePromptAnswer } from "./use-prompt-answer";
+import type { CursorPrompt } from "@dev-anywhere/shared";
 import type { ToolApprovalRequest } from "@/stores/chat-store";
-import { relayClientRef } from "@/hooks/use-relay-setup";
 import { Button } from "@/components/ui/button";
-import { useAppStore } from "@/stores/app-store";
-import { toast } from "@/components/toast";
 import { MarkdownView } from "./markdown-view";
 import { cn } from "@/lib/utils";
 
@@ -21,47 +18,18 @@ function isCreatePlan(
 
 export function CursorCreatePlanCard({ approval, sessionId }: CursorCreatePlanCardProps) {
   const prompt = isCreatePlan(approval.cursorPrompt) ? approval.cursorPrompt : null;
-  const [acted, setActed] = useState(false);
-  const transportReady = useAppStore((state) => state.connected && state.proxyOnline);
-  const isResolved = approval.status !== "pending";
-
-  function send(answer: CursorAnswer): void {
-    if (acted || isResolved) return;
-    const relay = relayClientRef;
-    if (!relay) return;
-    if (!transportReady) {
-      toast.warning("连接恢复后再审批");
-      return;
-    }
-    const deny = answer.outcome !== "accepted";
-    const sent = deny
-      ? relay.sendControl({
-          type: "tool_deny",
-          sessionId,
-          payload: { toolId: approval.requestId, cursorAnswer: answer },
-        })
-      : relay.sendControl({
-          type: "tool_approve",
-          sessionId,
-          payload: { toolId: approval.requestId, cursorAnswer: answer },
-        });
-    if (!sent) {
-      toast.warning("连接恢复后再审批");
-      return;
-    }
-    setActed(true);
-  }
+  const { disabled, resolved, send } = usePromptAnswer(approval, sessionId);
 
   if (!prompt) return null;
 
-  if (isResolved) {
+  if (resolved) {
     const color =
       approval.status === "approved" ? "text-[var(--color-status-success)]" : "text-destructive";
     return (
       <div
         data-slot="cursor-create-plan-card"
         data-status={approval.status}
-        className="rounded-md border border-border bg-card px-3 py-2 text-xs"
+        className="rounded-md border border-border bg-card px-3 py-2 text-xs [overflow-wrap:anywhere]"
       >
         <div className={cn("font-medium", color)}>
           {approval.status === "approved" ? "已接受计划" : "已拒绝计划"}
@@ -74,9 +42,9 @@ export function CursorCreatePlanCard({ approval, sessionId }: CursorCreatePlanCa
   return (
     <div
       data-slot="cursor-create-plan-card"
-      className="rounded-md border border-border bg-card px-3 py-3 text-sm"
+      className="min-w-0 rounded-xl border border-border bg-card p-3 text-sm [overflow-wrap:anywhere]"
     >
-      <div className="mb-1 font-medium">{prompt.name || "Cursor 计划"}</div>
+      <div className="mb-1 font-medium">{prompt.name || "执行计划"}</div>
       {prompt.overview ? (
         <div className="mb-2 text-xs text-muted-foreground">{prompt.overview}</div>
       ) : null}
@@ -97,7 +65,7 @@ export function CursorCreatePlanCard({ approval, sessionId }: CursorCreatePlanCa
           variant="ghost"
           size="sm"
           className="h-11 text-destructive hover:bg-destructive/10 hover:text-destructive md:h-8"
-          disabled={acted || !transportReady}
+          disabled={disabled}
           onClick={() => send({ type: "create_plan", outcome: "rejected" })}
         >
           拒绝
@@ -105,7 +73,7 @@ export function CursorCreatePlanCard({ approval, sessionId }: CursorCreatePlanCa
         <Button
           size="sm"
           className="h-11 md:h-8"
-          disabled={acted || !transportReady}
+          disabled={disabled}
           onClick={() => send({ type: "create_plan", outcome: "accepted" })}
         >
           接受计划

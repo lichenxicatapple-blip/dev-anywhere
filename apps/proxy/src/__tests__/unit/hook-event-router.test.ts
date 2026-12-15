@@ -334,4 +334,38 @@ describe("HookEventRouter", () => {
       },
     });
   });
+  it("passes a Claude hook question through the envelope and keeps live provider prompts working on skip", () => {
+    const relay = createRelayConnectionFake();
+    const changeSessionState = vi.fn(() => true);
+    const agentStatusRegistry = new AgentStatusRegistry();
+    const router = new HookEventRouter({
+      relayConnection: relay.relayConnection,
+      agentStatusRegistry,
+      changeSessionState,
+    });
+    const cursorPrompt = {
+      type: "ask_question" as const,
+      questions: [{ id: "q", prompt: "Write?", options: [], allowOther: true }],
+    };
+    router.handle({
+      sessionId: "s",
+      provider: "claude",
+      event: "PermissionRequest",
+      requestId: "rq",
+      payload: { tool_name: "AskUserQuestion" },
+      cursorPrompt,
+    });
+    expect(MessageEnvelopeSchema.parse(relay.envelopes[0])).toMatchObject({
+      type: "tool_use_request",
+      payload: { cursorPrompt },
+    });
+    router.onPermissionResolved("s", "grok", "rq", "deny", {
+      continuesPrompt: true,
+      hasPendingApprovals: true,
+    });
+    expect(changeSessionState).toHaveBeenLastCalledWith("s", SessionState.WAITING_APPROVAL);
+    router.onPermissionResolved("s", "grok", "rq", "deny", { continuesPrompt: true });
+    expect(changeSessionState).toHaveBeenLastCalledWith("s", SessionState.WORKING);
+    expect(agentStatusRegistry.get("s")?.phase).toBe("thinking");
+  });
 });

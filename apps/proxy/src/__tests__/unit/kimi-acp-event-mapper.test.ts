@@ -306,10 +306,12 @@ describe("AcpEventMapper", () => {
       update("available_commands_update", {
         availableCommands: [
           {
-            name: "compact",
-            description: "Compact conversation context",
+            name: "review",
+            description: "Review changes",
             input: { hint: "[instructions]" },
           },
+          { name: "compact" },
+          { name: "/model" },
           { name: "/help", description: "Show help", input: null },
         ],
       }),
@@ -324,12 +326,11 @@ describe("AcpEventMapper", () => {
       sessionId: "s1",
       commands: [
         {
-          name: "/compact",
-          description: "Compact conversation context",
+          name: "/review",
+          description: "Review changes",
           argumentHint: "[instructions]",
           source: "kimi",
         },
-        { name: "/help", description: "Show help", source: "kimi" },
       ],
     });
     expect(first.completeAssistant).toBe(false);

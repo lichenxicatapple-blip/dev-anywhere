@@ -1,7 +1,12 @@
 import type { Page } from "@playwright/test";
 import { expect } from "@playwright/test";
 import { MESSAGE_ENVELOPE_VERSION, RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
-import type { SessionExitInfo } from "@dev-anywhere/shared";
+import type {
+  SessionExitInfo,
+  CommandEntry,
+  ProviderId,
+  SessionControlsState,
+} from "@dev-anywhere/shared";
 
 // 本地 Vite 默认端口 5173；CI 或外部 relay-served 部署可通过 WEB_BASE_URL 覆盖
 export const BASE_URL = process.env.WEB_BASE_URL ?? "http://localhost:5173";
@@ -83,6 +88,15 @@ declare global {
   }
 }
 
+type FakeSessionResources = Record<
+  string,
+  {
+    provider: ProviderId;
+    commands: CommandEntry[];
+    controls?: SessionControlsState;
+  }
+>;
+
 // 安装一个协议级 Fake Relay。它不是 mock 组件树，而是在浏览器 WebSocket 层模拟
 // relay/proxy 的真实控制消息，让测试像用户一样点 UI，同时避免依赖本机真实 CLI。
 export async function installFakeRelay(
@@ -90,6 +104,7 @@ export async function installFakeRelay(
   options: {
     fileSystemRoots?: Array<{ name: string; path: string }>;
     recentExits?: SessionExitInfo[];
+    resources?: FakeSessionResources;
   } = {},
 ): Promise<void> {
   await page.route("**/health", async (route) => {
@@ -140,11 +155,13 @@ export async function installFakeRelay(
     currentEnvelopeVersion,
     fileSystemRoots,
     recentExits,
+    resources,
   }: {
     currentControlProtocolVersion: number;
     currentEnvelopeVersion: string;
     fileSystemRoots: Array<{ name: string; path: string }>;
     recentExits: SessionExitInfo[];
+    resources: FakeSessionResources;
   }) => {
     if (window.__devAnywhereFakeRelayInstalled) return;
     Object.defineProperty(window, "__devAnywhereFakeRelayInstalled", {
@@ -171,9 +188,9 @@ export async function installFakeRelay(
       sessionId: string;
       kind: "agent" | "terminal";
       name?: string;
-      state: "idle" | "working" | "waiting_approval" | "error" | "terminated";
+      state: "idle" | "working" | "compacting" | "waiting_approval" | "error" | "terminated";
       mode: "pty" | "json";
-      provider: "claude" | "codex" | "kimi" | "cursor";
+      provider: ProviderId;
       ptyOwner?: "local-terminal" | "proxy-hosted";
       lastActive: number;
       cwd: string;
@@ -221,7 +238,7 @@ export async function installFakeRelay(
         cwd: `/home/dev/projects/${sessionId}`,
         state: "idle" as const,
         mode: "json" as const,
-        provider: "claude" as const,
+        provider: resources[sessionId]?.provider ?? ("claude" as const),
         lastActive: now - (index + 3) * 60_000,
       })),
     ];
@@ -1046,6 +1063,38 @@ export async function installFakeRelay(
             this.emitJson(sessionListEnvelope());
             break;
           }
+          case "session_model_update": {
+            const { sessionId, requestId, modelId, reasoningEffort } = msg;
+            if (typeof sessionId !== "string" || typeof modelId !== "string")
+              throw new Error("invalid model request");
+            const controls = resources[sessionId]?.controls;
+            if (!controls?.models.some((model) => model.id === modelId))
+              throw new Error("unsupported model");
+            controls.currentModelId = modelId;
+            controls.currentReasoningEffort =
+              typeof reasoningEffort === "string" ? reasoningEffort : undefined;
+            this.emitJson({ type: "session_controls_push", sessionId, controls });
+            this.emitJson({
+              type: "session_model_update_response",
+              sessionId,
+              requestId,
+              success: true,
+              controls,
+            });
+            break;
+          }
+          case "session_compact_request": {
+            const { sessionId, requestId } = msg;
+            if (typeof sessionId !== "string" || !resources[sessionId]?.controls?.canCompact)
+              throw new Error("unsupported compaction");
+            this.emitJson({
+              type: "session_compact_response",
+              sessionId,
+              requestId,
+              success: true,
+            });
+            break;
+          }
           case "session_rename": {
             if (
               typeof msg.requestId !== "string" ||
@@ -1264,19 +1313,25 @@ export async function installFakeRelay(
       }
 
       private emitResources(sessionId: string, requestId?: string): void {
+        const selected = sessions.find((s) => s.sessionId === sessionId);
+        const commands =
+          resources[sessionId]?.commands ??
+          (selected?.provider === "claude"
+            ? [
+                {
+                  name: "/review",
+                  description: "Review changes",
+                  argumentHint: "[branch]",
+                  source: "project-skill",
+                },
+              ]
+            : []);
         this.emitJson({
           type: "session_resources_response",
           requestId,
           sessionId,
-          commands: [
-            {
-              name: "/init",
-              description: "Initialize project memory",
-              argumentHint: "[optional context]",
-              source: "claude",
-            },
-            { name: "/compact", description: "Compact context", source: "claude" },
-          ],
+          commands,
+          controls: resources[sessionId]?.controls,
           groups: [
             {
               path: "/home/dev/projects/sample-app",
@@ -1287,19 +1342,7 @@ export async function installFakeRelay(
             },
           ],
         });
-        this.emitJson({
-          type: "command_list_push",
-          sessionId,
-          commands: [
-            {
-              name: "/init",
-              description: "Initialize project memory",
-              argumentHint: "[optional context]",
-              source: "claude",
-            },
-            { name: "/compact", description: "Compact context", source: "claude" },
-          ],
-        });
+        this.emitJson({ type: "command_list_push", sessionId, commands });
         this.emitJson({
           type: "file_tree_push",
           groups: [
@@ -1402,6 +1445,7 @@ export async function installFakeRelay(
     currentEnvelopeVersion: MESSAGE_ENVELOPE_VERSION,
     fileSystemRoots: options.fileSystemRoots ?? [{ name: "/", path: "/" }],
     recentExits: options.recentExits ?? [],
+    resources: options.resources ?? {},
   });
 }
 

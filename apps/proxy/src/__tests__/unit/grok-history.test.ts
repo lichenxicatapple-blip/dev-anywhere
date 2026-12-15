@@ -30,3 +30,12 @@ it("replays Grok dialogue and keeps role headings inside fenced code", () => {
     { role: "assistant", text: "```markdown\n## User\nThis is part of the example.\n```" },
   ]);
 });
+it("only normalizes standalone user /compact commands", () => {
+  expect(
+    parseGrokTranscript("## User\n/compact\n## Assistant\n/compact\n## User\n/compact foo"),
+  ).toEqual([
+    { role: "system", text: "上下文已压缩" },
+    { role: "assistant", text: "/compact" },
+    { role: "user", text: "/compact foo" },
+  ]);
+});

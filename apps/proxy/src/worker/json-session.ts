@@ -1,3 +1,10 @@
+import { SessionControlError } from "../common/session-control-error.js";
+import { InteractiveRequests } from "../providers/interactive-requests.js";
+import {
+  claudeQuestionDecision,
+  parseClaudeAskQuestionInput,
+} from "../providers/label-questions.js";
+import type { CursorAnswer, CursorPrompt, SessionControlsState } from "@dev-anywhere/shared";
 import type { ChildProcess } from "node:child_process";
 import { spawnCommand } from "../common/command-launch.js";
 import { terminateOwnedProcessTree } from "../common/process-termination.js";
@@ -28,12 +35,19 @@ export interface StreamJsonEvent {
 export type ApprovalStrategy = (
   toolName: string,
   input: Record<string, unknown>,
-) => Promise<{ behavior: "allow" | "deny"; message?: string }>;
+  signal?: AbortSignal,
+  toolUseId?: string,
+) => Promise<{
+  behavior: "allow" | "deny";
+  message?: string;
+  updatedInput?: Record<string, unknown>;
+}>;
 
 interface JsonSessionOptions {
   workDir?: string;
   claudeArgs?: string[];
   approvalStrategy?: ApprovalStrategy;
+  onControlsChange?: () => void;
   onEvent?: (event: StreamJsonEvent) => void;
   onExit?: (code: number) => void;
   cwd?: string;
@@ -73,17 +87,39 @@ export function createRelayApprovalStrategy(
   forwardToRelay: (
     toolName: string,
     input: Record<string, unknown>,
-  ) => Promise<{ behavior: "allow" | "deny"; message?: string }>,
+    context?: { signal?: AbortSignal; cursorPrompt?: CursorPrompt },
+  ) => Promise<{ behavior: "allow" | "deny"; message?: string; cursorAnswer?: CursorAnswer }>,
 ): ApprovalStrategy {
-  return async (toolName, input) => {
+  return async (toolName, input, signal, toolUseId) => {
+    const cursorPrompt = parseClaudeAskQuestionInput(toolName, input, toolUseId);
+    if (cursorPrompt) {
+      const decision = await forwardToRelay(toolName, input, { cursorPrompt, signal });
+      return claudeQuestionDecision(
+        input,
+        cursorPrompt,
+        decision.behavior === "allow" ? decision.cursorAnswer : undefined,
+      );
+    }
     if (whitelist.has(toolName)) {
       return { behavior: "allow", message: "Auto-approved by session whitelist" };
     }
-    return forwardToRelay(toolName, input);
+    return signal ? forwardToRelay(toolName, input, { signal }) : forwardToRelay(toolName, input);
   };
 }
 
+const CLAUDE_MODELS = [
+  { id: "default", label: "默认", isDefault: true },
+  { id: "sonnet", label: "Sonnet" },
+  { id: "opus", label: "Opus" },
+  { id: "haiku", label: "Haiku" },
+];
+
 export class JsonSession {
+  private selectedModel = "default";
+  private resolvedModelLabel?: string;
+  private readonly onControlsChange?: () => void;
+  private readonly interactions = new InteractiveRequests();
+  private turnActive = false;
   private child: ChildProcess | null = null;
   private readonly interruptedChildren = new WeakSet<ChildProcess>();
   private readonly interruptedExitResolvers = new WeakMap<ChildProcess, () => void>();
@@ -103,7 +139,16 @@ export class JsonSession {
 
   constructor(options: JsonSessionOptions = {}) {
     this.workDir = options.cwd ?? options.workDir ?? process.cwd();
-    this.claudeArgs = options.claudeArgs ?? [];
+    this.onControlsChange = options.onControlsChange;
+    const args = options.claudeArgs ?? [];
+    this.claudeArgs = [];
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--model" || arg.startsWith("--model=")) {
+        this.selectedModel =
+          (arg === "--model" ? args[++i] : arg.slice("--model=".length)) || "default";
+      } else this.claudeArgs.push(arg);
+    }
     this.approvalStrategy = options.approvalStrategy ?? denyAllStrategy;
     this.onEvent = options.onEvent;
     this.onExitCb = options.onExit;
@@ -124,7 +169,10 @@ export class JsonSession {
   private startChild(resumeSessionId?: string): number {
     const command = CLAUDE_PROVIDER.buildJsonCommand(
       {
-        extraArgs: this.claudeArgs,
+        extraArgs:
+          this.selectedModel === "default"
+            ? this.claudeArgs
+            : [...this.claudeArgs, "--model", this.selectedModel],
         cwd: this.workDir,
         permissionMode: this.permissionMode,
         resumeSessionId,
@@ -147,12 +195,38 @@ export class JsonSession {
     return this.child.pid!;
   }
 
-  sendMessage(content: string): void {
+  getControls(): SessionControlsState {
+    return {
+      models: CLAUDE_MODELS,
+      currentModelId: this.selectedModel,
+      resolvedModelLabel: this.resolvedModelLabel,
+      canCompact: true,
+    };
+  }
+
+  async setModel(modelId: string, reasoningEffort?: string): Promise<void> {
+    if (this.turnActive || this.interruptPending)
+      throw new SessionControlError("请在会话空闲时切换模型");
+    if (reasoningEffort || !CLAUDE_MODELS.some((model) => model.id === modelId))
+      throw new SessionControlError("不支持此模型或推理强度");
+    if (modelId === this.selectedModel) return;
+    if (!(await this.replaceChild(modelId))) throw new SessionControlError("无法切换 Claude 模型");
+    this.onControlsChange?.();
+  }
+
+  async compact(): Promise<void> {
+    if (this.turnActive || this.interruptPending || !this.child?.stdin?.writable)
+      throw new SessionControlError("当前无法压缩上下文");
+    await this.sendMessage("/compact");
+  }
+
+  sendMessage(content: string): Promise<void> {
+    this.turnActive = true;
     const message = {
       type: "user",
       message: { role: "user", content },
     };
-    this.writeToStdin(JSON.stringify(message));
+    return this.writeToStdin(JSON.stringify(message));
   }
 
   async stop(gracePeriodMs = 5000): Promise<void> {
@@ -172,6 +246,10 @@ export class JsonSession {
   }
 
   async interruptCurrentTurn(gracePeriodMs = 5000): Promise<boolean> {
+    return this.replaceChild(this.selectedModel, gracePeriodMs);
+  }
+
+  private async replaceChild(modelId: string, gracePeriodMs = 5000): Promise<boolean> {
     if (this.interruptPending) return false;
     const child = this.child;
     if (!child || !this.isChildAlive(child)) return false;
@@ -190,6 +268,7 @@ export class JsonSession {
         return false;
       }
 
+      this.interactions.cancelAll();
       const start = Date.now();
       while (Date.now() - start < gracePeriodMs) {
         if (!this.isChildAlive(child)) break;
@@ -201,6 +280,9 @@ export class JsonSession {
 
       await Promise.race([drained, new Promise((resolve) => setTimeout(resolve, 1500))]);
       if (this.child === child) this.child = null;
+      this.selectedModel = modelId;
+      this.resolvedModelLabel = undefined;
+      this.turnActive = false;
       this.startChild(this.claudeSessionId ?? this.resumeSessionId ?? undefined);
       return true;
     } finally {
@@ -248,6 +330,31 @@ export class JsonSession {
         this.claudeSessionId = event.session_id;
       }
 
+      if (this.interruptedChildren.has(child) || this.child !== child) return;
+      if (event.type === "system" && event.subtype === "init" && typeof event.model === "string") {
+        this.resolvedModelLabel = event.model;
+        this.onControlsChange?.();
+      }
+      // User echoes and expanded commands also carry strings at the start of a turn.
+      const userContent =
+        event.type === "user"
+          ? (event.message as { content?: unknown } | undefined)?.content
+          : undefined;
+      if (
+        event.type === "result" ||
+        (event.type === "system" && event.subtype === "local_command") ||
+        (typeof userContent === "string" &&
+          (userContent.includes("<local-command-stdout>") ||
+            userContent.includes("<local-command-stderr>")))
+      ) {
+        this.interactions.cancelAll();
+        this.turnActive = false;
+      }
+
+      if (event.type === "control_cancel_request") {
+        this.interactions.cancel(event.request_id);
+        return;
+      }
       if (event.type === "control_request") {
         // schema parse 失败说明 CLI 协议漂移，调用方必须感知而不是静默吃掉
         const parsed = ControlRequestEventSchema.safeParse(event);
@@ -294,6 +401,7 @@ export class JsonSession {
         this.interruptedExitResolvers.delete(child);
         return;
       }
+      this.interactions.cancelAll();
       this.onExitCb?.(exitCode ?? 1);
     };
     child.stdout?.on("end", () => {
@@ -327,8 +435,15 @@ export class JsonSession {
     const requestId = event.request_id;
     const request = event.request;
 
-    this.approvalStrategy(request.tool_name, request.input)
+    const pending = this.interactions.begin(requestId);
+    this.approvalStrategy(
+      request.tool_name,
+      request.input,
+      pending.signal,
+      typeof request.tool_use_id === "string" ? request.tool_use_id : undefined,
+    )
       .then((decision) => {
+        if (!pending.finish()) return;
         const response =
           decision.behavior === "deny"
             ? {
@@ -349,7 +464,7 @@ export class JsonSession {
                   request_id: requestId,
                   response: {
                     behavior: "allow",
-                    updatedInput: {},
+                    updatedInput: decision.updatedInput ?? {},
                   },
                 },
               };
@@ -357,6 +472,7 @@ export class JsonSession {
         this.writeToStdin(JSON.stringify(response));
       })
       .catch((err) => {
+        if (!pending.finish()) return;
         // approvalStrategy 失败时若无应答，claude 会无限等待 control_response 卡死整个 turn。
         // 兜底回 deny 让 turn 继续推进；具体失败原因记到 stderr 由调用方/日志收敛。
         console.error(
@@ -380,28 +496,26 @@ export class JsonSession {
       });
   }
 
-  private writeToStdin(data: string): void {
+  private writeToStdin(data: string): Promise<void> {
     // writeQueue 只承诺单调推进：单次写入失败不能让 queue 永久 rejected，否则后续 sendMessage
     // 与 control_response 全部走在 rejected promise 上立即失败，worker 表现为 stdin 静默死锁。
-    this.writeQueue = this.writeQueue
-      .then(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            if (!this.child?.stdin?.writable) {
-              reject(new Error("stdin not writable"));
-              return;
-            }
-            this.child.stdin.write(data + "\n", (err) => {
-              if (err) reject(err);
-              else resolve();
-            });
-          }),
-      )
-      .catch((err) => {
-        console.error(
-          "[json-session] writeToStdin failed",
-          err instanceof Error ? err.message : err,
-        );
-      });
+    const write = this.writeQueue.then(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          if (!this.child?.stdin?.writable) {
+            reject(new Error("stdin not writable"));
+            return;
+          }
+          this.child.stdin.write(data + "\n", (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        }),
+    );
+    this.writeQueue = write.catch((err) => {
+      this.turnActive = false;
+      console.error("[json-session] writeToStdin failed", err instanceof Error ? err.message : err);
+    });
+    return write;
   }
 }

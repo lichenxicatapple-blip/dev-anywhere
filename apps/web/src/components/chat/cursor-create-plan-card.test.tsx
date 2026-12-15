@@ -53,4 +53,21 @@ describe("CursorCreatePlanCard", () => {
       }),
     );
   });
+  it("uses a neutral title for unnamed plans and sends the rejection only once", () => {
+    useAppStore.setState({ connected: true, proxyOnline: true });
+    sendControl.mockReturnValue(true);
+    const approval = makeApproval();
+    approval.cursorPrompt = { type: "create_plan", plan: "待执行的计划" };
+    render(<CursorCreatePlanCard approval={approval} sessionId="s1" />);
+    expect(screen.getByText("执行计划")).toBeInTheDocument();
+    const reject = screen.getByRole("button", { name: "拒绝" });
+    fireEvent.click(reject);
+    fireEvent.click(reject);
+    expect(sendControl).toHaveBeenCalledTimes(1);
+    expect(sendControl).toHaveBeenCalledWith({
+      type: "tool_deny",
+      sessionId: "s1",
+      payload: { toolId: "plan-1", cursorAnswer: { type: "create_plan", outcome: "rejected" } },
+    });
+  });
 });

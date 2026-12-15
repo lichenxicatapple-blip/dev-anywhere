@@ -1,3 +1,4 @@
+import { acpHistoryMessage } from "./compact.js";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
@@ -38,7 +39,7 @@ export function parseGrokTranscript(markdown: string): SessionHistoryMessage[] {
     if (role) lines.push(line);
   }
   finishMessage();
-  return messages;
+  return messages.map(acpHistoryMessage);
 }
 
 export async function readGrokHistoryMessages(

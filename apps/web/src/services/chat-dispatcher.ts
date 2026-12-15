@@ -6,14 +6,16 @@
 //   Control 层: pending_approvals_push / session_history_messages / turn_result
 import {
   MESSAGE_ENVELOPE_VERSION,
+  type CursorAnswer,
   type MessageEnvelope,
   type RelayControlMessage,
 } from "@dev-anywhere/shared";
-import { useChatStore, type ChatMessage } from "@/stores/chat-store";
+import { useChatStore, type ChatMessage, type ToolApprovalRequest } from "@/stores/chat-store";
 import { useSessionStore } from "@/stores/session-store";
 import type { RelayClient } from "@/services/relay-client";
 import {
   getClaudeToolActivityDetails,
+  getQuestionActivity,
   summarizeClaudeToolActivity,
 } from "@/lib/claude-activity-summary";
 import { showCompactEndToast } from "@/lib/compact-toast";
@@ -77,20 +79,41 @@ function handleUserInput(env: Extract<MessageEnvelope, { type: "user_input" }>) 
   });
 }
 
+function upsertQuestion(
+  sessionId: string,
+  approval: ToolApprovalRequest,
+  answer?: Extract<CursorAnswer, { type: "ask_question" }>,
+) {
+  const prompt = approval.cursorPrompt;
+  if (prompt?.type !== "ask_question") return;
+  useChatStore.getState().upsertActivityMessage(sessionId, {
+    id: prompt.toolCallId ?? approval.requestId,
+    source: "claude-native",
+    kind: "tool",
+    toolName: approval.toolName,
+    status: answer ? "done" : "running",
+    questionState: answer ? "resolved" : "pending",
+    durable: false,
+    ...getQuestionActivity(prompt, answer),
+  });
+}
+
 function handleToolUseRequest(
   env: Extract<MessageEnvelope, { type: "tool_use_request" }>,
   relay: ChatRelay | null,
 ) {
   const store = useChatStore.getState();
   // 审批 ID = toolId (ToolUseRequestPayloadSchema)
-  store.addApprovalRequest(env.sessionId, {
+  const approval: ToolApprovalRequest = {
     requestId: env.payload.toolId,
     toolName: env.payload.toolName,
     input: env.payload.parameters,
     ...(env.payload.options ? { options: env.payload.options } : {}),
     ...(env.payload.cursorPrompt ? { cursorPrompt: env.payload.cursorPrompt } : {}),
     status: "pending",
-  });
+  };
+  store.addApprovalRequest(env.sessionId, approval);
+  upsertQuestion(env.sessionId, approval);
   relay?.sendControl({
     type: "permission_request_delivered",
     sessionId: env.sessionId,
@@ -140,6 +163,7 @@ function handlePendingApprovalsPush(
   }));
   store.replacePendingApprovals(msg.sessionId, approvals);
   for (const appr of approvals) {
+    upsertQuestion(msg.sessionId, appr);
     relay?.sendControl({
       type: "permission_request_delivered",
       sessionId: msg.sessionId,
@@ -152,14 +176,36 @@ function handlePermissionDecisionResult(
   msg: Extract<RelayControlMessage, { type: "permission_decision_result" }>,
 ) {
   const store = useChatStore.getState();
+  const approvals = store.bySessionId[msg.sessionId]?.pendingApprovals ?? [];
+  const approval = approvals.find((item) => item.requestId === msg.requestId);
   if (!msg.delivered) {
-    const approvals = store.bySessionId[msg.sessionId]?.pendingApprovals ?? [];
+    if (approval?.cursorPrompt?.type === "ask_question") {
+      store.completeActivityMessage(
+        msg.sessionId,
+        approval.cursorPrompt.toolCallId ?? msg.requestId,
+        "error",
+      );
+    }
     store.replacePendingApprovals(
       msg.sessionId,
       approvals.filter((approval) => approval.requestId !== msg.requestId),
     );
     toast.error("审批请求已失效，已刷新状态");
     return;
+  }
+  if (approval?.cursorPrompt?.type === "ask_question") {
+    if (msg.outcome === "deny") {
+      upsertQuestion(msg.sessionId, approval, { type: "ask_question", outcome: "skipped" });
+    } else if (msg.cursorAnswer?.type === "ask_question") {
+      upsertQuestion(msg.sessionId, approval, msg.cursorAnswer);
+    } else {
+      // Older proxies acknowledge approval without returning the selection.
+      store.completeActivityMessage(
+        msg.sessionId,
+        approval.cursorPrompt.toolCallId ?? msg.requestId,
+        "done",
+      );
+    }
   }
   store.updateApprovalStatus(
     msg.sessionId,
@@ -189,7 +235,8 @@ function handleTurnResult(
     useSessionStore.getState().sessions.find((session) => session.sessionId === msg.sessionId)
       ?.state === "compacting";
   const resultText = typeof msg.result === "string" ? msg.result : "";
-  if (wasCompacting) {
+  if (wasCompacting) useSessionStore.getState().updateSessionState(msg.sessionId, "idle");
+  if (wasCompacting || msg.compactStartFailed) {
     showCompactEndToast(msg.sessionId, msg.success && !msg.isError, resultText);
   }
   const failed = !msg.success || msg.isError;
@@ -200,7 +247,7 @@ function handleTurnResult(
     const slice = store.bySessionId[msg.sessionId];
     const last = slice?.messages[slice.messages.length - 1];
     const reasonAlreadyVisible = last?.role === "assistant" && last.text.trim() === failureText;
-    if (!reasonAlreadyVisible) {
+    if (!msg.compactStartFailed && !reasonAlreadyVisible) {
       store.upsertAssistantSnapshot(msg.sessionId, {
         turnId: `${msg.sessionId}-failure-${Date.now()}`,
         revision: 1,

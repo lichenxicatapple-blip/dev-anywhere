@@ -32,6 +32,8 @@ export function summarizeAgentResult(text: string) {
     : summary.slice(0, 2700) + "\n…\n" + summary.slice(-895);
 }
 
+const SCREEN_ANSWER = "请在屏幕上直接输入回答，或说跳过。";
+
 function numbered(labels: string[]) {
   return labels.map((label, index) => `第${index + 1}项：${label}`).join("；");
 }
@@ -41,6 +43,7 @@ export function approvalDescription(approval: ToolApprovalRequest, questionIndex
   if (prompt?.type === "ask_question") {
     const question = prompt.questions[questionIndex];
     if (!question) return "请确认是否跳过这道题。";
+    if (question.secret || !question.options.length) return SCREEN_ANSWER;
     return [prompt.title, question.prompt, numbered(question.options.map((option) => option.label))]
       .filter(Boolean)
       .join("。");
@@ -86,6 +89,7 @@ export function resolveSpokenApproval(
         },
       };
     const question = prompt.questions[Object.keys(answers).length];
+    if (question && (question.secret || !question.options.length)) return { error: SCREEN_ANSWER };
     const option = question?.options[(optionIndex ?? 1) - 1];
     if (!question || !option) return outOfRange;
     const next = { ...answers, [question.id]: { selectedOptionIds: [option.id] } };

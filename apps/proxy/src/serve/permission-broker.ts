@@ -86,6 +86,15 @@ export class PermissionBroker {
     return true;
   }
 
+  // The provider already closed this request. Never send a second decision to the worker.
+  cancelWorkerRequest(sessionId: string, requestId: string): PendingPermissionView | null {
+    const pending = this.pending.get(requestId);
+    if (pending?.source !== "worker" || pending.sessionId !== sessionId) return null;
+    this.pending.delete(requestId);
+    this.onChange?.(sessionId);
+    return snapshot(pending);
+  }
+
   resolve(requestId: string, decision: PermissionDecision): boolean {
     const pending = this.pending.get(requestId);
     if (!pending) return false;

@@ -97,6 +97,147 @@ describe("chat-dispatcher permission flow", () => {
     });
   });
 
+  const question = {
+    id: "color",
+    header: "配色",
+    prompt: "喜欢哪些颜色？",
+    options: [
+      { id: "red", label: "红色" },
+      { id: "blue", label: "蓝色" },
+    ],
+    allowMultiple: true,
+    allowOther: true,
+  };
+
+  it("upgrades the original activity in place and ignores later tool inputs", () => {
+    const handle = createChatMessageHandler(null);
+    const messages = () => useChatStore.getState().bySessionId.s1.messages;
+    const tool = envelope({
+      type: "assistant_tool_use",
+      payload: { toolId: "native", toolName: "Run ask_question", parameters: {} },
+    });
+    handle(tool);
+    const id = messages()[0].id;
+    handle(
+      envelope({
+        payload: {
+          toolId: "approval",
+          toolName: "AskQuestion",
+          parameters: {},
+          cursorPrompt: { type: "ask_question", toolCallId: "native", questions: [question] },
+        },
+      }),
+    );
+    handle(tool);
+    expect(messages()).toHaveLength(1);
+    expect(messages()[0].text).toBe("提问：喜欢哪些颜色？");
+    expect(messages()[0].activity?.details).toEqual([
+      { title: "选项", content: "1. 红色\n2. 蓝色" },
+    ]);
+    handle({
+      type: "permission_decision_result",
+      sessionId: "s1",
+      requestId: "approval",
+      delivered: true,
+      outcome: "allow",
+      cursorAnswer: {
+        type: "ask_question",
+        outcome: "answered",
+        answers: [{ questionId: "color", selectedOptionIds: ["blue", "red"], freeText: "浅绿" }],
+      },
+    });
+    const resolved = messages()[0];
+    expect(resolved).toMatchObject({
+      id,
+      text: "提问：喜欢哪些颜色？",
+      isPartial: false,
+      activity: {
+        id: "native",
+        status: "done",
+        details: [{ title: "你的回答", content: "蓝色、红色、浅绿" }],
+      },
+    });
+    handle(tool);
+    expect(messages()).toEqual([resolved]);
+  });
+
+  it("applies another client's answer to a replayed approval, masking password fields even on unmasked input", () => {
+    const handle = createChatMessageHandler(null);
+    handle({
+      type: "pending_approvals_push",
+      sessionId: "s1",
+      approvals: [
+        {
+          requestId: "replayed",
+          toolName: "requestUserInput",
+          input: {},
+          cursorPrompt: {
+            type: "ask_question",
+            questions: [{ id: "token", prompt: "访问密钥？", options: [], secret: true }, question],
+          },
+        },
+      ],
+    });
+    handle({
+      type: "permission_decision_result",
+      sessionId: "s1",
+      requestId: "replayed",
+      delivered: true,
+      outcome: "allow",
+      cursorAnswer: {
+        type: "ask_question",
+        outcome: "answered",
+        answers: [
+          { questionId: "color", selectedOptionIds: ["red"] },
+          { questionId: "token", selectedOptionIds: [], freeText: "private-input" },
+        ],
+      },
+    });
+    const slice = useChatStore.getState().bySessionId.s1;
+    expect(JSON.stringify(slice)).not.toContain("private-input");
+    expect(slice.messages).toHaveLength(1);
+    expect(slice.messages[0]).toMatchObject({
+      text: "提问：访问密钥？（共 2 题）",
+      activity: {
+        id: "replayed",
+        details: [
+          { title: "问题 1", content: "访问密钥？" },
+          { title: "你的回答", content: "••••••" },
+          { title: "问题 2（配色）", content: question.prompt },
+          { title: "你的回答", content: "红色" },
+        ],
+      },
+    });
+  });
+
+  it("falls back to the request ID and records a skipped question without a preceding tool call", () => {
+    const handle = createChatMessageHandler(null);
+    handle(
+      envelope({
+        payload: {
+          toolId: "kimi",
+          toolName: "AskUserQuestion",
+          parameters: {},
+          cursorPrompt: { type: "ask_question", questions: [question] },
+        },
+      }),
+    );
+    handle({
+      type: "permission_decision_result",
+      sessionId: "s1",
+      requestId: "kimi",
+      delivered: true,
+      outcome: "deny",
+    });
+    const { messages } = useChatStore.getState().bySessionId.s1;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      text: "提问：喜欢哪些颜色？",
+      activity: { id: "kimi", status: "done" },
+    });
+    expect(messages[0].activity?.details).toEqual([{ title: "你的回答", content: "已跳过" }]);
+  });
+
   it("removes a stale approval when the proxy can no longer deliver the decision", () => {
     const handle = createChatMessageHandler({ sendControl: vi.fn() });
     handle(envelope({}));
@@ -710,8 +851,47 @@ describe("chat-dispatcher permission flow", () => {
     expect(toastError).toHaveBeenCalledWith("上下文压缩失败：No messages to compact", {
       id: "compact-s1",
     });
+    expect(useChatStore.getState().bySessionId.s1.messages).toMatchObject([
+      { role: "assistant", text: "上下文压缩失败：No messages to compact" },
+    ]);
     expect(toastSuccess).not.toHaveBeenCalled();
   });
+
+  it.each(["idle", "compacting"] as const)(
+    "reports a compact start rejection once without adding a message (state: %s)",
+    (state) => {
+      const handle = createChatMessageHandler(null);
+      useSessionStore.setState({
+        sessions: [
+          {
+            sessionId: "s1",
+            kind: "agent",
+            mode: "json",
+            provider: "antigravity",
+            state,
+            cwd: "/tmp/project",
+            lastActive: 1,
+          },
+        ],
+      });
+      const result = "上下文压缩失败：当前还没有可压缩的对话历史";
+      handle({
+        type: "turn_result",
+        sessionId: "s1",
+        success: false,
+        isError: true,
+        compactStartFailed: true,
+        result,
+      });
+
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(result, { id: "compact-s1" });
+      expect(useSessionStore.getState().sessions[0].state).toBe("idle");
+      expect(useChatStore.getState().bySessionId.s1).toMatchObject({
+        messages: [],
+        turnCompletionVersion: 1,
+      });
+    },
+  );
 
   it("renders accepted user_input envelopes idempotently across clients", () => {
     const handle = createChatMessageHandler({ sendControl: vi.fn() });
