@@ -455,6 +455,22 @@ code.hljs,
   overflow-wrap: anywhere;
 }
 
+.dev-markdown .katex,
+.dev-markdown .katex-display {
+  color: inherit;
+}
+.dev-markdown .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.15em;
+}
+/* Center short equations without losing the left edge of wide ones. */
+.dev-markdown .katex-display > .katex {
+  width: max-content;
+  min-width: 100%;
+}
+
 .prose :where(code):not(:where([class~="not-prose"] *))::before,
 .prose :where(code):not(:where([class~="not-prose"] *))::after {
   content: none;

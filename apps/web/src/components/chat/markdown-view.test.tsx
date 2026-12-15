@@ -25,6 +25,157 @@ function mockCoarsePointer(matches: boolean): void {
   }));
 }
 
+describe("MarkdownView math", () => {
+  function expressions(container: HTMLElement) {
+    return Array.from(container.querySelectorAll(".katex annotation"), (node) =>
+      node.textContent?.trim(),
+    );
+  }
+
+  it("renders inline math alongside Chinese, English and other Markdown", () => {
+    const text =
+      "在第 $n-2$ 层和第$n-2$层，layer$n-2$th，cost $O(N \\log N)$，$\\alpha + \\beta$ 与 $x_i^2$。";
+    const { container } = render(<MarkdownView text={text} />);
+    expect(expressions(container)).toEqual([
+      "n-2",
+      "n-2",
+      "n-2",
+      "O(N \\log N)",
+      "\\alpha + \\beta",
+      "x_i^2",
+    ]);
+    expect(container.querySelector(".katex-display, .katex-error, code")).toBeNull();
+  });
+
+  it.each([
+    "$$E = mc^2$$",
+    "$$\nE = mc^2\n$$",
+    "\\[E = mc^2\\]",
+    "\\[\nE = mc^2\n\\]",
+    "\\[\r\nE = mc^2\r\n\\]",
+  ])("renders display math for %s and keeps the surrounding paragraphs", (formula) => {
+    const { container } = render(<MarkdownView text={"公式\n\n" + formula + "\n\n结论"} />);
+    expect(container.querySelector(".katex-display .katex-html")).toBeInTheDocument();
+    expect(container.querySelector("pre, code, .hljs, .katex-error")).toBeNull();
+    expect(expressions(container)).toEqual(["E = mc^2"]);
+    expect(container.textContent).toMatch(/^公式[\s\S]*结论$/);
+  });
+
+  it("preserves line breaks and paired backslashes in a multi-line display", () => {
+    const tex = "\\begin{aligned}\nx &= 1 \\\\\ny &= \\frac{1}{2}\n\\end{aligned}";
+    const { container } = render(<MarkdownView text={"\\[\n" + tex + "\n\\]"} />);
+    expect(expressions(container)).toEqual([tex]);
+    expect(container.querySelector(".katex-display .katex-html")).toBeInTheDocument();
+  });
+
+  it("protects TeX markup from emphasis and file linkification, without disabling either in prose", () => {
+    const text = "抽象的**“心像”**与\\(x_i * y_j + \\text{/tmp/test.ts}\\)，打开 /tmp/data.ts";
+    const { container } = render(<MarkdownView text={text} />);
+    expect(expressions(container)).toEqual(["x_i * y_j + \\text{/tmp/test.ts}"]);
+    expect(container.querySelector("strong")).toHaveTextContent("“心像”");
+    expect(container.querySelector(".katex-display, em")).toBeNull();
+    expect(container.querySelectorAll('[data-slot="inline-file-download-link"]')).toHaveLength(1);
+    expect(container.querySelector('[data-slot="inline-file-download-link"]')).toHaveTextContent(
+      "/tmp/data.ts",
+    );
+  });
+
+  it.each([
+    "$10 涨到 $20",
+    "售价 $50，折后 $30",
+    "echo $HOME 和 $PATH",
+    "echo $HOME/$PATH",
+    "echo $HOME-$PATH",
+    "echo $HOME+$PATH",
+    "$10-$20",
+    "foo$bar$",
+    "a $ b $ c",
+    "a $b $ c",
+    "a $ b$ c",
+    "\\$100",
+    "\\$x\\$",
+  ])("keeps literal dollar signs in %s", (text) => {
+    const { container } = render(<MarkdownView text={text} />);
+    expect(container.querySelector(".katex, .katex-error")).toBeNull();
+    expect(container.textContent).toBe(text.replaceAll("\\$", "$"));
+  });
+
+  it("isolates prices, shell variables and real formulas in the same paragraph", () => {
+    const { container } = render(
+      <MarkdownView text="售价 $50，折后 $30，复杂度 $O(n)$。echo $HOME 和 $PATH，结果 $x_i$" />,
+    );
+    expect(expressions(container)).toEqual(["O(n)", "x_i"]);
+    expect(container.textContent).toContain("售价 $50，折后 $30");
+    expect(container.textContent).toContain("echo $HOME 和 $PATH");
+  });
+
+  it.each(["", "js", "math"])("leaves inline code and fenced %s examples untouched", (language) => {
+    const example = "$n-2$ 与 $$a^2$$、\\(x_i\\) 和 \\[y\\]";
+    const text = ["`" + example + "`", "", "```" + language, example, "```"].join("\n");
+    const { container } = render(<MarkdownView text={text} />);
+    expect(container.querySelector(".katex, .katex-error")).toBeNull();
+    expect(container.querySelector("p code")?.textContent).toBe(example);
+    expect(container.querySelector("pre code")?.textContent?.trim()).toBe(example);
+  });
+
+  it("keeps one trailing control outside math as streamed input changes", () => {
+    const stop = <button type="button">停止</button>;
+    const view = (text: string) => (
+      <MarkdownView text={text} trailingInline={stop} tone="on-primary" preserveSoftBreaks />
+    );
+    const { container, rerender } = render(view(""));
+    for (const text of [
+      "计算 $\\frac{1",
+      "计算 \\(x_i",
+      "\\[\n\\frac{a}{",
+      "$$",
+      "$$E = mc",
+      "计算 $\\frac{1}{2}$",
+      "- 结果 $x$",
+      "结果 \\(x_i\\)",
+      "结果 \\[x_i\\]",
+      "$$E = mc^2$$",
+      "$$\n\\frac{1}{2}",
+      "$$\n\\frac{1}{2}\n$$",
+      "$\\frac{1}{$",
+      "```tex\n$n-2$",
+    ]) {
+      rerender(view(text));
+      const control = within(container).getByRole("button", { name: "停止" });
+      expect(control.closest(".katex, .katex-display, .katex-error, code, pre")).toBeNull();
+      expect(container.querySelector('[data-tone="on-primary"]')).toContainElement(control);
+      expect(container.textContent).not.toContain("\uE000");
+      if (text === "$$\n\\frac{1}{2}") expect(container.textContent).toContain(text);
+      if (text === "$$\n\\frac{1}{2}\n$$") expect(expressions(container)).toEqual(["\\frac{1}{2}"]);
+    }
+  });
+
+  it("degrades invalid math locally and still renders the next expression", () => {
+    const { container } = render(<MarkdownView text={"$\\frac{1}{$ 和 $x^2$"} />);
+    expect(container.querySelector(".katex-error")).toHaveTextContent("\\frac{1}{");
+    expect(expressions(container)).toEqual(["x^2"]);
+  });
+
+  it("does not grant trusted HTML, links or external resource access to math macros", () => {
+    const text =
+      "$\\href{javascript:alert(1)}{x}$ $\\htmlId{unsafe}{x}$ $\\includegraphics{https://example.com/x.png}$";
+    const { container } = render(<MarkdownView text={text} />);
+    expect(
+      container.querySelector("a, img, script, #unsafe, [href], [src], [onclick], [role=button]"),
+    ).toBeNull();
+    expect(container.querySelectorAll(".katex, .katex-error")).toHaveLength(3);
+  });
+
+  it("limits recursive expansion and oversized user dimensions", () => {
+    const { container } = render(
+      <MarkdownView text={"$\\def\\a{\\a}\\a$ $\\rule{900em}{900em}$"} />,
+    );
+    expect(container.querySelector(".katex-error")).toBeInTheDocument();
+    expect(container.querySelector(".katex .rule")?.getAttribute("style")).toContain("50em");
+    expect(container.innerHTML).not.toContain("900em;");
+  });
+});
+
 describe("MarkdownView CJK emphasis", () => {
   it("opens strong emphasis directly between a Han character and a quotation mark", () => {
     const { container } = render(

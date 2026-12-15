@@ -143,6 +143,7 @@ function manualChunks(id: string) {
   if (id.includes("/node_modules/")) {
     if (id.includes("/@xterm/")) return "terminal";
     if (id.includes("/highlight.js/")) return "syntax";
+    if (/\/(katex|rehype-katex|remark-math)\//.test(id)) return "math";
     if (id.includes("/zod/")) return "protocol";
     if (/\/(react|react-dom|scheduler|react-router|zustand)\//.test(id)) return "react";
     if (
@@ -158,6 +159,7 @@ function manualChunks(id: string) {
 
   const file = id.split("/web/src/")[1];
   if (!file) return;
+  if (file.startsWith("components/chat/remark-")) return "markdown";
   // Keep router-dependent controllers with the app. The voice session imports
   // the agent, which reaches every page through the Relay setup hook.
   if (
@@ -243,7 +245,9 @@ export default defineConfig({
         // 字体走 runtime cache: 体积大, 变更少, 不预缓存免占包
         runtimeCaching: [
           {
-            urlPattern: /^\/fonts\/.*\.(woff2|woff|ttf|otf|css)$/,
+            urlPattern: ({ url, sameOrigin }) =>
+              sameOrigin &&
+              /^\/(?:fonts\/.*|assets\/KaTeX_[^/]+)\.(woff2|woff|ttf|otf|css)$/.test(url.pathname),
             handler: "CacheFirst",
             options: {
               cacheName: "dev-anywhere-fonts",

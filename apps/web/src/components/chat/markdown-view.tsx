@@ -1,17 +1,13 @@
-// Markdown 视图: react-markdown + GFM + rehype-highlight (github-dark)
+// Markdown 视图: react-markdown + GFM + KaTeX + rehype-highlight (github-dark)
 // 强制 skipHtml + disallowedElements 防御 XSS (RESEARCH §2.7)
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
+import "katex/dist/katex.min.css";
 import "highlight.js/styles/github-dark.css";
-import {
-  Children,
-  cloneElement,
-  isValidElement,
-  memo,
-  type MouseEvent as ReactMouseEvent,
-  type ReactNode,
-} from "react";
+import { Children, memo, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { Download, ExternalLink, Film, Image as ImageIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { isFileDownloadPath } from "@/lib/file-download-path";
@@ -21,6 +17,7 @@ import { findInlineWebLinks } from "@/lib/inline-web-links";
 import { useFileDownload } from "./file-download-link";
 import { useMediaPreview } from "./media-preview";
 import { remarkCjkFriendly } from "./remark-cjk-friendly";
+import { remarkChatMath } from "./remark-chat-math";
 
 interface MarkdownViewProps {
   text: string;
@@ -29,7 +26,13 @@ interface MarkdownViewProps {
   preserveSoftBreaks?: boolean;
 }
 
-const TRAILING_INLINE_MARKER = "\uE000";
+const KATEX_OPTIONS = {
+  trust: false,
+  throwOnError: false,
+  strict: "ignore",
+  maxExpand: 1000,
+  maxSize: 50,
+} as const;
 const INLINE_PATH_SCHEME = "dev-anywhere-path:";
 const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
 const FILE_URI_RE = /^file:\/\//i;
@@ -40,43 +43,26 @@ type MarkdownAstNode = {
   value?: string;
   url?: string;
   title?: string | null;
+  data?: { hName: string };
   children?: MarkdownAstNode[];
 };
 
 const SSH_REMOTE_SUFFIX_TOKEN_RE = /^:[^\s`"'<>),，。；：！？、]+/u;
 const SSH_REMOTE_PATH_RE = /^:[A-Za-z0-9._~%+-]+(?:\/[A-Za-z0-9._~%+-]+)+$/;
 
-function replaceTrailingInlineMarker(node: ReactNode, trailingInline: ReactNode): ReactNode {
-  if (typeof node === "string") {
-    const markerIndex = node.indexOf(TRAILING_INLINE_MARKER);
-    if (markerIndex === -1) return node;
-    return (
-      <>
-        {node.slice(0, markerIndex)}
-        {trailingInline}
-        {node.slice(markerIndex + TRAILING_INLINE_MARKER.length)}
-      </>
-    );
-  }
-
-  if (Array.isArray(node)) {
-    return node.map((child) => replaceTrailingInlineMarker(child, trailingInline));
-  }
-
-  if (isValidElement<{ children?: ReactNode }>(node) && node.props.children) {
-    return cloneElement(
-      node,
-      undefined,
-      replaceTrailingInlineMarker(node.props.children, trailingInline),
-    );
-  }
-
-  return node;
-}
-
-function renderWithTrailingInline(children: ReactNode, trailingInline?: ReactNode): ReactNode {
-  if (!trailingInline) return children;
-  return Children.map(children, (child) => replaceTrailingInlineMarker(child, trailingInline));
+// Insert a React slot after parsing. Streaming math and code must never receive
+// the cursor as part of their source, even if the closing fence hasn't arrived.
+function remarkTrailingInline() {
+  return (tree: MarkdownAstNode) => {
+    let parent = tree;
+    let last = parent.children?.at(-1);
+    while (last && ["list", "listItem", "blockquote"].includes(last.type)) {
+      parent = last;
+      last = parent.children?.at(-1);
+    }
+    if (last?.type === "paragraph" || last?.type === "heading") parent = last;
+    parent.children?.push({ type: "trailingInline", data: { hName: "wbr" } });
+  };
 }
 
 function encodeInlinePathHref(kind: InlinePathLinkKind, path: string): string {
@@ -479,8 +465,6 @@ export const MarkdownView = memo(function MarkdownView({
   trailingInline,
   preserveSoftBreaks = false,
 }: MarkdownViewProps) {
-  const markdownText = trailingInline ? `${text}${TRAILING_INLINE_MARKER}` : text;
-
   return (
     <div
       data-slot="markdown-view"
@@ -492,8 +476,18 @@ export const MarkdownView = memo(function MarkdownView({
       style={{ fontSize: "inherit" }}
     >
       <Markdown
-        remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkInlinePathLinks]}
-        rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
+        remarkPlugins={[
+          remarkGfm,
+          [remarkMath, { singleDollarTextMath: false }],
+          remarkChatMath,
+          remarkCjkFriendly,
+          remarkInlinePathLinks,
+          ...(trailingInline ? [remarkTrailingInline] : []),
+        ]}
+        rehypePlugins={[
+          [rehypeKatex, KATEX_OPTIONS],
+          [rehypeHighlight, { detect: true, ignoreMissing: true }],
+        ]}
         urlTransform={markdownUrlTransform}
         skipHtml
         disallowedElements={["script", "iframe", "object", "embed"]}
@@ -502,14 +496,15 @@ export const MarkdownView = memo(function MarkdownView({
           // 会吃上 prose 默认的 rgba(0,0,0,.5) 黑底, 与 CodeBlock 内部 wrapper 形成两层
           // 这里让 <pre> 透传, 由 code 分支的 CodeBlock 独占包装
           pre: ({ children }) => <>{children}</>,
+          wbr: () => <>{trailingInline}</>,
           p: ({ children, className, ...rest }) => (
             <p className={cn(className, preserveSoftBreaks && "whitespace-pre-wrap")} {...rest}>
-              {renderWithTrailingInline(children, trailingInline)}
+              {children}
             </p>
           ),
           li: ({ children, className, ...rest }) => (
             <li className={cn(className, preserveSoftBreaks && "whitespace-pre-wrap")} {...rest}>
-              {renderWithTrailingInline(children, trailingInline)}
+              {children}
             </li>
           ),
           a: ({ href = "", children }) => (
@@ -585,7 +580,7 @@ export const MarkdownView = memo(function MarkdownView({
           ),
         }}
       >
-        {markdownText}
+        {text}
       </Markdown>
     </div>
   );
