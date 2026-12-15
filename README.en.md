@@ -319,19 +319,17 @@ Updating or restarting the Proxy preserves web-preview links, and simulator vide
 
 ### Voice Pilot
 
-In **Settings → Voice Pilot**, enter the AppID and Access Token for your Volcengine speech application. Four built-in official voices work out of the box, or you can enter a cloned speaker ID manually. Expand the optional cloned-voice sync section and enter your Volcengine API AccessKey ID and SecretAccessKey to both refresh trained cloned voices under **我的音色** and automatically enable Volcengine Ark speech polishing and intent classification—no separate Ark API key is required. Choose a daily broadcast tone (four gender-adapted styles covering natural, gentle, playful, and serious, with a female/male toggle for cloned voices), audition unsaved changes with **测试**, and save.
+When typing or watching the screen is inconvenient, use Voice Pilot to keep coding by voice—dictate requests, listen to coding agent replies, handle approvals hands-free, and stay on the call through a floating capsule while browsing other views.
 
-In a chat session, tap the headphones button beside the composer. A translucent frosted-glass voice capsule floats above the bottom of the chat while clicks and scrolling pass through around it. The dock expands while waiting for the agent and collapses into a compact pill when replies stream in, speech playback starts, or an approval/todo tray opens, with an arrow button to expand or collapse manually. Chat history remains readable for copying code, inspecting tool calls, or tapping approval cards.
+Enter your Volcengine speech credentials in **Settings → Voice Pilot** to get started, with selectable voices and broadcast tones. See the [Voice Pilot guide](./docs/VOICE-PILOT-AUDIO.md) for setup details.
 
-As you speak, your streaming draft appears with permanent **取消** and **发送** buttons. Pause mid-thought and continue across breaths—incomplete phrases stay held and merge naturally. Tap **发送** anytime (even mid-sentence) to send immediately, or tap **取消** to discard bystander chatter or a false start. Once a complete request is ready, Voice Pilot dispatches it silently to the agent and plays a soft confirmation chime when submitted or queued.
-
-Voice Pilot strictly handles dictation, polishing, forwarding, and readback—never hijacking your prompt with a conversational chatbot. After Doubao two-pass streaming ASR transcribes your speech, the Volcengine Ark lightweight model strips stutters, self-corrected false starts, navigation prompts, and ambient noise, fixes obvious homophone errors using recent context, and preserves your full meaning and code identifiers without summarizing. You can answer tool approvals or numbered prompts by voice (“允许”, “始终允许”, “拒绝”, “选第二项”), ask to stop a running turn, or request a one-shot reply tone by voice (applying once to the current turn's reply before returning to your daily tone).
-
-Tap **浮窗** (or navigate back to the session list) to keep your voice session active while browsing other chats, using a terminal, or viewing a simulator preview; commands and playback stay bound to the original session. Drag the floating pill to either screen edge and tap its waveform or title to return. Supported desktop browsers open an always-on-top Document Picture-in-Picture window where you can monitor the live draft and tap **取消** or **发送** directly.
-
-Speak during playback to interrupt (brief single-syllable ambient bumps are filtered to prevent accidental cutoffs). Speech playback gain is gently attenuated for mobile call-audio routing so hardware volume keys can lower playback to a quiet whisper. Tap the waveform area to pause microphone capture and clear playback, and tap again to resume; **结束语音** releases the microphone without stopping the coding agent. Android Chrome exposes lock-screen and headset media controls, and iOS attempts automatic microphone recovery when returning to the foreground (tap **重试** if prompted).
-
-While active, the Relay forwards microphone audio, approval prompts, and condensed agent replies to Volcengine, and background audio may be uploaded before filtering. Use a trusted Relay and HTTPS/WSS on public deployments. Clients connected to the same Relay share voice settings. See [Relay configuration](./apps/relay/README.md#voice-pilot) and the [duplex audio guide](./docs/VOICE-PILOT-AUDIO.md).
+<p align="center">
+  <a href="./docs/assets/readme-voice-pilot.mp4">
+    <img src="./docs/assets/readme-voice-pilot.gif" width="340" alt="Voice Pilot mobile voice interaction demo" />
+  </a>
+  <br />
+  <a href="./docs/assets/readme-voice-pilot.mp4">Watch the voice demo (with audio)</a>
+</p>
 
 ### Access across devices
 
