@@ -80,6 +80,7 @@ export function createSocketFake(options?: { writable?: boolean; write?: unknown
 }
 
 export function createWorkerRegistryFake(options?: {
+  canSend?: (id: string) => boolean;
   send?: unknown;
   spawn?: unknown;
   connect?: unknown;
@@ -92,6 +93,7 @@ export function createWorkerRegistryFake(options?: {
 }): WorkerRegistry {
   return {
     send: options?.send ?? vi.fn(),
+    canSend: options?.canSend ?? vi.fn(() => true),
     spawn: options?.spawn ?? vi.fn(),
     connect: options?.connect ?? vi.fn(),
     has: options?.has ?? vi.fn(() => true),

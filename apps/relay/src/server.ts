@@ -123,6 +123,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   const sessionHistoryRoutes = new SessionHistoryRouteRegistry();
   const webPreviewRoutes = new WebPreviewRouteRegistry();
   const remoteFileBridge = new RemoteFileBridge({
+    delegationFiles: agentDelegation.files,
     registry,
     logger,
     streamIdleTimeoutMs: options.fileStreamIdleTimeoutMs,

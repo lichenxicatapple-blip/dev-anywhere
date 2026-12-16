@@ -579,6 +579,10 @@ export class WorkerRegistry {
     return this.readySessions.has(sessionId) && this.sockets.has(sessionId);
   }
 
+  canSend(sessionId: string): boolean {
+    return this.readySessions.has(sessionId) && this.sockets.get(sessionId)?.writable === true;
+  }
+
   hasProcess(sessionId: string): boolean {
     return this.children.has(sessionId);
   }
@@ -630,7 +634,7 @@ export class WorkerRegistry {
   // 向指定 session 的 worker 写 WorkerMessage；socket 缺失或不可写返回 false 由 caller 决定日志。
   send(sessionId: string, msg: WorkerMessage): boolean {
     const sock = this.sockets.get(sessionId);
-    if (!this.readySessions.has(sessionId) || !sock?.writable) return false;
+    if (!sock || !this.canSend(sessionId)) return false;
     if (
       (msg.type === "worker_set_model" || msg.type === "worker_compact") &&
       !this.controlSockets.has(sock)

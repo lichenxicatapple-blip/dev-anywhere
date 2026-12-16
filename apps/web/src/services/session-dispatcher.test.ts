@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { MessageEnvelope, SessionExitInfo, SessionInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
 import { useChatStore } from "@/stores/chat-store";
-import { useSessionStore } from "@/stores/session-store";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { createSessionMessageHandler } from "./session-dispatcher";
 
 function session(sessionId: string, state: SessionInfo["state"] = "idle"): SessionInfo {
@@ -43,6 +44,35 @@ describe("session-dispatcher lifecycle reconciliation", () => {
       codexActiveWriterConflict: null,
     });
     useChatStore.getState().clearAllSessions();
+  });
+
+  it("keeps voice preferences through reconnect and prunes scoped exits, status and explicit termination", () => {
+    useAppStore.setState({ selectedProxyId: "proxy:1" });
+    const otherKey = sessionPreferenceKey("proxy", "1:s1")!;
+    const key = (id: string) => sessionPreferenceKey("proxy:1", id)!;
+    expect(key("s1")).toBe("proxy%3A1:s1");
+    const store = useSessionStore.getState();
+    store.setVoiceAutoStart(otherKey, true);
+    for (const id of ["s1", "s2", "s3", "s4"]) store.setVoiceAutoStart(key(id), true);
+    const handler = createSessionMessageHandler();
+    handler(envelope("session_list", { sessions: [] }, 100));
+    handler(envelope("session_list", { sessions: [session("s1", "terminated")] }, 50));
+    expect(Object.keys(useSessionStore.getState().voiceAutoStartBySessionKey)).toHaveLength(5);
+    handler(
+      envelope(
+        "session_list",
+        { sessions: [session("s1", "terminated")], recentExits: [{ sessionId: "s2" }] },
+        200,
+      ),
+    );
+    handler(envelope("session_status", { sessionId: "s3", state: "terminated", lastActive: 203 }));
+    store.removeSession("s4");
+    expect(useSessionStore.getState().voiceAutoStartBySessionKey).toEqual({ [otherKey]: true });
+    expect(localStorage.getItem(STORAGE_KEYS.voicePilotAutoStartSessions)).toBe(
+      JSON.stringify({ [otherKey]: true }),
+    );
+    store.setVoiceAutoStart(otherKey, false);
+    expect(localStorage.getItem(STORAGE_KEYS.voicePilotAutoStartSessions)).toBeNull();
   });
 
   it("prunes chat slices that are absent from the authoritative session list", () => {

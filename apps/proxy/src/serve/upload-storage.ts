@@ -1,15 +1,16 @@
 import { createHash } from "node:crypto";
-import { linkSync } from "node:fs";
-import { opendir } from "node:fs/promises";
+import { linkSync, mkdirSync, rmdirSync } from "node:fs";
+import { opendir, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, extname, join } from "node:path";
-import type { ControlMessage } from "@dev-anywhere/shared";
+import { extname, join } from "node:path";
+import type { FileUpload } from "@dev-anywhere/shared";
 import { serviceLogger } from "../common/logger.js";
 import { DATA_DIR } from "../common/paths.js";
 import { unlinkIfPresent } from "../common/safe-unlink.js";
 
 export const REMOTE_UPLOAD_DIR = join(tmpdir(), "dev-anywhere");
-const SAFE_EXT_RE = /^[A-Za-z0-9]{1,6}$/;
+const MAX_NAME_BYTES = 240;
+const DEVICE_NAME = /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])(?:\.|$)/iu;
 const IMAGE_EXTENSIONS: ReadonlyMap<string, string> = new Map([
   ["image/png", "png"],
   ["image/jpeg", "jpg"],
@@ -21,33 +22,51 @@ const IMAGE_EXTENSIONS: ReadonlyMap<string, string> = new Map([
 // can reclaim this prefix, and final files always have a different name.
 const PARTIAL_PREFIX = ".partial-" + createHash("sha256").update(DATA_DIR).digest("hex") + "-";
 
-function safeExtension(fileName?: string): string {
-  const raw = extname(fileName ?? "")
-    .slice(1)
-    .toLowerCase();
-  return SAFE_EXT_RE.test(raw) ? `.${raw}` : "";
+function limitFileName(name: string): string {
+  if (Buffer.byteLength(name) <= MAX_NAME_BYTES) return name;
+  // Preserve compound extensions such as .tar.gz and .d.ts. Reserve at least
+  // one complete Unicode code point for the stem, even for a giant extension.
+  const suffix = name.match(/(?:\.[\p{L}\p{N}_-]{1,16}){2}$/u)?.[0] ?? extname(name);
+  const extension = Buffer.byteLength(suffix) <= MAX_NAME_BYTES - 4 ? suffix : "";
+  let remaining = MAX_NAME_BYTES - Buffer.byteLength(extension);
+  let stem = "";
+  for (const point of name) {
+    remaining -= Buffer.byteLength(point);
+    if (remaining < 0) break;
+    stem += point;
+  }
+  return stem.replace(/\.$/u, "_") + extension;
 }
 
-function uploadPathFor(
-  msg: Pick<ControlMessage<"remote_file_upload_stream_request">, "kind" | "mimeType" | "fileName">,
-  dataDir: string,
-  suffix: string,
-): string {
-  if (msg.kind === "clipboard_image") {
-    const extension = IMAGE_EXTENSIONS.get(msg.mimeType);
-    if (!extension) throw new Error("不支持这种图片格式");
-    return join(dataDir, `paste-${suffix}.${extension}`);
-  }
-  return join(dataDir, `up-${suffix}${safeExtension(msg.fileName)}`);
+/** A single portable path component that can also be pasted as an @path token. */
+export function safeFileName(raw = ""): string {
+  const normalized = raw
+    .normalize("NFC")
+    .replace(/[^\p{L}\p{N}._-]+/gu, "_")
+    .replace(/^\.+|\.+$/gu, "_")
+    .replace(/\.{2,}/gu, "_.");
+  const name = limitFileName(normalized || "file");
+  // Check after truncation, which can turn a valid stem into e.g. COM1.
+  return DEVICE_NAME.test(name) ? limitFileName("_" + name) : name;
 }
 
 export function stageUpload(
-  transfer: Parameters<typeof uploadPathFor>[0],
+  transfer: Pick<FileUpload, "mimeType" | "fileName"> & { kind: FileUpload["kind"] | "delegate" },
   directory: string,
   suffix: string,
 ) {
-  const path = uploadPathFor(transfer, directory, suffix);
-  const partial = join(directory, PARTIAL_PREFIX + basename(path) + ".part");
+  const purpose = { clipboard_image: "paste", file: "up", delegate: "delegate" }[transfer.kind];
+  const id = `${purpose}-${suffix}`;
+  const partial = join(directory, PARTIAL_PREFIX + id + ".part");
+  const folder = purpose === "paste" ? undefined : join(directory, id);
+  let path: string;
+  if (folder) {
+    path = join(folder, safeFileName(transfer.fileName));
+  } else {
+    const extension = IMAGE_EXTENSIONS.get(transfer.mimeType);
+    if (!extension) throw new Error("不支持这种图片格式");
+    path = join(directory, `${id}.${extension}`);
+  }
   let removed = false;
   const discard = () => {
     if (removed) return;
@@ -55,11 +74,20 @@ export function stageUpload(
     removed = true;
   };
   return {
+    folder,
     path,
     partial,
     discard,
     publish() {
-      linkSync(partial, path);
+      // Exclusive mkdir prevents publishing into a substituted directory or
+      // creating a second file under the same upload ID with a different name.
+      if (folder) mkdirSync(folder, { mode: 0o700 });
+      try {
+        linkSync(partial, path);
+      } catch (error) {
+        if (folder) rmdirSync(folder);
+        throw error;
+      }
       try {
         discard();
       } catch (err) {
@@ -77,6 +105,12 @@ export async function recoverInterruptedUploads(directory = REMOTE_UPLOAD_DIR): 
     for await (const entry of await opendir(directory)) {
       if (entry.isFile() && entry.name.startsWith(PARTIAL_PREFIX) && entry.name.endsWith(".part")) {
         try {
+          // Shutdown between mkdir and link can leave an empty directory. Never
+          // descend into it: a successful link makes rmdir fail harmlessly.
+          const id = entry.name.slice(PARTIAL_PREFIX.length, -".part".length);
+          if (/^(?:up|delegate)-[\w-]+$/u.test(id)) {
+            await rmdir(join(directory, id)).catch(() => {});
+          }
           unlinkIfPresent(join(directory, entry.name));
         } catch (err) {
           serviceLogger.warn({ err, name: entry.name }, "Failed to recover interrupted upload");

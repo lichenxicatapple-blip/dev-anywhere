@@ -2,6 +2,14 @@
 export { PTY_DEFAULT_FOREGROUND, PTY_DEFAULT_BACKGROUND } from "./constants/terminal-colors.js";
 export { IdSchema } from "./schemas/id.js";
 export {
+  DELEGATION_ACK_BYTES,
+  DELEGATION_CHUNK_BYTES,
+  DELEGATION_WINDOW_BYTES,
+  DELEGATION_IDLE_MS,
+  DELEGATION_STREAM_PREFIX,
+  DelegationModeSchema,
+  type DelegationMode,
+  type DelegationFile,
   DelegationResultSchema,
   DelegationTextSchema,
   type DelegationResult,
@@ -225,6 +233,10 @@ export {
   HistorySessionSchema,
   SessionHistoryMessageSchema,
   RelayControlSchema,
+  isDelegationPeerMessage,
+  type DelegationPeerMessage,
+  isDelegationFileMessage,
+  type DelegationFileMessage,
   ProxyToClientRelayControlTypes,
   isProxyToClientRelayControlType,
   ClientToProxyRelayControlTypes,

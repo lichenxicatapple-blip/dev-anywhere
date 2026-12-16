@@ -11,6 +11,7 @@ import {
   type ControlMessage,
   type PreviewScope,
 } from "@dev-anywhere/shared";
+import { loadFileRtc, activateIce } from "./native-file-channel.js";
 import { FilePeerControl } from "./file-peer-control.js";
 import { FilePeerStun } from "./file-peer-stun.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
@@ -29,7 +30,6 @@ type FilePeer = Pending & {
 };
 
 const MAX_PEERS = 64;
-let rtcConfigured = false;
 
 function matches(peer: Binding, msg: { clientId?: string; scope: PreviewScope }) {
   return (
@@ -80,15 +80,8 @@ export class DirectFileTransfers {
     const pending = { clientId, scope, candidates: new RemoteIceCandidates() };
     this.pending.set(peerId, pending);
     try {
-      const rtc = await import("node-datachannel");
+      const rtc = await loadFileRtc();
       if (this.pending.get(peerId) !== pending) return;
-      // This setting is process-wide. Set it once, before creating the first
-      // connection. 450ms prevents spurious T3-rtx collapses at 80–120ms RTT
-      // while still recovering isolated losses inside preview (750ms) and file (850ms) budgets.
-      if (!rtcConfigured) {
-        rtc.setSctpSettings({ minRetransmitTimeout: 450 });
-        rtcConfigured = true;
-      }
       const stun = this.stun.select();
       const connection = new rtc.PeerConnection(peerId, {
         iceServers: [stun.url],
@@ -190,15 +183,7 @@ export class DirectFileTransfers {
       return;
     try {
       peer.connection.setRemoteDescription(msg.answer, "answer");
-      peer.candidates.activate((candidate) => {
-        // Native has no end-of-candidates API and rejects empty candidates.
-        if (!candidate || !peer.valid()) return;
-        try {
-          peer.connection.addRemoteCandidate(candidate.candidate, candidate.sdpMid);
-        } catch {
-          // An unsupported interface (e.g. mDNS) must not poison other pairs.
-        }
-      });
+      activateIce(peer.connection, peer.candidates, peer.valid);
     } catch {
       peer.close();
     }

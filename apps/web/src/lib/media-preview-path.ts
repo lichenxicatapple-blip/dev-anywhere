@@ -6,15 +6,18 @@ import { pathTokenFromMatch, trimPathToken } from "./path-token";
 // lookahead 不接受 `.<字母数字>` 紧跟其后, 防 archive.png.bak 被截到 archive.png
 // (媒体扩展是固定白名单, 不存在双扩展场景, 比 file-download 更严格)。
 // trailing `.` 仍允许 (句末标点), 由 trimPathToken 清理。
-// 路径主干用 ASCII 路径字符严格白名单, 不放行中文 / 全宽标点 / @: 否则
-// "中文@./...png" lazy 扩展会从中文 ASCII (logo) 起点啃到尾部 .png, 把整段框成 link。
-const MEDIA_PATH_RE =
-  /(?<![\p{L}\p{N}@:/.-])(?:~\/|[^\s`"'<>，。；：！？、@])[^\s`"'<>，。；：！？、@]*?\.(?:png|jpe?g|webp|gif|bmp|heic|heif|mp4|webm|mov|m4v|ogv)(?=$|[\s`"'<>),;:!?，。；：！？、]|\.(?:$|[\s`"'<>),;:!?，。；：！？、]))/giu;
-const EXPLICIT_MEDIA_PATH_RE =
-  /(?<![A-Za-z0-9._+-])@(?:~\/|[^\s`"'<>，。；：！？、@])[^\s`"'<>，。；：！？、@]*?\.(?:png|jpe?g|webp|gif|bmp|heic|heif|mp4|webm|mov|m4v|ogv)(?=$|[\s`"'<>),;:!?，。；：！？、]|\.(?:$|[\s`"'<>),;:!?，。；：！？、]))/giu;
-const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|heic|heif|mp4|webm|mov|m4v|ogv)$/i;
+// Share the extension allowlist with direct paths and both forms of inline token.
+const MEDIA_EXT =
+  /\.(?:(?<video>mp4|webm|mov|m4v|ogv)|(?<audio>mp3|wav|m4a|aac|ogg|oga|opus|flac|weba)|png|jpe?g|webp|gif|bmp|heic|heif)/;
+const MEDIA_EXT_RE = new RegExp(MEDIA_EXT.source + "$", "i");
+const MEDIA_TOKEN =
+  /(?:~\/|[^\s`"'<>，。；：！？、@])[^\s`"'<>，。；：！？、@]*?/.source +
+  MEDIA_EXT.source +
+  /(?=$|[\s`"'<>),;:!?，。；：！？、]|\.(?:$|[\s`"'<>),;:!?，。；：！？、]))/.source;
+const MEDIA_PATH_RE = new RegExp(/(?<![\p{L}\p{N}@:/.-])/u.source + MEDIA_TOKEN, "giu");
+const EXPLICIT_MEDIA_PATH_RE = new RegExp(/(?<![A-Za-z0-9._+-])@/.source + MEDIA_TOKEN, "giu");
 
-type MediaPreviewKind = "image" | "video";
+export type MediaPreviewKind = "image" | "video" | "audio";
 
 interface MediaPreviewPathMatch {
   kind: MediaPreviewKind;
@@ -35,8 +38,10 @@ function isPlausibleFileNameStem(path: string): boolean {
 export function getMediaPreviewKind(value: string): MediaPreviewKind | null {
   const path = trimPathToken(value);
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) || isScpLikeRemotePath(path)) return null;
-  if (!MEDIA_EXT_RE.test(path)) return null;
-  return /\.(?:mp4|webm|mov|m4v|ogv)$/i.test(path) ? "video" : "image";
+  const match = MEDIA_EXT_RE.exec(path);
+  if (!match) return null;
+  if (match.groups?.audio) return "audio";
+  return match.groups?.video ? "video" : "image";
 }
 
 export function isMediaPreviewPath(value: string): boolean {

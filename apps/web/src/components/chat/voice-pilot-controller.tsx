@@ -1,8 +1,12 @@
-import { useLayoutEffect, useState, type ReactNode } from "react";
-import { useLocation, useNavigate } from "react-router";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useLocation, useMatch, useNavigate } from "react-router";
 import { useAppStore } from "@/stores/app-store";
-import { useSessionStore } from "@/stores/session-store";
-import { VoicePilotContext } from "@/voice/voice-pilot-context";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
+import {
+  supportsVoiceAutoStart,
+  VoicePilotContext,
+  type VoicePilotControls,
+} from "@/voice/voice-pilot-context";
 import { createVoicePilotControls } from "@/voice/voice-pilot-session";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 import { VoicePilotFloating } from "./voice-pilot-floating";
@@ -16,7 +20,59 @@ export function VoicePilotController({
   children: ReactNode;
   dispatchGraceMs?: number;
 }) {
-  const [controls] = useState(() => createVoicePilotControls(dispatchGraceMs));
+  const attempted = useRef<string | null>(null);
+  const [controls] = useState<VoicePilotControls>(() => {
+    const voice = createVoicePilotControls(dispatchGraceMs);
+    return {
+      ...voice,
+      start(id: string) {
+        attempted.current = sessionPreferenceKey(useAppStore.getState().selectedProxyId, id);
+        voice.start(id);
+      },
+      startOnEntry(id, source) {
+        const app = useAppStore.getState();
+        const key = sessionPreferenceKey(app.selectedProxyId, id);
+        const state = useSessionStore.getState();
+        if (!key || !state.voiceAutoStartBySessionKey[key]) return;
+        if (source !== "menu" && attempted.current === key) return;
+        const target = state.sessions.find((s) => s.sessionId === id);
+        if (!supportsVoiceAutoStart(target) || target?.state === "error") return;
+        if (!app.connected || !app.proxyOnline || app.proxySwitchTarget || document.hidden) return;
+
+        // A restored URL can report an existing owner, but must wait for a
+        // user gesture to acquire audio.
+        const owner = useVoicePilotStore.getState().activeSessionId;
+        if (source === "route" && !owner) return;
+        // Claim the visit even when another session owns the microphone. Stopping
+        // that session later must never open this one without a fresh entry.
+        attempted.current = key;
+        if (owner !== id) voice.start(id);
+      },
+    };
+  });
+  const match = useMatch("/chat/:id");
+  const { search } = useLocation();
+  const chatId =
+    (new URLSearchParams(search).get("mode") ?? "json") === "json"
+      ? (match?.params.id ?? null)
+      : null;
+  const proxyId = useAppStore((state) => state.selectedProxyId);
+  const chatKey = chatId && sessionPreferenceKey(proxyId, chatId);
+  const previousChat = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    // Row activation can synchronously start capture before navigation commits.
+    // Only minimize a pilot whose own chat was actually left.
+    const store = useVoicePilotStore.getState();
+    const previous = previousChat.current;
+    if (previous && previous !== chatId && store.activeSessionId === previous)
+      store.patch(previous, { viewMode: "minimized" });
+    previousChat.current = chatId;
+    if (attempted.current !== chatKey) {
+      attempted.current = null;
+      if (chatId && store.activeSessionId) controls.startOnEntry(chatId, "route");
+    }
+  }, [chatId, chatKey, controls]);
+
   useLayoutEffect(() => {
     // Stop synchronously on a binding change, before an outstanding dispatch can
     // reach a different machine (even one that happens to use the same ID).
@@ -43,27 +99,19 @@ export function VoicePilotController({
     <VoicePilotContext.Provider value={controls}>
       <VoicePipProvider>
         {children}
-        <FloatingRoute />
+        <FloatingRoute chatId={chatId} />
       </VoicePipProvider>
     </VoicePilotContext.Provider>
   );
 }
 
-function FloatingRoute() {
-  const { pathname, search } = useLocation();
+function FloatingRoute({ chatId }: { chatId: string | null }) {
   const navigate = useNavigate();
   const pipOpen = useVoicePipOpen();
   const id = useVoicePilotStore((s) => s.activeSessionId);
   const mode = useVoicePilotStore((s) => (id ? s.bySessionId[id]?.viewMode : null));
   const route = id ? "/chat/" + encodeURIComponent(id) : null;
-  const atChat =
-    pathname === route && (new URLSearchParams(search).get("mode") ?? "json") === "json";
-
-  // Minimize once on leaving. Returning via the list must not cover the chat.
-  useLayoutEffect(() => {
-    if (id && !atChat) useVoicePilotStore.getState().patch(id, { viewMode: "minimized" });
-  }, [atChat, id]);
-
+  const atChat = id === chatId;
   if (!id || !route || pipOpen || mode !== "minimized") return null;
   return (
     <VoicePilotFloating

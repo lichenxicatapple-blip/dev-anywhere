@@ -1,11 +1,60 @@
-import { DelegationTextSchema } from "@dev-anywhere/shared";
+import { resolve } from "node:path";
+import { Command, Option } from "commander";
+import {
+  DelegationTextSchema,
+  DelegationModeSchema,
+  type DelegationMode,
+} from "@dev-anywhere/shared";
+import { delegationAttachmentPath } from "./common/delegation-attachment.js";
 import { readDelegationEnvironment } from "./common/delegation-identity.js";
 import { SERVICE_CONTROL_PATH } from "./common/paths.js";
 import { requestDelegation, type DelegationInput } from "./common/service-control.js";
 
-export async function runDelegate(
+type Options = { file: string[]; mode: DelegationMode; profile?: string };
+
+export function createDelegateCommand() {
+  const delegate = new Command("delegate").description(
+    "Exchange messages and files with Agent sessions",
+  );
+  const command = (action: string) =>
+    delegate
+      .command(action)
+      .option(
+        "--file <path>",
+        "Attach a local file (repeat for multiple files)",
+        (path: string, files: string[]) => [...files, path],
+        [],
+      )
+      .addOption(
+        new Option("--mode <mode>", "Communication mode")
+          .choices(DelegationModeSchema.options)
+          .default("collaborative"),
+      );
+  command("send")
+    .description("Send stdin and/or files to the specified sessions")
+    .requiredOption("--to <id...>", "Target session IDs")
+    .action(async (options: Options & { to: string[] }) => {
+      await runDelegate(
+        { kind: "targets", ids: options.to.map((id) => id.trim()).filter(Boolean) },
+        options,
+      );
+    });
+  command("reply")
+    .description("Reply to the original sender with stdin and/or files")
+    .requiredOption("--message-id <reference>", "Reply ID from the received message")
+    .option("--profile <name>", "Use an isolated local proxy profile")
+    .action(async ({ messageId }: { messageId: string }, command: Command) => {
+      await runDelegate(
+        { kind: "reply", reference: messageId.trim() },
+        command.optsWithGlobals<Options>(),
+      );
+    });
+  return delegate;
+}
+
+async function runDelegate(
   destination: DelegationInput["destination"],
-  profile?: string,
+  options: Options,
 ): Promise<void> {
   try {
     let context: ReturnType<typeof readDelegationEnvironment> | undefined;
@@ -14,29 +63,38 @@ export async function runDelegate(
     } catch {
       // Replies can use the local profile's socket without a session context.
     }
-    if (process.stdin.isTTY) throw new Error("请通过标准输入传入消息正文");
-    process.stdin.setEncoding("utf8");
+    if (destination.kind === "targets" && !context)
+      throw new Error("请在 DEV Anywhere 管理的活跃 Agent 会话内运行此命令");
+
+    const files = options.file.map((raw) => {
+      if (!raw) throw new Error("请提供附件路径");
+      return delegationAttachmentPath(resolve(process.cwd(), raw));
+    });
     let body = "";
-    for await (const chunk of process.stdin) {
-      body += chunk;
-      if (body.length > 32 * 1024) throw new Error("消息正文超过 32,768 个字符");
+    if (!process.stdin.isTTY) {
+      process.stdin.setEncoding("utf8");
+      for await (const chunk of process.stdin) {
+        body += chunk;
+        if (body.length > 32 * 1024) throw new Error("消息正文超过 32,768 个字符");
+      }
     }
     const text = DelegationTextSchema.safeParse(body);
-    if (!text.success) throw new Error("请提供有效的纯文本消息正文");
+    if (!text.success || (!text.data && !files.length))
+      throw new Error("请通过标准输入传入有效的纯文本消息正文，或用 --file 指定附件");
 
+    const content = { files, mode: options.mode, text: text.data };
     let socket = SERVICE_CONTROL_PATH;
     let input: DelegationInput;
     if (destination.kind === "reply") {
-      if (!profile && context) socket = context.DEV_ANYWHERE_DELEGATE_SOCKET;
-      input = { text: text.data, destination };
+      if (!options.profile && context) socket = context.DEV_ANYWHERE_DELEGATE_SOCKET;
+      input = { ...content, destination };
     } else {
-      if (!context) throw new Error("请在 DEV Anywhere 管理的活跃 Agent 会话内运行此命令");
-      socket = context.DEV_ANYWHERE_DELEGATE_SOCKET;
+      socket = context!.DEV_ANYWHERE_DELEGATE_SOCKET;
       input = {
-        sessionId: context.DEV_ANYWHERE_DELEGATE_SESSION,
-        proof: context.DEV_ANYWHERE_DELEGATE_PROOF,
-        text: text.data,
+        ...content,
         destination,
+        sessionId: context!.DEV_ANYWHERE_DELEGATE_SESSION,
+        proof: context!.DEV_ANYWHERE_DELEGATE_PROOF,
       };
     }
     const deliveries = await requestDelegation(socket, input);

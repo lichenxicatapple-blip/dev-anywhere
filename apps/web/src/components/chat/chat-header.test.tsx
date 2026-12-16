@@ -55,7 +55,7 @@ vi.mock("@/hooks/use-screen-wake-lock", () => ({
 import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { createChatMessageHandler } from "@/services/chat-dispatcher";
 import { ChatHeader } from "./chat-header";
-import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { useAppStore } from "@/stores/app-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useFileStore } from "@/stores/file-store";
@@ -128,8 +128,29 @@ describe("ChatHeader PTY upload menu", () => {
     return input;
   }
 
+  it("offers Voice Pilot for a JSON agent when the optional route mode is omitted", async () => {
+    useSessionStore.setState({
+      sessions: [
+        {
+          sessionId: "s1",
+          kind: "agent",
+          provider: "claude",
+          state: "idle",
+          cwd: "/tmp",
+          lastActive: 1,
+          mode: "json",
+        },
+      ],
+    });
+    render(<ChatHeader onFind={() => {}} sessionId="s1" />);
+    fireEvent.keyDown(screen.getByRole("button", { name: "会话操作" }), { key: "Enter" });
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: "自动开启 Voice Pilot" }),
+    ).toBeVisible();
+  });
+
   it.each([false, true])("renders and toggles Always yes when enabled=%s", async (enabled) => {
-    const key = ptyAutoYesSessionKey("proxy-1", "s1");
+    const key = sessionPreferenceKey("proxy-1", "s1");
     if (!key) throw new Error("missing PTY auto yes key");
     useSessionStore.getState().setPtyAutoYes(key, enabled);
     render(<ChatHeader onFind={() => {}} sessionId="s1" mode="pty" />);
@@ -138,6 +159,7 @@ describe("ChatHeader PTY upload menu", () => {
     fireEvent.keyDown(menuTrigger, { key: "Enter" });
 
     const item = await screen.findByRole("menuitemcheckbox", { name: "Always yes" });
+    expect(screen.queryByText("自动开启 Voice Pilot")).toBeNull();
     expect(item).toHaveAttribute("aria-checked", String(enabled));
     expect(item.querySelectorAll(".lucide-check")).toHaveLength(enabled ? 1 : 0);
     fireEvent.click(item);
@@ -146,7 +168,7 @@ describe("ChatHeader PTY upload menu", () => {
   });
 
   it("hides Always yes for Codex even with an existing grant", async () => {
-    const key = ptyAutoYesSessionKey("proxy-1", "s1")!;
+    const key = sessionPreferenceKey("proxy-1", "s1")!;
     useSessionStore.setState((state) => ({
       sessions: state.sessions.map((session) =>
         session.kind === "agent" ? { ...session, provider: "codex" } : session,
@@ -720,7 +742,7 @@ describe("ChatHeader PTY upload menu", () => {
           lastActive: 1,
         },
       ],
-      ptyAutoYesBySessionKey: { [ptyAutoYesSessionKey("proxy-1", "s1")!]: true },
+      ptyAutoYesBySessionKey: { [sessionPreferenceKey("proxy-1", "s1")!]: true },
     });
   }
 

@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { extractUserMessageAttachments } from "./user-message-attachments";
 
 describe("extractUserMessageAttachments", () => {
+  it("does not split a file-only delegation at a literal @ inside a local path", () => {
+    const text = "来自会话 source · 命令模式\n- /tmp/录音 @take.m4a";
+    expect(extractUserMessageAttachments(text)).toEqual({ bodyText: text, attachments: [] });
+  });
+
   it("extracts consecutive uploaded image and file mentions from the message suffix", () => {
     expect(
       extractUserMessageAttachments(
@@ -34,14 +39,17 @@ describe("extractUserMessageAttachments", () => {
     },
   );
 
-  it("keeps the ordering of mixed image, video, and file attachment suffixes", () => {
+  it("keeps the ordering of mixed image, video, audio and file attachment suffixes", () => {
     expect(
-      extractUserMessageAttachments("@uploads/still.png @uploads/demo.MP4 @uploads/report.pdf"),
+      extractUserMessageAttachments(
+        "@uploads/still.png @uploads/demo.MP4 @uploads/讲解.m4a @uploads/report.pdf",
+      ),
     ).toEqual({
       bodyText: "",
       attachments: [
         { kind: "image", path: "uploads/still.png" },
         { kind: "video", path: "uploads/demo.MP4" },
+        { kind: "audio", path: "uploads/讲解.m4a" },
         { kind: "file", path: "uploads/report.pdf" },
       ],
     });

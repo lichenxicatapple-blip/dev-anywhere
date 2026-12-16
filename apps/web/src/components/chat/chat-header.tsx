@@ -4,6 +4,7 @@ import {
   Columns3,
   Cpu,
   Shrink,
+  Headphones,
   ImageIcon,
   Keyboard,
   Lightbulb,
@@ -40,7 +41,8 @@ import {
   DropdownMenuSubContent,
   DropdownMenuPortal,
 } from "@/components/ui/dropdown-menu";
-import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
+import { supportsVoiceAutoStart, useVoicePilotControls } from "@/voice/voice-pilot-context";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import {
   getEffectiveChatContentFontSize,
   MAX_CHAT_FONT_SIZE,
@@ -182,10 +184,14 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
   const resetChatContentFontSize = useAppStore((s) => s.resetChatContentFontSize);
   const forceHardwareInput = useAppStore((s) => s.inputModePreference === "hardware");
   const renameSession = useSessionStore((s) => s.renameSession);
-  const ptyAutoYesKey = ptyAutoYesSessionKey(selectedProxyId, sessionId);
+  const voice = useVoicePilotControls();
+  const sessionKey = sessionPreferenceKey(selectedProxyId, sessionId);
+  const voiceAutoStart = useSessionStore(
+    (s) => !!sessionKey && !!s.voiceAutoStartBySessionKey[sessionKey],
+  );
   const ptyAutoYesSupported = session?.provider !== "codex";
   const ptyAutoYesEnabled = useSessionStore((s) =>
-    ptyAutoYesSupported && ptyAutoYesKey ? Boolean(s.ptyAutoYesBySessionKey[ptyAutoYesKey]) : false,
+    ptyAutoYesSupported && sessionKey ? Boolean(s.ptyAutoYesBySessionKey[sessionKey]) : false,
   );
   const setPtyAutoYes = useSessionStore((s) => s.setPtyAutoYes);
   const nativeTouchEditingSurface = useMediaQuery("(pointer: coarse), (hover: none)");
@@ -559,15 +565,33 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                       : "屏幕常亮"}
                 </span>
               </DropdownMenuCheckboxItem>
+              {!isPty && supportsVoiceAutoStart(session) && (
+                <DropdownMenuCheckboxItem
+                  checked={voiceAutoStart}
+                  className="min-h-9 justify-start gap-2.5 pl-2 pr-8 [&>span:first-child]:left-auto [&>span:first-child]:right-2"
+                  disabled={!sessionKey}
+                  data-slot="chat-menu-voice-auto-start-item"
+                  onCheckedChange={(checked) => {
+                    if (!sessionKey) return;
+                    useSessionStore.getState().setVoiceAutoStart(sessionKey, checked === true);
+                    if (checked === true) voice?.startOnEntry(sessionId, "menu");
+                  }}
+                >
+                  <ChatMenuIcon>
+                    <Headphones aria-hidden="true" />
+                  </ChatMenuIcon>
+                  <span className="min-w-0 flex-1">自动开启 Voice Pilot</span>
+                </DropdownMenuCheckboxItem>
+              )}
               {isPty && !isTerminalSession && ptyAutoYesSupported && (
                 <DropdownMenuCheckboxItem
                   checked={ptyAutoYesEnabled}
                   className="min-h-9 justify-start gap-2.5 pl-2 pr-8 [&>span:first-child]:left-auto [&>span:first-child]:right-2"
-                  disabled={!ptyAutoYesKey}
+                  disabled={!sessionKey}
                   data-slot="chat-menu-pty-auto-yes-item"
                   onCheckedChange={(checked) => {
-                    if (ptyAutoYesKey) {
-                      setPtyAutoYes(ptyAutoYesKey, checked === true);
+                    if (sessionKey) {
+                      setPtyAutoYes(sessionKey, checked === true);
                     }
                   }}
                 >

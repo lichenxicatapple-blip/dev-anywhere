@@ -182,15 +182,11 @@ export class RelayRouter {
       });
       return;
     }
+    if (msg.type.startsWith("agent_delegate_")) {
+      this.deps.agentDelegation?.handle(msg, this.inputHandlers);
+      return;
+    }
     switch (msg.type) {
-      case "agent_delegate_deliver":
-        this.deps.agentDelegation?.deliver(msg, (text, displayText) =>
-          this.inputHandlers.onDelegation(msg.targetSessionId, text, displayText, msg.messageId),
-        );
-        return;
-      case "agent_delegate_result":
-        this.deps.agentDelegation?.acknowledge(msg);
-        return;
       case "remote_input_raw":
         this.inputHandlers.onRemoteInputRaw(msg);
         return;

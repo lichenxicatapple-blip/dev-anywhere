@@ -33,7 +33,7 @@ export async function openDirectVideoPreview(
   const worker = navigator.serviceWorker?.controller;
   const size = file.direct.version.size;
   const mimeType = file.mimeType;
-  if (!worker || !mimeType?.startsWith("video/")) return;
+  if (!worker || !(mimeType?.startsWith("video/") || mimeType?.startsWith("audio/"))) return;
   if (!(await supportsVideoPreview(worker, lifetime))) return;
   lifetime.throwIfAborted();
   const id = createClientUuid();
@@ -87,7 +87,7 @@ export async function openDirectVideoPreview(
       signal.addEventListener("abort", cancel, { once: true });
       let offset = start;
       const write = async (chunk: Uint8Array) => {
-        if (offset + chunk.byteLength > end + 1) throw new Error("视频片段超过预期长度");
+        if (offset + chunk.byteLength > end + 1) throw new Error("媒体片段超过预期长度");
         await writer.write(chunk);
         offset += chunk.byteLength;
       };
@@ -99,7 +99,7 @@ export async function openDirectVideoPreview(
             route,
             file.direct,
             async (receivedSize) => {
-              if (receivedSize !== end - start + 1) throw new Error("视频片段大小不一致");
+              if (receivedSize !== end - start + 1) throw new Error("媒体片段大小不一致");
               return new WritableStream<Uint8Array>({ write }).getWriter();
             },
             { signal, range: { start, end, size } },

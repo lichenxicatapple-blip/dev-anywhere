@@ -130,12 +130,14 @@ describe("UserMessageAttachments", () => {
   it("keeps mixed attachments available through their respective actions", async () => {
     const imagePath = "uploads/still.png";
     const videoPath = "uploads/movie.webm";
+    const audioPath = "/tmp/dev-anywhere/up-12/有声_读物.ogg";
     const filePath = "uploads/transcript.txt";
     render(
       <UserMessageAttachments
         attachments={[
           { kind: "image", path: imagePath },
           { kind: "video", path: videoPath },
+          { kind: "audio", path: audioPath },
           { kind: "file", path: filePath },
         ]}
       />,
@@ -144,8 +146,12 @@ describe("UserMessageAttachments", () => {
     await waitFor(() => expect(requestMediaPreviewUrl).toHaveBeenCalledExactlyOnceWith(imagePath));
     fireEvent.click(screen.getByRole("button", { name: "打开图片" }));
     fireEvent.click(screen.getByRole("button", { name: "打开视频 movie.webm" }));
+    const audio = screen.getByRole("button", { name: "打开音频 有声_读物.ogg" });
+    expect(audio).toHaveAttribute("data-slot", "user-audio-attachment");
+    expect(audio.querySelector("audio")).toBeNull();
+    fireEvent.click(audio);
     fireEvent.click(screen.getByRole("button", { name: "下载 transcript.txt" }));
-    expect(openMediaPreview.mock.calls).toEqual([[imagePath], [videoPath]]);
+    expect(openMediaPreview.mock.calls).toEqual([[imagePath], [videoPath], [audioPath]]);
     expect(download).toHaveBeenCalledWith(filePath, { label: "文本文件" });
   });
 });

@@ -5,6 +5,13 @@ import {
 } from "./xterm-media-preview-links";
 
 describe("xterm media preview links", () => {
+  it("keeps the full audio filename clickable after a PTY mention", () => {
+    const path = "/tmp/dev-anywhere/up-123/录音_1.flac";
+    expect(findMediaPreviewPathMatches(`@${path} `)).toEqual([
+      { path, startColumn: 1, endColumn: path.length + 3 },
+    ]);
+  });
+
   it("finds image path ranges with 1-based terminal columns", () => {
     expect(findMediaPreviewPathMatches("open @.dev-anywhere/clipboard/s1/shot.png now")).toEqual([
       {

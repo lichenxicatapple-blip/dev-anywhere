@@ -12,10 +12,10 @@ import {
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { describeControlError } from "@/lib/control-error-message";
 import type { RemotePreviewFile } from "@/lib/file-transfer-routes";
-import { getMediaPreviewKind } from "@/lib/media-preview-path";
+import { getMediaPreviewKind, type MediaPreviewKind } from "@/lib/media-preview-path";
 import { requestRemoteFileUrlWithFallback } from "@/lib/remote-file-url";
 import { ImagePreviewDialog } from "./image-preview";
-import { VideoPreviewDialog } from "./video-preview";
+import { AudioPreviewDialog, VideoPreviewDialog } from "./video-preview";
 
 export type MediaPreviewState = {
   status: "loading" | "ready" | "error";
@@ -58,7 +58,7 @@ export function MediaPreviewProvider({
 }) {
   const [preview, setPreview] = useState<{
     sessionId: string;
-    kind: "image" | "video";
+    kind: MediaPreviewKind;
     state: MediaPreviewState;
   } | null>(null);
   const requestSeqRef = useRef(0);
@@ -171,6 +171,7 @@ export function MediaPreviewProvider({
     [openMediaPreview, requestMediaPreviewUrl],
   );
   const visible = active && preview?.sessionId === sessionId ? preview : null;
+  const PlayerDialog = visible?.kind === "audio" ? AudioPreviewDialog : VideoPreviewDialog;
   return (
     <MediaPreviewContext.Provider value={value}>
       {children}
@@ -182,8 +183,8 @@ export function MediaPreviewProvider({
           state={visible.state}
         />
       )}
-      {visible?.kind === "video" && (
-        <VideoPreviewDialog
+      {visible && visible.kind !== "image" && (
+        <PlayerDialog
           state={visible.state}
           sessionId={sessionId}
           onClose={closePreview}

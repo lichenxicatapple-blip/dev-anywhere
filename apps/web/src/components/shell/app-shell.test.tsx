@@ -38,7 +38,7 @@ vi.mock("@/lib/ansi-keys", () => ({
 
 import { AppShell } from "./app-shell";
 import { useAppStore } from "@/stores/app-store";
-import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 
 function makePtySession(sessionId: string, provider: "claude" | "codex" = "claude"): SessionInfo {
   return {
@@ -89,7 +89,7 @@ describe("AppShell PTY Always yes controller", () => {
   beforeEach(() => {
     sessionStorage.clear();
     sendRawSpy.mockReset();
-    const autoYesKey = ptyAutoYesSessionKey("proxy-1", "s1");
+    const autoYesKey = sessionPreferenceKey("proxy-1", "s1");
     if (!autoYesKey) throw new Error("missing auto yes key");
     useAppStore.setState({
       connected: true,

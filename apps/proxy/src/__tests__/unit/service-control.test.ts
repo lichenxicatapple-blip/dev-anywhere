@@ -64,6 +64,7 @@ function rawRequest(path: string, data: string): Promise<string> {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   for (const cleanup of cleanups.splice(0)) cleanup();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -93,10 +94,127 @@ describe("service control", () => {
     cleanups.push(() => server.close());
     const reply = {
       text: "The result",
+      mode: "collaborative" as const,
+      files: [],
       destination: { kind: "reply", reference: "ABC123" } as const,
     };
     await expect(requestDelegation(path, reply)).resolves.toEqual(result);
-    expect(delegate).toHaveBeenCalledExactlyOnceWith(reply);
+    expect(delegate).toHaveBeenCalledExactlyOnceWith(
+      reply,
+      expect.objectContaining({ progress: expect.any(Function), signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  const attachment = {
+    destination: { kind: "reply", reference: "ABC123" } as const,
+    mode: "directive" as const,
+    text: "",
+    files: ["/tmp/log.txt"],
+  };
+
+  it("speaks delegate_v2 and consumes fragmented and coalesced progress before the final line", async () => {
+    const path = socketPath();
+    const deliveries = [{ targetSessionId: "s", status: "transfer_failed" }];
+    let request;
+    await rawServer(path, (socket) =>
+      socket.once("data", (data) => {
+        request = JSON.parse(data.toString());
+        const line =
+          JSON.stringify({ version: 1, progress: { targetSessionId: "s", phase: "prepared" } }) +
+          "\n";
+        socket.write(line.slice(0, 9));
+        socket.end(line.slice(9) + line + JSON.stringify({ version: 1, deliveries }) + "\n");
+      }),
+    );
+    await expect(requestDelegation(path, attachment)).resolves.toEqual(deliveries);
+    expect(request).toEqual({ version: 1, action: "delegate_v2", input: attachment });
+  });
+
+  it("keeps both ends alive across repeated idle budgets with actual progress", async () => {
+    const path = socketPath();
+    const result = [{ targetSessionId: "s", status: "delivered" as const }];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const server = await startServiceControl({
+      socketPath: path,
+      onStop: vi.fn(),
+      getStatus: () => status,
+      async delegate(_input, { progress }) {
+        progress({ targetSessionId: "s", phase: "prepared" });
+        start();
+        for (const offset of [100, 200, 300]) {
+          await new Promise((resolve) => setTimeout(resolve, 20_000));
+          progress({ targetSessionId: "s", phase: "written", index: 0, offset });
+        }
+        return result;
+      },
+    });
+    cleanups.push(() => server.close());
+    const completed = requestDelegation(path, attachment);
+    await started;
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await expect(completed).resolves.toEqual(result);
+  });
+
+  it("does not extend a stalled transfer with duplicate or regressing progress and aborts its owner", async () => {
+    const path = socketPath();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const cancelled = vi.fn();
+    const server = await startServiceControl({
+      socketPath: path,
+      onStop: vi.fn(),
+      getStatus: () => status,
+      async delegate(_input, { progress, signal }) {
+        const written = { targetSessionId: "a", phase: "written" as const, index: 0, offset: 10 };
+        progress(written);
+        start();
+        setTimeout(() => {
+          progress(written);
+          progress({ ...written, offset: 9 });
+          progress({ targetSessionId: "a", phase: "prepared" });
+        }, 20_000);
+        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        cancelled();
+        return [];
+      },
+    });
+    cleanups.push(() => server.close());
+    const closed = expect(requestDelegation(path, attachment)).rejects.toThrow(/closed|timed out/);
+    await started;
+    await vi.advanceTimersByTimeAsync(35_000);
+    await closed;
+    await vi.waitFor(() => expect(cancelled).toHaveBeenCalledOnce());
+  });
+
+  it("rejects old delegation actions and empty messages without attachments", async () => {
+    const path = socketPath();
+    const delegate = vi.fn();
+    const server = await startServiceControl({
+      socketPath: path,
+      getStatus: () => status,
+      onStop: vi.fn(),
+      delegate,
+    });
+    cleanups.push(() => server.close());
+    for (const command of [
+      { action: "delegate", input: attachment },
+      { action: "delegate_v2", input: { ...attachment, files: [] } },
+      { action: "delegate_v2", input: { ...attachment, files: ["/tmp/a\n/header"] } },
+    ])
+      expect(
+        JSON.parse(await rawRequest(path, JSON.stringify({ version: 1, ...command }) + "\n")),
+      ).toHaveProperty("error");
+    expect(delegate).not.toHaveBeenCalled();
   });
 
   it("acknowledges stop and dispatches shutdown only once", async () => {

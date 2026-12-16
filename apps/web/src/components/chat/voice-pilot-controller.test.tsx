@@ -33,8 +33,28 @@ const mock = vi.hoisted(() => ({
   info: vi.fn(),
 }));
 vi.mock("@/hooks/use-relay-setup", () => ({
-  relayClientRef: { sendEnvelope: mock.envelope, sendControl: mock.control },
+  relayClientRef: {
+    sendEnvelope: mock.envelope,
+    sendControl: mock.control,
+    requestSessionResources: () => new Promise(() => {}),
+    requestAgentStatuses: async () => [],
+  },
   wsManagerRef: null,
+}));
+vi.mock("./chat-json-view", () => ({
+  ChatJsonView: () => (
+    <div>
+      消息正文<button>消息操作</button>
+      <span contentEditable suppressContentEditableWarning>
+        可编辑区域
+      </span>
+    </div>
+  ),
+}));
+vi.mock("@/components/session/history-list", () => ({ HistoryList: () => null }));
+vi.mock("@/components/preview/preview-list", () => ({ PreviewList: () => null }));
+vi.mock("@/hooks/use-screen-wake-lock", () => ({
+  useScreenWakeLockScope: () => ({ active: false, pending: false, supported: true }),
 }));
 vi.mock("@/components/toast", () => ({
   toast: { info: mock.info, warning: vi.fn(), error: vi.fn() },
@@ -64,7 +84,11 @@ vi.mock("@/voice/voice-realtime-transport", () => ({ connectRealtimeVoice: mock.
 import { useChatStore, type ToolApprovalRequest } from "@/stores/chat-store";
 import { useSessionStore } from "@/stores/session-store";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
-import { MemoryRouter, useLocation, useNavigate } from "react-router";
+import { ChatPage } from "@/pages/chat";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { SessionList } from "@/components/session/session-list";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
+import { MemoryRouter, Routes, Route, useLocation, useNavigate } from "react-router";
 import { useAppStore } from "@/stores/app-store";
 import { VoicePilotController } from "./voice-pilot-controller";
 import { VoicePilotStage } from "./voice-pilot-stage";
@@ -185,6 +209,7 @@ beforeEach(() => {
   useVoicePilotStore.getState().resetAll();
   useAppStore.setState({ selectedProxyId: "machine-a" });
   useSessionStore.setState({
+    voiceAutoStartBySessionKey: {},
     sessions: [
       {
         sessionId: "s1",
@@ -205,6 +230,150 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+describe("per-visit Voice Pilot activation", () => {
+  function open(initial: string, enabled = true) {
+    useAppStore.setState({ proxyListLoaded: true, connected: true, proxyOnline: true });
+    const session = useSessionStore.getState().sessions[0]!;
+    useSessionStore.setState({
+      sessions: [session, { ...session, sessionId: "s2", name: "第二会话" }],
+      sessionListLoaded: true,
+      voiceAutoStartBySessionKey: enabled ? { "machine-a:s1": true } : {},
+    });
+    render(
+      <MemoryRouter initialEntries={[initial]}>
+        <TooltipProvider>
+          <VoicePilotController>
+            <SessionList layout="sidebar" />
+            <Routes>
+              <Route path="/chat/:id" element={<ChatPage />} />
+              <Route path="/sessions" element={null} />
+            </Routes>
+          </VoicePilotController>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  const row = (name: string) => screen.getByRole("button", { name: new RegExp(name) });
+  const stop = () => fireEvent.click(screen.getByRole("button", { name: "结束语音" }));
+
+  afterEach(() => {
+    localStorage.removeItem(STORAGE_KEYS.voicePilotAutoStartSessions);
+  });
+
+  it("starts inside the row click before navigation, stays expanded, and does not restart after hangup", async () => {
+    open("/sessions");
+    const first = row("测试会话");
+    await act(async () => {
+      fireEvent.click(first);
+      expect(mock.capture).toHaveBeenCalledOnce();
+    });
+    expect(slot("stage")).toBeVisible();
+    expect(slot("floating")).toBeNull();
+    stop();
+    fireEvent.click(first);
+    fireEvent.click(screen.getByText("消息正文"));
+    expect(mock.capture).toHaveBeenCalledOnce();
+    fireEvent.click(row("第二会话"));
+    await act(async () => {
+      fireEvent.click(row("测试会话"));
+    });
+    expect(mock.capture).toHaveBeenCalledTimes(2);
+  });
+
+  it("consumes an occupied visit without taking over or retrying when the owner stops", async () => {
+    open("/chat/s2");
+    await act(async () => clickStart());
+    fireEvent.click(row("测试会话"));
+    expect(mock.info).toHaveBeenCalledWith(expect.stringContaining("第二会话"));
+    expect(useVoicePilotStore.getState().activeSessionId).toBe("s2");
+    expect(slot("floating")).toBeVisible();
+    stop();
+    fireEvent.click(screen.getByText("消息正文"));
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(mock.info).toHaveBeenCalledOnce();
+    fireEvent.click(row("第二会话"));
+    await act(async () => {
+      fireEvent.click(row("测试会话"));
+    });
+    expect(useVoicePilotStore.getState().activeSessionId).toBe("s1");
+    expect(mock.capture).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports an existing owner on navigation without a row gesture", async () => {
+    useAppStore.setState({ connected: true, proxyOnline: true });
+    const session = useSessionStore.getState().sessions[0]!;
+    useSessionStore.setState({
+      sessions: [session, { ...session, sessionId: "s2" }],
+      voiceAutoStartBySessionKey: { "machine-a:s2": true },
+    });
+    await start();
+    fireEvent.click(screen.getByText("/chat/s2"));
+    expect(mock.info).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("测试会话"));
+    expect(mock.capture).toHaveBeenCalledOnce();
+    expect(useVoicePilotStore.getState().activeSessionId).toBe("s1");
+  });
+
+  it("waits for a suitable chat gesture after URL restoration and ignores action buttons", async () => {
+    open("/chat/s1");
+    expect(mock.capture).not.toHaveBeenCalled();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      fireEvent.click(screen.getByText("消息正文"));
+    } finally {
+      hidden.mockRestore();
+    }
+    fireEvent.click(screen.getByText("消息操作"));
+    const input = document.querySelector("textarea")!;
+    fireEvent.click(input);
+    fireEvent.click(screen.getByText("可编辑区域"));
+    expect(input).toBeInTheDocument();
+    expect(mock.capture).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(screen.getByText("消息正文"));
+    });
+    expect(mock.capture).toHaveBeenCalledOnce();
+    stop();
+    fireEvent.click(screen.getByText("消息正文"));
+    expect(mock.capture).toHaveBeenCalledOnce();
+  });
+
+  it("does not rearm when the first gesture was the manual voice button", async () => {
+    open("/chat/s1");
+    await act(async () => clickStart());
+    stop();
+    fireEvent.click(screen.getByText("消息正文"));
+    expect(mock.capture).toHaveBeenCalledOnce();
+  });
+
+  it("starts immediately when checked and persists only that proxy/session", async () => {
+    open("/chat/s1", false);
+    fireEvent.keyDown(document.querySelector('[data-slot="chat-overflow-trigger"]')!, {
+      key: "Enter",
+    });
+    const item = screen.getByRole("menuitemcheckbox", { name: "自动开启 Voice Pilot" });
+    expect(item).toHaveAttribute("aria-checked", "false");
+    expect(item.querySelector(".lucide-headphones")).not.toBeNull();
+    expect(item.previousElementSibling).toHaveAttribute(
+      "data-slot",
+      "chat-menu-screen-wake-lock-item",
+    );
+    await act(async () => {
+      fireEvent.click(item);
+      expect(mock.capture).toHaveBeenCalledOnce();
+    });
+    expect(localStorage.getItem(STORAGE_KEYS.voicePilotAutoStartSessions)).toBe(
+      '{"machine-a:s1":true}',
+    );
+    fireEvent.keyDown(document.querySelector('[data-slot="chat-overflow-trigger"]')!, {
+      key: "Enter",
+    });
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "自动开启 Voice Pilot" }));
+    expect(localStorage.getItem(STORAGE_KEYS.voicePilotAutoStartSessions)).toBeNull();
+    expect(useVoicePilotStore.getState().activeSessionId).toBe("s1");
+  });
 });
 
 describe("one-click duplex session and stage", () => {

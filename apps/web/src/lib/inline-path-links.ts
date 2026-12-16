@@ -1,7 +1,7 @@
 import { findFileDownloadPathMatches } from "./file-download-path";
-import { findMediaPreviewPathMatches } from "./media-preview-path";
+import { findMediaPreviewPathMatches, type MediaPreviewKind } from "./media-preview-path";
 
-export type InlinePathLinkKind = "file" | "image" | "video";
+export type InlinePathLinkKind = "file" | MediaPreviewKind;
 
 interface InlinePathLinkMatch {
   kind: InlinePathLinkKind;

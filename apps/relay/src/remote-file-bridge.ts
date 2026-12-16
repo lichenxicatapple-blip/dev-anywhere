@@ -5,6 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   ControlErrorCode,
   MAX_RELAY_UPLOAD_CHUNK_BYTES,
+  DELEGATION_STREAM_PREFIX,
+  isDelegationFileMessage,
   decodeFileStreamFrame,
   encodeFileStreamFrame,
   encodeContentDisposition,
@@ -15,6 +17,7 @@ import {
 } from "@dev-anywhere/shared";
 import type { ControlErrorCode as ControlErrorCodeType } from "@dev-anywhere/shared";
 import type { Logger } from "@dev-anywhere/shared/logger";
+import type { DelegationFileRoutes } from "./delegation-file-routes.js";
 import type { RelayRegistry } from "./registry.js";
 
 const REMOTE_FILE_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
@@ -144,6 +147,7 @@ function uploadAction(req: Request, res: Response, size: number): UploadAction |
 }
 
 interface RemoteFileBridgeDeps {
+  delegationFiles?: DelegationFileRoutes;
   streamIdleTimeoutMs?: number;
   registry: RelayRegistry;
   logger: Logger;
@@ -249,6 +253,7 @@ export class RemoteFileBridge {
     channel.retry = undefined;
     const previous = channel.file;
     channel.file = file;
+    this.deps.delegationFiles?.connected(control, file);
     previous?.close();
     for (const wake of channel.waiters) wake();
     this.deps.logger.info({ proxyId }, "Relay file connection opened");
@@ -265,6 +270,7 @@ export class RemoteFileBridge {
         this.deps.logger.info({ proxyId, code }, "Relay file connection closed");
         this.scheduleFileChannel(proxyId, channel, FILE_SOCKET_RECONNECT_MS);
       }
+      this.deps.delegationFiles?.disconnected(control, file);
       this.failSocketTransfers(file);
     });
     file.on("message", (data: RawData, binary: boolean) => {
@@ -273,12 +279,16 @@ export class RemoteFileBridge {
         return;
       }
       if (binary) {
-        if (Buffer.isBuffer(data)) this.handleProxyBinary(proxyId, data);
+        if (Buffer.isBuffer(data)) this.handleProxyBinary(proxyId, file, data);
         return;
       }
       try {
         const message = RelayControlSchema.safeParse(JSON.parse(data.toString()));
         if (!message.success) return;
+        if (isDelegationFileMessage(message.data)) {
+          this.deps.delegationFiles?.handle(file, message.data);
+          return;
+        }
         switch (message.data.type) {
           case "remote_file_stream_response":
           case "remote_file_stream_complete":
@@ -810,9 +820,13 @@ export class RemoteFileBridge {
     });
   }
 
-  private handleProxyBinary(proxyId: string, data: Buffer): void {
+  private handleProxyBinary(proxyId: string, file: WebSocket, data: Buffer): void {
     const decoded = decodeFileStreamFrame(data);
     if (!decoded) return;
+    if (decoded.streamId.startsWith(DELEGATION_STREAM_PREFIX)) {
+      this.deps.delegationFiles?.binary(file, decoded, data);
+      return;
+    }
 
     const pending = this.pendingStreams.get(decoded.streamId);
     if (!pending) return;

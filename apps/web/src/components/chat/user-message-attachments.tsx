@@ -8,6 +8,7 @@ import {
   Film,
   ImageOff,
   LoaderCircle,
+  Music,
   Play,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -23,12 +24,14 @@ interface UserMessageAttachmentsProps {
 export function UserMessageAttachments({ attachments }: UserMessageAttachmentsProps) {
   const images = attachments.filter((attachment) => attachment.kind === "image");
   const videos = attachments.filter((attachment) => attachment.kind === "video");
+  const audio = attachments.filter((attachment) => attachment.kind === "audio");
   const files = attachments.filter((attachment) => attachment.kind === "file");
 
   return (
     <div data-slot="user-message-attachments" className="space-y-2">
       {images.length > 0 ? <ImageGallery images={images} /> : null}
-      {videos.length > 0 ? <VideoCards videos={videos} /> : null}
+      {videos.length > 0 ? <MediaCards kind="video" items={videos} /> : null}
+      {audio.length > 0 ? <MediaCards kind="audio" items={audio} /> : null}
       {files.length > 0 ? <FileCards files={files} /> : null}
     </div>
   );
@@ -178,27 +181,29 @@ function RemoteImageCard({
   );
 }
 
-function VideoCards({ videos }: { videos: UserMessageAttachment[] }) {
+function MediaCards({ kind, items }: { kind: "audio" | "video"; items: UserMessageAttachment[] }) {
+  const Icon = kind === "audio" ? Music : Film;
+  const label = kind === "audio" ? "音频" : "视频";
   const { openMediaPreview } = useMediaPreview();
   return (
-    <div data-slot="user-video-attachments" className="flex max-w-full flex-col gap-1.5">
-      {videos.map((video, index) => {
-        const fileName = video.path.split(/[\\/]/u).pop() || "视频";
+    <div data-slot={`user-${kind}-attachments`} className="flex max-w-full flex-col gap-1.5">
+      {items.map((item, index) => {
+        const fileName = item.path.split(/[\\/]/u).pop() || label;
         return (
           <button
-            key={`${video.path}-${index}`}
+            key={`${item.path}-${index}`}
             type="button"
-            data-slot="user-video-attachment"
+            data-slot={`user-${kind}-attachment`}
             className={cn(
               "flex min-h-12 w-[min(66vw,18rem)] max-w-full items-center gap-3 rounded-lg bg-primary-foreground/10 px-3 py-2 text-left",
               "transition-colors hover:bg-primary-foreground/15 active:bg-primary-foreground/20",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground/80",
             )}
-            aria-label={`打开视频 ${fileName}`}
-            onClick={() => openMediaPreview(video.path)}
+            aria-label={`打开${label} ${fileName}`}
+            onClick={() => openMediaPreview(item.path)}
           >
             <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary-foreground/12">
-              <Film className="size-4" aria-hidden="true" />
+              <Icon className="size-4" aria-hidden="true" />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm font-medium leading-tight">{fileName}</span>

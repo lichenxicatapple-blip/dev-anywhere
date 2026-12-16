@@ -1,5 +1,11 @@
-import { RelayControlSchema, serializeControl } from "@dev-anywhere/shared";
+import {
+  DELEGATION_STREAM_PREFIX,
+  decodeFileStreamFrame,
+  RelayControlSchema,
+  serializeControl,
+} from "@dev-anywhere/shared";
 import { WebSocket } from "ws";
+import type { AgentDelegation } from "./agent-delegation.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import { RemoteFileStreamManager } from "./remote-file-stream.js";
@@ -17,6 +23,7 @@ export class RelayFileChannel {
     private readonly control: Pick<RelayConnection, "sendRaw">,
     sessions: SessionManager,
     receiver: FileUploadReceiver,
+    private readonly delegation?: Pick<AgentDelegation, "sender" | "receiver">,
   ) {
     const sender = {
       sendRaw: (data: string) => {
@@ -47,6 +54,9 @@ export class RelayFileChannel {
     url.searchParams.set("ticket", ticket);
     const socket = new WebSocket(url, { perMessageDeflate: false, handshakeTimeout: 5_000 });
     this.socket = socket;
+    socket.on("open", () => {
+      if (this.socket === socket) this.delegation?.sender.connected(socket);
+    });
     socket.on("error", () => socket.terminate());
     socket.on("close", () => {
       if (this.socket === socket) this.close();
@@ -54,13 +64,31 @@ export class RelayFileChannel {
     socket.on("message", (data, binary) => {
       if (this.socket !== socket) return;
       if (binary) {
-        if (Buffer.isBuffer(data)) this.uploads.handleBinary(data);
+        const frame = Buffer.isBuffer(data) ? decodeFileStreamFrame(data) : null;
+        if (!frame) return;
+        if (frame.streamId.startsWith(DELEGATION_STREAM_PREFIX))
+          this.delegation?.receiver.binary(frame);
+        else this.uploads.handleFrame(frame);
         return;
       }
       try {
         const parsed = RelayControlSchema.safeParse(JSON.parse(data.toString()));
         if (!parsed.success) return;
         switch (parsed.data.type) {
+          case "agent_delegate_file_open":
+            this.delegation?.receiver.open(socket, parsed.data);
+            break;
+          case "agent_delegate_file_finish":
+            this.delegation?.receiver.finish(parsed.data.streamId);
+            break;
+          case "agent_delegate_file_ack":
+          case "agent_delegate_file_saved":
+            this.delegation?.sender.handle(parsed.data);
+            break;
+          case "agent_delegate_file_reset":
+            this.delegation?.receiver.reset(parsed.data.streamId);
+            this.delegation?.sender.handle(parsed.data);
+            break;
           case "remote_file_stream_request":
             this.streams.start(parsed.data);
             break;
@@ -89,6 +117,8 @@ export class RelayFileChannel {
   close(): void {
     const socket = this.socket;
     this.socket = undefined;
+    this.delegation?.sender.disconnect();
+    this.delegation?.receiver.disconnect();
     socket?.terminate();
     this.streams.cancelAll();
     this.uploads.cancelAll();

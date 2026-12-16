@@ -170,6 +170,7 @@ describe("Proxy upgrade bootstrap", () => {
 
   it.each([
     [1, "proxy_outdated"],
+    [2, "proxy_outdated"],
     [RELAY_CONTROL_PROTOCOL_VERSION + 1, "relay_outdated"],
   ] as const)(
     "rejects Proxy protocol %i with %s before routing business traffic",
@@ -187,7 +188,7 @@ describe("Proxy upgrade bootstrap", () => {
           type: "proxy_register",
           protocolVersion,
           proxyId: "incompatible-proxy",
-          proxyVersion: "0.10.0",
+          proxyVersion: protocolVersion === 2 ? "0.18.3" : "0.10.0",
         }),
       );
 

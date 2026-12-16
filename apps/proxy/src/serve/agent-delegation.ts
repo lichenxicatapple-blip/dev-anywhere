@@ -1,110 +1,290 @@
 import { randomUUID } from "node:crypto";
-import { serializeControl, type ControlMessage, type DelegationResult } from "@dev-anywhere/shared";
+import {
+  DELEGATION_IDLE_MS,
+  serializeControl,
+  isDelegationPeerMessage,
+  type ControlMessage,
+  type RelayControlMessage,
+  type DelegationResult,
+} from "@dev-anywhere/shared";
 import { hasDelegationProof } from "../common/delegation-identity.js";
-import { serviceLogger } from "../common/logger.js";
-import type { DelegationInput } from "../common/service-control.js";
+import type { DelegationContext, DelegationInput } from "../common/service-control.js";
+import { DelegationPeers } from "./delegation-peer.js";
+import { DelegationFileSender, type AttachmentTransfer } from "./delegation-file-sender.js";
+import { DelegationInbox } from "./delegation-inbox.js";
+import { DelegationSource } from "./delegation-sources.js";
+import type { FileUploadReceiver } from "./file-upload-receiver.js";
+import type { RelayConnection } from "./relay-connection.js";
+import type { RelayInputHandlers } from "./relay-input-handlers.js";
 import type { SessionManager } from "./session-manager.js";
 import type { DelegationReplies } from "./delegation-replies.js";
 
 type Status = DelegationResult["status"];
-type Delivery = ControlMessage<"agent_delegate_deliver">;
-type Source = Omit<ControlMessage<"agent_delegate_send">, "type" | "requestId" | "targetSessionId">;
+type Send = ControlMessage<"agent_delegate_send">;
+type Source = Pick<Send, "sourceSessionId" | "replyTo" | "replyProof">;
 
+interface Pending {
+  request: Send;
+  files: DelegationSource[];
+  controller: AbortController;
+  context?: DelegationContext;
+  timer: NodeJS.Timeout;
+  deliveryId?: string;
+  committing: boolean;
+  finish(status: Status, cancel?: boolean): void;
+}
+
+/** A single local command can have independent outcomes and deadlines for
+ * each recipient. Only this process knows the sender's absolute paths. */
 export class AgentDelegation {
-  private readonly pending = new Map<string, (status: Status) => void>();
+  readonly sender = new DelegationFileSender();
+  readonly peers: DelegationPeers;
+  private readonly pending = new Map<string, Pending>();
+  private readonly inbox: DelegationInbox;
 
   constructor(
     private readonly key: Buffer,
     private readonly sessions: Pick<SessionManager, "getSession">,
-    private readonly sendNow: (message: string) => boolean,
+    private readonly relay: Pick<RelayConnection, "getProxyId" | "sendRawNow">,
     private readonly replies: DelegationReplies,
-  ) {}
-
-  async send(input: DelegationInput): Promise<DelegationResult[]> {
-    const { text, destination } = input;
-    if (destination.kind === "reply") {
-      const receipt = this.replies.resolve(destination.reference);
-      return [
-        await this.sendTo(receipt.sourceSessionId, {
-          sourceSessionId: receipt.targetSessionId,
-          text,
-          replyTo: receipt.messageId,
-          replyProof: receipt.replyProof,
-        }),
-      ];
-    }
-    if (
-      !("sessionId" in input) ||
-      !hasDelegationProof(this.key, input.sessionId, input.proof) ||
-      this.sessions.getSession(input.sessionId)?.kind !== "agent"
-    ) {
-      throw new Error("请在 DEV Anywhere 管理的活跃 Agent 会话内运行此命令");
-    }
-    const { sessionId } = input;
-    return Promise.all(
-      [...new Set(destination.ids)].map((target) =>
-        this.sendTo(target, { sourceSessionId: sessionId, text }),
-      ),
+    uploads: FileUploadReceiver,
+  ) {
+    this.peers = new DelegationPeers(relay);
+    this.inbox = new DelegationInbox(relay, replies, uploads, (message) =>
+      this.localPaths(message),
     );
   }
 
-  private sendTo(targetSessionId: string, source: Source): Promise<DelegationResult> {
-    const requestId = randomUUID();
-    return new Promise((resolve) => {
-      const finish = (status: Status) => {
-        clearTimeout(timeout);
-        this.pending.delete(requestId);
-        resolve({
-          targetSessionId,
-          status,
-          ...(status === "delivered" ? { messageId: requestId } : {}),
-        });
+  get receiver() {
+    return this.inbox.receiver;
+  }
+
+  private resolve(input: DelegationInput): { source: Source; targets: string[] } {
+    const { destination } = input;
+    if (destination.kind === "reply") {
+      const receipt = this.replies.resolve(destination.reference);
+      return {
+        source: {
+          sourceSessionId: receipt.targetSessionId,
+          replyTo: receipt.messageId,
+          replyProof: receipt.replyProof,
+        },
+        targets: [receipt.sourceSessionId],
       };
-      const timeout = setTimeout(() => finish("delivery_unknown"), 5_000);
-      timeout.unref();
-      this.pending.set(requestId, finish);
-      if (
-        !this.sendNow(
-          serializeControl({ type: "agent_delegate_send", requestId, targetSessionId, ...source }),
-        )
-      ) {
-        finish("proxy_offline");
+    }
+    if (!("sessionId" in input) || !hasDelegationProof(this.key, input.sessionId, input.proof))
+      throw new Error("请在 DEV Anywhere 管理的活跃 Agent 会话内运行此命令");
+    const session = this.sessions.getSession(input.sessionId);
+    if (session?.kind !== "agent" || session.state === "terminated")
+      throw new Error("请在 DEV Anywhere 管理的活跃 Agent 会话内运行此命令");
+    return { source: { sourceSessionId: input.sessionId }, targets: [...new Set(destination.ids)] };
+  }
+
+  async send(input: DelegationInput, context?: DelegationContext): Promise<DelegationResult[]> {
+    const { source, targets } = this.resolve(input);
+    const files: DelegationSource[] = [];
+    try {
+      try {
+        for (const path of input.files) {
+          context?.signal.throwIfAborted();
+          files.push(await DelegationSource.open(path));
+        }
+      } catch {
+        return targets.map((targetSessionId) => ({ targetSessionId, status: "transfer_failed" }));
       }
+      const manifest = files.map((file) => file.manifest);
+      return await Promise.all(
+        targets.map((targetSessionId) =>
+          this.sendTo(
+            {
+              ...source,
+              type: "agent_delegate_send",
+              requestId: randomUUID(),
+              targetSessionId,
+              text: input.text,
+              mode: input.mode,
+              files: manifest,
+            },
+            files,
+            context,
+          ),
+        ),
+      );
+    } finally {
+      await Promise.allSettled(files.map((file) => file.close()));
+    }
+  }
+
+  private sendTo(
+    request: Send,
+    files: DelegationSource[],
+    context?: DelegationContext,
+  ): Promise<DelegationResult> {
+    const { requestId, targetSessionId } = request;
+    return new Promise((resolve) => {
+      const cancel = () =>
+        entry.finish(entry.committing ? "delivery_unknown" : "transfer_failed", true);
+      const entry: Pending = {
+        request,
+        files,
+        context,
+        controller: new AbortController(),
+        committing: false,
+        timer: setTimeout(() => entry.finish("target_unavailable", true), 5_000).unref(),
+        finish: (status, cancelRemote = false) => {
+          if (!this.pending.delete(requestId)) return;
+          context?.signal.removeEventListener("abort", cancel);
+          clearTimeout(entry.timer);
+          entry.controller.abort();
+          if (cancelRemote && !entry.committing)
+            this.relay.sendRawNow(serializeControl({ type: "agent_delegate_cancel", requestId }));
+          resolve({
+            targetSessionId,
+            status,
+            ...(status === "delivered" ? { messageId: requestId } : {}),
+          });
+        },
+      };
+      this.pending.set(requestId, entry);
+      if (context?.signal.aborted) return entry.finish("transfer_failed");
+      context?.signal.addEventListener("abort", cancel, { once: true });
+      if (!this.relay.sendRawNow(serializeControl(request))) entry.finish("proxy_offline");
     });
   }
 
-  acknowledge(message: ControlMessage<"agent_delegate_result">): void {
-    this.pending.get(message.requestId)?.(message.status);
+  private localPaths(message: ControlMessage<"agent_delegate_prepare">): string[] {
+    const entry = this.pending.get(message.messageId);
+    const request = entry?.request;
+    if (
+      !entry?.committing ||
+      entry.deliveryId !== message.deliveryId ||
+      !request ||
+      request.targetSessionId !== message.targetSessionId ||
+      request.sourceSessionId !== message.sourceSessionId ||
+      request.text !== message.text ||
+      request.mode !== message.mode ||
+      request.replyTo !== message.replyTo ||
+      request.files.length !== message.files.length
+    )
+      throw new Error("找不到本机委派");
+    return entry.files.map((file, i) => {
+      const { fileName, size, mtimeMs } = message.files[i];
+      if (
+        fileName !== file.manifest.fileName ||
+        size !== file.manifest.size ||
+        mtimeMs !== file.manifest.mtimeMs
+      )
+        throw new Error("委派文件信息不匹配");
+      file.verify();
+      return file.path;
+    });
+  }
+
+  private async transfer(
+    entry: Pending,
+    { deliveryId, requestId, targetProxyId }: ControlMessage<"agent_delegate_ready">,
+  ) {
+    const {
+      controller: { signal },
+      request: { targetSessionId },
+      context,
+      files,
+    } = entry;
+    entry.deliveryId = deliveryId;
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(
+      () => entry.finish("transfer_failed", true),
+      DELEGATION_IDLE_MS,
+    ).unref();
+    const cross = targetProxyId !== this.relay.getProxyId() && files.length > 0;
+    const peer = cross ? this.peers.offer(deliveryId) : undefined;
+    try {
+      context?.progress({ targetSessionId, phase: "prepared" });
+      if (cross) {
+        for (const [index, file] of files.entries()) {
+          let confirmed = 0;
+          const transfer: AttachmentTransfer = {
+            deliveryId,
+            index,
+            file,
+            signal,
+            written(offset) {
+              if (signal.aborted || offset <= confirmed) return;
+              confirmed = offset;
+              entry.timer.refresh();
+              context?.progress({ targetSessionId, phase: "written", index, offset });
+            },
+          };
+          if (!peer || !(await peer.send(transfer))) {
+            signal.throwIfAborted();
+            file.verify();
+            await this.sender.send(transfer);
+          }
+          signal.throwIfAborted();
+          entry.timer.refresh();
+          context?.progress({
+            targetSessionId,
+            phase: "published",
+            index,
+            offset: file.manifest.size,
+          });
+        }
+      }
+      signal.throwIfAborted();
+      for (const file of files) file.verify();
+      clearTimeout(entry.timer);
+      entry.committing = true;
+      entry.timer = setTimeout(() => entry.finish("delivery_unknown"), 5_000).unref();
+      if (
+        !this.relay.sendRawNow(
+          serializeControl({ type: "agent_delegate_commit", deliveryId, requestId }),
+        )
+      )
+        return entry.finish("transfer_failed");
+      context?.progress({ targetSessionId, phase: "committing" });
+    } catch {
+      entry.finish(entry.committing ? "delivery_unknown" : "transfer_failed", true);
+    } finally {
+      peer?.close(false);
+    }
+  }
+
+  handle(
+    message: RelayControlMessage,
+    handlers: Pick<RelayInputHandlers, "checkDelegation" | "onDelegation">,
+  ) {
+    if (isDelegationPeerMessage(message)) return this.peers.handle(message, this.receiver);
+    switch (message.type) {
+      case "agent_delegate_ready": {
+        const entry = this.pending.get(message.requestId);
+        if (entry && !entry.deliveryId) void this.transfer(entry, message);
+        break;
+      }
+      case "agent_delegate_result":
+        this.pending.get(message.requestId)?.finish(message.status);
+        break;
+      case "agent_delegate_prepare":
+        this.inbox.prepare(message, handlers);
+        break;
+      case "agent_delegate_commit":
+        this.inbox.commit(message, handlers);
+        break;
+      case "agent_delegate_abort":
+        this.inbox.abort(message.deliveryId);
+        break;
+    }
   }
 
   disconnect(): void {
-    for (const finish of this.pending.values()) finish("delivery_unknown");
-  }
-
-  deliver(message: Delivery, submit: (text: string, displayText: string) => Status): void {
-    const { requestId, messageId, sourceSessionId, targetSessionId, replyTo, replyProof, text } =
-      message;
-    const session = this.sessions.getSession(targetSessionId);
-    let status: Status = session ? "target_unavailable" : "session_missing";
-    if (session?.kind === "agent") {
-      try {
-        const reference = this.replies.store({
-          messageId,
-          sourceSessionId,
-          targetSessionId,
-          replyProof,
-        });
-        const original = replyTo ? ` · 原消息 ${replyTo.slice(0, 8)}` : "";
-        const header = `来自会话 ${sourceSessionId}${original}`;
-        status = "delivery_unknown";
-        status = submit(
-          `${header} · da-delegate 回复编号 ${reference}\n\n${text}`,
-          `${header}\n\n${text}`,
-        );
-      } catch (error) {
-        serviceLogger.warn({ targetSessionId, err: error }, "Agent delegation delivery failed");
-      }
-    }
-    this.sendNow(serializeControl({ type: "agent_delegate_ack", requestId, status }));
+    for (const entry of this.pending.values())
+      entry.finish(
+        entry.committing
+          ? "delivery_unknown"
+          : entry.deliveryId
+            ? "transfer_failed"
+            : "proxy_offline",
+      );
+    this.peers.disconnect();
+    this.inbox.disconnect();
   }
 }

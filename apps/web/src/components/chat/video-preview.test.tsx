@@ -3,11 +3,15 @@ import { StrictMode, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MediaPreviewProvider, useMediaPreview } from "./media-preview";
 
-const { requestRemoteFileUrl, download } = vi.hoisted(() => ({
+const { requestRemoteFileUrl, download, directPreview } = vi.hoisted(() => ({
   requestRemoteFileUrl: vi.fn(),
   download: vi.fn(async () => ({ ok: true })),
+  directPreview: vi.fn(),
 }));
-vi.mock("@/hooks/use-relay-setup", () => ({ relayClientRef: { requestRemoteFileUrl } }));
+vi.mock("@/hooks/use-relay-setup", () => ({
+  relayClientRef: { requestRemoteFileUrl, fileDirect: { ready: true } },
+}));
+vi.mock("@/lib/direct-video-preview", () => ({ openDirectVideoPreview: directPreview }));
 vi.mock("@/lib/file-download-trigger", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/file-download-trigger")>()),
   triggerFileDownload: download,
@@ -34,7 +38,7 @@ function Fixture({
   );
 }
 
-describe("video preview", () => {
+describe("video and audio preview", () => {
   beforeEach(() => {
     requestRemoteFileUrl.mockReset();
     requestRemoteFileUrl.mockResolvedValue({
@@ -43,12 +47,104 @@ describe("video preview", () => {
       path: "D:/clips/demo.mp4",
     });
     download.mockClear();
+    directPreview.mockReset();
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   });
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("opens a compact native audio player without autoplay, copies the resolved path and releases it on close", async () => {
+    const path = "/tmp/录音.mp3";
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    requestRemoteFileUrl.mockResolvedValue({ success: true, url: "/api/remote-files/song", path });
+    render(
+      <StrictMode>
+        <Fixture path="./录音.mp3" />
+      </StrictMode>,
+    );
+    fireEvent.click(screen.getByText("预览视频"));
+    const audio = await screen.findByLabelText("音频播放器");
+    expect(screen.getByRole("dialog", { name: "音频预览" })).toHaveAttribute(
+      "data-slot",
+      "audio-preview-dialog",
+    );
+    expect(screen.getByTitle(path)).toHaveClass("truncate", "font-mono");
+    expect(audio.tagName).toBe("AUDIO");
+    expect(audio).toHaveAttribute("controls");
+    expect(audio).toHaveAttribute("preload", "metadata");
+    expect(audio).toHaveAttribute("src", "/api/remote-files/song");
+    expect(audio).not.toHaveAttribute("autoplay");
+    fireEvent.loadedMetadata(audio);
+    expect(play).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "下载" }));
+    expect(download).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "s1", path }));
+    fireEvent.click(screen.getByRole("button", { name: "复制路径" }));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(path);
+    vi.mocked(HTMLMediaElement.prototype.pause).mockClear();
+    vi.mocked(HTMLMediaElement.prototype.load).mockClear();
+    fireEvent.click(screen.getByLabelText("关闭音频预览"));
+    expect(audio).not.toHaveAttribute("src");
+    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledOnce();
+    expect(HTMLMediaElement.prototype.load).toHaveBeenCalledOnce();
+  });
+
+  function directAudio() {
+    const relayUrl = vi.fn(async () => "/api/remote-files/audio");
+    directPreview.mockResolvedValue("/api/direct-video/audio");
+    requestRemoteFileUrl.mockResolvedValue({
+      success: true,
+      path: "/tmp/sample.opus",
+      mimeType: "audio/ogg",
+      relayUrl,
+      direct: { sessionId: "s1", path: "/tmp/sample.opus", version: { size: 12, mtimeMs: 1 } },
+    });
+    return relayUrl;
+  }
+
+  it.each([{ sessionId: "s2" }, { active: false }])(
+    "cancels direct audio and releases the player on view change %j",
+    async (props) => {
+      const relayUrl = directAudio();
+      const { rerender } = render(<Fixture path="./sample.opus" />);
+      fireEvent.click(screen.getByText("预览视频"));
+      const audio = await screen.findByLabelText("音频播放器");
+      const signal = directPreview.mock.calls[0]![1] as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      expect(audio).toHaveAttribute("src", "/api/direct-video/audio");
+      rerender(<Fixture {...props} />);
+      expect(signal.aborted).toBe(true);
+      expect(audio).not.toHaveAttribute("src");
+      expect(HTMLMediaElement.prototype.pause).toHaveBeenCalledOnce();
+      expect(HTMLMediaElement.prototype.load).toHaveBeenCalledOnce();
+      expect(relayUrl).not.toHaveBeenCalled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    },
+  );
+
+  it("replaces an errored direct player once, preserving the paused playhead without starting playback", async () => {
+    const relayUrl = directAudio();
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    render(<Fixture path="./sample.opus" />);
+    fireEvent.click(screen.getByText("预览视频"));
+    const first = await screen.findByLabelText<HTMLAudioElement>("音频播放器");
+    first.currentTime = 12.5;
+    fireEvent.error(first);
+    const next = await screen.findByLabelText<HTMLAudioElement>("音频播放器");
+    expect(next).toHaveAttribute("src", "/api/remote-files/audio");
+    expect(first).not.toHaveAttribute("src");
+    expect(directPreview.mock.calls[0]![1].aborted).toBe(true);
+    fireEvent.loadedMetadata(next);
+    expect(next.currentTime).toBe(12.5);
+    expect(play).not.toHaveBeenCalled();
+    fireEvent.error(next);
+    expect(screen.getByRole("alert")).toHaveTextContent("音频加载失败");
+    expect(relayUrl).toHaveBeenCalledOnce();
   });
 
   it("opens a streaming player and releases playback and its URL when closed", async () => {

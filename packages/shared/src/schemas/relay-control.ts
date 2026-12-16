@@ -1,7 +1,13 @@
 import { z } from "zod";
 import { FileIceCandidateSchema, FileUploadSchema, FileVersionSchema } from "../file-peer.js";
 import { IdSchema } from "./id.js";
-import { DelegationStatusSchema, DelegationTextSchema } from "./delegation.js";
+import {
+  DelegationFileSchema,
+  DelegationModeSchema,
+  DelegationStatusSchema,
+  DelegationStreamIdSchema,
+  DelegationTextSchema,
+} from "./delegation.js";
 import {
   AgentStatusPayloadSchema,
   createSessionIdentitySchema,
@@ -54,7 +60,7 @@ import { PreviewScopeSchema } from "./preview-scope.js";
 // 不与任何组件的 npm 版本绑定。
 // 注册、响应和状态推送允许新增非必需的描述字段：接收方校验已知字段并剥离未知字段。
 // 改变必填字段、状态或执行语义仍属于协议变更，不能依赖未知字段被忽略。
-export const RELAY_CONTROL_PROTOCOL_VERSION = 2 as const;
+export const RELAY_CONTROL_PROTOCOL_VERSION = 3 as const;
 
 // 控制消息中复用的子类型
 export const ProxyInfoSchema = z.object({
@@ -253,6 +259,20 @@ const UploadAction = z.discriminatedUnion("type", [
   z.object({ type: z.literal("finish") }),
   z.object({ type: z.literal("discard") }),
 ]);
+
+// These fields can appear in the injected header. Never admit a second line.
+const DelegationId = IdSchema.regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u);
+const delegationContent = {
+  sourceSessionId: DelegationId,
+  targetSessionId: DelegationId,
+  text: DelegationTextSchema,
+  mode: DelegationModeSchema,
+  files: z.array(DelegationFileSchema),
+  replyTo: DelegationId.optional(),
+};
+const delegationStream = { streamId: DelegationStreamIdSchema };
+const delegationPeer = { deliveryId: IdSchema, peerId: z.string().uuid() };
+const delegationSdp = z.string().min(1).max(65536);
 
 type ControlDefinition<T extends string, S extends z.ZodRawShape> = {
   type: T;
@@ -1846,31 +1866,62 @@ const relayControlDefinitions = [
     ),
   }),
 
-  control("agent_delegate_send", {
-    requestId: IdSchema,
-    sourceSessionId: IdSchema,
-    targetSessionId: IdSchema,
-    text: DelegationTextSchema,
-    replyTo: IdSchema.optional(),
+  // Proxy-to-Proxy only. No client direction or historical replay.
+  strictControl("agent_delegate_send", {
+    requestId: DelegationId,
+    ...delegationContent,
     replyProof: z.string().length(43).optional(),
   }),
-  control("agent_delegate_deliver", {
-    requestId: IdSchema,
-    messageId: IdSchema,
-    sourceSessionId: IdSchema,
-    targetSessionId: IdSchema,
-    text: DelegationTextSchema,
-    replyTo: IdSchema.optional(),
-    replyProof: z.string().length(43).optional(),
+  strictControl("agent_delegate_prepare", {
+    deliveryId: IdSchema,
+    messageId: DelegationId,
+    sourceProxyId: IdSchema,
+    targetProxyId: IdSchema,
+    ...delegationContent,
+    replyProof: z.string().length(43),
   }),
-  control("agent_delegate_ack", {
-    requestId: IdSchema,
+  strictControl("agent_delegate_prepared", { deliveryId: IdSchema }),
+  strictControl("agent_delegate_ready", {
+    requestId: DelegationId,
+    deliveryId: IdSchema,
+    targetProxyId: IdSchema,
+  }),
+  strictControl("agent_delegate_commit", { requestId: DelegationId, deliveryId: IdSchema }),
+  strictControl("agent_delegate_cancel", { requestId: DelegationId }),
+  strictControl("agent_delegate_abort", { deliveryId: IdSchema }),
+  strictControl("agent_delegate_ack", { deliveryId: IdSchema, status: DelegationStatusSchema }),
+  strictControl("agent_delegate_result", {
+    requestId: DelegationId,
     status: DelegationStatusSchema,
   }),
-  control("agent_delegate_result", {
-    requestId: IdSchema,
-    status: DelegationStatusSchema,
+
+  // This peer only accepts ordered attachment writes for the prepared delivery.
+  // No browser binding or Web file/preview control is shared with the other Proxy.
+  strictControl("agent_delegate_peer_offer", { ...delegationPeer, offer: delegationSdp }),
+  strictControl("agent_delegate_peer_answer", { ...delegationPeer, answer: delegationSdp }),
+  strictControl("agent_delegate_peer_candidate", {
+    ...delegationPeer,
+    candidate: FileIceCandidateSchema,
   }),
+  strictControl("agent_delegate_peer_close", delegationPeer),
+  strictControl("agent_delegate_peer_progress", {
+    ...delegationPeer,
+    index: UploadBytes,
+    offset: UploadBytes,
+  }),
+  strictControl("agent_delegate_peer_published", { ...delegationPeer, index: UploadBytes }),
+
+  // These messages travel on /proxy-files with the binary stream. A fresh
+  // streamId on recovery fences late frames from the interrupted attempt.
+  strictControl("agent_delegate_file_open", {
+    ...delegationStream,
+    deliveryId: IdSchema,
+    index: UploadBytes,
+  }),
+  strictControl("agent_delegate_file_ack", { ...delegationStream, offset: UploadBytes }),
+  strictControl("agent_delegate_file_finish", delegationStream),
+  strictControl("agent_delegate_file_saved", delegationStream),
+  strictControl("agent_delegate_file_reset", { ...delegationStream, retryable: z.boolean() }),
 
   // PTY 会话订阅，client -> proxy，触发 terminal serialize() 返回当前状态
   control("session_subscribe", { sessionId: IdSchema, requestId: IdSchema }, "client_to_proxy"),
@@ -1899,6 +1950,25 @@ export const RelayControlSchema = z.discriminatedUnion("type", relayControlSchem
 
 export type RelayControlMessage = z.infer<typeof RelayControlSchema>;
 export type RelayControlType = RelayControlMessage["type"];
+export type DelegationPeerMessage = Extract<
+  RelayControlMessage,
+  { type: `agent_delegate_peer_${string}` }
+>;
+export function isDelegationPeerMessage(
+  message: RelayControlMessage,
+): message is DelegationPeerMessage {
+  return message.type.startsWith("agent_delegate_peer_");
+}
+
+export type DelegationFileMessage = Extract<
+  RelayControlMessage,
+  { type: `agent_delegate_file_${string}` }
+>;
+export function isDelegationFileMessage(
+  message: RelayControlMessage,
+): message is DelegationFileMessage {
+  return message.type.startsWith("agent_delegate_file_");
+}
 
 export const ProxyToClientRelayControlTypes = new Set(
   relayControlDefinitions

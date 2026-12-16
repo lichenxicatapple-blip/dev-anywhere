@@ -7,6 +7,24 @@ import {
 } from "./media-preview-path";
 
 describe("media preview path detection", () => {
+  it.each(["mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac", "weba"])(
+    "recognizes %s audio in inline, explicit and Windows paths",
+    (extension) => {
+      const path = `/tmp/dev-anywhere/up-myid/声音_记录.${extension.toUpperCase()}`;
+      expect(findMediaPreviewPathMatches(`听 @${path}。`)).toEqual([
+        { kind: "audio", path, start: 2, end: 3 + path.length },
+      ]);
+      expect(getMediaPreviewKind(`C:\\录音\\sample.${extension}`)).toBe("audio");
+      expect(extractMediaPreviewPaths(`sound.${extension} ~/声音/a.${extension}`)).toEqual([
+        `sound.${extension}`,
+        `~/声音/a.${extension}`,
+      ]);
+      expect(
+        extractMediaPreviewPaths(`https://example.org/audio.${extension} song.${extension}.bak`),
+      ).toEqual([]);
+    },
+  );
+
   it.each(["mp4", "webm", "mov", "m4v", "ogv"])(
     "classifies local %s videos without changing path boundaries",
     (extension) => {

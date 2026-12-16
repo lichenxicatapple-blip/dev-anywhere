@@ -458,12 +458,8 @@ export function handleProxyConnection(
 
     // proxy 发给 client 的控制消息：直接转发给绑定的客户端，不进 session buffer
     if (result.kind === "control") {
-      if (result.message.type === "agent_delegate_send") {
-        if (proxyWs.proxyId) agentDelegation?.send(proxyWs.proxyId, proxyWs, result.message);
-        return;
-      }
-      if (result.message.type === "agent_delegate_ack") {
-        if (proxyWs.proxyId) agentDelegation?.acknowledge(proxyWs.proxyId, proxyWs, result.message);
+      if (result.message.type.startsWith("agent_delegate_")) {
+        if (proxyWs.proxyId) agentDelegation?.handle(proxyWs.proxyId, proxyWs, result.message);
         return;
       }
       if (isPreviewEventMessage(result.message) || isPreviewPushType(result.message.type)) {

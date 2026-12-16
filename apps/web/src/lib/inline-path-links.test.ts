@@ -9,6 +9,7 @@ describe("inline path link detection", () => {
       "image",
     ],
     ["查看", "~/shots/batch_(3).jpg", "image"],
+    ["试听", "/tmp/dev-anywhere/up-p9/声音_记录.mp3", "audio"],
     ["Open", "docs/(draft)/report(2).txt", "file"],
     ["", "(first).png", "image"],
     ["", "~/draft(report.txt", "file"],

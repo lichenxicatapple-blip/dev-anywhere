@@ -35,6 +35,13 @@ const EXT_MIME_MAP: Record<string, string> = {
   ".ogv": "video/ogg",
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".opus": "audio/ogg",
+  ".flac": "audio/flac",
+  ".weba": "audio/webm",
 };
 
 export function guessMimeType(filePath: string): string {

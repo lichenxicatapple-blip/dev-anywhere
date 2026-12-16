@@ -2,12 +2,12 @@ import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentStatusPayload, SessionInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
-import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { PtyAutoYesController } from "./pty-auto-yes-controller";
 
 const sessionId = "s1";
 const proxyId = "proxy-1";
-const autoYesKey = ptyAutoYesSessionKey(proxyId, sessionId)!;
+const autoYesKey = sessionPreferenceKey(proxyId, sessionId)!;
 
 function makeSession(
   provider: "claude" | "codex" | "kimi" = "claude",

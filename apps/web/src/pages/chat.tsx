@@ -16,12 +16,13 @@ import { QuotePreviewBar } from "@/components/chat/quote-preview-bar";
 import { StatusLine } from "@/components/chat/status-line";
 import { PtyApprovalHint } from "@/components/chat/pty-approval-hint";
 import { VoicePilotStage } from "@/components/chat/voice-pilot-stage";
+import { useVoicePilotControls } from "@/voice/voice-pilot-context";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 import { EmptyState } from "@/components/shell/empty-state";
 import { SessionExitPanel } from "@/components/chat/session-exit-panel";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { useAppStore } from "@/stores/app-store";
-import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { EMPTY_SLICE, useChatStore } from "@/stores/chat-store";
 import { useVisualViewportInsets } from "@/hooks/use-visual-viewport";
 import { useMediaQuery } from "@/hooks/use-media-query";
@@ -54,6 +55,7 @@ export function ChatPage() {
 
 function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
   useChatCommandSession(id);
+  const voice = useVoicePilotControls();
   const voiceExpanded = useVoicePilotStore((s) => {
     const pilot = s.bySessionId[id];
     return mode === "json" && s.activeSessionId === id && pilot?.viewMode === "expanded";
@@ -77,7 +79,7 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
   const sessionListLoaded = useSessionStore((s) => s.sessionListLoaded);
   const agentStatus = useSessionStore((s) => s.agentStatusBySessionId[id]);
   const ptyState = useSessionStore((s) => s.ptyStateBySessionId[id]);
-  const ptyAutoYesKey = ptyAutoYesSessionKey(selectedProxyId, id);
+  const ptyAutoYesKey = sessionPreferenceKey(selectedProxyId, id);
   const ptyAutoYesEnabled = useSessionStore((s) =>
     !isCodexPty && ptyAutoYesKey ? Boolean(s.ptyAutoYesBySessionKey[ptyAutoYesKey]) : false,
   );
@@ -287,6 +289,27 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
           )}
           <div
             className="relative flex min-h-0 flex-1 flex-col"
+            onClickCapture={(event) => {
+              // A restored URL has no activation. Wait for a click inside this
+              // chat, excluding actions, portaled dialogs and the voice controls.
+              if (
+                mode !== "json" ||
+                presentation !== "ok" ||
+                voiceExpanded ||
+                navigator.userActivation?.isActive === false
+              )
+                return;
+              const target = event.target;
+              if (
+                !(target instanceof Element) ||
+                !event.currentTarget.contains(target) ||
+                target.closest(
+                  'button, a, input, select, textarea, [contenteditable="true"], label, audio, video, [role="button"], [role="menuitem"], [role="dialog"], [data-slot^="voice-pilot-"]',
+                )
+              )
+                return;
+              voice?.startOnEntry(id, "gesture");
+            }}
             data-voice-dock-host={
               voiceExpanded && mode === "json" && presentation === "ok" ? "" : undefined
             }

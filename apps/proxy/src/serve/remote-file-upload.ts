@@ -1,7 +1,7 @@
 import { PassThrough } from "node:stream";
 import {
   ControlErrorCode,
-  decodeFileStreamFrame,
+  type DecodedFileStreamFrame,
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
@@ -129,9 +129,7 @@ export class RemoteFileUploadManager {
     }
   }
 
-  handleBinary(data: Buffer): void {
-    const frame = decodeFileStreamFrame(data);
-    if (!frame) return;
+  handleFrame(frame: DecodedFileStreamFrame): void {
     const chunk = this.chunks.get(frame.streamId);
     if (!chunk || chunk.body.writableEnded || chunk.body.destroyed) return;
     if (

@@ -9,6 +9,7 @@ export const STORAGE_KEYS = {
   relayClientToken: "dev_anywhere_relayClientToken",
   themePreference: "dev_anywhere_theme",
   latencyMonitorEnabled: "dev_anywhere_latencyMonitorEnabled",
+  voicePilotAutoStartSessions: "dev_anywhere_voicePilotAutoStartSessions",
   voicePilotPosition: "dev_anywhere_voicePilotPosition",
   latencyMonitorPosition: "dev_anywhere_latencyMonitorPosition",
   sessionIdleNotificationsEnabled: "dev_anywhere_sessionIdleNotificationsEnabled",

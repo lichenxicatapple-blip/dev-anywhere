@@ -8,7 +8,7 @@ import {
   type Timers,
 } from "./phase-machine";
 import { useAppStore } from "@/stores/app-store";
-import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { useFileStore } from "@/stores/file-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useCommandStore } from "@/stores/command-store";
@@ -972,8 +972,8 @@ describe("phase-machine explicit proxy removal", () => {
   });
 
   it("only removes an unrelated proxy row without disturbing the current binding", async () => {
-    const currentGrant = ptyAutoYesSessionKey("proxy-1", "s1");
-    const removedGrant = ptyAutoYesSessionKey("proxy-2", "s2");
+    const currentGrant = sessionPreferenceKey("proxy-1", "s1");
+    const removedGrant = sessionPreferenceKey("proxy-2", "s2");
     if (!currentGrant || !removedGrant) throw new Error("missing PTY grant key");
     useAppStore.setState({
       proxies: [
@@ -983,6 +983,7 @@ describe("phase-machine explicit proxy removal", () => {
     });
     useSessionStore.setState({
       ptyAutoYesBySessionKey: { [currentGrant]: true, [removedGrant]: true },
+      voiceAutoStartBySessionKey: { [currentGrant]: true, [removedGrant]: true },
     });
     const relay = {
       clearBoundProxy: vi.fn(),
@@ -1006,6 +1007,7 @@ describe("phase-machine explicit proxy removal", () => {
       sessionListLoaded: true,
       ptyAutoYesBySessionKey: { [currentGrant]: true },
     });
+    expect(useSessionStore.getState().voiceAutoStartBySessionKey).toEqual({ [currentGrant]: true });
     expect(useSessionStore.getState().sessions.map((session) => session.sessionId)).toEqual(["s1"]);
     expect(relay.clearBoundProxy).toHaveBeenCalledWith("proxy-2");
     expect(previewController.getActiveScope()).toEqual(previewScope);

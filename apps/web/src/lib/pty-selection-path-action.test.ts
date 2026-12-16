@@ -21,12 +21,15 @@ describe("resolvePtySelectionPathAction", () => {
     });
   });
 
-  it.each(["./demo.mp4", "~/Movies/demo.mov", String.raw`C:\录屏 文件\demo.webm`])(
-    "previews the selected video %s instead of downloading it",
-    (path) => {
-      expect(resolvePtySelectionPathAction(path)).toEqual({ kind: "media-preview", path });
-    },
-  );
+  it.each([
+    "./demo.mp4",
+    "/tmp/录音_1.opus",
+    "~/voice wechat.m4a",
+    "~/Movies/demo.mov",
+    String.raw`C:\录屏 文件\demo.webm`,
+  ])("previews the selected media %s instead of downloading it", (path) => {
+    expect(resolvePtySelectionPathAction(path)).toEqual({ kind: "media-preview", path });
+  });
 
   it("resolves a selected downloadable file path", () => {
     expect(resolvePtySelectionPathAction("@./build/out.tar.gz")).toEqual({

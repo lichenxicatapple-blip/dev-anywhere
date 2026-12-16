@@ -9,6 +9,65 @@ import {
 } from "../relay-control.js";
 
 describe("RelayControlSchema", () => {
+  it("keeps v3 delegation controls strict and private to the two Proxy sockets", () => {
+    const streamId = "delegate:" + crypto.randomUUID();
+    const content = {
+      sourceSessionId: "s1",
+      targetSessionId: "s2",
+      mode: "directive",
+      text: "",
+      files: [{ fileName: "录音.m4a", size: 1024, mtimeMs: 1 }],
+    };
+    const deliveryId = "delivery";
+    const peer = { deliveryId, peerId: crypto.randomUUID() };
+    const requestId = "message";
+    const send = { type: "agent_delegate_send", requestId, ...content };
+    for (const frame of [
+      send,
+      {
+        ...content,
+        type: "agent_delegate_prepare",
+        messageId: requestId,
+        deliveryId,
+        sourceProxyId: "a",
+        targetProxyId: "b",
+        replyProof: "x".repeat(43),
+      },
+      { type: "agent_delegate_prepared", deliveryId },
+      { type: "agent_delegate_ready", requestId, deliveryId, targetProxyId: "b" },
+      { type: "agent_delegate_commit", requestId, deliveryId },
+      { type: "agent_delegate_cancel", requestId },
+      { type: "agent_delegate_abort", deliveryId },
+      { type: "agent_delegate_ack", deliveryId, status: "transfer_failed" },
+      { type: "agent_delegate_result", requestId, status: "delivery_unknown" },
+      { type: "agent_delegate_peer_offer", ...peer, offer: "sdp" },
+      { type: "agent_delegate_peer_answer", ...peer, answer: "sdp" },
+      { type: "agent_delegate_peer_candidate", ...peer, candidate: null },
+      { type: "agent_delegate_peer_close", ...peer },
+      { type: "agent_delegate_peer_progress", ...peer, index: 0, offset: 1024 },
+      { type: "agent_delegate_peer_published", ...peer, index: 0 },
+      { type: "agent_delegate_file_open", deliveryId, streamId, index: 0 },
+      { type: "agent_delegate_file_ack", streamId, offset: 0 },
+      { type: "agent_delegate_file_finish", streamId },
+      { type: "agent_delegate_file_saved", streamId },
+      { type: "agent_delegate_file_reset", streamId, retryable: true },
+    ]) {
+      const parsed = RelayControlSchema.parse(frame);
+      expect(parsed).toEqual(frame);
+      expect(isClientToProxyRelayControlType(parsed.type)).toBe(false);
+      expect(isProxyToClientRelayControlType(parsed.type)).toBe(false);
+      expect(RelayControlSchema.safeParse({ ...frame, path: "/secret" }).success).toBe(false);
+    }
+    expect(RelayControlSchema.safeParse({ ...send, mode: "other" }).success).toBe(false);
+    expect(RelayControlSchema.safeParse({ ...send, sourceSessionId: "bad\nheader" }).success).toBe(
+      false,
+    );
+    expect(
+      RelayControlSchema.safeParse({ ...send, files: [{ ...send.files[0], path: "/private" }] })
+        .success,
+    ).toBe(false);
+  });
+
   it("carries optional Proxy OS descriptions without changing identity or rejecting future metadata", () => {
     const registration = {
       type: "proxy_register",

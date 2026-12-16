@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { STORAGE_KEYS } from "@/lib/storage-keys";
-import { ptyAutoYesSessionKey, useSessionStore } from "./session-store";
+import { sessionPreferenceKey, useSessionStore } from "./session-store";
 
 describe("session-store agent status", () => {
   beforeEach(() => {
@@ -214,8 +214,8 @@ describe("session-store agent status", () => {
   });
 
   it("keeps PTY auto-yes scoped to proxy/session across list replacement and clears it on removal", () => {
-    const sessionKey = ptyAutoYesSessionKey("proxy-a", "s1");
-    const otherProxySessionKey = ptyAutoYesSessionKey("proxy-b", "s1");
+    const sessionKey = sessionPreferenceKey("proxy-a", "s1");
+    const otherProxySessionKey = sessionPreferenceKey("proxy-b", "s1");
     if (!sessionKey || !otherProxySessionKey) throw new Error("missing session key");
 
     useSessionStore.getState().setPtyAutoYes(sessionKey, true);
@@ -246,7 +246,7 @@ describe("session-store agent status", () => {
   });
 
   it("clears proxy-scoped session data while preserving per-proxy auto-yes during a switch", () => {
-    const sessionKey = ptyAutoYesSessionKey("proxy-a", "s1");
+    const sessionKey = sessionPreferenceKey("proxy-a", "s1");
     if (!sessionKey) throw new Error("missing session key");
     useSessionStore.setState({
       sessions: [
@@ -311,8 +311,8 @@ describe("session-store agent status", () => {
   });
 
   it("clears only the removed proxy's temporary auto-yes grants when forgetting a device", () => {
-    const removedKey = ptyAutoYesSessionKey("proxy-a", "s1");
-    const retainedKey = ptyAutoYesSessionKey("proxy-b", "s2");
+    const removedKey = sessionPreferenceKey("proxy-a", "s1");
+    const retainedKey = sessionPreferenceKey("proxy-b", "s2");
     if (!removedKey || !retainedKey) throw new Error("missing session key");
     useSessionStore.setState({
       sessions: [

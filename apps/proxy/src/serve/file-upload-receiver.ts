@@ -1,18 +1,17 @@
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, rmdirSync, unlinkSync } from "node:fs";
 import { mkdir, open, statfs, type FileHandle } from "node:fs/promises";
-import {
-  receiveDirectFile,
-  type ControlMessage,
-  type DirectFileChannel,
-} from "@dev-anywhere/shared";
+import { receiveDirectFile, type FileUpload, type DirectFileChannel } from "@dev-anywhere/shared";
 import { serviceLogger } from "../common/logger.js";
 import { REMOTE_UPLOAD_DIR, stageUpload } from "./upload-storage.js";
 
-type Upload = Pick<
-  ControlMessage<"remote_file_upload_stream_request">,
-  "bindingId" | "uploadId" | "sessionId" | "kind" | "fileName" | "mimeType" | "size"
->;
+// Only a target Proxy may construct the delegation variant. Web file requests
+// have a Relay binding and cannot select a delivery or a destination directory.
+type Upload = { sessionId: string } & (
+  | (FileUpload & { bindingId: string })
+  | (Omit<FileUpload, "kind"> & { kind: "delegate"; deliveryId: string; fileName: string })
+);
+export type DelegatedUpload = Extract<Upload, { kind: "delegate" }>;
 type Receipt = { offset: number; path?: string };
 type Source = {
   consume(write: (chunk: Uint8Array) => Promise<number>): Promise<void>;
@@ -33,9 +32,11 @@ const PARTIAL_IDLE_MS = 5 * 60_000;
 
 export class UploadConflict extends Error {}
 
-// The browser chooses a nonce once. Only Relay can assign the binding used to
-// scope it, both for live writers and for idempotent receipts after a restart.
+// Keep the original Web key stable. A delivery and a browser binding with
+// identical IDs never share a writer, reservation or committed receipt.
 function uploadKey(transfer: Upload): string {
+  if (transfer.kind === "delegate")
+    return JSON.stringify(["delegate", transfer.deliveryId, transfer.sessionId, transfer.uploadId]);
   return JSON.stringify([transfer.bindingId, transfer.sessionId, transfer.uploadId]);
 }
 
@@ -69,10 +70,15 @@ export class FileUploadReceiver {
   status(transfer: Upload): Receipt {
     const session = this.find(transfer);
     if (session) return { offset: session.offset };
-    const { path } = staging(transfer, this.directory);
+    const { folder, path } = staging(transfer, this.directory);
+    if (folder) {
+      const parent = lstatSync(folder, { throwIfNoEntry: false });
+      if (!parent) return { offset: 0 };
+      if (!parent.isDirectory()) throw new UploadConflict("上传目录无效");
+    }
     const saved = lstatSync(path, { throwIfNoEntry: false });
-    if (!saved) return { offset: 0 };
-    if (!saved.isFile() || saved.size !== transfer.size)
+    if (!saved && !folder) return { offset: 0 };
+    if (!saved?.isFile() || saved.size !== transfer.size)
       throw new UploadConflict("已保存的上传文件发生变化");
     return { offset: saved.size, path };
   }
@@ -225,6 +231,18 @@ export class FileUploadReceiver {
     await session.discarding;
   }
 
+  // Called only for a delivery proven not to have reached its recipient.
+  // Derive the exact destination from the local scope. Never accept a path
+  // from a control frame or recursively remove a directory.
+  async discardDelegation(transfer: DelegatedUpload): Promise<void> {
+    await this.discard(transfer);
+    const { path } = this.status(transfer);
+    if (!path) return;
+    const { folder } = staging(transfer, this.directory);
+    unlinkSync(path);
+    if (folder) rmdirSync(folder);
+  }
+
   private async remove(session: Session): Promise<void> {
     await session.writer?.done.catch(() => {});
     try {
@@ -241,7 +259,11 @@ export class FileUploadReceiver {
     }
   }
 
-  async receive(channel: DirectFileChannel, transfer: Upload): Promise<void> {
+  async receive(
+    channel: DirectFileChannel,
+    transfer: Upload,
+    observer?: { written(offset: number): void; published(path: string): void },
+  ): Promise<void> {
     await this.run(
       transfer,
       0,
@@ -250,14 +272,17 @@ export class FileUploadReceiver {
         async consume(write) {
           channel.send({ type: "ready", size: transfer.size });
           await receiveDirectFile(channel, transfer.size, async (chunk) => {
-            await write(chunk);
+            const offset = await write(chunk);
+            observer?.written(offset);
           });
         },
       },
       "direct",
     );
     const { path } = await this.run(transfer, transfer.size, undefined, "direct");
+    if (path) observer?.published(path);
     // A lost receipt must never undo a successful publication.
-    channel.send({ type: "saved", path });
+    // Only the target needs the local path of a delegated attachment.
+    channel.send(transfer.kind === "delegate" ? { type: "saved" } : { type: "saved", path });
   }
 }

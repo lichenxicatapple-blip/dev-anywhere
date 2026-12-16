@@ -2,7 +2,7 @@ import { useRef } from "react";
 import type { AgentStatusPayload, SessionInfo } from "@dev-anywhere/shared";
 import { sendRemoteInputRaw } from "@/lib/ansi-keys";
 import { useAppStore } from "@/stores/app-store";
-import { ptyAutoYesSessionKey, useSessionStore } from "@/stores/session-store";
+import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import {
   usePtyAutoEnterApproval,
   type PtyAutoEnterApprovalHistory,
@@ -35,7 +35,7 @@ function resolveTarget(options: {
   // Neither that title nor a broker permission request proves an Enter-addressable native menu.
   // Until there is a reliable approval channel, never inject automatic Enter into Codex PTYs.
   if (options.session.provider === "codex") return null;
-  const key = ptyAutoYesSessionKey(options.proxyId, options.session.sessionId);
+  const key = sessionPreferenceKey(options.proxyId, options.session.sessionId);
   if (!key) return null;
 
   const canWait = !["idle", "error", "terminated"].includes(options.session.state);

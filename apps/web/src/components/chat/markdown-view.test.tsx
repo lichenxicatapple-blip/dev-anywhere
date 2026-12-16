@@ -349,6 +349,43 @@ describe("MarkdownView XSS 防护", () => {
     expect(container.querySelector("span")).toHaveTextContent("无效");
   });
 
+  it("treats each delegated attachment line as one literal local path, including spaces and Markdown characters", () => {
+    const paths = [
+      "/tmp/样本 @1 [mix](2).ogg",
+      "C:\\Work files\\未命名_test",
+      "/tmp/dev-anywhere/delegate-a/补丁.patch",
+    ];
+    const text =
+      "来自会话 sender · 原消息 12345678 · 协作模式\n" +
+      paths.map((path) => "- " + path).join("\n") +
+      "\n\n**正文**";
+    const { container } = render(<MarkdownView text={text} tone="on-primary" preserveSoftBreaks />);
+    const buttons = within(container).getAllByRole("button");
+    expect(buttons.map((node) => node.getAttribute("title"))).toEqual(paths);
+    expect(buttons.map((node) => node.textContent)).toEqual(paths);
+    fireEvent.click(buttons[0]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith(paths[0]);
+    fireEvent.click(buttons[1]);
+    expect(actions.download).toHaveBeenLastCalledWith(paths[1]);
+    expect(container.querySelector("strong")).toHaveTextContent("正文");
+  });
+
+  it("previews inline audio and file URI links with a music icon by pointer or keyboard", () => {
+    const { container } = render(
+      <MarkdownView text="听 ./讲解.ogg 和 [样本](file:///tmp/试听%201.m4a)" />,
+    );
+    const buttons = within(container).getAllByRole("button");
+    expect(buttons).toHaveLength(2);
+    for (const link of buttons) {
+      expect(link).toHaveAttribute("data-slot", "inline-audio-preview-link");
+      expect(link.querySelector(".lucide-music")).not.toBeNull();
+    }
+    fireEvent.click(buttons[0]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("./讲解.ogg");
+    fireEvent.keyDown(buttons[1], { key: "Enter" });
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/试听 1.m4a");
+  });
+
   it("keeps bare URI labels and routes decoded paths to the matching action", () => {
     const text =
       "查看 file:///Users/test/图片%20A.png，下载 file://localhost/path/a.ts#L10-L20 或 FILE:///C:/clips/demo%20video.mp4";

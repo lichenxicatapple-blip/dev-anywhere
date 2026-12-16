@@ -1,5 +1,13 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -258,8 +266,7 @@ function proxyDataRoot(config: E2ERelayRestartConfig): string {
     : join(appRoot, "profiles", config.profile, "data");
 }
 
-// 上传文件统一落 os.tmpdir()/dev-anywhere/, 平铺单层, 跟 sessionId 解耦, 跟 user
-// repo .gitignore 完全脱钩 (commit 55ad4c4f)。spec 用 snapshot 前后 diff 找新文件。
+// 粘贴图片在根目录，普通文件在每次上传独立的子目录。
 function uploadRoot(): string {
   return join(tmpdir(), "dev-anywhere");
 }
@@ -272,20 +279,25 @@ function snapshotUploadRoot(): Set<string> {
 
 async function waitForNewUploadedFile(
   before: Set<string>,
-  prefix: string,
-  ext: string,
+  prefix: "up-" | "paste-",
+  expected: string,
 ): Promise<string> {
   const root = uploadRoot();
   for (let i = 0; i < 80; i += 1) {
     if (existsSync(root)) {
-      const fresh = readdirSync(root).find(
-        (entry) => !before.has(entry) && entry.startsWith(prefix) && entry.endsWith(ext),
-      );
-      if (fresh) return join(root, fresh);
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (before.has(entry.name) || !entry.name.startsWith(prefix)) continue;
+        if (prefix === "paste-" && entry.isFile() && entry.name.endsWith(expected))
+          return join(root, entry.name);
+        if (prefix === "up-" && entry.isDirectory() && /^up-[\w-]{24}$/u.test(entry.name)) {
+          const path = join(root, entry.name, expected);
+          if (existsSync(path)) return path;
+        }
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  throw new Error(`uploaded ${prefix}*${ext} not found under ${root}`);
+  throw new Error(`uploaded ${prefix}*${expected} not found under ${root}`);
 }
 
 function expectUploadedBytes(path: string, expected: number[] | Buffer): void {
@@ -297,7 +309,11 @@ function cleanupSessionData(config: E2ERelayRestartConfig, sessionId: string): v
 }
 
 function cleanupUploadedFile(path: string | undefined): void {
-  if (path) rmSync(path, { force: true });
+  if (!path) return;
+  rmSync(path, { force: true });
+  const folder = dirname(path);
+  if (dirname(folder) === uploadRoot() && /^up-[\w-]{24}$/u.test(basename(folder)))
+    rmdirSync(folder);
 }
 
 async function terminalText(page: Page, sessionId: string): Promise<string> {
@@ -468,14 +484,14 @@ test.describe("real clipboard image chain", () => {
       // setInputFiles 直接打到 hidden input,绕过 Radix Portal 在 e2e 下的 pointer 不稳定。
       // 真实链路: input.change → relay.uploadFile → proxy 落盘 → "@<path> " sendRaw。
       const fileBytes = Buffer.from("hello dev-anywhere\n", "utf-8");
-      const fileName = `notes-${Date.now()}.txt`;
+      const id = Date.now();
+      const fileName = `笔记 ${id}@附件.txt`;
       const before = snapshotUploadRoot();
       await page
         .locator('input[data-slot="chat-menu-upload-file-input"]')
         .setInputFiles({ name: fileName, mimeType: "text/plain", buffer: fileBytes });
 
-      // 文件落 os.tmpdir()/dev-anywhere/up-<id>.txt (commit 55ad4c4f)。
-      uploadedAbs = await waitForNewUploadedFile(before, "up-", ".txt");
+      uploadedAbs = await waitForNewUploadedFile(before, "up-", `笔记_${id}_附件.txt`);
       expectUploadedBytes(uploadedAbs, fileBytes);
 
       // 等到 xterm 回放出 @<path>, 证明终端 stdin 收到了 mention 文本
@@ -575,13 +591,14 @@ test.describe("real clipboard image chain", () => {
         await page.keyboard.press("Escape");
 
         const before = snapshotUploadRoot();
+        const uploadName = `uploaded-four-colors-${route}.${extension}`;
         await input.fill("inspect uploaded image");
         await page.locator('input[data-slot="input-attach-file-input"]').setInputFiles({
-          name: `uploaded-four-colors.${extension}`,
+          name: uploadName,
           mimeType,
           buffer: fileBytes,
         });
-        uploadedAbs = await waitForNewUploadedFile(before, "up-", `.${extension}`);
+        uploadedAbs = await waitForNewUploadedFile(before, "up-", uploadName);
         expectUploadedBytes(uploadedAbs, fileBytes);
         await expectDecodedFixtureImage(
           page.locator('[data-slot="input-image-attachment-preview"]'),

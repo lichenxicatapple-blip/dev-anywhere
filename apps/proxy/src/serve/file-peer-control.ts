@@ -6,7 +6,7 @@ import type { DataChannel } from "node-datachannel";
 import {
   ControlErrorCode,
   DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
-  DirectFileChannel,
+  type DirectFileChannel,
   FilePeerRequestSchema,
   FilePeerTraffic,
   IdSchema,
@@ -17,6 +17,7 @@ import {
   type FilePeerResponse,
   type PreviewScope,
 } from "@dev-anywhere/shared";
+import { nativeFileChannel } from "./native-file-channel.js";
 import { forwardDirectPreview } from "./device-preview/direct-preview-media.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import { resolveRemoteFilePath } from "./remote-file-path.js";
@@ -242,24 +243,13 @@ export class FilePeerControl {
       if (closed || !peer.valid()) return;
       const session = this.sessions.getSession(sessionId);
       if (!session) return close();
-      channel = new DirectFileChannel(
-        (value) => {
-          if (!peer.valid() || !data.isOpen()) throw new Error("文件直连已断开");
+      channel = nativeFileChannel(
+        data,
+        () => {
+          if (!peer.valid()) throw new Error("文件直连已断开");
           idle.refresh();
-          const sent =
-            typeof value === "string" ? data.sendMessage(value) : data.sendMessageBinary(value);
-          // Native false also means successfully queued. Never duplicate an ambiguous send.
-          if (!sent && !data.bufferedAmount()) throw new Error("文件直连发送失败");
         },
-        {
-          traffic,
-          maxMessageSize: data.maxMessageSize(),
-          bufferedAmount: () => data.bufferedAmount(),
-          onLow: (threshold, notify) => {
-            data.setBufferedAmountLowThreshold(threshold);
-            data.onBufferedAmountLow(notify);
-          },
-        },
+        traffic,
       );
       if (transfer.direction === "upload") {
         await this.uploads.receive(channel, {

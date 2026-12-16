@@ -17,6 +17,7 @@ import {
   PlusCircle,
   Terminal,
 } from "lucide-react";
+import { useVoicePilotControls } from "@/voice/voice-pilot-context";
 import { useSessionStore } from "@/stores/session-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useAppStore } from "@/stores/app-store";
@@ -65,6 +66,7 @@ export function SessionList({ layout }: SessionListProps) {
   // 选中态绑 URL: /chat/:id 命中当前行才高亮, 离开 chat 页 (/sessions, /) 自动全部无高亮
   const chatMatch = useMatch("/chat/:id");
   const activeSessionId = chatMatch?.params.id ?? null;
+  const voice = useVoicePilotControls();
   const hasProxy = useAppStore((s) => !!s.selectedProxyId);
   const proxyListLoaded = useAppStore((s) => s.proxyListLoaded);
   const proxySwitchTarget = useAppStore((s) => s.proxySwitchTarget);
@@ -95,6 +97,7 @@ export function SessionList({ layout }: SessionListProps) {
   }, []);
 
   function handleRowClick(sessionId: string, mode: "pty" | "json") {
+    if (mode === "json" && sessionId !== activeSessionId) voice?.startOnEntry(sessionId, "gesture");
     // URL 更新但不触发页面级 transition；AppShell 是父路由，Outlet 内直接切换。
     navigate(`/chat/${sessionId}?mode=${mode}`, { replace: false });
   }

@@ -260,12 +260,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     version: PROXY_VERSION,
     proxyIdPath: PROXY_ID_PATH,
   });
-  const agentDelegation = new AgentDelegation(
-    delegationKey,
-    sessionManager,
-    (message) => relayConnection.sendRawNow(message),
-    delegationReplies,
-  );
   const autoUpdater = createRelayAutoUpdater({
     enabled: proxyConfig.autoUpdate,
     profileName: PROFILE_NAME,
@@ -350,13 +344,26 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   const terminalWorkerSpawner = new TerminalWorkerSpawner();
   const terminalSubscriptionBacklog = new TerminalSubscriptionBacklog();
   const uploads = new FileUploadReceiver();
+  const agentDelegation = new AgentDelegation(
+    delegationKey,
+    sessionManager,
+    relayConnection,
+    delegationReplies,
+    uploads,
+  );
   const directFileTransfers = new DirectFileTransfers(
     sessionManager,
     relayConnection,
     uploads,
     (leaseId, clientId, scope) => previewRuntime.openDirectMedia(leaseId, clientId, scope),
   );
-  const relayFileChannel = new RelayFileChannel(relayUrl, relayConnection, sessionManager, uploads);
+  const relayFileChannel = new RelayFileChannel(
+    relayUrl,
+    relayConnection,
+    sessionManager,
+    uploads,
+    agentDelegation,
+  );
 
   relayConnection.on("stream_connection", (connectionId: string) => {
     previewRuntime.register(connectionId);
@@ -529,7 +536,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   control = await startServiceControl({
     socketPath: SERVICE_CONTROL_PATH,
     onStop: stop,
-    delegate: (input) => agentDelegation.send(input),
+    delegate: (input, context) => agentDelegation.send(input, context),
     getStatus: () => ({
       pid: process.pid,
       instanceId,

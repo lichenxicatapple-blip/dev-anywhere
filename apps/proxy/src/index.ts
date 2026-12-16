@@ -1,5 +1,6 @@
 import "./node-runtime-guard.js";
 import { Command } from "commander";
+import { createDelegateCommand } from "./delegate.js";
 import {
   SESSIONS_PATH,
   SESSION_RUNTIME_IPC_VERSION_PATH,
@@ -302,27 +303,7 @@ relay
 
 program.addCommand(relay);
 
-const delegate = new Command("delegate").description(
-  "Exchange messages with active Agent sessions",
-);
-delegate
-  .command("send")
-  .description("Send a text task from stdin to the specified sessions")
-  .requiredOption("--to <id...>", "Target session IDs")
-  .action(async ({ to }: { to: string[] }) => {
-    const { runDelegate } = await import("./delegate.js");
-    await runDelegate({ kind: "targets", ids: to.map((id) => id.trim()).filter(Boolean) });
-  });
-delegate
-  .command("reply")
-  .description("Send a text reply from stdin back to the sender")
-  .requiredOption("--message-id <reference>", "Reply ID from the received message")
-  .option("--profile <name>", "Use an isolated local proxy profile")
-  .action(async ({ messageId, profile }: { messageId: string; profile?: string }) => {
-    const { runDelegate } = await import("./delegate.js");
-    await runDelegate({ kind: "reply", reference: messageId.trim() }, profile);
-  });
-program.addCommand(delegate);
+program.addCommand(createDelegateCommand());
 
 program
   .command("tunnel")
@@ -365,4 +346,8 @@ const cliArgsWithoutProfile = stripProxyProfileArgs(cliArgs);
 // Commander actions are asynchronous (daemon readiness, lifecycle lock acquisition, graceful
 // teardown). Await them so the public CLI exit code is decided only after the complete operation,
 // rather than relying on incidental open handles to keep Node alive.
-await program.parseAsync(cliArgsWithoutProfile, { from: "user" });
+// Reply needs to distinguish an explicit --profile from an inherited session socket.
+await program.parseAsync(
+  cliArgsWithoutProfile[0] === "delegate" ? cliArgs : cliArgsWithoutProfile,
+  { from: "user" },
+);

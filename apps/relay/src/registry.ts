@@ -238,6 +238,15 @@ export class RelayRegistry {
     return undefined;
   }
 
+  // File delivery must never pick the first of several possible owners.
+  getProxiesForSession(sessionId: string): string[] {
+    const owners: string[] = [];
+    for (const [proxyId, state] of this.proxyStates) {
+      if (state.sessions.has(sessionId)) owners.push(proxyId);
+    }
+    return owners;
+  }
+
   // 获取 proxy 关联的所有 sessionId
   getSessionsForProxy(proxyId: string): string[] {
     const state = this.proxyStates.get(proxyId);

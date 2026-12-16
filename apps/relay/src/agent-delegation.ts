@@ -1,20 +1,30 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocket } from "ws";
-import { serializeControl, type ControlMessage, type DelegationResult } from "@dev-anywhere/shared";
+import {
+  DELEGATION_IDLE_MS,
+  isDelegationPeerMessage,
+  serializeControl,
+  type ControlMessage,
+  type RelayControlMessage,
+  type DelegationResult,
+} from "@dev-anywhere/shared";
+import { DelegationFileRoutes } from "./delegation-file-routes.js";
 import type { RelayRegistry } from "./registry.js";
 
 type Status = DelegationResult["status"];
 type Send = ControlMessage<"agent_delegate_send">;
-type Ack = ControlMessage<"agent_delegate_ack">;
-
-interface PendingDelivery {
+type PendingDelivery = {
+  sourceId: string;
   source: WebSocket;
+  targetId: string;
   destination: WebSocket;
-  originalRequestId: string;
+  request: Send;
+  phase: "preparing" | "transferring" | "committing";
   timeout: NodeJS.Timeout;
-}
+};
 
 export class AgentDelegation {
+  readonly files = new DelegationFileRoutes();
   private readonly pending = new Map<string, PendingDelivery>();
 
   constructor(
@@ -22,30 +32,135 @@ export class AgentDelegation {
     private readonly key: Buffer = randomBytes(32),
   ) {}
 
-  send(proxyId: string, source: WebSocket, request: Send): void {
-    if (this.registry.getProxy(proxyId) !== source) return;
-    const originalSender = this.registry.getProxyForSession(request.targetSessionId);
-    if (request.sourceSessionId === request.targetSessionId) {
-      this.result(source, request.requestId, "target_unavailable");
+  handle(proxyId: string, socket: WebSocket, message: RelayControlMessage): void {
+    if (this.registry.getProxy(proxyId) !== socket) return;
+    if (isDelegationPeerMessage(message)) {
+      const delivery = this.pending.get(message.deliveryId);
+      if (
+        !delivery ||
+        delivery.phase !== "transferring" ||
+        (socket !== delivery.source && socket !== delivery.destination)
+      )
+        return;
+      const issue = this.targetIssue(delivery);
+      if (issue) return this.finish(message.deliveryId, issue);
+      this.files.signal(socket, message);
+      return;
+    }
+    if (message.type === "agent_delegate_send") return this.send(proxyId, socket, message);
+    if (message.type === "agent_delegate_cancel") {
+      for (const [id, delivery] of this.pending) {
+        if (
+          delivery.source === socket &&
+          delivery.request.requestId === message.requestId &&
+          delivery.phase !== "committing"
+        )
+          this.finish(id, "transfer_failed");
+      }
       return;
     }
     if (
-      !request.replyProof &&
-      !this.registry.getSessionsForProxy(proxyId).includes(request.sourceSessionId)
+      message.type !== "agent_delegate_prepared" &&
+      message.type !== "agent_delegate_ack" &&
+      message.type !== "agent_delegate_commit"
+    )
+      return;
+    const { deliveryId } = message;
+    const delivery = this.pending.get(deliveryId);
+    if (!delivery) return;
+    const { source, destination, targetId, request, phase } = delivery;
+    if (message.type === "agent_delegate_commit") {
+      if (source !== socket || phase !== "transferring" || message.requestId !== request.requestId)
+        return;
+      if (!this.current(delivery)) return this.finish(deliveryId, "transfer_failed");
+      if (!this.files.complete(deliveryId)) return this.finish(deliveryId, "transfer_failed");
+      const issue = this.targetIssue(delivery);
+      if (issue) return this.finish(deliveryId, issue);
+      delivery.phase = "committing";
+      this.files.revoke(deliveryId);
+      clearTimeout(delivery.timeout);
+      delivery.timeout = setTimeout(
+        () => this.finish(deliveryId, "delivery_unknown"),
+        4_000,
+      ).unref();
+      destination.send(serializeControl(message), (error) => {
+        if (error) this.finish(deliveryId, "delivery_unknown");
+      });
+      return;
+    }
+    if (destination !== socket) return;
+    if (message.type === "agent_delegate_ack") {
+      if (
+        phase !== "committing" &&
+        (message.status === "delivered" || message.status === "delivery_unknown")
+      )
+        return;
+      return this.finish(deliveryId, message.status);
+    }
+    if (phase !== "preparing" || !this.current(delivery)) return;
+    // Session ownership can change while preflight is in flight.
+    const issue = this.targetIssue(delivery);
+    if (issue) return this.finish(deliveryId, issue);
+    delivery.phase = "transferring";
+    clearTimeout(delivery.timeout);
+    delivery.timeout = setTimeout(
+      () => this.finish(deliveryId, "transfer_failed"),
+      DELEGATION_IDLE_MS,
+    ).unref();
+    if (source !== destination && request.files.length) {
+      this.files.authorize(deliveryId, {
+        source,
+        destination,
+        files: request.files,
+        current: () => this.current(delivery) && !this.targetIssue(delivery),
+        progress: () => delivery.timeout.refresh(),
+      });
+    }
+    source.send(
+      serializeControl({
+        type: "agent_delegate_ready",
+        requestId: request.requestId,
+        deliveryId,
+        targetProxyId: targetId,
+      }),
+    );
+  }
+
+  private targetIssue({ request, targetId }: PendingDelivery) {
+    const owners = this.registry.getProxiesForSession(request.targetSessionId);
+    if (!owners.length) return "session_missing";
+    if (!owners.includes(targetId) || (request.files.length && owners.length !== 1))
+      return "target_unavailable";
+  }
+
+  private current(delivery: PendingDelivery) {
+    return (
+      this.registry.getProxy(delivery.sourceId) === delivery.source &&
+      this.registry.getProxy(delivery.targetId) === delivery.destination &&
+      delivery.source.readyState === WebSocket.OPEN &&
+      delivery.destination.readyState === WebSocket.OPEN
+    );
+  }
+
+  private send(proxyId: string, source: WebSocket, request: Send): void {
+    const owners = this.registry.getProxiesForSession(request.targetSessionId);
+    const targetId = owners[0];
+    if (
+      request.sourceSessionId === request.targetSessionId ||
+      (!request.text && !request.files.length) ||
+      (request.files.length && owners.length > 1) ||
+      (!request.replyProof &&
+        !this.registry.getSessionsForProxy(proxyId).includes(request.sourceSessionId))
     ) {
-      this.result(source, request.requestId, "target_unavailable");
-      return;
+      return this.result(source, request.requestId, "target_unavailable");
     }
-    if (!originalSender) {
-      this.result(source, request.requestId, "session_missing");
-      return;
-    }
+    if (!targetId) return this.result(source, request.requestId, "session_missing");
     if (request.replyProof) {
       const supplied = Buffer.from(request.replyProof, "utf8");
       const expected = this.replyProof(
         proxyId,
         request.sourceSessionId,
-        originalSender,
+        targetId,
         request.targetSessionId,
         request.replyTo ?? "",
       );
@@ -53,37 +168,41 @@ export class AgentDelegation {
         !request.replyTo ||
         supplied.length !== expected.length ||
         !timingSafeEqual(supplied, expected)
-      ) {
-        this.result(source, request.requestId, "target_unavailable");
-        return;
-      }
+      )
+        return this.result(source, request.requestId, "target_unavailable");
     }
-    const destination = this.registry.getProxy(originalSender);
-    if (destination?.readyState !== WebSocket.OPEN) {
-      this.result(source, request.requestId, "proxy_offline");
-      return;
+    const destination = this.registry.getProxy(targetId);
+    if (destination?.readyState !== WebSocket.OPEN)
+      return this.result(source, request.requestId, "proxy_offline");
+    for (const pending of this.pending.values()) {
+      if (pending.source === source && pending.request.requestId === request.requestId) return;
     }
-
-    const requestId = randomUUID();
-    const timeout = setTimeout(() => this.finish(requestId, "delivery_unknown"), 4_000);
-    timeout.unref();
-    this.pending.set(requestId, {
+    const deliveryId = randomUUID();
+    const timeout = setTimeout(() => this.finish(deliveryId, "target_unavailable"), 4_000).unref();
+    this.pending.set(deliveryId, {
+      sourceId: proxyId,
       source,
+      targetId,
       destination,
-      originalRequestId: request.requestId,
+      request,
+      phase: "preparing",
       timeout,
     });
     destination.send(
       serializeControl({
-        type: "agent_delegate_deliver",
+        type: "agent_delegate_prepare",
+        sourceProxyId: proxyId,
+        targetProxyId: targetId,
         messageId: request.requestId,
-        requestId,
+        deliveryId,
         sourceSessionId: request.sourceSessionId,
         targetSessionId: request.targetSessionId,
         text: request.text,
+        mode: request.mode,
+        files: request.files,
         replyTo: request.replyTo,
         replyProof: this.replyProof(
-          originalSender,
+          targetId,
           request.targetSessionId,
           proxyId,
           request.sourceSessionId,
@@ -91,24 +210,22 @@ export class AgentDelegation {
         ).toString("utf8"),
       }),
       (error) => {
-        if (error) this.finish(requestId, "delivery_unknown");
+        if (error) this.finish(deliveryId, "proxy_offline");
       },
     );
-  }
-
-  acknowledge(proxyId: string, socket: WebSocket, message: Ack): void {
-    if (
-      this.registry.getProxy(proxyId) === socket &&
-      this.pending.get(message.requestId)?.destination === socket
-    ) {
-      this.finish(message.requestId, message.status);
-    }
   }
 
   disconnect(socket: WebSocket): void {
     for (const [id, delivery] of this.pending) {
       if (delivery.source === socket || delivery.destination === socket) {
-        this.finish(id, "delivery_unknown");
+        this.finish(
+          id,
+          delivery.phase === "committing"
+            ? "delivery_unknown"
+            : delivery.phase === "transferring"
+              ? "transfer_failed"
+              : "proxy_offline",
+        );
       }
     }
   }
@@ -136,12 +253,20 @@ export class AgentDelegation {
     );
   }
 
-  private finish(requestId: string, status: Status): void {
-    const delivery = this.pending.get(requestId);
+  private finish(deliveryId: string, status: Status): void {
+    const delivery = this.pending.get(deliveryId);
     if (!delivery) return;
-    this.pending.delete(requestId);
+    this.pending.delete(deliveryId);
     clearTimeout(delivery.timeout);
-    this.result(delivery.source, delivery.originalRequestId, status);
+    this.files.revoke(deliveryId);
+    if (
+      delivery.phase !== "committing" &&
+      delivery.destination.readyState === WebSocket.OPEN &&
+      this.registry.getProxy(delivery.targetId) === delivery.destination
+    )
+      delivery.destination.send(serializeControl({ type: "agent_delegate_abort", deliveryId }));
+    if (this.registry.getProxy(delivery.sourceId) === delivery.source)
+      this.result(delivery.source, delivery.request.requestId, status);
   }
 
   private result(socket: WebSocket, requestId: string, status: Status): void {

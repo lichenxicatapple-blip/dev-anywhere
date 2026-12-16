@@ -1,14 +1,23 @@
 import { setLocalIpcEndpointPermissions } from "./local-ipc-endpoint.js";
 import { connect, createServer, type Socket } from "node:net";
 import { z } from "zod";
-import { DelegationResultSchema, DelegationTextSchema, IdSchema } from "@dev-anywhere/shared";
+import {
+  DELEGATION_IDLE_MS,
+  DelegationModeSchema,
+  DelegationResultSchema,
+  DelegationTextSchema,
+  IdSchema,
+} from "@dev-anywhere/shared";
 
 const CONTROL_VERSION = 1;
 const REQUEST_LIMIT = 16 * 1024;
 const DELEGATION_REQUEST_LIMIT = 256 * 1024;
 const RESPONSE_LIMIT = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 5_000;
-const DELEGATION_TIMEOUT_MS = 7_500;
+// Allow the per-target inactivity timer to report an authoritative outcome
+// before either end of the local IPC pipe stops waiting for its final line.
+const DELEGATION_SERVER_IDLE_MS = DELEGATION_IDLE_MS + 2_000;
+const DELEGATION_CLIENT_IDLE_MS = DELEGATION_SERVER_IDLE_MS + 2_000;
 const CONNECTION_LIMIT = 64;
 
 // Service management is independent of the terminal/session wire protocol. Session details are
@@ -63,28 +72,94 @@ const serviceStatusSchema = z
 export type ServiceStatus = z.infer<typeof serviceStatusSchema>;
 type ServiceControlAction = "status" | "stop";
 
-const delegationInputSchema = z.union([
-  z.object({
-    sessionId: IdSchema,
-    proof: z.string().length(43),
-    text: DelegationTextSchema,
-    destination: z.object({ kind: z.literal("targets"), ids: z.array(IdSchema).min(1) }),
-  }),
-  z.object({
-    text: DelegationTextSchema,
-    destination: z.object({ kind: z.literal("reply"), reference: z.string().min(1).max(2_048) }),
-  }),
-]);
+const content = {
+  mode: DelegationModeSchema,
+  text: DelegationTextSchema,
+  files: z.array(
+    z
+      .string()
+      .min(1)
+      .regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u),
+  ),
+};
+const delegationInputSchema = z
+  .union([
+    z
+      .object({
+        ...content,
+        sessionId: IdSchema,
+        proof: z.string().length(43),
+        destination: z
+          .object({ kind: z.literal("targets"), ids: z.array(IdSchema).min(1) })
+          .strict(),
+      })
+      .strict(),
+    z
+      .object({
+        ...content,
+        destination: z
+          .object({ kind: z.literal("reply"), reference: z.string().min(1).max(2_048) })
+          .strict(),
+      })
+      .strict(),
+  ])
+  .refine((input) => !!input.text || input.files.length > 0);
 export type DelegationInput = z.infer<typeof delegationInputSchema>;
 type DelegationResult = z.infer<typeof DelegationResultSchema>;
 
+const progressSchema = z.union([
+  z.object({ targetSessionId: IdSchema, phase: z.enum(["prepared", "committing"]) }).strict(),
+  z
+    .object({
+      targetSessionId: IdSchema,
+      phase: z.enum(["written", "published"]),
+      index: z.number().int().nonnegative().safe(),
+      offset: z.number().int().nonnegative().safe(),
+    })
+    .strict(),
+]);
+export type DelegationProgress = z.infer<typeof progressSchema>;
+export interface DelegationContext {
+  signal: AbortSignal;
+  progress(update: DelegationProgress): void;
+}
+
+// Both ends apply this rule. File retries, duplicate ACKs, idle heartbeats
+// and backwards phase transitions cannot renew the request.
+function trackProgress(input: DelegationInput) {
+  const targets = input.destination.kind === "targets" ? new Set(input.destination.ids) : null;
+  const latest = new Map<string, { step: number; offset: number }>();
+  return (event: DelegationProgress) => {
+    const { targetSessionId: id, phase } = event;
+    const last = latest.get(id);
+    if (targets ? !targets.has(id) : !last && latest.size > 0) return false;
+    if (
+      "index" in event &&
+      (event.index >= input.files.length || (phase === "written" && !event.offset))
+    )
+      return false;
+    const step =
+      "index" in event
+        ? 2 * event.index + (phase === "published" ? 2 : 1)
+        : phase === "prepared"
+          ? 0
+          : 2 * input.files.length + 1;
+    const offset = "offset" in event && phase === "written" ? event.offset : 0;
+    if (last && (step < last.step || (step === last.step && offset <= last.offset))) return false;
+    latest.set(id, { step, offset });
+    return true;
+  };
+}
+
 const requestSchema = z.union([
   z.object({ version: z.literal(CONTROL_VERSION), action: z.enum(["status", "stop"]) }),
-  z.object({
-    version: z.literal(CONTROL_VERSION),
-    action: z.literal("delegate"),
-    input: delegationInputSchema,
-  }),
+  z
+    .object({
+      version: z.literal(CONTROL_VERSION),
+      action: z.literal("delegate_v2"),
+      input: delegationInputSchema,
+    })
+    .strict(),
 ]);
 const errorSchema = z.object({ version: z.literal(CONTROL_VERSION), error: z.string() });
 const responseSchema = z.union([
@@ -92,7 +167,10 @@ const responseSchema = z.union([
   errorSchema,
 ]);
 const delegationResponseSchema = z.union([
-  z.object({ version: z.literal(CONTROL_VERSION), deliveries: z.array(DelegationResultSchema) }),
+  z.object({ version: z.literal(CONTROL_VERSION), progress: progressSchema }).strict(),
+  z
+    .object({ version: z.literal(CONTROL_VERSION), deliveries: z.array(DelegationResultSchema) })
+    .strict(),
   errorSchema,
 ]);
 
@@ -112,12 +190,14 @@ export function requestDelegation(
   socketPath: string,
   input: DelegationInput,
 ): Promise<DelegationResult[] | null> {
-  return requestControl(
+  const advanced = trackProgress(input);
+  return requestControl<DelegationResult[]>(
     socketPath,
-    { version: CONTROL_VERSION, action: "delegate", input: delegationInputSchema.parse(input) },
-    DELEGATION_TIMEOUT_MS,
+    { version: CONTROL_VERSION, action: "delegate_v2", input: delegationInputSchema.parse(input) },
+    DELEGATION_CLIENT_IDLE_MS,
     (value) => {
       const parsed = delegationResponseSchema.parse(value);
+      if ("progress" in parsed) return { renew: advanced(parsed.progress) };
       return "error" in parsed ? parsed : { value: parsed.deliveries };
     },
   );
@@ -127,7 +207,7 @@ function requestControl<T>(
   socketPath: string,
   request: z.infer<typeof requestSchema>,
   timeoutMs: number,
-  parse: (value: unknown) => { error: string } | { value: T },
+  parse: (value: unknown) => { error: string } | { value: T } | { renew: boolean },
 ): Promise<T | null> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     return Promise.reject(new TypeError("Invalid service control timeout"));
@@ -149,7 +229,10 @@ function requestControl<T>(
       timeoutMs,
     );
     socket.once("connect", () => {
-      socket.write(`${JSON.stringify(request)}\n`);
+      const line = `${JSON.stringify(request)}\n`;
+      if (request.action === "delegate_v2" && Buffer.byteLength(line) > DELEGATION_REQUEST_LIMIT)
+        return finish(new Error("协作消息和附件路径超过本机请求大小限制"));
+      socket.write(line);
     });
     socket.on("error", (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT" || error.code === "ECONNREFUSED") finish(null);
@@ -158,25 +241,24 @@ function requestControl<T>(
     socket.once("close", () => finish(new Error("Service control closed without a response")));
     socket.on("data", (chunk: Buffer) => {
       if (settled) return;
-      if (received.length + chunk.length > RESPONSE_LIMIT) {
-        finish(new Error("Service control response exceeds the size limit"));
-        return;
-      }
       received = Buffer.concat([received, chunk]);
-      const newline = received.indexOf(10);
-      if (newline < 0) return;
       try {
-        if (
-          received
-            .subarray(newline + 1)
-            .toString("utf8")
-            .trim()
-        ) {
-          throw new Error("Unexpected additional service control response");
+        while (!settled) {
+          const newline = received.indexOf(10);
+          if (newline > RESPONSE_LIMIT || (newline < 0 && received.length > RESPONSE_LIMIT))
+            return finish(new Error("Service control response exceeds the size limit"));
+          if (newline < 0) return;
+          const response = parse(JSON.parse(received.subarray(0, newline).toString("utf8")));
+          received = received.subarray(newline + 1);
+          if ("renew" in response) {
+            if (response.renew) timer.refresh();
+            continue;
+          }
+          if (received.toString("utf8").trim())
+            throw new Error("Unexpected additional service control response");
+          if ("error" in response) finish(new Error(response.error));
+          else finish(null, response.value);
         }
-        const response = parse(JSON.parse(received.subarray(0, newline).toString("utf8")));
-        if ("error" in response) finish(new Error(response.error));
-        else finish(null, response.value);
       } catch (error) {
         finish(new Error("Invalid service control response", { cause: error }));
       }
@@ -188,7 +270,7 @@ interface ServiceControlServerOptions {
   socketPath: string;
   getStatus(): ServiceStatus;
   onStop(): void;
-  delegate?(input: DelegationInput): Promise<DelegationResult[]>;
+  delegate?(input: DelegationInput, context: DelegationContext): Promise<DelegationResult[]>;
 }
 
 export async function startServiceControl(
@@ -245,21 +327,38 @@ export async function startServiceControl(
         const request = requestSchema.parse(
           JSON.parse(received.subarray(0, newline).toString("utf8")),
         );
-        if (request.action === "delegate") {
+        if (request.action === "delegate_v2") {
           if (stopping || !options.delegate) {
             respond({ version: CONTROL_VERSION, error: "会话协作暂不可用" });
             return;
           }
           clearTimeout(timer);
-          timer = setTimeout(() => socket.destroy(), DELEGATION_TIMEOUT_MS);
-          void options.delegate(request.input).then(
-            (deliveries) => respond({ version: CONTROL_VERSION, deliveries }),
-            (error: unknown) =>
-              respond({
-                version: CONTROL_VERSION,
-                error: error instanceof Error ? error.message : "发送失败",
-              }),
-          );
+          const controller = new AbortController();
+          const advanced = trackProgress(request.input);
+          timer = setTimeout(() => socket.destroy(), DELEGATION_SERVER_IDLE_MS);
+          socket.once("close", () => controller.abort());
+          void options
+            .delegate(request.input, {
+              signal: controller.signal,
+              progress(update) {
+                if (!socket.writable || !advanced(update)) return;
+                // An abandoned reader must not accumulate an unbounded queue of progress lines.
+                if (socket.writableLength > RESPONSE_LIMIT) {
+                  socket.destroy();
+                  return;
+                }
+                timer.refresh();
+                socket.write(`${JSON.stringify({ version: CONTROL_VERSION, progress: update })}\n`);
+              },
+            })
+            .then(
+              (deliveries) => respond({ version: CONTROL_VERSION, deliveries }),
+              (error: unknown) =>
+                respond({
+                  version: CONTROL_VERSION,
+                  error: error instanceof Error ? error.message : "发送失败",
+                }),
+            );
           return;
         }
         const observed = options.getStatus();

@@ -16,6 +16,7 @@ import {
   STORAGE_KEYS,
   writeStorageValue,
 } from "@/lib/storage-keys";
+import { useAppStore } from "./app-store";
 
 export type HistoryLoadStatus = "idle" | "loading" | "loaded" | "error";
 
@@ -23,7 +24,7 @@ interface CodexActiveWriterConflict {
   activeWriterPid?: number;
 }
 
-export function ptyAutoYesSessionKey(
+export function sessionPreferenceKey(
   proxyId: string | null | undefined,
   sessionId: string,
 ): string | null {
@@ -35,8 +36,8 @@ function ptyAutoYesKeyBelongsToSession(key: string, sessionId: string): boolean 
   return key.endsWith(`:${encodeURIComponent(sessionId)}`);
 }
 
-function readPtyAutoYesBySessionKey(): Record<string, boolean> {
-  const raw = readStorageValue("session", STORAGE_KEYS.ptyAutoYesSessions);
+function readSessionFlags(kind: "session" | "local", key: string): Record<string, boolean> {
+  const raw = readStorageValue(kind, key);
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -49,13 +50,43 @@ function readPtyAutoYesBySessionKey(): Record<string, boolean> {
   }
 }
 
-function writePtyAutoYesBySessionKey(value: Record<string, boolean>): void {
-  const enabledEntries = Object.entries(value).filter(([, enabled]) => enabled);
-  if (enabledEntries.length === 0) {
-    removeStorageValue("session", STORAGE_KEYS.ptyAutoYesSessions);
-    return;
-  }
-  writeStorageValue("session", STORAGE_KEYS.ptyAutoYesSessions, JSON.stringify(value));
+function writeSessionFlags(
+  kind: "session" | "local",
+  key: string,
+  value: Record<string, boolean>,
+): void {
+  if (Object.keys(value).length === 0) removeStorageValue(kind, key);
+  else writeStorageValue(kind, key, JSON.stringify(value));
+}
+
+function writeVoicePreferences(voiceAutoStartBySessionKey: Record<string, boolean>) {
+  writeSessionFlags("local", STORAGE_KEYS.voicePilotAutoStartSessions, voiceAutoStartBySessionKey);
+  return { voiceAutoStartBySessionKey };
+}
+
+function forgetVoicePreferences(
+  state: SessionStoreState,
+  sessionIds: string[] | undefined,
+  proxyId = useAppStore.getState().selectedProxyId,
+) {
+  if (!proxyId || sessionIds?.length === 0) return;
+  const prefix = encodeURIComponent(proxyId) + ":";
+  const keys = sessionIds
+    ? sessionIds.map((id) => prefix + encodeURIComponent(id))
+    : Object.keys(state.voiceAutoStartBySessionKey).filter((key) => key.startsWith(prefix));
+  if (!keys.some((key) => state.voiceAutoStartBySessionKey[key])) return;
+  const next = { ...state.voiceAutoStartBySessionKey };
+  for (const key of keys) delete next[key];
+  return writeVoicePreferences(next);
+}
+
+function revokeProxyPreferences(state: SessionStoreState, proxyId: string) {
+  const prefix = encodeURIComponent(proxyId) + ":";
+  const ptyAutoYesBySessionKey = Object.fromEntries(
+    Object.entries(state.ptyAutoYesBySessionKey).filter(([key]) => !key.startsWith(prefix)),
+  );
+  writeSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions, ptyAutoYesBySessionKey);
+  return { ptyAutoYesBySessionKey, ...forgetVoicePreferences(state, undefined, proxyId) };
 }
 
 interface SessionStoreState {
@@ -81,6 +112,7 @@ interface SessionStoreState {
   agentStatusBySessionId: Record<string, AgentStatusPayload>;
   // PTY "Always yes" 是用户对某个开发机上的某个会话做出的临时授权，不跟随页面路由重置。
   ptyAutoYesBySessionKey: Record<string, boolean>;
+  voiceAutoStartBySessionKey: Record<string, boolean>;
   codexActiveWriterConflict: CodexActiveWriterConflict | null;
 
   setSessions: (sessions: SessionInfo[], recentExits?: SessionExitInfo[]) => void;
@@ -94,6 +126,7 @@ interface SessionStoreState {
   renameSession: (sessionId: string, name: string) => void;
   setPtyTitle: (sessionId: string, title: string) => void;
   setPtyGeometry: (sessionId: string, geometry: PtyGeometry | null) => void;
+  setVoiceAutoStart: (sessionKey: string, enabled: boolean) => void;
   setPtyAutoYes: (sessionKey: string, enabled: boolean) => void;
   setHistorySessions: (sessions: HistorySession[]) => void;
   beginHistoryLoad: () => number;
@@ -120,7 +153,11 @@ export const useSessionStore = create<SessionStoreState>()(
       ptyGeometryBySessionId: {},
       ptyStateBySessionId: {},
       agentStatusBySessionId: {},
-      ptyAutoYesBySessionKey: readPtyAutoYesBySessionKey(),
+      ptyAutoYesBySessionKey: readSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions),
+      voiceAutoStartBySessionKey: readSessionFlags(
+        "local",
+        STORAGE_KEYS.voicePilotAutoStartSessions,
+      ),
       codexActiveWriterConflict: null,
 
       setSessions: (sessions, recentExits) =>
@@ -128,6 +165,13 @@ export const useSessionStore = create<SessionStoreState>()(
           const activeSessionIds = new Set(sessions.map((session) => session.sessionId));
           return {
             sessions,
+            // An empty list during reconnect is not proof that a session ended.
+            ...forgetVoicePreferences(state, [
+              ...sessions
+                .filter((item) => item.state === "terminated")
+                .map((item) => item.sessionId),
+              ...(recentExits ?? []).map((exit) => exit.sessionId),
+            ]),
             ...(recentExits !== undefined
               ? {
                   recentExitsBySessionId: Object.fromEntries(
@@ -170,8 +214,9 @@ export const useSessionStore = create<SessionStoreState>()(
               ([key]) => !ptyAutoYesKeyBelongsToSession(key, sessionId),
             ),
           );
-          writePtyAutoYesBySessionKey(ptyAutoYesBySessionKey);
+          writeSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions, ptyAutoYesBySessionKey);
           return {
+            ...forgetVoicePreferences(state, [sessionId]),
             sessions: state.sessions.filter((s) => s.sessionId !== sessionId),
             agentStatusBySessionId: Object.fromEntries(
               Object.entries(state.agentStatusBySessionId).filter(([sid]) => sid !== sessionId),
@@ -190,6 +235,7 @@ export const useSessionStore = create<SessionStoreState>()(
         }),
       updateSessionState: (sessionId, newState, lastActive) =>
         set((state) => ({
+          ...(newState === "terminated" && forgetVoicePreferences(state, [sessionId])),
           sessions: state.sessions.map((s) =>
             s.sessionId === sessionId
               ? {
@@ -253,12 +299,19 @@ export const useSessionStore = create<SessionStoreState>()(
           delete next[sessionId];
           return { ptyGeometryBySessionId: next };
         }),
+      setVoiceAutoStart: (sessionKey, enabled) =>
+        set((state) => {
+          const next = { ...state.voiceAutoStartBySessionKey };
+          if (enabled) next[sessionKey] = true;
+          else delete next[sessionKey];
+          return writeVoicePreferences(next);
+        }),
       setPtyAutoYes: (sessionKey, enabled) =>
         set((state) => {
           const ptyAutoYesBySessionKey = { ...state.ptyAutoYesBySessionKey };
           if (enabled) ptyAutoYesBySessionKey[sessionKey] = true;
           else delete ptyAutoYesBySessionKey[sessionKey];
-          writePtyAutoYesBySessionKey(ptyAutoYesBySessionKey);
+          writeSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions, ptyAutoYesBySessionKey);
           return { ptyAutoYesBySessionKey };
         }),
       setHistorySessions: (sessions) =>
@@ -303,37 +356,23 @@ export const useSessionStore = create<SessionStoreState>()(
           codexActiveWriterConflict: null,
         })),
       revokeProxyAuthorizations: (proxyId) =>
-        set((state) => {
-          const prefix = `${encodeURIComponent(proxyId)}:`;
-          const ptyAutoYesBySessionKey = Object.fromEntries(
-            Object.entries(state.ptyAutoYesBySessionKey).filter(([key]) => !key.startsWith(prefix)),
-          );
-          writePtyAutoYesBySessionKey(ptyAutoYesBySessionKey);
-          return { ptyAutoYesBySessionKey };
-        }),
+        set((state) => revokeProxyPreferences(state, proxyId)),
       clearForProxyRemoval: (proxyId) =>
-        set((state) => {
-          const prefix = `${encodeURIComponent(proxyId)}:`;
-          const ptyAutoYesBySessionKey = Object.fromEntries(
-            Object.entries(state.ptyAutoYesBySessionKey).filter(([key]) => !key.startsWith(prefix)),
-          );
-          writePtyAutoYesBySessionKey(ptyAutoYesBySessionKey);
-          return {
-            sessions: [],
-            recentExitsBySessionId: {},
-            sessionListLoaded: false,
-            loadingProxyName: null,
-            historySessions: [],
-            historyLoadStatus: "idle",
-            historyLoadGeneration: state.historyLoadGeneration + 1,
-            ptyTitles: {},
-            ptyGeometryBySessionId: {},
-            ptyStateBySessionId: {},
-            agentStatusBySessionId: {},
-            ptyAutoYesBySessionKey,
-            codexActiveWriterConflict: null,
-          };
-        }),
+        set((state) => ({
+          ...revokeProxyPreferences(state, proxyId),
+          sessions: [],
+          recentExitsBySessionId: {},
+          sessionListLoaded: false,
+          loadingProxyName: null,
+          historySessions: [],
+          historyLoadStatus: "idle",
+          historyLoadGeneration: state.historyLoadGeneration + 1,
+          ptyTitles: {},
+          ptyGeometryBySessionId: {},
+          ptyStateBySessionId: {},
+          agentStatusBySessionId: {},
+          codexActiveWriterConflict: null,
+        })),
       setCodexActiveWriterConflict: (codexActiveWriterConflict) =>
         set({ codexActiveWriterConflict }),
     }),

@@ -2,7 +2,7 @@ import { once } from "node:events";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { createRelayServer, type RelayServer } from "@dev-anywhere/relay/server";
@@ -189,6 +189,8 @@ describe("resumable HTTP uploads over the dedicated Relay file socket", () => {
       offset: payload.length,
       path: expect.any(String),
     });
+    expect(basename(saved.path)).toBe("report.bin");
+    expect(basename(dirname(saved.path))).toMatch(/^up-[\w-]{24}$/u);
     expect(await (await finish()).json()).toEqual(saved);
     expect(await status()).toEqual(saved);
     expect((await append(0, payload)).status).toBe(409);

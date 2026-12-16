@@ -252,9 +252,10 @@ export function ChatPtyView({
               onPointerDown={(event) => event.preventDefault()}
               onClick={() => view.openPtySelectionPathAction()}
               aria-label={
-                getMediaPreviewKind(view.ptySelectionPathAction.path) === "video"
-                  ? "预览终端选区视频"
-                  : "预览终端选区图片"
+                "预览终端选区" +
+                { image: "图片", video: "视频", audio: "音频" }[
+                  getMediaPreviewKind(view.ptySelectionPathAction.path) ?? "image"
+                ]
               }
             >
               预览

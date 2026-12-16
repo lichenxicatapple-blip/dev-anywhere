@@ -1,27 +1,57 @@
 ---
 name: da-delegate
-description: Send a task to DEV Anywhere Agent sessions explicitly named by session ID, or reply to a task received through DEV Anywhere. Use for user-directed delegation, parallel reviews, and feedback between active Agent sessions.
+description: Send tasks and files to DEV Anywhere Agent sessions explicitly named by session ID, or reply to a task received through DEV Anywhere. Use for user-directed delegation, parallel reviews, and feedback between Agent sessions.
 ---
 
 # DEV Anywhere delegation
 
-Use the local `dev-anywhere delegate` command. Start new tasks from a DEV Anywhere Agent session. Pass the message body on standard input.
+Use the local `dev-anywhere delegate` command. Start new tasks from a DEV Anywhere Agent session. Respect the user's scope and the receiving session's permissions in both modes.
+
+## Choose a communication mode
+
+`send` and `reply` both default to `--mode=collaborative`. Read the mode in each incoming header.
+
+- **协作模式** (`collaborative`) treats the sender and recipient as peers. Independently check the code, data and assumptions. Raise concrete counterexamples, risks and better alternatives. If you disagree about a decision that affects the work, use `reply` to align with the sender before implementing it.
+- **命令模式** (`--mode=directive`) executes an agreed instruction. Work directly within the specified scope, verify the result and report it. Ask the sender for clarification only when a hard blocker prevents progress.
 
 ## Send a task
 
-1. Use the full ID of each session the user explicitly named. If an ID is missing, tell the user to open the target session's **⋯ → 复制会话 ID** menu in DEV Anywhere and paste the ID here. A session name alone does not identify a recipient.
-2. Use the task in the user's instruction as the message body. If the user gives targets but no task, ask what they want those Agents to do. Pass only the context they asked you to share.
-3. Use `dev-anywhere delegate send --to=<session-id>` with the task on stdin. For several explicitly named recipients, repeat `--to=<session-id>`. Use the tool's argument and stdin fields when available, or use a quoted shell here-document with a delimiter absent from the message.
-4. Read the JSON `deliveries` array and report each target's result. A nonzero exit can accompany partial success. `delivered` means the message was submitted to the target session. Track the returned `messageId` when coordinating replies.
+1. Use the full ID of each session the user explicitly named. If an ID is missing, ask the user to copy it from the target session's **⋯ → 复制会话 ID** menu. A session name alone does not identify a recipient.
+2. Share only the requested task, context and files. If the user names recipients without specifying a task or files, ask what to send.
+3. Run `dev-anywhere delegate send --to=<session-id>`. Repeat `--to=<session-id>` for several explicitly named recipients. Pass plain text on stdin using the tool's stdin field or a quoted shell here-document with a delimiter absent from the message.
+4. Check the JSON `deliveries` array for each target. A nonzero exit can accompany partial success. Track the returned `messageId` for matching replies.
 
-For `session_missing`, ask the user to check the ID or choose another active session. For `proxy_offline`, report the offline target and follow the user's instructions on retrying. For `target_unavailable`, report that the session could not receive the message. For `delivery_unknown`, report that delivery could not be verified; check for a reply before considering another send.
+## Attach files
+
+For both `send` and `reply`, always use `--file=<path>` for binaries, images, audio, videos, patches and large logs. Repeat it for multiple files. Never encode file contents as base64 or hex in the message body. Paths are resolved from the command's working directory and must point to regular files. Text is optional with attachments. Otherwise supply a nonempty message. The body limit is 32,768 characters.
+
+```sh
+dev-anywhere delegate send --to="$session_id" --file=changes.patch --file="test log.txt" <<'TASK'
+Review the patch and check the failing test.
+TASK
+```
+
+The recipient sees one local path per line immediately below the header. Read the files at those paths. Sessions on the same Proxy share the original paths, so keep the originals available. Across Proxies the attachment paths refer to copies saved on the recipient's machine.
 
 ## Receive and reply
 
-For an incoming task, do what the message requests within the current session's permissions. In the task, “ask me” and “report back to me” refer to the sending session. When the sender asks you to report questions or blockers, send them with `dev-anywhere delegate reply`, then end the turn and wait for the sender's answer. This also applies during planning. Send the final result back when the task or the user's coordination instructions call for it.
+In a delegated task, “ask me” and “report back to me” refer to the sending session. When the sender requests questions or blockers, use `dev-anywhere delegate reply` and wait for the answer before continuing the blocked work. Send the result back when requested.
 
-For an incoming reply, match the `原消息` prefix to the `messageId` returned when you sent the original task. If more than one task matches, ask which task to associate with the result. Follow the user's directions about summarizing, waiting for other replies, or continuing the exchange. End the exchange when the requested work is complete or the user asks to stop. Add a new recipient only when the user explicitly names it.
+Use the ID labeled `da-delegate 回复编号` in the header. Older headers label it `用 da-delegate 回复` or `回复凭据`. If the message or reply ID is ambiguous, ask which one to answer. Replies use the original recipient's local Proxy profile and can still be sent after that recipient session ends, without a session environment.
 
-To send a reply, use the ID labeled `da-delegate 回复编号` in the message header. Older headers label it `用 da-delegate 回复` or `回复凭据`. Pass it to `dev-anywhere delegate reply --message-id=<reply-id>` with the reply body on stdin. If you cannot identify the message to answer or its reply ID, ask the user which message to answer.
+```sh
+dev-anywhere delegate reply --message-id="$reply_id" --mode=directive --file=results.log <<'RESULT'
+The requested checks passed. The log is attached.
+RESULT
+```
 
-The reply ID routes to the original sending session. If a reply returns `session_missing`, tell the user the original session is unavailable. Wait for a new task from the replacement session or for the user to explicitly name a new recipient.
+Match the `原消息` prefix in an incoming reply to the `messageId` returned for the original task. If more than one task matches, ask which task to associate with the result. Follow the user's directions on summarizing, waiting for other replies or continuing the exchange. Stop when the work is complete or the user asks to stop. Add recipients only when the user explicitly names them.
+
+## Interpret delivery results
+
+- `delivered` means the message was submitted to the target session. The recipient may still be working.
+- `session_missing` means the session is unavailable. For a new task, check the ID with the user. For a reply, report that the original sender is unavailable and wait for a replacement task or an explicitly named recipient.
+- `proxy_offline` means the target Proxy is offline. Report it and follow the user's instructions on retrying.
+- `target_unavailable` means the session could not accept the message. Check the recipient's availability.
+- `transfer_failed` means the transfer failed before submission. Check file availability and connectivity. Retry only the affected targets when appropriate.
+- `delivery_unknown` means submission may already have happened. Report the uncertainty and check for a reply or confirm receipt before considering a retry. Never resend automatically.

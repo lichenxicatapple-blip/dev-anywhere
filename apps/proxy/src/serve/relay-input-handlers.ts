@@ -76,6 +76,17 @@ export class RelayInputHandlers {
     return false;
   }
 
+  checkDelegation(sessionId: string): "session_missing" | "target_unavailable" | undefined {
+    const session = this.deps.sessionManager.getSession(sessionId);
+    if (!session) return "session_missing";
+    if (session.kind !== "agent" || session.state === "terminated") return "target_unavailable";
+    const writable =
+      session.mode === "json"
+        ? this.deps.workerRegistry.canSend(sessionId)
+        : this.deps.terminalSockets.get(sessionId)?.writable;
+    return writable ? undefined : "target_unavailable";
+  }
+
   onDelegation(
     sessionId: string,
     text: string,
@@ -84,7 +95,7 @@ export class RelayInputHandlers {
   ): DelegationResult["status"] {
     const session = this.deps.sessionManager.getSession(sessionId);
     if (!session) return "session_missing";
-    if (session.kind !== "agent") return "target_unavailable";
+    if (session.kind !== "agent" || session.state === "terminated") return "target_unavailable";
     if (session.mode === "json") {
       const envelope = buildMessage(
         "user_input",

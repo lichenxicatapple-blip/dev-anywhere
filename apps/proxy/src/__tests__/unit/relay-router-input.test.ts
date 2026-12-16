@@ -1933,6 +1933,46 @@ describe("RelayRouter input routing", () => {
     expect(terminalWrite).not.toHaveBeenCalled();
   });
 
+  it("preflights live, writable agent sessions without writing input or starting a turn", () => {
+    const base = {
+      provider: "claude",
+      createdAt: 1,
+      updatedAt: 1,
+      cwd: testCwd,
+      pid: 1,
+      state: SessionState.IDLE,
+    } as const;
+    const { socket, write } = createWritableSocketFake();
+    const workerRegistry = createWorkerRegistryFake({ canSend: (id) => id === "ready" });
+    const jsonObserver = createJsonObserverFake();
+    const handlers = new RelayInputHandlers({
+      sessionManager: createSessionManagerFake([
+        { ...base, id: "ready", kind: "agent", mode: "json" },
+        { ...base, id: "starting", kind: "agent", mode: "json" },
+        { ...base, id: "exited", kind: "agent", mode: "json", state: SessionState.TERMINATED },
+        { ...base, id: "pty", kind: "agent", mode: "pty", ptyOwner: "proxy-hosted" },
+        { ...base, id: "gone", kind: "agent", mode: "pty", ptyOwner: "proxy-hosted" },
+        { ...base, id: "shell", kind: "terminal", mode: "pty", ptyOwner: "proxy-hosted" },
+      ]),
+      terminalSockets: new Map([
+        ["pty", socket],
+        ["shell", socket],
+      ]),
+      workerRegistry,
+      jsonObserver,
+      relayConnection: createRelayConnectionFake().relayConnection,
+    });
+    expect(handlers.checkDelegation("missing")).toBe("session_missing");
+    for (const id of ["starting", "exited", "gone", "shell"])
+      expect(handlers.checkDelegation(id)).toBe("target_unavailable");
+    for (const id of ["ready", "pty"]) expect(handlers.checkDelegation(id)).toBeUndefined();
+    Object.assign(socket, { writable: false });
+    expect(handlers.checkDelegation("pty")).toBe("target_unavailable");
+    expect(workerRegistry.send).not.toHaveBeenCalled();
+    expect(jsonObserver.onTurnStart).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["win32", "codex", "proxy-hosted", "\x1b[F\r"],
     ["win32", "codex", "local-terminal", "\x1b[F\r"],
@@ -1965,14 +2005,14 @@ describe("RelayRouter input routing", () => {
         relayConnection: createRelayConnectionFake().relayConnection,
       });
       const body = "检查重连逻辑\r\n" + "x".repeat(1529);
-      const prompt = "来自会话 sender · da-delegate 回复编号 ABC123\n\n" + body;
+      const prompt = "来自会话 sender · 协作模式 · da-delegate 回复编号 ABC123\n\n" + body;
       expect(handlers.onDelegation("s1", prompt, body, "message")).toBe("delivered");
       expect(write).toHaveBeenCalledOnce();
       expect(parseIpc(write.mock.calls[0][0])).toEqual({
         type: "pty_input",
         sessionId: "s1",
         data:
-          "\x1b[200~来自会话 sender · da-delegate 回复编号 ABC123\r\r检查重连逻辑\r" +
+          "\x1b[200~来自会话 sender · 协作模式 · da-delegate 回复编号 ABC123\r\r检查重连逻辑\r" +
           "x".repeat(1529) +
           "\x1b[201~" +
           submit,

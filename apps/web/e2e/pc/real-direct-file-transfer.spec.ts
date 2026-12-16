@@ -1,13 +1,38 @@
 import { createHash, randomBytes } from "node:crypto";
-import { copyFile, readdir, unlink, readFile, stat, utimes, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import {
+  copyFile,
+  readdir,
+  unlink,
+  readFile,
+  rmdir,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, test, type LocalRuntime } from "../fixtures/local-runtime";
 import { spawnSessionViaRelay, type SessionViaRelay } from "../fixtures/relay-control";
 
 // On macOS the standalone headless shell can still use the system proxy with this flag.
 test.use({ channel: "chromium", launchOptions: { args: ["--no-proxy-server"] } });
+
+const uploadRoot = join(tmpdir(), "dev-anywhere");
+
+function expectUploadPath(path: string, name: string) {
+  expect(dirname(dirname(path))).toBe(uploadRoot);
+  expect(basename(dirname(path))).toMatch(/^up-[\w-]{24}$/u);
+  expect(basename(path)).toBe(name);
+}
+
+async function removeUploadedFile(path: string) {
+  const folder = dirname(path);
+  if (dirname(folder) !== uploadRoot || !/^up-[\w-]{24}$/u.test(basename(folder))) return;
+  await unlink(path);
+  await rmdir(folder);
+}
 
 const webModule = (path: string) => new URL(path, test.info().project.use.baseURL).href;
 async function bindBrowser(page: Page, relayUrl: string, proxyId: string) {
@@ -404,7 +429,8 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
     );
     const success = page.getByText(`已上传 ${fileName}`, { exact: true });
     await expect(success).toBeVisible({ timeout: 90_000 });
-    await expect.poll(() => uploadedPath).toMatch(/\/up-[\w-]+\.bin$/);
+    await expect.poll(() => uploadedPath).toBeTruthy();
+    expectUploadPath(uploadedPath!, fileName);
     expect(offsets.slice(0, 2)).toEqual([0, 256 * 1024]);
     expect(statusChecks).toBe(2);
     expect(uploadedPath).toBe(savedBeforeLoss);
@@ -412,7 +438,7 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
   } finally {
     resumeUpload();
     for (const path of new Set([uploadedPath, savedBeforeLoss])) {
-      if (path) await unlink(path).catch(() => undefined);
+      if (path) await removeUploadedFile(path).catch(() => undefined);
     }
     await session.terminate();
   }
@@ -515,6 +541,7 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
     const expectRelay = async () => {
       const sent = await upload(128 * 1024, "fallback.bin");
       if (sent.path) outputs.add(sent.path);
+      expectUploadPath(sent.path!, "fallback.bin");
       expect(sent.modes).toEqual(["relay"]);
       expect(await readFile(sent.path!)).toEqual(Buffer.alloc(128 * 1024, 137));
       return sent.path!;
@@ -558,6 +585,7 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
 
     const empty = await upload(0, "empty.bin");
     if (empty.path) outputs.add(empty.path);
+    expectUploadPath(empty.path!, "empty.bin");
     expect(empty.modes).toEqual(["direct"]);
     const [emptyDownload, result] = await downloadPath(empty.path!);
     expect(result.ok).toBe(true);
@@ -568,6 +596,7 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
 
     const sent = await upload(bytes, "large.bin");
     if (sent.path) outputs.add(sent.path);
+    expectUploadPath(sent.path!, "large.bin");
     expect(sent.modes).toEqual(["direct"]);
     const expected = createHash("sha256").update(Buffer.alloc(bytes, 137)).digest("hex");
     expect(
@@ -628,12 +657,16 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
     ]);
     expect(aborted).toBe("aborted");
     expect(await cancelled.failure()).toBeTruthy();
-    const ext = randomBytes(4).toString("hex");
-    expect((await upload(bytes, "cancel." + ext, true)).aborted).toBe(true);
+    const cancelledName = `cancel-${randomBytes(8).toString("hex")}.bin`;
+    const profile = `${localRuntime.profileHome}/.dev-anywhere/profiles/${localRuntime.profileName}/data`;
+    const partial = `.partial-${createHash("sha256").update(profile).digest("hex")}-up-`;
+    expect((await upload(bytes, cancelledName, true)).aborted).toBe(true);
     await expect
       .poll(async () =>
-        (await readdir(join(tmpdir(), "dev-anywhere"))).filter(
-          (f) => f.endsWith("." + ext) || f.endsWith("." + ext + ".part"),
+        (await readdir(uploadRoot)).filter(
+          (name) =>
+            name.startsWith(partial) ||
+            (name.startsWith("up-") && existsSync(join(uploadRoot, name, cancelledName))),
         ),
       )
       .toEqual([]);
@@ -665,7 +698,7 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
     await expectRelay();
     expect(routes.slice(-2)).toEqual(["PUT", "finish"]);
   } finally {
-    for (const path of outputs) await unlink(path);
+    for (const path of outputs) await removeUploadedFile(path);
     await session.terminate();
   }
 });
@@ -748,6 +781,7 @@ test("takes over a half-open direct upload, resumes the written prefix and recov
         { sessionId: session.sessionId, size, failure },
       );
       if (result.path) outputs.add(result.path);
+      expectUploadPath(result.path!, "takeover.bin");
       expect(result.cut).toBe(true);
       expect(result.modes).toEqual(failure === "ready" ? ["relay"] : ["direct", "relay"]);
       expect((await readFile(result.path)).equals(Buffer.alloc(size, 93))).toBe(true);
@@ -804,7 +838,7 @@ test("takes over a half-open direct upload, resumes the written prefix and recov
     expect(revoked.stale).toBe(false);
     expect(revoked.ms).toBeLessThan(1_000);
   } finally {
-    for (const path of outputs) await unlink(path).catch(() => undefined);
+    for (const path of outputs) await removeUploadedFile(path).catch(() => undefined);
     await session.terminate();
   }
 });

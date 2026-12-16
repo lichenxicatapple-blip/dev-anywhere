@@ -8,11 +8,12 @@ import rehypeHighlight from "rehype-highlight";
 import "katex/dist/katex.min.css";
 import "highlight.js/styles/github-dark.css";
 import { Children, memo, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { Download, ExternalLink, Film, Image as ImageIcon } from "lucide-react";
+import { Download, ExternalLink, Film, Image as ImageIcon, Music } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { isFileDownloadPath } from "@/lib/file-download-path";
 import { getMediaPreviewKind, isMediaPreviewPath } from "@/lib/media-preview-path";
 import { findInlinePathLinks, type InlinePathLinkKind } from "@/lib/inline-path-links";
+import { delegatedPaths } from "@/lib/user-message-attachments";
 import { findInlineWebLinks } from "@/lib/inline-web-links";
 import { useFileDownload } from "./file-download-link";
 import { useMediaPreview } from "./media-preview";
@@ -75,7 +76,7 @@ function decodeInlinePathHref(href: string): { kind: InlinePathLinkKind; path: s
   const separator = rest.indexOf(":");
   if (separator === -1) return null;
   const kind = rest.slice(0, separator);
-  if (kind !== "file" && kind !== "image" && kind !== "video") return null;
+  if (kind !== "file" && kind !== "image" && kind !== "video" && kind !== "audio") return null;
   return { kind, path: decodeURIComponent(rest.slice(separator + 1)) };
 }
 
@@ -306,8 +307,25 @@ function linkifyInlinePathNodes(node: MarkdownAstNode, insideTableCell = false):
   node.children = nextChildren;
 }
 
-function remarkInlinePathLinks() {
+function remarkInlinePathLinks(paths: string[] = []) {
   return (tree: MarkdownAstNode) => {
+    const list = tree.children?.[1];
+    if (paths.length && list?.type === "list") {
+      paths.forEach((path, i) => {
+        const item = list.children?.[i];
+        if (item?.type !== "listItem") return;
+        const children = linkifyMatches(path, [
+          {
+            type: "path",
+            kind: getMediaPreviewKind(path) ?? "file",
+            path,
+            start: 0,
+            end: path.length,
+          },
+        ]);
+        item.children = [{ type: "paragraph", children }];
+      });
+    }
     linkifyInlinePathNodes(tree);
   };
 }
@@ -382,10 +400,8 @@ function InlinePathAction({
     );
   }
 
-  const isImage = decoded.kind === "image";
-  const isVideo = decoded.kind === "video";
-  const isMedia = isImage || isVideo;
-  const Icon = isImage ? ImageIcon : isVideo ? Film : Download;
+  const isMedia = decoded.kind !== "file";
+  const Icon = { image: ImageIcon, video: Film, audio: Music, file: Download }[decoded.kind];
   const activate = () => {
     if (isMedia) openMediaPreview(decoded.path);
     else download(decoded.path);
@@ -395,13 +411,7 @@ function InlinePathAction({
     <span
       role="button"
       tabIndex={0}
-      data-slot={
-        isImage
-          ? "inline-image-preview-link"
-          : isVideo
-            ? "inline-video-preview-link"
-            : "inline-file-download-link"
-      }
+      data-slot={isMedia ? `inline-${decoded.kind}-preview-link` : "inline-file-download-link"}
       title={decoded.path}
       aria-label={`${isMedia ? "预览" : "下载"} ${decoded.path}`}
       className={cn(
@@ -481,7 +491,7 @@ export const MarkdownView = memo(function MarkdownView({
           [remarkMath, { singleDollarTextMath: false }],
           remarkChatMath,
           remarkCjkFriendly,
-          remarkInlinePathLinks,
+          [remarkInlinePathLinks, tone === "on-primary" ? delegatedPaths(text) : []],
           ...(trailingInline ? [remarkTrailingInline] : []),
         ]}
         rehypePlugins={[

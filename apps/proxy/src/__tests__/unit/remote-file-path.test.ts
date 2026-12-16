@@ -43,6 +43,20 @@ describe("remote-file-path", () => {
     }
   });
 
+  it.each([
+    ["mp3", "audio/mpeg"],
+    ["wav", "audio/wav"],
+    ["m4a", "audio/mp4"],
+    ["aac", "audio/aac"],
+    ["ogg", "audio/ogg"],
+    ["oga", "audio/ogg"],
+    ["opus", "audio/ogg"],
+    ["flac", "audio/flac"],
+    ["weba", "audio/webm"],
+  ])("reports %s audio for native media players", (ext, mimeType) => {
+    expect(guessMimeType(join(dir, `录音.${ext.toUpperCase()}`))).toBe(mimeType);
+  });
+
   it("guesses common mime types and falls back to octet-stream", () => {
     expect(guessMimeType("/tmp/data.json")).toBe("application/json");
     expect(guessMimeType("/tmp/shot.png")).toBe("image/png");
