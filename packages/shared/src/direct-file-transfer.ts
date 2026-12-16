@@ -2,33 +2,17 @@ import { z } from "zod";
 
 export const DIRECT_FILE_CHANNEL = "dev-anywhere-file";
 export const DIRECT_FILE_PEER_READY = "dev-anywhere-file-ready";
-export const DIRECT_FILE_CHUNK_BYTES = 32 * 1024;
-const WINDOW_BYTES = 512 * 1024;
+export const DIRECT_FILE_CHUNK_BYTES = 64 * 1024;
+const WINDOW_BYTES = 3 * 1024 * 1024;
+const ACK_BYTES = 256 * 1024;
+const HIGH_WATER_BYTES = 256 * 1024;
+const LOW_WATER_BYTES = 64 * 1024;
 const MAX_QUEUED_BYTES = WINDOW_BYTES + DIRECT_FILE_CHUNK_BYTES;
 
 const controlSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("ready"),
     size: z.number().int().nonnegative().safe(),
-    lanDownload: z.literal(true).optional(),
-    lanOrigin: z.string().max(512).optional(),
-    lanPermissionPending: z.literal(true).optional(),
-  }),
-  z.object({
-    type: z.literal("lan-download"),
-    source: z
-      .object({
-        url: z.string().max(512),
-        key: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
-      })
-      .optional(),
-  }),
-  z.object({ type: z.literal("lan-use") }),
-  z.object({ type: z.literal("lan-fallback") }),
-  z.object({
-    type: z.literal("lan-progress"),
-    received: z.number().int().nonnegative().safe(),
-    written: z.number().int().nonnegative().safe(),
   }),
   z.object({ type: z.literal("ack"), bytes: z.number().int().nonnegative().safe() }),
   z.object({ type: z.literal("finish") }),
@@ -37,10 +21,41 @@ const controlSchema = z.discriminatedUnion("type", [
 ]);
 
 type FileControl = z.infer<typeof controlSchema>;
-export type DirectFileFrame = FileControl | Uint8Array;
+type DirectFileFrame = FileControl | Uint8Array;
 type WireValue = string | Uint8Array;
 
 export class DirectFileConnectionError extends Error {}
+
+// A busy SCTP stream can starve a smaller stream even when bufferedAmount is
+// low. Coalesce control sends and let each file yield at its next ACK boundary.
+// A live display gets periodic turns without a timer or a permanent stop-and-wait.
+export class FilePeerTraffic {
+  previews = 0;
+  private revision = 0;
+
+  controlSent(): void {
+    this.revision++;
+  }
+
+  sender(): () => boolean {
+    let observed = this.revision;
+    let lastTurn = performance.now();
+    return () => {
+      if (observed === this.revision && (!this.previews || performance.now() - lastTurn < 250))
+        return false;
+      observed = this.revision;
+      lastTurn = performance.now();
+      return true;
+    };
+  }
+}
+
+type SendBuffer = {
+  traffic?: FilePeerTraffic;
+  maxMessageSize: number;
+  bufferedAmount(): number;
+  onLow(threshold: number, notify: () => void): void;
+};
 
 /** A single consumer drains ordered frames. Receiving ends when the channel closes. */
 export class DirectFileChannel {
@@ -51,7 +66,30 @@ export class DirectFileChannel {
     | { resolve: (frame: DirectFileFrame) => void; reject: (error: Error) => void }
     | undefined;
 
-  constructor(private readonly sendWire: (frame: WireValue) => void) {}
+  readonly chunkBytes: number;
+  readonly shouldYield?: () => boolean;
+  private drain?: () => void;
+
+  constructor(
+    private readonly sendWire: (frame: WireValue) => void,
+    private readonly buffer?: SendBuffer,
+  ) {
+    this.shouldYield = buffer?.traffic?.sender();
+    this.chunkBytes = Math.min(DIRECT_FILE_CHUNK_BYTES, buffer?.maxMessageSize || Infinity);
+    buffer?.onLow(LOW_WATER_BYTES, () => this.drain?.());
+  }
+
+  async writable(): Promise<void> {
+    if (this.failure) throw this.failure;
+    if (!this.buffer || this.buffer.bufferedAmount() < HIGH_WATER_BYTES) return;
+    await new Promise<void>((resolve) => {
+      this.drain = resolve;
+      // The native SCTP thread may drain between the check and listener.
+      if (this.buffer!.bufferedAmount() <= LOW_WATER_BYTES) resolve();
+    });
+    this.drain = undefined;
+    if (this.failure) throw this.failure;
+  }
 
   send(frame: DirectFileFrame): void {
     if (this.failure) throw this.failure;
@@ -77,7 +115,7 @@ export class DirectFileChannel {
         resolve(frame);
       } else {
         this.bufferedBytes += frame instanceof Uint8Array ? frame.byteLength : 0;
-        if (this.bufferedBytes > MAX_QUEUED_BYTES || this.frames.length >= 64) {
+        if (this.bufferedBytes > MAX_QUEUED_BYTES || this.frames.length >= 256) {
           throw new Error("发送端超过文件传输窗口");
         }
         this.frames.push(frame);
@@ -90,6 +128,8 @@ export class DirectFileChannel {
   close(error = new DirectFileConnectionError("文件直连已断开")): void {
     if (this.failure) return;
     this.failure = error;
+    this.frames.length = 0;
+    this.drain?.();
     this.waiter?.reject(error);
     this.waiter = undefined;
   }
@@ -122,27 +162,81 @@ export async function sendDirectFile(
   channel: DirectFileChannel,
   chunks: AsyncIterable<Uint8Array>,
   size: number,
-  committing?: () => void,
+  onAcknowledged?: (bytes: number) => void,
 ): Promise<Extract<FileControl, { type: "saved" }>> {
+  // Acknowledge asynchronously. At 100 ms RTT a 3 MiB window covers a full
+  // 100 Mbps pipe while the much smaller SCTP queue leaves room for control.
+  const ceiling = Math.min(WINDOW_BYTES, channel.chunkBytes * 128);
+  const minimum = ACK_BYTES + channel.chunkBytes;
+  if (ceiling < minimum) throw new Error("文件直连消息上限过低");
+  let window = Math.min(ceiling, 2 * ACK_BYTES);
+  let sampledAt = 0;
+  let sampledBytes = 0;
+  let boundary = 0;
   let sent = 0;
   let acknowledged = 0;
-  for await (const chunk of chunks) {
-    if (!chunk.byteLength || chunk.byteLength > DIRECT_FILE_CHUNK_BYTES) {
-      throw new Error("文件分块大小无效");
+  let finished = false;
+  let resume: (() => void) | undefined;
+  const receipts = async () => {
+    for (;;) {
+      const frame = await channel.read();
+      if (!(frame instanceof Uint8Array) && frame.type === "ack") {
+        if (frame.bytes <= acknowledged || frame.bytes > sent)
+          throw new Error("接收端确认的文件大小不一致");
+        acknowledged = frame.bytes;
+        // Size the window from completed writes. Keep one ACK interval plus
+        // about 300ms of data in flight, so slow links don't queue many seconds.
+        const now = performance.now();
+        const elapsed = now - sampledAt;
+        if (!sampledBytes || elapsed >= 100) {
+          if (sampledBytes) {
+            const rate = (acknowledged - sampledBytes) / elapsed;
+            window = Math.max(minimum, Math.min(ceiling, ACK_BYTES + rate * 300));
+          }
+          sampledAt = now;
+          sampledBytes = acknowledged;
+        }
+        if (acknowledged < size) onAcknowledged?.(acknowledged);
+        resume?.();
+      } else {
+        const saved = expectFileControl(frame, "saved");
+        if (!finished) throw new Error("文件尚未发送完成");
+        return saved;
+      }
     }
-    sent += chunk.byteLength;
-    if (sent > size) throw new Error("文件大小在传输过程中发生变化");
-    channel.send(chunk);
-    if (sent - acknowledged >= WINDOW_BYTES) {
-      const ack = expectFileControl(await channel.read(), "ack");
-      if (ack.bytes !== sent) throw new Error("接收端确认的文件大小不一致");
-      acknowledged = sent;
+  };
+  const produce = async () => {
+    for await (const chunk of chunks) {
+      if (!chunk.byteLength || chunk.byteLength > channel.chunkBytes)
+        throw new Error("文件分块大小无效");
+      if (sent + chunk.byteLength > size) throw new Error("文件大小在传输过程中发生变化");
+      await channel.writable();
+      // Wait only at a boundary that actually triggers a receipt. This also
+      // works when the negotiated chunk size does not divide ACK_BYTES.
+      const yielding = sent === boundary && channel.shouldYield?.();
+      while ((yielding && acknowledged < sent) || sent + chunk.byteLength - acknowledged > window) {
+        await new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        resume = undefined;
+        await channel.writable();
+      }
+      sent += chunk.byteLength;
+      if (sent - boundary >= ACK_BYTES) boundary = sent;
+      channel.send(chunk);
     }
+    if (sent !== size) throw new Error("文件大小在传输过程中发生变化");
+    finished = true;
+    channel.send({ type: "finish" });
+  };
+  try {
+    const [saved] = await Promise.all([receipts(), produce()]);
+    return saved;
+  } catch (error) {
+    channel.close(error instanceof Error ? error : undefined);
+    resume?.();
+    throw error;
   }
-  if (sent !== size) throw new Error("文件大小在传输过程中发生变化");
-  committing?.();
-  channel.send({ type: "finish" });
-  return expectFileControl(await channel.read(), "saved");
 }
 
 export async function receiveDirectFile(
@@ -162,7 +256,7 @@ export async function receiveDirectFile(
     received += frame.byteLength;
     if (received > size) throw new Error("接收到的文件超出声明大小");
     await write(frame);
-    if (received - acknowledged >= WINDOW_BYTES) {
+    if (received - acknowledged >= ACK_BYTES || received === size) {
       channel.send({ type: "ack", bytes: received });
       acknowledged = received;
     }

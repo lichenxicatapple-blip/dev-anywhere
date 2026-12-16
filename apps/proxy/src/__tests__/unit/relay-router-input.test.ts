@@ -12,7 +12,6 @@ import type { PreviewControlRequest } from "#src/ipc/preview-worker-protocol.js"
 import { RelayInputHandlers } from "#src/serve/relay-input-handlers.js";
 import { PermissionBroker } from "#src/serve/permission-broker.js";
 import { AgentStatusRegistry } from "#src/serve/agent-status-registry.js";
-import type { RemoteFileUploadManager } from "#src/serve/remote-file-upload.js";
 import type { DevicePreviewManager } from "#src/serve/device-preview/device-preview-manager.js";
 import type { PreviewManager } from "#src/serve/preview/preview-manager.js";
 import type { SessionManager } from "#src/serve/session-manager.js";
@@ -36,19 +35,6 @@ const testCwd = tmpdir();
 
 function parseIpc(raw: string) {
   return IpcMessageSchema.parse(JSON.parse(raw.trim()));
-}
-
-function createRemoteFileStreamManagerFake() {
-  return { start: vi.fn(), cancel: vi.fn() } as never;
-}
-
-function createRemoteFileUploadManagerFake() {
-  return {
-    start: vi.fn(),
-    complete: vi.fn(),
-    cancel: vi.fn(),
-    handleBinary: vi.fn(),
-  } as unknown as RemoteFileUploadManager;
 }
 
 function createRouter(options: {
@@ -79,7 +65,6 @@ function createRouter(options: {
   terminalWorkerStart?: (options: unknown) => number;
   sessionManager?: SessionManager;
   broadcastSessionList?: () => void;
-  remoteFileUploadManager?: ReturnType<typeof createRemoteFileUploadManagerFake>;
   findCodexActiveWriter?: (threadId: string) => { pid: number } | null;
   findClosestAncestorPid?: (processPid: number, candidatePids: readonly number[]) => number | null;
   previewManager?: PreviewManager;
@@ -178,8 +163,6 @@ function createRouter(options: {
     getProviderEnv: () => ({}),
     getAgentCliSuggestions: () => ({}),
     setAgentCliPath: () => {},
-    remoteFileStreamManager: createRemoteFileStreamManagerFake(),
-    remoteFileUploadManager: options.remoteFileUploadManager ?? createRemoteFileUploadManagerFake(),
     terminalSubscriptionBacklog: new TerminalSubscriptionBacklog(),
     findCodexActiveWriter: options.findCodexActiveWriter,
     findClosestAncestorPid: options.findClosestAncestorPid,
@@ -637,8 +620,6 @@ describe("RelayRouter input routing", () => {
       terminalSockets: new Map(),
       jsonObserver: jsonObserver as never,
       relayConnection: relay.relayConnection,
-      remoteFileStreamManager: createRemoteFileStreamManagerFake(),
-      remoteFileUploadManager: createRemoteFileUploadManagerFake(),
     });
 
     handlers.onUserInput({
@@ -688,8 +669,6 @@ describe("RelayRouter input routing", () => {
       terminalSockets: new Map(),
       jsonObserver: jsonObserver as never,
       relayConnection: relay.relayConnection,
-      remoteFileStreamManager: createRemoteFileStreamManagerFake(),
-      remoteFileUploadManager: createRemoteFileUploadManagerFake(),
     });
 
     handlers.onUserInput({
@@ -1984,8 +1963,6 @@ describe("RelayRouter input routing", () => {
         workerRegistry: createWorkerRegistryFake(),
         jsonObserver: createJsonObserverFake(),
         relayConnection: createRelayConnectionFake().relayConnection,
-        remoteFileStreamManager: createRemoteFileStreamManagerFake(),
-        remoteFileUploadManager: createRemoteFileUploadManagerFake(),
       });
       const body = "检查重连逻辑\r\n" + "x".repeat(1529);
       const prompt = "来自会话 sender · da-delegate 回复编号 ABC123\n\n" + body;
@@ -2079,29 +2056,20 @@ describe("RelayRouter input routing", () => {
     });
   });
 
-  it("routes remote file upload stream controls to the upload manager", () => {
-    const remoteFileUploadManager = createRemoteFileUploadManagerFake();
-    const router = createRouter({ mode: "json", remoteFileUploadManager });
-
+  it("returns file metadata on the control connection", () => {
+    const relaySend = vi.fn();
+    const router = createRouter({ mode: "json", relaySend });
     router.handle({
-      type: "remote_file_upload_stream_request",
-      uploadId: "upload-1",
-      sessionId: "s1",
-      kind: "file",
-      mimeType: "text/plain",
-      fileName: "notes.txt",
+      type: "remote_file_metadata_request",
+      requestId: "metadata-1",
+      sessionId: "missing-session",
+      path: "notes.txt",
     });
-    router.handle({ type: "remote_file_upload_stream_complete", uploadId: "upload-1" });
-    router.handle({ type: "remote_file_upload_stream_cancel", uploadId: "upload-2" });
-
-    expect(remoteFileUploadManager.start).toHaveBeenCalledWith(
-      expect.objectContaining({ uploadId: "upload-1" }),
-    );
-    expect(remoteFileUploadManager.complete).toHaveBeenCalledWith(
-      expect.objectContaining({ uploadId: "upload-1" }),
-    );
-    expect(remoteFileUploadManager.cancel).toHaveBeenCalledWith(
-      expect.objectContaining({ uploadId: "upload-2" }),
-    );
+    expect(JSON.parse(relaySend.mock.calls[0]![0])).toMatchObject({
+      type: "remote_file_metadata_response",
+      requestId: "metadata-1",
+      sessionId: "missing-session",
+      success: false,
+    });
   });
 });

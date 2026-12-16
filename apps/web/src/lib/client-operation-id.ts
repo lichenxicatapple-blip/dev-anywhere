@@ -10,13 +10,13 @@ function formatUuid(bytes: Uint8Array): string {
  * `crypto.randomUUID()` is unavailable on LAN HTTP origins in Safari and Chromium, while
  * `getRandomValues()` remains available in those contexts.
  */
-export function createClientOperationId(
-  prefix: string,
+export function createClientUuid(
   cryptoApi: BrowserCrypto | null = globalThis.crypto ?? null,
+  unavailable = "当前浏览器无法生成安全标识",
 ): string {
   if (typeof cryptoApi?.randomUUID === "function") {
     try {
-      return `${prefix}-${cryptoApi.randomUUID()}`;
+      return cryptoApi.randomUUID();
     } catch {
       // Plain-HTTP LAN origins can expose randomUUID while rejecting calls to it.
     }
@@ -29,11 +29,15 @@ export function createClientOperationId(
       // Keep the familiar UUID v4 shape without depending on crypto.randomUUID().
       bytes[6] = (bytes[6]! & 0x0f) | 0x40;
       bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-      return `${prefix}-${formatUuid(bytes)}`;
+      return formatUuid(bytes);
     } catch {
       // Continue to the explicit unsupported-environment error below.
     }
   }
 
-  throw new Error("当前浏览器无法生成预览操作标识");
+  throw new Error(unavailable);
+}
+
+export function createClientOperationId(prefix: string, cryptoApi?: BrowserCrypto | null): string {
+  return `${prefix}-${createClientUuid(cryptoApi, "当前浏览器无法生成预览操作标识")}`;
 }

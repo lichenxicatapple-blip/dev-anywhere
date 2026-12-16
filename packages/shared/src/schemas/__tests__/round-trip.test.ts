@@ -222,6 +222,7 @@ describe("RelayControlSchema round-trip stability", () => {
   it("remote_file_upload_url_request metadata preserved", () => {
     const original = {
       type: "remote_file_upload_url_request",
+      uploadId: crypto.randomUUID(),
       requestId: "upload-1",
       sessionId: "sess-rt",
       kind: "clipboard_image",

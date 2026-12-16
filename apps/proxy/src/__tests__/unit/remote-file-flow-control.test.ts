@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { decodeFileStreamFrame, type RelayControlMessage } from "@dev-anywhere/shared";
+import {
+  DIRECT_FILE_CHUNK_BYTES,
+  decodeFileStreamFrame,
+  type RelayControlMessage,
+} from "@dev-anywhere/shared";
 import { RemoteFileStreamManager } from "#src/serve/remote-file-stream.js";
 import type { RelayConnection } from "#src/serve/relay-connection.js";
 import { createSessionManagerFake } from "./test-fakes.js";
@@ -67,14 +71,13 @@ describe("remote file streaming backpressure", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function start(flowControl?: boolean) {
+  function start() {
     manager.start({
       type: "remote_file_stream_request",
       streamId: "stream",
       sessionId: "s1",
       path: "video.mp4",
       disposition: "inline",
-      ...(flowControl === undefined ? {} : { flowControl }),
     });
   }
 
@@ -83,9 +86,9 @@ describe("remote file streaming backpressure", () => {
   }
 
   it("reads only a fixed window while the HTTP consumer provides no credit", async () => {
-    start(true);
+    start();
     await vi.waitFor(() => expect(sequences).toHaveLength(4));
-    expect(bytesRead).toBe(1024 * 1024);
+    expect(bytesRead).toBe(4 * DIRECT_FILE_CHUNK_BYTES);
     expect(controls.some((msg) => msg.type === "remote_file_stream_complete")).toBe(false);
 
     acknowledge(999); // An acknowledgement for unsent data must not release credit.
@@ -106,23 +109,13 @@ describe("remote file streaming backpressure", () => {
       }),
     );
     expect(bytesRead).toBe(size);
-    expect(sequences).toEqual(Array.from({ length: 32 }, (_, index) => index));
-  });
-
-  it("continues streaming to an old relay that did not request credits", async () => {
-    start();
-    await vi.waitFor(() =>
-      expect(controls.at(-1)).toMatchObject({
-        type: "remote_file_stream_complete",
-        success: true,
-      }),
+    expect(sequences).toEqual(
+      Array.from({ length: size / DIRECT_FILE_CHUNK_BYTES }, (_, index) => index),
     );
-    expect(bytesRead).toBe(size);
-    expect(controls[0]).not.toHaveProperty("flowControl");
   });
 
   it("destroys paused disk streams when disconnected, ignoring late credits", async () => {
-    start(true);
+    start();
     await vi.waitFor(() => expect(sequences).toHaveLength(4));
     manager.cancelAll();
     acknowledge(3);
@@ -134,7 +127,7 @@ describe("remote file streaming backpressure", () => {
 
   it("waits for the final HTTP write before completing a partial window", async () => {
     writeFileSync(join(dir, "video.mp4"), "small video");
-    start(true);
+    start();
     await vi.waitFor(() => expect(sequences).toHaveLength(1));
     expect(controls.some((msg) => msg.type === "remote_file_stream_complete")).toBe(false);
     acknowledge(0);

@@ -435,6 +435,7 @@ describe("RelayControlSchema", () => {
         streamId: "stream-1",
         sessionId: "sess-1",
         success: true,
+        statusCode: 200,
         path: "build/out.tar.gz",
         mimeType: "application/gzip",
         size: 1024,
@@ -501,6 +502,7 @@ describe("RelayControlSchema", () => {
     expect(
       RelayControlSchema.parse({
         type: "remote_file_upload_url_request",
+        uploadId: crypto.randomUUID(),
         requestId: "upload-url-1",
         sessionId: "sess-1",
         kind: "clipboard_image",
@@ -532,7 +534,11 @@ describe("RelayControlSchema", () => {
     expect(
       RelayControlSchema.parse({
         type: "remote_file_upload_stream_request",
-        uploadId: "upload-1",
+        requestId: "append-1",
+        uploadId: "00000000-1234-4567-8901-000000000000",
+        bindingId: "binding",
+        size: 512,
+        action: { type: "append", offset: 100, length: 412 },
         sessionId: "sess-1",
         kind: "file",
         fileName: "notes.txt",
@@ -540,15 +546,15 @@ describe("RelayControlSchema", () => {
       }),
     ).toMatchObject({
       type: "remote_file_upload_stream_request",
-      uploadId: "upload-1",
+      uploadId: "00000000-1234-4567-8901-000000000000",
       kind: "file",
     });
 
     expect(
       RelayControlSchema.parse({
         type: "remote_file_upload_stream_response",
-        uploadId: "upload-1",
-        sessionId: "sess-1",
+        requestId: "finish-1",
+        offset: 512,
         success: true,
         path: "/tmp/dev-anywhere/up-abc.txt",
       }),
@@ -560,6 +566,40 @@ describe("RelayControlSchema", () => {
     expect(isClientToProxyRelayControlType("remote_file_upload_url_request")).toBe(false);
     expect(isClientToProxyRelayControlType("remote_file_upload_stream_request")).toBe(false);
     expect(isProxyToClientRelayControlType("remote_file_upload_stream_response")).toBe(false);
+  });
+
+  it("requires a known size, a per-request id and a bounded chunk on upload v2", () => {
+    const request = {
+      type: "remote_file_upload_stream_request",
+      requestId: "attempt",
+      uploadId: crypto.randomUUID(),
+      bindingId: "binding",
+      sessionId: "session",
+      size: 10,
+      kind: "file",
+      mimeType: "application/octet-stream",
+    };
+    for (const type of ["status", "finish", "discard"]) {
+      expect(RelayControlSchema.safeParse({ ...request, action: { type } }).success).toBe(true);
+    }
+    for (const action of [
+      undefined,
+      { type: "append", offset: -1, length: 10 },
+      { type: "append", offset: 1.5, length: 2 },
+      { type: "append", offset: 0, length: 0 },
+      { type: "append", offset: 0, length: 4 * 1024 * 1024 + 1 },
+    ]) {
+      expect(RelayControlSchema.safeParse({ ...request, action }).success).toBe(false);
+    }
+    for (const field of ["size", "requestId", "uploadId", "bindingId"]) {
+      expect(
+        RelayControlSchema.safeParse({
+          ...request,
+          [field]: undefined,
+          action: { type: "finish" },
+        }).success,
+      ).toBe(false);
+    }
   });
 
   it("rejects proxy_select with empty proxyId", () => {

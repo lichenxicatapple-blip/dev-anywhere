@@ -67,8 +67,8 @@ export function ImagePreviewDialog({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const transformRef = useRef<ReactZoomPanPinchRef | null>(null);
-  const source = open && state.status === "ready" && state.url ? state.url : "";
-  const preview = useImagePreviewSource(source, state.path, state.file);
+  const source = open && state.status === "ready" ? state : undefined;
+  const preview = useImagePreviewSource(source?.url ?? "", state.path, source?.file);
   const src = preview.src;
   const imageLoaded = src !== "" && loadedSrc === src;
   const currentNaturalSize = naturalSize?.src === src ? naturalSize : null;
@@ -315,7 +315,7 @@ export function ImagePreviewDialog({
               size="sm"
               className="w-full"
               onClick={() => void downloadImage()}
-              disabled={!source}
+              disabled={!source?.url && !source?.file}
               data-slot="image-preview-download"
             >
               <Download aria-hidden="true" />

@@ -26,7 +26,7 @@ export type MediaPreviewState = {
   file?: RemotePreviewFile;
 };
 
-export type PreviewUrl = { url: string; path: string; file?: RemotePreviewFile };
+export type PreviewUrl = { url?: string; path: string; file?: RemotePreviewFile };
 type MediaPreviewContextValue = {
   openMediaPreview: (path: string, fallbackPath?: string) => void;
   requestMediaPreviewUrl: (path: string) => Promise<PreviewUrl>;
@@ -82,7 +82,16 @@ export function MediaPreviewProvider({
           "inline",
           fallbackPath,
         ).then(({ path: requestedPath, response: result }) => {
-          if (!result.success || !result.url) {
+          const file =
+            result.direct && result.relayUrl
+              ? {
+                  routes: relay,
+                  direct: result.direct,
+                  relayUrl: result.relayUrl,
+                  mimeType: result.mimeType,
+                }
+              : undefined;
+          if (!result.success || (!result.url && !file)) {
             throw new Error(
               describeControlError({
                 errorCode: result.errorCode,
@@ -95,7 +104,7 @@ export function MediaPreviewProvider({
           return {
             url: result.url,
             path: result.path || requestedPath,
-            file: { routes: relay, size: result.size, mimeType: result.mimeType },
+            file,
           };
         }),
       };

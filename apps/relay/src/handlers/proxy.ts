@@ -285,9 +285,6 @@ export function handleProxyConnection(
         logger.warn({ size: data.length }, "Binary frame rejected: invalid size");
         return;
       }
-      if (proxyWs.proxyId && remoteFileBridge?.handleProxyBinary(proxyWs.proxyId, data)) {
-        return;
-      }
       const sessionIdLen = data[0];
       if (sessionIdLen === 0 || sessionIdLen > 255 || data.length < 1 + sessionIdLen) {
         logger.warn(
@@ -373,9 +370,7 @@ export function handleProxyConnection(
         webPreviewRoutes.clearProxy(proxyId);
         remoteFileBridge?.disconnectProxy(proxyId);
       }
-      if (result.message.fileChannel) {
-        remoteFileBridge?.enableFileChannel(proxyId, proxyWs, result.message.fileUploadFlowControl);
-      }
+      remoteFileBridge?.registerFileChannel(proxyId, proxyWs);
       logger.info({ proxyId, proxyVersion, status }, "Proxy registered");
 
       proxyWs.send(
@@ -388,7 +383,6 @@ export function handleProxyConnection(
         }),
       );
 
-      registry.syncFileTunnelDemand(proxyId);
       if (status === "reconnected") {
         notifyClientsProxyOnline(proxyId, registry, logger, chaos);
       }
@@ -409,11 +403,6 @@ export function handleProxyConnection(
         { proxyId: proxyWs.proxyId, kind: result.kind },
         "Message from superseded Proxy socket dropped",
       );
-      return;
-    }
-
-    if (result.kind === "control" && result.message.type === "remote_file_tunnel_endpoint") {
-      registry.publishFileTunnelEndpoint(proxyWs.proxyId, result.message.origin);
       return;
     }
 
@@ -528,41 +517,15 @@ export function handleProxyConnection(
         devicePreviewBridge.handleProxyControl(proxyWs.proxyId, proxyWs, result.message, raw);
         return;
       }
-      if (result.message.type === "remote_file_peer_offer") {
-        const msg = result.message;
-        const client = registry.getClientBinding(msg.clientId)?.ws;
-        if (
-          msg.scope.proxyId === proxyWs.proxyId &&
-          registry.getProxy(msg.scope.proxyId) === proxyWs &&
-          client?.readyState === WebSocket.OPEN &&
-          registry.isCurrentClientBinding(msg.clientId, client, msg.scope)
-        ) {
-          client.send(serializeControl(msg));
-        }
-        return;
-      }
-      if (proxyWs.proxyId && result.message.type === "remote_file_stream_response") {
-        remoteFileBridge?.handleProxyControl(proxyWs.proxyId, result.message);
-        return;
-      }
-      if (proxyWs.proxyId && result.message.type === "remote_file_metadata_response") {
-        remoteFileBridge?.handleProxyControl(proxyWs.proxyId, result.message);
-        return;
-      }
-      if (proxyWs.proxyId && result.message.type === "remote_file_stream_complete") {
-        remoteFileBridge?.handleProxyControl(proxyWs.proxyId, result.message);
-        return;
-      }
-      if (proxyWs.proxyId && result.message.type === "remote_file_upload_stream_response") {
-        remoteFileBridge?.handleProxyControl(proxyWs.proxyId, result.message);
-        return;
-      }
       if (
-        proxyWs.proxyId &&
-        (result.message.type === "remote_file_direct_response" ||
-          result.message.type === "remote_file_tunnel_response")
+        result.message.type === "remote_file_peer_offer" ||
+        result.message.type === "remote_file_peer_candidate"
       ) {
-        remoteFileBridge?.handleFileNegotiationResult(proxyWs.proxyId, proxyWs, result.message);
+        registry.filePeers.fromProxy(proxyWs, result.message);
+        return;
+      }
+      if (result.message.type === "remote_file_metadata_response") {
+        remoteFileBridge?.handleUrlMetadataResponse(proxyWs.proxyId, result.message);
         return;
       }
       if (proxyWs.proxyId && result.message.type === "remote_file_channel_request") {

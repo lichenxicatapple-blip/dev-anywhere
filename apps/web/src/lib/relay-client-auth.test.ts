@@ -84,6 +84,7 @@ describe("relay client auth preflight", () => {
   it.each([
     [undefined, "service_outdated"],
     [0, "protocol_mismatch"],
+    [1, "service_outdated"],
     [RELAY_CONTROL_PROTOCOL_VERSION + 1, "page_outdated"],
   ] as const)(
     "classifies Relay control protocol %s as %s before authentication or WebSocket setup",

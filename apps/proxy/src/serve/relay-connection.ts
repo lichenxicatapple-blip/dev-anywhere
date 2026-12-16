@@ -227,8 +227,6 @@ export class RelayConnection extends EventEmitter {
             ...(this.name ? { name: this.name } : {}),
             ...(osName ? { osName } : {}),
             proxyVersion: this.version,
-            fileChannel: true,
-            fileUploadFlowControl: true,
           }),
         );
       });
@@ -243,7 +241,10 @@ export class RelayConnection extends EventEmitter {
             return;
           }
           this.clearHeartbeatTimeout();
-          this.emit("binary", buf);
+          serviceLogger.warn(
+            { bytes: buf.length },
+            "Unexpected binary message on Relay control connection",
+          );
           return;
         }
         if (buf.length > RELAY_JSON_MESSAGE_MAX_BYTES) {

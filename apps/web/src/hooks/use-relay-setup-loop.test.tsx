@@ -11,7 +11,6 @@ const setupMocks = vi.hoisted(() => {
   };
   const relay = {
     resetFileRoutes: vi.fn(),
-    syncFileTunnelPreference: vi.fn(),
     onMessage: vi.fn(() => vi.fn()),
   };
   (

@@ -14,6 +14,10 @@ const relayUrl = process.env.DEV_ANYWHERE_REAL_RELAY_URL ?? "ws://127.0.0.1:3112
 const videoFile = process.env.DEV_ANYWHERE_REAL_VIDEO_FILE ?? "";
 const baseUrl = process.env.WEB_BASE_URL ?? "http://127.0.0.1:5182";
 
+// An isolated shell may have no prompt integration. Emit the same OSC 7
+// directory update a configured POSIX shell sends after each cd.
+const reportDirectory = String.raw`printf '\033]7;file://localhost%s\007' "$PWD"`;
+
 function quoteShell(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
@@ -106,7 +110,7 @@ for (const narrow of [false, true]) {
           sessionId: session.sessionId,
           // A fixed short prompt keeps a later long temporary cwd from horizontally
           // scrolling the media path away while its touch coordinates are sampled.
-          data: `PS1='VIDEO> '; cd ${quoteShell(dirname(videoFile))}; printf '\\033[2J\\033[H%s\\n' ${quoteShell(relativePath)}\r`,
+          data: `PS1='VIDEO> '; cd ${quoteShell(dirname(videoFile))}; ${reportDirectory}; printf '\\033[2J\\033[H%s\\n' ${quoteShell(relativePath)}\r`,
         });
         await expect.poll(() => pathPoint(page, session.sessionId, relativePath)).not.toBeNull();
 
@@ -177,7 +181,7 @@ for (const narrow of [false, true]) {
         session.send({
           type: "remote_input_raw",
           sessionId: session.sessionId,
-          data: "cd /tmp; printf 'VIDEO_''CWD_CHANGED\\n'\r",
+          data: `cd /tmp; ${reportDirectory}; printf 'VIDEO_''CWD_CHANGED\\n'\r`,
         });
         await expect
           .poll(() =>
@@ -249,7 +253,7 @@ for (const narrow of [false, true]) {
         session.send({
           type: "remote_input_raw",
           sessionId: session.sessionId,
-          data: `cd ${quoteShell(reopenDirectory)}; printf '\\033[2J\\033[H%s\\nVIDEO_''REOPEN_READY\\n' ${quoteShell(relativePath)}\r`,
+          data: `cd ${quoteShell(reopenDirectory)}; ${reportDirectory}; printf '\\033[2J\\033[H%s\\nVIDEO_''REOPEN_READY\\n' ${quoteShell(relativePath)}\r`,
         });
         await expect
           .poll(() =>

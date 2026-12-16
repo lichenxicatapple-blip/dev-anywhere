@@ -1,4 +1,6 @@
-// The page supplies WebRTC bytes. The browser owns the download and asks for each chunk.
+// Batch credit covers both the MessagePort and the ReadableStream queue.
+// A paused browser can hold at most 16 x 64 KiB before the page stops sending.
+const downloadWindow = 16;
 const directDownloads = new Map();
 const directDownloadPrefix = "/api/direct-downloads/";
 const directVideoPrefix = "/api/direct-video/";
@@ -16,7 +18,7 @@ self.addEventListener("message", (event) => {
     return;
   }
   if (
-    data?.type !== "direct-download" ||
+    data?.type !== "direct-download-v2" ||
     !port ||
     !/^[0-9a-f-]{36}$/u.test(data.id) ||
     typeof data.name !== "string" ||
@@ -58,44 +60,54 @@ self.addEventListener("fetch", (event) => {
   clearTimeout(download.timer);
   const { port, size, name } = download;
   let received = 0;
-  let finishPull;
-  const body = new ReadableStream({
-    start(controller) {
-      port.onmessage = ({ data }) => {
-        try {
-          if (data.type === "chunk" && data.chunk instanceof Uint8Array) {
-            received += data.chunk.byteLength;
-            if (received > size) throw new Error("文件超过预期大小");
-            controller.enqueue(data.chunk);
-          } else if (data.type === "end" && received === size) {
-            controller.close();
-            port.postMessage("saved");
-            port.close();
-          } else {
-            throw new Error("文件下载中断");
-          }
-        } catch (error) {
-          controller.error(error);
-          port.postMessage("cancel");
+  let outstanding = 0;
+  const body = new ReadableStream(
+    {
+      start(controller) {
+        if (size === 0) {
+          controller.close();
+          port.postMessage("saved");
           port.close();
-        } finally {
-          finishPull?.();
-          finishPull = undefined;
+          return;
         }
-      };
+        port.onmessage = ({ data }) => {
+          try {
+            if (data.type === "chunk" && data.chunk instanceof Uint8Array) {
+              if (!outstanding || !data.chunk.byteLength || data.chunk.byteLength > 65536) {
+                throw new Error("下载流超出接收窗口");
+              }
+              outstanding--;
+              received += data.chunk.byteLength;
+              if (received > size) throw new Error("文件超过预期大小");
+              controller.enqueue(data.chunk);
+            } else if (data.type === "end" && received === size) {
+              controller.close();
+              port.postMessage("saved");
+              port.close();
+            } else {
+              throw new Error("文件下载中断");
+            }
+          } catch (error) {
+            controller.error(error);
+            port.postMessage("cancel");
+            port.close();
+          }
+        };
+      },
+      pull(controller) {
+        const count = controller.desiredSize - outstanding;
+        if (received < size && count >= downloadWindow / 2) {
+          outstanding += count;
+          port.postMessage({ type: "credit", count });
+        }
+      },
+      cancel() {
+        port.postMessage("cancel");
+        port.close();
+      },
     },
-    pull() {
-      return new Promise((resolve) => {
-        finishPull = resolve;
-        port.postMessage("pull");
-      });
-    },
-    cancel() {
-      port.postMessage("cancel");
-      port.close();
-      finishPull?.();
-    },
-  });
+    { highWaterMark: downloadWindow },
+  );
   const nameParameter = encodeURIComponent(name).replace(
     /['()*]/gu,
     (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,

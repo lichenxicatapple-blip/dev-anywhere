@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   compareProxyRelayProtocolVersions,
+  RELAY_CONTROL_PROTOCOL_VERSION,
   PROXY_UPGRADE_BOOTSTRAP_VERSION,
   ProxyProtocolAdmissionDirection,
   ProxyUpgradeBootstrapResponseSchema,
@@ -48,8 +49,12 @@ describe("ProxyUpgradeBootstrapResponseSchema", () => {
 
 describe("compareProxyRelayProtocolVersions", () => {
   it.each([
-    [1, 1, ProxyProtocolAdmissionDirection.COMPATIBLE],
-    [1, 2, ProxyProtocolAdmissionDirection.PROXY_OUTDATED],
+    [
+      RELAY_CONTROL_PROTOCOL_VERSION,
+      RELAY_CONTROL_PROTOCOL_VERSION,
+      ProxyProtocolAdmissionDirection.COMPATIBLE,
+    ],
+    [1, RELAY_CONTROL_PROTOCOL_VERSION, ProxyProtocolAdmissionDirection.PROXY_OUTDATED],
     [2, 1, ProxyProtocolAdmissionDirection.RELAY_OUTDATED],
     [undefined, 1, ProxyProtocolAdmissionDirection.PROTOCOL_MISMATCH],
     [1, undefined, ProxyProtocolAdmissionDirection.PROTOCOL_MISMATCH],

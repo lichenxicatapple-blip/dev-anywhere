@@ -127,26 +127,33 @@ export async function installFakeRelay(
     });
   });
 
-  await page.route("**/api/remote-uploads/*", async (route) => {
-    if (route.request().method() !== "PUT") {
-      await route.fulfill({ status: 405, headers: { Allow: "PUT" } });
+  const uploadOffsets = new Map<string, number>();
+  await page.route("**/api/remote-uploads/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const token = url.pathname.replace(/\/finish$/u, "");
+    const sessionId = url.searchParams.get("sessionId") ?? "unknown-session";
+    const isClipboardImage = url.searchParams.get("kind") === "clipboard-image";
+    const finishing = request.method() === "POST" && url.pathname.endsWith("/finish");
+    let offset = uploadOffsets.get(token) ?? 0;
+    if (request.method() === "PUT") {
+      if (request.headers()["upload-offset"] !== String(offset)) {
+        await route.fulfill({ status: 409 });
+        return;
+      }
+      offset += request.postDataBuffer()?.length ?? 0;
+      uploadOffsets.set(token, offset);
+    } else if (request.method() === "DELETE") {
+      uploadOffsets.delete(token);
+    } else if (!finishing && request.method() !== "GET") {
+      await route.fulfill({ status: 405 });
       return;
     }
-    const url = new URL(route.request().url());
-    const sessionId = url.searchParams.get("sessionId") ?? "unknown-session";
-    const kind = url.searchParams.get("kind") ?? "file";
-    const isClipboardImage = kind === "clipboard-image";
-    await route.request().postDataBuffer();
+    const path = isClipboardImage
+      ? `.dev-anywhere/clipboard/${sessionId}/pasted-e2e.png`
+      : `.dev-anywhere/uploads/${sessionId}/uploaded-e2e.txt`;
     await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        sessionId,
-        success: true,
-        path: isClipboardImage
-          ? `.dev-anywhere/clipboard/${sessionId}/pasted-e2e.png`
-          : `.dev-anywhere/uploads/${sessionId}/uploaded-e2e.txt`,
-      }),
+      json: { sessionId, success: true, offset, path: finishing ? path : undefined },
     });
   });
 

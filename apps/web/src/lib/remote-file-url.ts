@@ -17,7 +17,8 @@ export async function requestRemoteFileUrlWithFallback(
       response.errorCode === ControlErrorCode.PATH_NOT_DIRECTORY)
   ) {
     const fallback = await relay.requestRemoteFileUrl(sessionId, fallbackPath, disposition);
-    if (fallback.success && fallback.url) return { path: fallbackPath, response: fallback };
+    if (fallback.success && (fallback.url || fallback.direct))
+      return { path: fallbackPath, response: fallback };
   }
   return { path, response };
 }

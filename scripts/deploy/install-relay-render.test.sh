@@ -86,6 +86,13 @@ assert_contains "$nginx" "proxy_pass http://127.0.0.1:3100;"
 assert_not_contains "$nginx" "/voice/reference/"
 assert_not_contains "$nginx" "voice/speaker"
 assert_not_contains "$nginx" "voice/tts"
+for config in "$nginx" "$(cat "$ROOT/apps/relay/nginx.conf")"; do
+  downloads="$(awk 'index($0, "location ^~ /api/remote-files/ {"), $1 == "}"' <<<"$config")"
+  assert_contains "$downloads" "proxy_buffering off;"
+  assert_contains "$downloads" "proxy_cache off;"
+  assert_contains "$downloads" "proxy_read_timeout 86400s;"
+  assert_contains "$downloads" "proxy_send_timeout 86400s;"
+done
 assert_contains "$nginx" "location ^~ /api/remote-uploads/"
 assert_contains "$nginx" $'location ^~ /api/remote-uploads/ {\n        client_max_body_size 0;'
 assert_contains "$nginx" "proxy_request_buffering off;"

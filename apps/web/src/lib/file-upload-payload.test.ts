@@ -128,9 +128,9 @@ describe("uploadFilesAndShowToast", () => {
   it("updates the same toast with progress and waits for the final write receipt", async () => {
     let finish!: (value: { success: boolean; path: string }) => void;
     uploadFile.mockImplementation((_sessionId, _file, options: FileTransferOptions) => {
-      options.onTransport?.("cloudflare");
+      options.onTransport?.("direct");
       options.onProgress?.(25, 100);
-      options.onTransport?.("relay", "cloudflare-upload-failed");
+      options.onTransport?.("relay");
       options.onProgress?.(100, 100);
       return new Promise((resolve) => {
         finish = resolve;

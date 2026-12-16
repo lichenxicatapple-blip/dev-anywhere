@@ -5,7 +5,6 @@ import { createLogger } from "@dev-anywhere/shared/logger";
 import {
   decodeFileStreamFrame,
   encodeFileStreamFrame,
-  RELAY_UPLOAD_REASON_HEADER,
   RELAY_CONTROL_PROTOCOL_VERSION,
   serializeControl,
 } from "@dev-anywhere/shared";
@@ -95,6 +94,16 @@ describe("Relay Server Integration", () => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/client`);
     connections.push(ws);
     return ws;
+  }
+
+  async function connectFileSocket(proxy: WebSocket): Promise<WebSocket> {
+    const reply = waitForMessageType(proxy, "remote_file_channel_response");
+    proxy.send(serializeControl({ type: "remote_file_channel_request" }));
+    const { ticket } = JSON.parse(await reply) as { ticket: string };
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/proxy-files?ticket=${ticket}`);
+    connections.push(socket);
+    await waitForOpen(socket);
+    return socket;
   }
 
   function proxyRegister(proxyId: string): Record<string, unknown> {
@@ -400,6 +409,7 @@ describe("Relay Server Integration", () => {
     client.send(
       JSON.stringify({
         type: "remote_file_upload_url_request",
+        uploadId: crypto.randomUUID(),
         requestId: "issued-upload",
         sessionId: "file-session",
         kind: "file",
@@ -617,7 +627,8 @@ describe("Relay Server Integration", () => {
       MIN_REMOTE_FILE_TOKEN_TTL_MS,
     );
 
-    const streamRequestPromise = waitForMessageType(proxy, "remote_file_stream_request");
+    const file = await connectFileSocket(proxy);
+    const streamRequestPromise = waitForMessageType(file, "remote_file_stream_request");
     const fetchPromise = fetch(`http://127.0.0.1:${port}${urlResponse.url}`);
     const streamRequest = JSON.parse(await streamRequestPromise) as {
       streamId: string;
@@ -632,23 +643,32 @@ describe("Relay Server Integration", () => {
     });
 
     const unicodeFileName = "面试三问话术_搜索Fanout_DEVAnywhere_Agent.md";
-    proxy.send(
+    file.send(
       serializeControl({
         type: "remote_file_stream_response",
         streamId: streamRequest.streamId,
         sessionId: "s1",
         success: true,
+        statusCode: 200,
         path: "build/out.txt",
         mimeType: "text/plain",
         size: 11,
         fileName: unicodeFileName,
       }),
     );
-    proxy.send(
-      encodeFileStreamFrame(streamRequest.streamId, 0, new TextEncoder().encode("hello ")),
-    );
-    proxy.send(encodeFileStreamFrame(streamRequest.streamId, 1, new TextEncoder().encode("world")));
-    proxy.send(
+    const firstAck = waitForMessageType(file, "remote_file_stream_ack");
+    file.send(encodeFileStreamFrame(streamRequest.streamId, 0, new TextEncoder().encode("hello ")));
+    expect(JSON.parse(await firstAck)).toMatchObject({
+      streamId: streamRequest.streamId,
+      chunkSeq: 0,
+    });
+    const lastAck = waitForMessageType(file, "remote_file_stream_ack");
+    file.send(encodeFileStreamFrame(streamRequest.streamId, 1, new TextEncoder().encode("world")));
+    expect(JSON.parse(await lastAck)).toMatchObject({
+      streamId: streamRequest.streamId,
+      chunkSeq: 1,
+    });
+    file.send(
       serializeControl({
         type: "remote_file_stream_complete",
         streamId: streamRequest.streamId,
@@ -759,7 +779,6 @@ describe("Relay Server Integration", () => {
   });
 
   it.each([
-    { lane: "control", rate: undefined, size: 128 * 1024 },
     { lane: "file", rate: undefined, size: 1024 * 1024 },
     { lane: "file", rate: "800000", size: 128 * 1024 },
     { lane: "file-closed", rate: undefined, size: 1024 * 1024 },
@@ -772,13 +791,7 @@ describe("Relay Server Integration", () => {
     }
     const proxy = connectProxy();
     await waitForOpen(proxy);
-    const flowControl = lane === "file-backpressure";
-    proxy.send(
-      JSON.stringify({
-        ...proxyRegister("p1"),
-        ...(flowControl ? { fileChannel: true, fileUploadFlowControl: true } : {}),
-      }),
-    );
+    proxy.send(JSON.stringify(proxyRegister("p1")));
     await waitForMessage(proxy);
     proxy.send(
       JSON.stringify({
@@ -800,20 +813,12 @@ describe("Relay Server Integration", () => {
       () => relay.registry.getProxyForSession("s1") === "p1",
       "session not indexed",
     );
-    let uploadSocket = proxy;
-    if (lane !== "control") {
-      const reply = waitForMessageType(proxy, "remote_file_channel_response");
-      proxy.send(serializeControl({ type: "remote_file_channel_request" }));
-      const { ticket } = JSON.parse(await reply) as { ticket: string };
-      uploadSocket = new WebSocket(`ws://127.0.0.1:${port}/proxy-files?ticket=${ticket}`);
-      connections.push(uploadSocket);
-      await waitForOpen(uploadSocket);
-      if (lane === "file-closed") {
-        await new Promise<void>((resolve) => {
-          uploadSocket.once("close", () => resolve());
-          uploadSocket.close();
-        });
-      }
+    let uploadSocket = await connectFileSocket(proxy);
+    if (lane === "file-closed") {
+      await new Promise<void>((resolve) => {
+        uploadSocket.once("close", () => resolve());
+        uploadSocket.close();
+      });
     }
     const payload = Buffer.alloc(size, 120);
 
@@ -837,6 +842,7 @@ describe("Relay Server Integration", () => {
     client.send(
       JSON.stringify({
         type: "remote_file_upload_url_request",
+        uploadId: crypto.randomUUID(),
         requestId: "upload-url-1",
         sessionId: "s1",
         kind: "file",
@@ -864,22 +870,11 @@ describe("Relay Server Integration", () => {
       proxy.on("message", (data, binary) => {
         const msg = binary ? undefined : JSON.parse(data.toString());
         controlFrames.push({ binary, type: msg?.type });
-        if (msg?.type === "remote_file_upload_stream_request") {
-          proxy.send(
-            serializeControl({
-              type: "remote_file_upload_stream_response",
-              uploadId: msg.uploadId,
-              sessionId: msg.sessionId,
-              success: false,
-              error: "unexpected upload on the terminal connection",
-              errorCode: "UNKNOWN",
-            }),
-          );
-        }
       });
       const ticket = waitForMessageType(proxy, "remote_file_channel_response");
       const response = fetch(`http://127.0.0.1:${port}${urlResponse.uploadUrl}`, {
         method: "PUT",
+        headers: { "Upload-Offset": "0" },
         body: Uint8Array.from(payload),
         signal: AbortSignal.timeout(3_000),
       });
@@ -894,20 +889,30 @@ describe("Relay Server Integration", () => {
       connections.push(uploadSocket);
       const complete = waitForMessageType(uploadSocket, "remote_file_upload_stream_complete");
       const chunks: Buffer[] = [];
+      let bytes = 0;
       uploadSocket.on("message", (data, binary) => {
         if (binary && Buffer.isBuffer(data)) {
           const frame = decodeFileStreamFrame(data);
-          if (frame) chunks.push(Buffer.from(frame.data));
+          if (frame) {
+            chunks.push(Buffer.from(frame.data));
+            bytes += frame.data.length;
+            uploadSocket.send(
+              serializeControl({
+                type: "remote_file_upload_stream_ack",
+                requestId: frame.streamId,
+                offset: bytes,
+              }),
+            );
+          }
         }
       });
-      const { uploadId } = JSON.parse(await complete) as { uploadId: string };
+      const { requestId } = JSON.parse(await complete) as { requestId: string };
       uploadSocket.send(
         serializeControl({
           type: "remote_file_upload_stream_response",
-          uploadId,
-          sessionId: "s1",
+          requestId,
           success: true,
-          path: "/tmp/dev-anywhere/reconnected.txt",
+          offset: bytes,
         }),
       );
       expect((await response).status).toBe(200);
@@ -922,15 +927,15 @@ describe("Relay Server Integration", () => {
     }
 
     const receivedChunks: Buffer[] = [];
-    let uploadId = "";
+    let requestId = "";
     let receivedBytes = 0;
-    let acknowledge = false;
+    let acknowledge = lane !== "file-backpressure";
     const acknowledgeWrite = () =>
       uploadSocket.send(
         serializeControl({
           type: "remote_file_upload_stream_ack",
-          uploadId,
-          bytes: receivedBytes,
+          requestId,
+          offset: receivedBytes,
         }),
       );
     const uploadCompletePromise = new Promise<void>((resolve, reject) => {
@@ -944,7 +949,7 @@ describe("Relay Server Integration", () => {
                 : Buffer.from(data);
             const frame = decodeFileStreamFrame(raw);
             if (frame) {
-              uploadId = frame.streamId;
+              requestId = frame.streamId;
               receivedChunks.push(Buffer.from(frame.data));
               receivedBytes += frame.data.length;
               if (acknowledge) acknowledgeWrite();
@@ -952,17 +957,16 @@ describe("Relay Server Integration", () => {
             return;
           }
 
-          const msg = JSON.parse(data.toString()) as { type?: string; uploadId?: string };
+          const msg = JSON.parse(data.toString()) as { type?: string; requestId?: string };
           if (msg.type !== "remote_file_upload_stream_complete") return;
-          uploadId = msg.uploadId ?? uploadId;
+          requestId = msg.requestId ?? requestId;
           uploadSocket.off("message", onMessage);
           uploadSocket.send(
             serializeControl({
               type: "remote_file_upload_stream_response",
-              uploadId,
-              sessionId: "s1",
+              requestId,
               success: true,
-              path: "/tmp/dev-anywhere/up-test.txt",
+              offset: receivedBytes,
             }),
           );
           resolve();
@@ -978,17 +982,14 @@ describe("Relay Server Integration", () => {
       uploadSocket,
       "remote_file_upload_stream_request",
     );
-    const uploadLog = vi.fn<typeof logger.info>();
-    logger.info = uploadLog;
-    const relayReason = lane === "control" ? "not-an-upload-reason" : "cloudflare-probe-failed";
     const startedAt = performance.now();
     const fetchPromise = fetch(`http://127.0.0.1:${port}${urlResponse.uploadUrl}`, {
       method: "PUT",
-      headers: { "Content-Type": "text/plain", [RELAY_UPLOAD_REASON_HEADER]: relayReason },
+      headers: { "Content-Type": "text/plain", "Upload-Offset": "0" },
       body: Uint8Array.from(payload),
       signal: AbortSignal.timeout(4000),
     });
-    if (flowControl) {
+    if (lane === "file-backpressure") {
       void fetchPromise.catch(() => undefined);
       await waitForCondition(() => receivedBytes >= 1024 * 1024, "upload window did not fill");
       const pong = new Promise<void>((resolve) => proxy.once("pong", () => resolve()));
@@ -1014,28 +1015,21 @@ describe("Relay Server Integration", () => {
       size: number;
     };
     expect(streamRequest).toMatchObject({
+      action: { type: "append", offset: 0, length: size },
       sessionId: "s1",
       kind: "file",
       fileName: "notes.txt",
       mimeType: "text/plain",
       size: payload.byteLength,
-      ...(flowControl ? { flowControl: true } : {}),
     });
 
     expect(Buffer.concat(receivedChunks).equals(payload)).toBe(true);
-    expect(uploadLog).toHaveBeenCalledWith(
-      expect.objectContaining({
-        relayReason: lane === "control" ? undefined : relayReason,
-        dedicated: lane !== "control",
-      }),
-      "Remote file HTTP upload requested",
-    );
     if (rate !== undefined) expect(performance.now() - startedAt).toBeGreaterThan(250);
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toEqual({
       sessionId: "s1",
       success: true,
-      path: "/tmp/dev-anywhere/up-test.txt",
+      offset: payload.byteLength,
     });
   });
 

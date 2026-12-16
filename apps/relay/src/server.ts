@@ -33,6 +33,8 @@ export interface RelayServerOptions {
   // Maximum time a raw /proxy WebSocket may occupy resources before completing registration.
   // Primarily configurable for embedding and deterministic integration tests.
   proxyAdmissionTimeoutMs?: number;
+  // Only counts time waiting for upstream file data, not downstream socket backpressure.
+  fileStreamIdleTimeoutMs?: number;
   // Maximum time a raw /client WebSocket may occupy resources before completing registration.
   // Primarily configurable for embedding and deterministic integration tests.
   clientAdmissionTimeoutMs?: number;
@@ -120,7 +122,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   const ptySnapshotRoutes = new PtySnapshotRouteRegistry();
   const sessionHistoryRoutes = new SessionHistoryRouteRegistry();
   const webPreviewRoutes = new WebPreviewRouteRegistry();
-  const remoteFileBridge = new RemoteFileBridge({ registry, logger });
+  const remoteFileBridge = new RemoteFileBridge({
+    registry,
+    logger,
+    streamIdleTimeoutMs: options.fileStreamIdleTimeoutMs,
+  });
   const voiceConfigStore = createVoiceConfigStore({
     dataDir,
     defaults: options.voiceDefaults,
@@ -190,18 +196,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     }),
   );
   app.get("/api/remote-files/:token", (req, res) => remoteFileBridge.handleHttpRequest(req, res));
-  app.put("/api/remote-uploads/:token", (req, res) =>
-    remoteFileBridge.handleUploadHttpRequest(req, res),
-  );
-  app.post("/api/remote-uploads/:token", express.json({ limit: "72kb" }), (req, res) => {
-    remoteFileBridge.handleFileNegotiation(req, res, "upload");
-  });
-  app.delete("/api/remote-uploads/:token", express.json({ limit: "1kb" }), (req, res) => {
-    remoteFileBridge.handleFileNegotiation(req, res, "upload");
-  });
-  app.post("/api/remote-files/:token", express.json({ limit: "72kb" }), (req, res) => {
-    remoteFileBridge.handleFileNegotiation(req, res, "download");
-  });
+  const handleUpload = remoteFileBridge.handleUploadHttpRequest.bind(remoteFileBridge);
+  app.get("/api/remote-uploads/:token", handleUpload);
+  app.put("/api/remote-uploads/:token", handleUpload);
+  app.post("/api/remote-uploads/:token/finish", handleUpload);
+  app.delete("/api/remote-uploads/:token", handleUpload);
   app.get("/api/device-preview-streams/:token", (req, res) => {
     devicePreviewBridge.handleHttpRequest(req, res);
   });

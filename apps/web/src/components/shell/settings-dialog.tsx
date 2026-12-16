@@ -6,8 +6,6 @@ import {
   AudioLines,
   BellRing,
   ChevronRight,
-  Cloud,
-  Info,
   Keyboard,
   KeyRound,
   LogOut,
@@ -20,10 +18,8 @@ import {
 } from "lucide-react";
 import type { RelayClientInfo } from "@dev-anywhere/shared";
 import packageInfo from "../../../package.json" with { type: "json" };
-import { BYTES_PER_MB, useAppStore, type InputModePreference } from "@/stores/app-store";
+import { useAppStore, type InputModePreference } from "@/stores/app-store";
 import { Button } from "@/components/ui/button";
-import { ExpandablePanel } from "@/components/ui/expandable-panel";
-import { Popover, PopoverArrow, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { toast } from "@/components/toast";
 import { ClearCredentialDialog } from "@/components/shell/clear-credential-dialog";
 import { VoiceSettingsPanel } from "@/components/shell/voice-settings-panel";
@@ -415,7 +411,6 @@ function SettingsMainView({
           detail="已连接的浏览器页面和设备"
           onClick={onOpenClients}
         />
-        <CloudflareFileTransferSetting />
       </SettingsSection>
       <SettingsSection title="外观">
         <SettingsSegmentedItem
@@ -471,114 +466,6 @@ function SettingsMainView({
         />
       </SettingsSection>
     </div>
-  );
-}
-
-function CloudflareFileTransferSetting() {
-  const enabled = useAppStore((s) => s.cloudflareFileTransferEnabled);
-  const setEnabled = useAppStore((s) => s.setCloudflareFileTransferEnabled);
-  const threshold = useAppStore((s) => s.fileTransferThresholdBytes);
-  const setThreshold = useAppStore((s) => s.setFileTransferThresholdBytes);
-  const thresholdId = useId();
-  const thresholdPanelId = useId();
-
-  return (
-    <div>
-      <SettingsToggleItem
-        icon={<Cloud className="size-4" aria-hidden="true" />}
-        label="基于 Cloudflare 的大文件传输优化"
-        checked={enabled}
-        controls={thresholdPanelId}
-        onCheckedChange={setEnabled}
-        labelAction={
-          <SettingsHelp buttonLabel="了解 Cloudflare 文件传输优化" title="Cloudflare 文件传输说明">
-            <p>
-              在预览、上传或下载文件时可使用 Cloudflare Quick Tunnel 进行数据传输，能够节省 Relay
-              服务器带宽并在某些时候提升传输速度。
-            </p>
-            <p>
-              需要开发机上已预装 cloudflared 并能通过 HTTP/2 连接 Cloudflare，浏览器需能访问
-              *.trycloudflare.com。
-            </p>
-          </SettingsHelp>
-        }
-      />
-      <ExpandablePanel
-        id={thresholdPanelId}
-        open={enabled}
-        className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 border-t border-border/70 py-3 pl-2 pr-3"
-      >
-        <div className="min-w-0 text-sm font-medium text-foreground">
-          <label htmlFor={thresholdId}>传输优化阈值</label>
-          <SettingsHelp buttonLabel="了解传输优化阈值" title="传输优化阈值说明">
-            文件大小超过此阈值时启用优化。
-          </SettingsHelp>
-        </div>
-        <div className="flex shrink-0 items-center gap-1 text-sm">
-          <input
-            id={thresholdId}
-            type="number"
-            min="0"
-            step="any"
-            inputMode="decimal"
-            aria-label="传输优化阈值（MB）"
-            defaultValue={threshold / BYTES_PER_MB}
-            onChange={({ currentTarget }) => {
-              if (currentTarget.validity.valid && currentTarget.value !== "") {
-                setThreshold(Math.round(currentTarget.valueAsNumber * BYTES_PER_MB));
-              }
-            }}
-            onBlur={({ currentTarget }) => {
-              currentTarget.value = String(
-                useAppStore.getState().fileTransferThresholdBytes / BYTES_PER_MB,
-              );
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") event.currentTarget.blur();
-            }}
-            className="h-9 w-14 rounded-md border border-border bg-background px-2 text-right tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-16"
-          />
-          <span aria-hidden="true" className="text-muted-foreground">
-            MB
-          </span>
-        </div>
-      </ExpandablePanel>
-    </div>
-  );
-}
-
-function SettingsHelp({
-  buttonLabel,
-  title,
-  children,
-}: {
-  buttonLabel: string;
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <Popover>
-      <PopoverTrigger
-        aria-label={buttonLabel}
-        className="group relative z-10 -mx-2 -my-3 inline-flex size-11 items-center justify-center align-middle text-muted-foreground transition-colors [-webkit-tap-highlight-color:transparent] hover:text-foreground focus-visible:outline-none data-[state=open]:text-foreground"
-      >
-        <Info
-          aria-hidden="true"
-          className="size-4 rounded-full group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-ring"
-        />
-      </PopoverTrigger>
-      <PopoverContent
-        side="top"
-        collisionPadding={12}
-        aria-label={title}
-        className="w-max max-w-[min(18rem,calc(100vw-1.5rem))] border-0 bg-foreground p-0 text-xs leading-relaxed text-background"
-      >
-        <div className="max-h-[var(--radix-popover-content-available-height)] space-y-2 overflow-y-auto px-2.5 py-1.5">
-          {children}
-        </div>
-        <PopoverArrow className="fill-foreground" />
-      </PopoverContent>
-    </Popover>
   );
 }
 
@@ -958,17 +845,13 @@ function SettingsToggleItem({
   icon,
   label,
   detail,
-  labelAction,
   checked,
-  controls,
   onCheckedChange,
 }: {
   icon: ReactNode;
   label: string;
   detail?: string;
-  labelAction?: ReactNode;
   checked: boolean;
-  controls?: string;
   onCheckedChange: (checked: boolean) => void;
 }) {
   const labelId = useId();
@@ -988,9 +871,8 @@ function SettingsToggleItem({
         {icon}
       </div>
       <div className="min-w-0 flex-1">
-        <div className="text-sm font-medium text-foreground">
-          <span id={labelId}>{label}</span>
-          {labelAction}
+        <div id={labelId} className="text-sm font-medium text-foreground">
+          {label}
         </div>
         {detail && (
           <div id={detailId} className="mt-1 text-xs text-muted-foreground">
@@ -1002,7 +884,6 @@ function SettingsToggleItem({
         type="button"
         role="switch"
         aria-checked={checked}
-        aria-controls={controls}
         aria-labelledby={labelId}
         aria-describedby={detail ? detailId : undefined}
         onClick={() => onCheckedChange(!checked)}

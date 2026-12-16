@@ -16,21 +16,30 @@ interface UploadFixture {
 // 这样漏传、重复上传或把多个附件拼错顺序都会被最终消息断言发现。
 async function useDistinctUploadPaths(page: Page, files: UploadFixture[]): Promise<string[]> {
   const uploadedNames: string[] = [];
-  await page.route("**/api/remote-uploads/*", async (route) => {
-    if (route.request().method() !== "PUT") return route.fallback();
-    const body = route.request().postDataBuffer();
-    const file = files.find((candidate) => body?.equals(candidate.buffer));
-    expect(file, "上传请求应包含所选文件的完整内容").toBeDefined();
-    if (!file) return;
-    uploadedNames.push(file.name);
+  const uploads = new Map<string, UploadFixture>();
+  await page.route("**/api/remote-uploads/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const token = url.pathname.replace(/\/finish$/u, "");
+    if (request.method() === "PUT") {
+      const body = request.postDataBuffer();
+      const file = files.find((candidate) => body?.equals(candidate.buffer));
+      expect(file, "上传请求应包含所选文件的完整内容").toBeDefined();
+      if (!file) return;
+      uploadedNames.push(file.name);
+      uploads.set(token, file);
+      await route.fulfill({ json: { success: true, offset: file.buffer.length } });
+      return;
+    }
+    const file = uploads.get(token);
+    if (!file || !url.pathname.endsWith("/finish")) return route.fallback();
     await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        sessionId: new URL(route.request().url()).searchParams.get("sessionId"),
+      json: {
+        sessionId: url.searchParams.get("sessionId"),
         success: true,
+        offset: file.buffer.length,
         path: file.path,
-      }),
+      },
     });
   });
   return uploadedNames;

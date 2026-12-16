@@ -27,6 +27,8 @@ const mode = process.argv.includes("--daemon") ? "daemon" : "system";
 const retryInitialMs = loadProxyRuntimeEnv().autoUpdateRetryInitialMs ?? 10_000;
 const source = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const baselineVersion = "0.9.8";
+// The pre-upgrade browser belongs to the published baseline, just like its Relay and Proxy.
+const baselineControlProtocolVersion = 1;
 const sourceVersion = JSON.parse(await readFile(join(source, "package.json"), "utf8"))
   .version as string;
 const [major, minor, patch] = sourceVersion.split(".").map(Number);
@@ -297,7 +299,7 @@ async function response(type: string, requestId?: string) {
     ),
   );
 }
-async function connectBrowser() {
+async function connectBrowser(protocolVersion: number = RELAY_CONTROL_PROTOCOL_VERSION) {
   messages.length = 0;
   client = new WebSocket(`ws://127.0.0.1:${relayPort}/client?token=${encodeURIComponent(token)}`);
   client.on("error", (error) => log("client_socket_error", { error: String(error) }));
@@ -311,13 +313,13 @@ async function connectBrowser() {
   await waitFor("browser connection", () => client?.readyState === WebSocket.OPEN);
   send({
     type: "client_register",
-    protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+    protocolVersion,
     clientId: profile,
     browserName: "Acceptance",
     osName: process.platform,
     deviceKind: "desktop",
   });
-  await response("client_register_response");
+  assert.equal((await response("client_register_response")).protocolVersion, protocolVersion);
   const requestId = `select-${++requestNumber}`;
   send({ type: "proxy_select", requestId, proxyId });
   assert.equal((await response("proxy_select_response", requestId)).success, true);
@@ -421,7 +423,7 @@ try {
   if (mode === "system") assert.equal(host?.status, "host");
   if (host?.status === "host") log("system_service_identity", service!.verifyHost(host.pid));
   log("baseline_connected", { daemonPid: baseline.pid, host, service: service?.label });
-  await connectBrowser();
+  await connectBrowser(baselineControlProtocolVersion);
   send({
     type: "session_create",
     requestId: "create",

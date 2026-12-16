@@ -11,7 +11,6 @@ import {
 } from "@/components/ui/dialog";
 import { toast } from "@/components/toast";
 import { relayClientRef } from "@/hooks/use-relay-setup";
-import { cloudflarePreviewUrl } from "@/lib/cloudflare-file-transfer";
 import { openDirectVideoPreview } from "@/lib/direct-video-preview";
 import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
 import { transferFile, type RemotePreviewFile } from "@/lib/file-transfer-routes";
@@ -89,10 +88,10 @@ export function VideoPreviewDialog({
           {state.status === "error" && (
             <VideoError message={state.error ?? "视频预览失败"} onRetry={onRetry} />
           )}
-          {state.status === "ready" && state.url && (
+          {state.status === "ready" && (state.url || state.file) && (
             <RemoteVideoPlayer
-              key={state.url}
-              url={state.url}
+              key={state.url ?? state.path}
+              url={state.url ?? ""}
               file={state.file}
               onRetry={onRetry}
             />
@@ -132,28 +131,29 @@ function RemoteVideoPlayer({
   file?: RemotePreviewFile;
   onRetry: () => void;
 }) {
-  const [source, setSource] = useState(file ? "" : url);
+  const [source, setSource] = useState(url);
+  const [failed, setFailed] = useState(false);
   const [resume, setResume] = useState<{ time: number; playing: boolean }>();
 
   useEffect(() => {
     if (!file) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void transferFile(file.routes, file.size, {
+    void transferFile(file.routes, {
       signal,
-      direct: () => openDirectVideoPreview(url, file, signal),
-      cloudflare: (origin) => cloudflarePreviewUrl(url, signal, origin),
-      relay: () => url,
+      direct: () => openDirectVideoPreview(file, signal),
+      relay: file.relayUrl,
     })
       .then((selected) => {
         if (!signal.aborted) setSource(selected);
       })
       .catch(() => {
-        if (!signal.aborted) setSource(url);
+        if (!signal.aborted) setFailed(true);
       });
     return () => controller.abort();
   }, [url, file]);
 
+  if (failed) return <VideoError message="视频预览失败" onRetry={onRetry} />;
   if (!source) return <VideoLoading label="正在加载视频..." />;
   return (
     <VideoPlayer
@@ -161,10 +161,10 @@ function RemoteVideoPlayer({
       src={source}
       resume={resume}
       onFallback={
-        source !== url
+        file && source.startsWith("/api/direct-video/")
           ? (playback) => {
               setResume(playback);
-              setSource(url);
+              void file.relayUrl().then(setSource, () => setFailed(true));
             }
           : undefined
       }

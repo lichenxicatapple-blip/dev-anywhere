@@ -1,5 +1,6 @@
+import { createClientUuid } from "./client-operation-id";
 import { parseRemoteFileRange } from "@dev-anywhere/shared";
-import { cloudflarePreviewUrl, fetchCloudflareFile } from "./cloudflare-file-transfer";
+import { readRelayRange } from "./relay-file-download";
 import { downloadFileDirect } from "./direct-file-transfer";
 import { transferFile, type RemotePreviewFile } from "./file-transfer-routes";
 
@@ -26,18 +27,16 @@ async function supportsVideoPreview(worker: ServiceWorker, signal: AbortSignal) 
 
 /** Give the media element a same-origin HTTP source with normal HEAD and Range semantics. */
 export async function openDirectVideoPreview(
-  url: string,
   file: RemotePreviewFile,
   lifetime: AbortSignal,
 ): Promise<string | undefined> {
   const worker = navigator.serviceWorker?.controller;
-  const size = file.size;
+  const size = file.direct.version.size;
   const mimeType = file.mimeType;
-  if (!worker || size === undefined || !mimeType?.startsWith("video/")) return;
+  if (!worker || !mimeType?.startsWith("video/")) return;
   if (!(await supportsVideoPreview(worker, lifetime))) return;
   lifetime.throwIfAborted();
-  const id = crypto.randomUUID();
-  let tunnel: { origin: string; url: Promise<string | undefined> } | undefined;
+  const id = createClientUuid();
   navigator.serviceWorker.addEventListener(
     "message",
     (event) => {
@@ -50,7 +49,10 @@ export async function openDirectVideoPreview(
         !port
       )
         return;
-      const range = parseRemoteFileRange(request.range, size);
+      const range = parseRemoteFileRange(
+        request.method === "HEAD" ? undefined : request.range,
+        size,
+      );
       if (range === "invalid") {
         port.postMessage({ status: 416, headers: { "Content-Range": `bytes */${size}` } });
         port.close();
@@ -89,75 +91,23 @@ export async function openDirectVideoPreview(
         await writer.write(chunk);
         offset += chunk.byteLength;
       };
-      // Each fallback continues at the next byte the player needs, including after a partial read.
-      const readHttp = async (source: string, cloudflare = false) => {
-        if (offset > end) return true;
-        const requestHeaders = { Range: `bytes=${offset}-${end}` };
-        const response = cloudflare
-          ? await fetchCloudflareFile(source, signal, requestHeaders)
-          : await fetch(source, { signal, headers: requestHeaders, cache: "no-store" });
-        const expected = `bytes ${offset}-${end}/${size}`;
-        const hasRange =
-          response.status === 206 && response.headers.get("Content-Range") === expected;
-        const hasWholeFile =
-          response.status === 200 &&
-          offset === 0 &&
-          end === size - 1 &&
-          response.headers.get("Content-Length") === String(size);
-        if ((!hasRange && !hasWholeFile) || !response.body) {
-          await response.body?.cancel();
-          return false;
-        }
-        const reader = response.body.getReader();
-        try {
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) return offset > end;
-            await write(chunk.value);
-          }
-        } finally {
-          await reader.cancel().catch(() => {});
-          reader.releaseLock();
-        }
-      };
-      void transferFile(file.routes, size, {
+      // Resume at the next byte the player needs, including after a partial direct read.
+      void transferFile(file.routes, {
         signal,
         direct: async (route) => {
-          try {
-            const received = await downloadFileDirect(
-              route,
-              url,
-              async (receivedSize) => {
-                if (receivedSize !== end - start + 1) throw new Error("视频片段大小不一致");
-                return new WritableStream<Uint8Array>({ write }).getWriter();
-              },
-              { signal, range: { start, end, size } },
-            );
-            if (received) return true;
-          } catch {
-            signal.throwIfAborted();
-            if (offset > end) return true;
-          }
-        },
-        cloudflare: async (origin) => {
-          tunnel =
-            tunnel?.origin === origin
-              ? tunnel
-              : {
-                  origin,
-                  url: cloudflarePreviewUrl(url, lifetime, origin).catch(() => undefined),
-                };
-          const attempt = tunnel;
-          try {
-            const source = await attempt.url;
-            if (source && (await readHttp(source, true))) return true;
-          } catch {
-            signal.throwIfAborted();
-          }
-          if (tunnel === attempt) tunnel = undefined;
+          const received = await downloadFileDirect(
+            route,
+            file.direct,
+            async (receivedSize) => {
+              if (receivedSize !== end - start + 1) throw new Error("视频片段大小不一致");
+              return new WritableStream<Uint8Array>({ write }).getWriter();
+            },
+            { signal, range: { start, end, size } },
+          );
+          if (received) return true;
         },
         relay: async () => {
-          if (!(await readHttp(url))) throw new Error("视频片段读取失败");
+          await readRelayRange(file.relayUrl, { start: offset, end, size }, write, signal);
           return true;
         },
       })

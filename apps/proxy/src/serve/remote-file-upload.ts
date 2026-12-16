@@ -1,231 +1,165 @@
-import { createWriteStream, mkdirSync, openSync, statfsSync, type WriteStream } from "node:fs";
-import { nanoid } from "nanoid";
+import { PassThrough } from "node:stream";
 import {
   ControlErrorCode,
   decodeFileStreamFrame,
   serializeControl,
   type ControlMessage,
 } from "@dev-anywhere/shared";
-import { serviceLogger } from "../common/logger.js";
-import { REMOTE_UPLOAD_DIR, stageUpload } from "./upload-storage.js";
+import { FileUploadReceiver, UploadConflict } from "./file-upload-receiver.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 
 const UPLOAD_ACK_INTERVAL_BYTES = 256 * 1024;
+type UploadRequest = ControlMessage<"remote_file_upload_stream_request">;
 
 interface RemoteFileUploadManagerDeps {
   relayConnection: Pick<RelayConnection, "sendRaw">;
-  sessionManager: SessionManager;
-  dataDir?: string;
-  randomSuffix?: () => string;
+  sessionManager: Pick<SessionManager, "getSession">;
+  receiver: FileUploadReceiver;
 }
 
-interface ActiveUpload {
-  sessionId: string;
-  file: ReturnType<typeof stageUpload>;
-  stream: WriteStream;
-  bytes: number;
-  expectedBytes?: number;
-  flowControl: boolean;
-  acknowledgedBytes: number;
-  completed: boolean;
+interface PendingChunk {
+  body: PassThrough;
+  remaining: number;
+  sequence: number;
 }
 
+// A socket owns the in-flight HTTP bodies only. The receiver outlives reconnections.
 export class RemoteFileUploadManager {
-  private readonly activeUploads = new Map<string, ActiveUpload>();
+  private readonly chunks = new Map<string, PendingChunk>();
 
   constructor(private readonly deps: RemoteFileUploadManagerDeps) {}
 
-  start(msg: ControlMessage<"remote_file_upload_stream_request">): void {
-    const { uploadId, sessionId } = msg;
-    if (this.activeUploads.has(uploadId)) {
-      this.sendResponse({
-        uploadId,
-        sessionId,
-        success: false,
-        error: "上传流已存在",
-        errorCode: ControlErrorCode.UNKNOWN,
-      });
-      return;
-    }
+  async start(msg: UploadRequest): Promise<void> {
+    const { requestId, action, sessionId } = msg;
+    const reply = (
+      result: Omit<ControlMessage<"remote_file_upload_stream_response">, "type" | "requestId">,
+    ) =>
+      this.deps.relayConnection.sendRaw(
+        serializeControl({
+          type: "remote_file_upload_stream_response",
+          requestId,
+          ...result,
+        }),
+      );
 
-    const session = this.deps.sessionManager.getSession(sessionId);
-    if (!session) {
-      this.sendResponse({
-        uploadId,
-        sessionId,
+    if (action.type !== "discard" && !this.deps.sessionManager.getSession(sessionId)) {
+      reply({
         success: false,
+        offset: 0,
         error: "会话不存在",
         errorCode: ControlErrorCode.SESSION_NOT_FOUND,
       });
       return;
     }
 
+    const { receiver } = this.deps;
     try {
-      const dataDir = this.deps.dataDir ?? REMOTE_UPLOAD_DIR;
-      mkdirSync(dataDir, { recursive: true });
-      if (msg.size !== undefined) {
-        const disk = statfsSync(dataDir, { bigint: true });
-        let reserved = BigInt(msg.size);
-        for (const upload of this.activeUploads.values()) {
-          reserved += BigInt(Math.max(0, (upload.expectedBytes ?? 0) - upload.bytes));
-        }
-        if (reserved > disk.bavail * disk.bsize) throw new Error("开发机磁盘空间不足");
+      switch (action.type) {
+        case "status":
+          reply({
+            success: true,
+            ...(action.takeover ? await receiver.recover(msg) : receiver.status(msg)),
+          });
+          break;
+        case "discard":
+          await receiver.discard(msg);
+          reply({ success: true, offset: 0 });
+          break;
+        case "finish":
+          reply({ success: true, ...(await receiver.finish(msg)) });
+          break;
+        case "append":
+          await this.append(msg, action.offset, action.length);
+          break;
       }
-      const file = stageUpload(msg, dataDir, this.deps.randomSuffix?.() ?? nanoid(6));
-      const path = file.path;
-      const stream = createWriteStream(file.partial, { fd: openSync(file.partial, "wx", 0o600) });
-      const active: ActiveUpload = {
-        sessionId,
-        file,
-        stream,
-        bytes: 0,
-        expectedBytes: msg.size,
-        flowControl: msg.flowControl === true,
-        acknowledgedBytes: 0,
-        completed: false,
-      };
-      this.activeUploads.set(uploadId, active);
-
-      stream.on("error", (err) => {
-        if (this.activeUploads.get(uploadId) === active) this.fail(uploadId, err.message);
-      });
-
-      stream.on("close", () => {
-        if (
-          !active.completed ||
-          !stream.writableFinished ||
-          this.activeUploads.get(uploadId) !== active
-        )
-          return;
-        try {
-          file.publish();
-        } catch (err) {
-          this.fail(uploadId, err instanceof Error ? err.message : String(err));
-          return;
-        }
-        this.activeUploads.delete(uploadId);
-        this.sendResponse({
-          uploadId,
-          sessionId,
-          success: true,
-          path,
-        });
-        serviceLogger.info(
-          { uploadId, sessionId, path, bytes: active.bytes },
-          "Remote file upload completed",
-        );
-      });
-
-      serviceLogger.info(
-        { uploadId, sessionId, path, kind: msg.kind },
-        "Remote file upload started",
-      );
-    } catch (err) {
-      this.sendResponse({
-        uploadId,
-        sessionId,
+    } catch (error) {
+      reply({
         success: false,
-        error: err instanceof Error ? err.message : String(err),
-        errorCode: ControlErrorCode.UNKNOWN,
+        offset: 0,
+        error: error instanceof Error ? error.message : String(error),
+        errorCode:
+          error instanceof UploadConflict
+            ? ControlErrorCode.OPERATION_CONFLICT
+            : ControlErrorCode.UNKNOWN,
       });
     }
   }
 
-  handleBinary(data: Buffer): boolean {
-    const frame = decodeFileStreamFrame(data);
-    if (!frame) return false;
-    const active = this.activeUploads.get(frame.streamId);
-    if (!active || active.completed) return true;
-    const chunk = Buffer.from(frame.data);
-    active.bytes += chunk.length;
-    if (active.expectedBytes !== undefined && active.bytes > active.expectedBytes) {
-      this.fail(frame.streamId, "接收到的文件超出声明大小");
-      return true;
-    }
-    if (!active.flowControl) {
-      active.stream.write(chunk);
-      return true;
-    }
-    const bytes = active.bytes;
-    active.stream.write(chunk, (error) => {
-      if (error || this.activeUploads.get(frame.streamId) !== active) return;
-      if (bytes - active.acknowledgedBytes < UPLOAD_ACK_INTERVAL_BYTES) return;
-      active.acknowledgedBytes = bytes;
-      this.deps.relayConnection.sendRaw(
+  private async append(msg: UploadRequest, offset: number, length: number): Promise<void> {
+    const { requestId } = msg;
+    if (this.chunks.has(requestId)) throw new UploadConflict("重复的上传请求");
+    if (length > msg.size - offset) throw new Error("上传分块超出文件范围");
+    const chunk = { body: new PassThrough(), remaining: length, sequence: 0 };
+    this.chunks.set(requestId, chunk);
+    const { receiver, relayConnection } = this.deps;
+    try {
+      const receipt = await receiver.append(msg, offset, {
+        interrupt: () => chunk.body.destroy(),
+        async consume(write) {
+          let acknowledged = offset;
+          for await (const bytes of chunk.body) {
+            const written = await write(bytes);
+            if (written - acknowledged >= UPLOAD_ACK_INTERVAL_BYTES) {
+              relayConnection.sendRaw(
+                serializeControl({
+                  type: "remote_file_upload_stream_ack",
+                  requestId,
+                  offset: written,
+                }),
+              );
+              acknowledged = written;
+            }
+          }
+        },
+      });
+      if (this.chunks.get(requestId) !== chunk) return;
+      if (receipt.offset !== offset + length) throw new Error("上传分块长度不一致");
+      relayConnection.sendRaw(
         serializeControl({
-          type: "remote_file_upload_stream_ack",
-          uploadId: frame.streamId,
-          bytes,
+          type: "remote_file_upload_stream_response",
+          requestId,
+          success: true,
+          ...receipt,
         }),
       );
-    });
-    return true;
+    } finally {
+      chunk.body.destroy();
+      this.chunks.delete(requestId);
+    }
   }
 
-  complete(msg: ControlMessage<"remote_file_upload_stream_complete">): void {
-    const active = this.activeUploads.get(msg.uploadId);
-    if (!active || active.completed) return;
-    if (active.expectedBytes !== undefined && active.bytes !== active.expectedBytes) {
-      this.fail(msg.uploadId, "接收到的文件大小不一致");
+  handleBinary(data: Buffer): void {
+    const frame = decodeFileStreamFrame(data);
+    if (!frame) return;
+    const chunk = this.chunks.get(frame.streamId);
+    if (!chunk || chunk.body.writableEnded || chunk.body.destroyed) return;
+    if (
+      frame.chunkSeq !== chunk.sequence ||
+      !frame.data.length ||
+      frame.data.length > chunk.remaining
+    ) {
+      chunk.body.destroy();
       return;
     }
-    active.completed = true;
-    active.stream.end();
+    chunk.sequence++;
+    chunk.remaining -= frame.data.length;
+    chunk.body.write(frame.data);
   }
 
-  cancel(msg: ControlMessage<"remote_file_upload_stream_cancel">): void {
-    const active = this.activeUploads.get(msg.uploadId);
-    if (!active) return;
-    this.discard(msg.uploadId, active);
-    serviceLogger.info({ uploadId: msg.uploadId }, "Remote file upload canceled");
+  complete({ requestId }: ControlMessage<"remote_file_upload_stream_complete">): void {
+    this.chunks.get(requestId)?.body.end();
+  }
+
+  cancel(requestId: string): void {
+    const chunk = this.chunks.get(requestId);
+    if (!chunk) return;
+    this.chunks.delete(requestId);
+    // Let previously forwarded frames reach disk. Only an explicit discard removes the part.
+    chunk.body.end();
   }
 
   cancelAll(): void {
-    for (const [uploadId, active] of this.activeUploads) this.discard(uploadId, active);
-  }
-
-  private fail(uploadId: string, error: string): void {
-    const active = this.activeUploads.get(uploadId);
-    if (!active) return;
-    this.discard(uploadId, active);
-    this.sendResponse({
-      uploadId,
-      sessionId: active.sessionId,
-      success: false,
-      error,
-      errorCode: ControlErrorCode.UNKNOWN,
-    });
-  }
-
-  private discard(uploadId: string, active: ActiveUpload): void {
-    this.activeUploads.delete(uploadId);
-    const removePartialFile = () => {
-      try {
-        active.file.discard();
-      } catch (err) {
-        serviceLogger.warn(
-          { uploadId, path: active.file.partial, error: String(err) },
-          "Failed to remove partial upload",
-        );
-      }
-    };
-    if (active.stream.closed) {
-      removePartialFile();
-      return;
-    }
-    active.stream.once("close", removePartialFile);
-    active.stream.destroy();
-  }
-
-  private sendResponse(
-    payload: Omit<ControlMessage<"remote_file_upload_stream_response">, "type">,
-  ): void {
-    this.deps.relayConnection.sendRaw(
-      serializeControl({
-        type: "remote_file_upload_stream_response",
-        ...payload,
-      }),
-    );
+    for (const id of this.chunks.keys()) this.cancel(id);
   }
 }

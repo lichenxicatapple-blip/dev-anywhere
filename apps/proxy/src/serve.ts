@@ -48,14 +48,11 @@ import { handleTerminalConnection } from "./serve/terminal-ipc.js";
 import { createTerminalIpcAdmissionController } from "./serve/terminal-ipc-admission.js";
 import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
 import { createServeShutdown } from "./serve/shutdown.js";
+import { FileUploadReceiver } from "./serve/file-upload-receiver.js";
 import { recoverInterruptedUploads } from "./serve/upload-storage.js";
 import { AgentDelegation } from "./serve/agent-delegation.js";
 import { DelegationReplies } from "./serve/delegation-replies.js";
 import { loadDelegationKey } from "./common/delegation-identity.js";
-import { RemoteFileUploadManager } from "./serve/remote-file-upload.js";
-import { RemoteFileStreamManager } from "./serve/remote-file-stream.js";
-import { FileUploadReceiver } from "./serve/file-upload-receiver.js";
-import { CloudflareFileTunnel } from "./serve/cloudflare-file-tunnel.js";
 import { DirectFileTransfers } from "./serve/direct-file-transfer.js";
 import { RelayFileChannel } from "./serve/relay-file-channel.js";
 import { TerminalSubscriptionBacklog } from "./serve/terminal-subscription-backlog.js";
@@ -352,27 +349,14 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
   const terminalWorkerSpawner = new TerminalWorkerSpawner();
   const terminalSubscriptionBacklog = new TerminalSubscriptionBacklog();
-  const remoteFileStreamManager = new RemoteFileStreamManager({
-    relayConnection,
-    sessionManager,
-  });
-  const remoteFileUploadManager = new RemoteFileUploadManager({
-    relayConnection,
-    sessionManager,
-  });
-  const fileUploads = new FileUploadReceiver();
+  const uploads = new FileUploadReceiver();
   const directFileTransfers = new DirectFileTransfers(
     sessionManager,
     relayConnection,
-    fileUploads,
+    uploads,
     (leaseId, clientId, scope) => previewRuntime.openDirectMedia(leaseId, clientId, scope),
   );
-  const cloudflareFileTunnel = new CloudflareFileTunnel(
-    sessionManager,
-    relayConnection,
-    fileUploads,
-  );
-  const relayFileChannel = new RelayFileChannel(relayUrl, relayConnection, sessionManager);
+  const relayFileChannel = new RelayFileChannel(relayUrl, relayConnection, sessionManager, uploads);
 
   relayConnection.on("stream_connection", (connectionId: string) => {
     previewRuntime.register(connectionId);
@@ -410,10 +394,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     getProviderEnv,
     getAgentCliSuggestions,
     setAgentCliPath,
-    remoteFileStreamManager,
-    remoteFileUploadManager,
     directFileTransfers,
-    cloudflareFileTunnel,
     relayFileChannel,
     terminalSubscriptionBacklog,
     agentDelegation,
@@ -421,11 +402,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
 
   relayConnection.on("message", (msg: Record<string, unknown>) => relayRouter.handle(msg));
-  relayConnection.on("binary", (data: Buffer) => {
-    if (!remoteFileUploadManager.handleBinary(data)) {
-      serviceLogger.warn({ bytes: data.length }, "Relay binary message dropped: unknown frame");
-    }
-  });
   relayConnection.on("connected", () => {
     relayFileChannel.request();
     // fire-and-forget 但显式吞掉 rejection，否则 reinitializeOnReconnect 内部任意 IO 异常
@@ -446,10 +422,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   relayConnection.on("disconnected", () => {
     agentDelegation.disconnect();
     previewRuntime.disconnectRelay();
-    remoteFileStreamManager.cancelAll();
-    remoteFileUploadManager.cancelAll();
     directFileTransfers.closeAll();
-    void cloudflareFileTunnel.close();
     relayFileChannel.close();
     broadcastBridgeStatus(false);
   });
@@ -528,9 +501,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     sessionManagerStopReaper: () => sessionManager.stopReaper(),
     relayRouterDestroy: () => relayRouter.destroy(),
     previewRuntimeDetach: () => previewRuntime.close(),
-    hookServerClose: async () => {
-      await Promise.all([hookRuntime.hookServer.close(), cloudflareFileTunnel.close()]);
-    },
+    hookServerClose: () => hookRuntime.hookServer.close(),
     relayConnectionClose: () => relayConnection.close(),
     workerRegistryDestroyAll: () => workerRegistry.destroyAll(),
     terminalAdmissionDestroyAll: () => terminalAdmission.destroyAll(),

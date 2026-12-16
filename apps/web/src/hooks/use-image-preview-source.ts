@@ -1,75 +1,66 @@
 import { useEffect, useState } from "react";
 import { downloadFileDirect } from "@/lib/direct-file-transfer";
-import { cloudflarePreviewUrl, fetchCloudflareFile } from "@/lib/cloudflare-file-transfer";
 import { transferFile, type RemotePreviewFile } from "@/lib/file-transfer-routes";
 import { decodeHeicPreview, isHeicImagePath } from "@/lib/heic-preview";
 
 const IMAGE_ERROR = "浏览器无法读取或解码这张图片，请确认路径和文件内容";
 
-function useRemoteImageUrl(url: string, file?: RemotePreviewFile): string {
-  const [resolved, setResolved] = useState<{ url: string; file: RemotePreviewFile; src: string }>();
-  if (resolved && (resolved.url !== url || resolved.file !== file)) setResolved(undefined);
+function useRemoteImageUrl(url: string, file?: RemotePreviewFile) {
+  const [resolved, setResolved] = useState<{
+    file: RemotePreviewFile;
+    src: string;
+    error?: string;
+  }>();
+  if (resolved && resolved.file !== file) setResolved(undefined);
 
   useEffect(() => {
-    if (!url || !file) return;
+    if (!file) return;
     const controller = new AbortController();
     const { signal } = controller;
     let objectUrl: string | undefined;
-    void transferFile<Blob | null>(file.routes, file.size, {
+    void transferFile<Blob | string>(file.routes, {
       signal,
       direct: async (route) => {
         const chunks: Uint8Array<ArrayBuffer>[] = [];
-        try {
-          const received = await downloadFileDirect(
-            route,
-            url,
-            async () =>
-              new WritableStream<Uint8Array>({
-                write(chunk) {
-                  chunks.push(Uint8Array.from(chunk));
-                },
-              }).getWriter(),
-            { signal },
-          );
-          if (received) return new Blob(chunks, { type: file.mimeType });
-        } catch {
-          signal.throwIfAborted();
-        }
+        const received = await downloadFileDirect(
+          route,
+          file.direct,
+          async () =>
+            new WritableStream<Uint8Array>({
+              write(chunk) {
+                chunks.push(Uint8Array.from(chunk));
+              },
+            }).getWriter(),
+          { signal },
+        );
+        if (received) return new Blob(chunks, { type: file.mimeType });
       },
-      cloudflare: async (origin) => {
-        const preview = await cloudflarePreviewUrl(url, signal, origin);
-        if (!preview) return;
-        try {
-          const response = await fetchCloudflareFile(preview, signal);
-          if (response.ok) return await response.blob();
-          await response.body?.cancel();
-        } catch {
-          signal.throwIfAborted();
-        }
-      },
-      relay: () => null,
+      relay: file.relayUrl,
     })
-      .then((blob) => {
+      .then((source) => {
         if (signal.aborted) return;
-        if (blob) objectUrl = URL.createObjectURL(blob);
-        setResolved({ url, file, src: objectUrl ?? url });
+        if (typeof source === "string") setResolved({ file, src: source });
+        else {
+          objectUrl = URL.createObjectURL(source);
+          setResolved({ file, src: objectUrl });
+        }
       })
       .catch(() => {
-        if (!signal.aborted) setResolved({ url, file, src: url });
+        if (!signal.aborted) setResolved({ file, src: "", error: IMAGE_ERROR });
       });
     return () => {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [url, file]);
+  }, [file]);
 
-  if (!url || !file) return url;
-  return resolved?.url === url && resolved.file === file ? resolved.src : "";
+  if (!file) return { src: url, error: undefined };
+  return resolved?.file === file ? resolved : { src: "", error: undefined };
 }
 
 /** Keep native decoding where supported; convert only the preview, never the file. */
 export function useImagePreviewSource(url: string, path: string, file?: RemotePreviewFile) {
-  const source = useRemoteImageUrl(url, file);
+  const { src: source, error } = useRemoteImageUrl(url, file);
   const [state, setState] = useState<{
     source: string;
     fallback?: boolean;
@@ -107,8 +98,8 @@ export function useImagePreviewSource(url: string, path: string, file?: RemotePr
 
   return {
     src: fallback ? (current.url ?? "") : source,
-    loading: (!!url && !source) || (fallback && !current.url && !current.error),
-    error: current.error ?? "",
+    loading: (!!(url || file) && !source && !error) || (fallback && !current.url && !current.error),
+    error: current.error ?? error ?? "",
     onError: () => {
       if (!source) return;
       setState((latest) => {

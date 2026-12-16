@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { RemoteFileDirectRangeSchema } from "../remote-file-range.js";
+import { FileIceCandidateSchema, FileUploadSchema, FileVersionSchema } from "../file-peer.js";
 import { IdSchema } from "./id.js";
 import { DelegationStatusSchema, DelegationTextSchema } from "./delegation.js";
 import {
@@ -54,7 +54,7 @@ import { PreviewScopeSchema } from "./preview-scope.js";
 // 不与任何组件的 npm 版本绑定。
 // 注册、响应和状态推送允许新增非必需的描述字段：接收方校验已知字段并剥离未知字段。
 // 改变必填字段、状态或执行语义仍属于协议变更，不能依赖未知字段被忽略。
-export const RELAY_CONTROL_PROTOCOL_VERSION = 1 as const;
+export const RELAY_CONTROL_PROTOCOL_VERSION = 2 as const;
 
 // 控制消息中复用的子类型
 export const ProxyInfoSchema = z.object({
@@ -236,7 +236,23 @@ const RequiredRequestErrorShape = {
   errorCode: ControlErrorCodeSchema,
 };
 const RemoteFileDispositionSchema = z.enum(["inline", "download"]);
-const RemoteFileUploadKindSchema = z.enum(["clipboard_image", "file"]);
+export const MAX_RELAY_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+const UploadBytes = z.number().int().nonnegative().safe();
+const FilePeerIdentity = {
+  peerId: z.string().uuid(),
+  scope: PreviewScopeSchema,
+  clientId: IdSchema.optional(),
+};
+const UploadAction = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("append"),
+    offset: UploadBytes,
+    length: z.number().int().positive().max(MAX_RELAY_UPLOAD_CHUNK_BYTES),
+  }),
+  z.object({ type: z.literal("status"), takeover: z.boolean().optional() }),
+  z.object({ type: z.literal("finish") }),
+  z.object({ type: z.literal("discard") }),
+]);
 
 type ControlDefinition<T extends string, S extends z.ZodRawShape> = {
   type: T;
@@ -298,41 +314,6 @@ function controlSchema<T extends string, S extends z.ZodType>(
     schema,
   };
 }
-
-export const FILE_TUNNEL_HEALTH_PATH = "/.well-known/dev-anywhere-file-tunnel";
-export const FILE_TUNNEL_HEALTH_HEADER = "x-dev-anywhere-file-tunnel";
-export const RELAY_UPLOAD_REASON_HEADER = "x-dev-anywhere-relay-upload-reason";
-export const RelayUploadReasonSchema = z.enum([
-  "cloudflare-disabled",
-  "cloudflare-below-threshold",
-  "cloudflare-no-endpoint",
-  "cloudflare-probe-pending",
-  "cloudflare-probe-failed",
-  "cloudflare-grant-unavailable",
-  "cloudflare-upload-failed",
-]);
-export type RelayUploadReason = z.infer<typeof RelayUploadReasonSchema>;
-
-const CloudflareFileOriginSchema = z.string().regex(/^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/);
-export const CloudflareFileUrlSchema = z
-  .string()
-  .regex(/^https:\/\/[a-z0-9-]+\.trycloudflare\.com\/files\/[A-Za-z0-9_-]{32}$/);
-
-const RemoteFileTransferSchema = z.discriminatedUnion("direction", [
-  z.object({
-    direction: z.literal("upload"),
-    kind: RemoteFileUploadKindSchema,
-    fileName: z.string().optional(),
-    mimeType: z.string().min(1),
-    size: z.number().int().nonnegative().safe(),
-  }),
-  z.object({
-    direction: z.literal("download"),
-    path: z.string().min(1),
-    disposition: RemoteFileDispositionSchema.optional(),
-    range: RemoteFileDirectRangeSchema.optional(),
-  }),
-]);
 
 const ProxySelectResponseSchema = z.discriminatedUnion("success", [
   z.object({
@@ -869,8 +850,6 @@ const relayControlDefinitions = [
     name: z.string().optional(),
     osName: z.string().min(1).max(64).optional(),
     proxyVersion: z.string().min(1).max(64),
-    fileChannel: z.boolean().optional(),
-    fileUploadFlowControl: z.boolean().optional(),
   }),
   control("proxy_register_response", {
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
@@ -916,6 +895,7 @@ const relayControlDefinitions = [
     sessionId: IdSchema,
     path: z.string().min(1),
     disposition: RemoteFileDispositionSchema,
+    version: FileVersionSchema.optional(),
   }),
   control("remote_file_url_response", {
     ...RequiredRequestIdShape,
@@ -937,10 +917,11 @@ const relayControlDefinitions = [
     ...RequiredRequestIdShape,
     ...RequestErrorShape,
     sessionId: IdSchema,
-    path: z.string().optional(),
+    path: z.string().min(1),
     success: z.boolean(),
     mimeType: z.string().optional(),
     size: z.number().int().nonnegative().optional(),
+    mtimeMs: z.number().finite().optional(),
     fileName: z.string().optional(),
   }),
   control("remote_file_stream_request", {
@@ -948,10 +929,9 @@ const relayControlDefinitions = [
     sessionId: IdSchema,
     path: z.string().min(1),
     disposition: RemoteFileDispositionSchema,
+    version: FileVersionSchema.optional(),
     range: z.string().optional(),
     head: z.boolean().optional(),
-    // Opt-in: older relays never wait for chunk acknowledgements.
-    flowControl: z.boolean().optional(),
   }),
   control("remote_file_stream_response", {
     ...RequestErrorShape,
@@ -967,7 +947,6 @@ const relayControlDefinitions = [
       .string()
       .regex(/^bytes (?:(?:\d+-\d+)|\*)\/\d+$/)
       .optional(),
-    flowControl: z.boolean().optional(),
   }),
   control("remote_file_stream_complete", {
     ...RequestErrorShape,
@@ -984,10 +963,7 @@ const relayControlDefinitions = [
   control("remote_file_upload_url_request", {
     ...RequiredRequestIdShape,
     sessionId: IdSchema,
-    kind: RemoteFileUploadKindSchema,
-    fileName: z.string().optional(),
-    mimeType: z.string().min(1),
-    size: z.number().int().nonnegative().optional(),
+    ...FileUploadSchema.shape,
   }),
   control("remote_file_upload_url_response", {
     ...RequiredRequestIdShape,
@@ -997,85 +973,43 @@ const relayControlDefinitions = [
     uploadUrl: z.string().optional(),
     expiresAt: z.number().int().nonnegative().optional(),
   }),
+  // The authenticated binding scopes an upload across direct and HTTP attempts.
+  // Each attempt gets a separate stream id so late frames cannot enter its successor.
   control("remote_file_upload_stream_request", {
-    uploadId: IdSchema,
+    ...RequiredRequestIdShape,
+    bindingId: IdSchema,
     sessionId: IdSchema,
-    kind: RemoteFileUploadKindSchema,
-    fileName: z.string().optional(),
-    mimeType: z.string().min(1),
-    size: z.number().int().nonnegative().optional(),
-    flowControl: z.boolean().optional(),
+    ...FileUploadSchema.shape,
+    action: UploadAction,
   }),
   control("remote_file_upload_stream_ack", {
-    uploadId: IdSchema,
-    bytes: z.number().int().nonnegative().safe(),
-  }),
-  control("remote_file_upload_stream_complete", {
-    uploadId: IdSchema,
-  }),
-  control("remote_file_upload_stream_cancel", {
-    uploadId: IdSchema,
-  }),
-  control("remote_file_peer_start", {
     ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    clientId: IdSchema.optional(),
+    offset: UploadBytes,
   }),
+  control("remote_file_upload_stream_complete", RequiredRequestIdShape),
+  control("remote_file_upload_stream_cancel", RequiredRequestIdShape),
+  control("remote_file_upload_stream_response", {
+    ...RequiredRequestIdShape,
+    ...RequestErrorShape,
+    success: z.boolean(),
+    offset: UploadBytes,
+    path: z.string().min(1).optional(),
+  }),
+  control("remote_file_peer_start", FilePeerIdentity),
   control("remote_file_peer_offer", {
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
+    ...FilePeerIdentity,
     clientId: IdSchema,
     offer: z.string().min(1).max(65536).optional(),
   }),
   control("remote_file_peer_answer", {
-    ...RequiredRequestIdShape,
-    scope: PreviewScopeSchema,
-    clientId: IdSchema.optional(),
+    ...FilePeerIdentity,
     answer: z.string().min(1).max(65536),
   }),
-  control("remote_file_direct_request", {
-    ...RequiredRequestIdShape,
-    sessionId: IdSchema,
-    clientId: IdSchema,
-    peerId: IdSchema,
-    transfer: RemoteFileTransferSchema,
-  }),
-  control("remote_file_direct_response", {
-    ...RequiredRequestIdShape,
-    channelId: IdSchema.optional(),
-    error: z.string().optional(),
-  }),
-  control("remote_file_tunnel_preference", { scope: PreviewScopeSchema, enabled: z.boolean() }),
-  control("remote_file_tunnel_warm", { enabled: z.boolean() }),
-  control("remote_file_tunnel_endpoint", {
-    origin: CloudflareFileOriginSchema.nullable(),
-    scope: PreviewScopeSchema.optional(),
-  }),
-  control("remote_file_tunnel_request", {
-    ...RequiredRequestIdShape,
-    sessionId: IdSchema,
-    transfer: RemoteFileTransferSchema,
-  }),
-  control("remote_file_tunnel_response", {
-    ...RequiredRequestIdShape,
-    url: CloudflareFileUrlSchema.optional(),
-    cancelled: z.literal(true).optional(),
-    error: z.string().optional(),
-  }),
-  control("remote_file_tunnel_cancel_upload", {
-    ...RequiredRequestIdShape,
-    sessionId: IdSchema,
-    grantId: z.string().regex(/^[A-Za-z0-9_-]{32}$/),
-  }),
+  control("remote_file_peer_candidate", { ...FilePeerIdentity, candidate: FileIceCandidateSchema }),
+  control("remote_file_peer_lease", { scope: PreviewScopeSchema, clientId: IdSchema }),
+  control("remote_file_peer_revoke", { scope: PreviewScopeSchema, clientId: IdSchema }),
   control("remote_file_channel_request"),
   control("remote_file_channel_response", { ticket: z.string().min(1).max(64) }),
-  control("remote_file_upload_stream_response", {
-    ...RequestErrorShape,
-    uploadId: IdSchema,
-    sessionId: IdSchema,
-    success: z.boolean(),
-    path: z.string().optional(),
-  }),
   control("proxy_select", { ...RequestIdShape, proxyId: IdSchema }),
   controlSchema("proxy_select_response", ProxySelectResponseSchema),
   control("relay_error", {

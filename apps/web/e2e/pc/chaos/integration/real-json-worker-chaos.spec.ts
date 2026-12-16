@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
 import { expect, test, type Page } from "@playwright/test";
 import {
   requireE2ERelayRestartConfig,
@@ -149,7 +150,7 @@ async function terminateSessionByControl(sessionId: string, relayPort: string): 
   try {
     const register = waitForRelayMessage<{
       type: "client_register_response";
-      protocolVersion: 1;
+      protocolVersion: typeof RELAY_CONTROL_PROTOCOL_VERSION;
       status: "new" | "restored" | "proxy_offline";
     }>(
       ws,
@@ -157,14 +158,16 @@ async function terminateSessionByControl(sessionId: string, relayPort: string): 
         msg,
       ): msg is {
         type: "client_register_response";
-        protocolVersion: 1;
+        protocolVersion: typeof RELAY_CONTROL_PROTOCOL_VERSION;
         status: "new" | "restored" | "proxy_offline";
-      } => msg.type === "client_register_response" && msg.protocolVersion === 1,
+      } =>
+        msg.type === "client_register_response" &&
+        msg.protocolVersion === RELAY_CONTROL_PROTOCOL_VERSION,
     );
     ws.send(
       JSON.stringify({
         type: "client_register",
-        protocolVersion: 1,
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         clientId: `e2e-cleanup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         browserName: "Chrome",
         osName: "macOS",

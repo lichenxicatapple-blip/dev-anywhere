@@ -204,7 +204,10 @@ function activePtyEntry(page: Page, sessionId: string): Locator {
 async function expectActivePtyReady(page: Page, sessionId: string): Promise<Locator> {
   const entry = activePtyEntry(page, sessionId);
   await expect(entry).toBeVisible({ timeout: 20_000 });
-  await expect(entry.locator('[data-slot="chat-pty-view"]')).toBeVisible({ timeout: 20_000 });
+  const view = entry.locator('[data-slot="chat-pty-view"]');
+  await expect(view).toBeVisible({ timeout: 20_000 });
+  // A mounted xterm can still reject paste until its PTY subscription is ready.
+  await expect(view).toHaveAttribute("data-connection-ready", "true", { timeout: 20_000 });
   await expect(entry.locator('[data-slot="pty-host"] .xterm')).toBeVisible({ timeout: 20_000 });
   await expect
     .poll(
@@ -463,7 +466,7 @@ test.describe("real clipboard image chain", () => {
         .toContain("DEV Anywhere local PTY ready");
 
       // setInputFiles 直接打到 hidden input,绕过 Radix Portal 在 e2e 下的 pointer 不稳定。
-      // 真实链路: input.change → relay.uploadFile → Relay HTTP PUT → proxy 落盘 → "@<path> " sendRaw。
+      // 真实链路: input.change → relay.uploadFile → proxy 落盘 → "@<path> " sendRaw。
       const fileBytes = Buffer.from("hello dev-anywhere\n", "utf-8");
       const fileName = `notes-${Date.now()}.txt`;
       const before = snapshotUploadRoot();
@@ -471,7 +474,7 @@ test.describe("real clipboard image chain", () => {
         .locator('input[data-slot="chat-menu-upload-file-input"]')
         .setInputFiles({ name: fileName, mimeType: "text/plain", buffer: fileBytes });
 
-      // 文件落 os.tmpdir()/dev-anywhere/up-<6 nanoid>.txt (commit 55ad4c4f)。
+      // 文件落 os.tmpdir()/dev-anywhere/up-<id>.txt (commit 55ad4c4f)。
       uploadedAbs = await waitForNewUploadedFile(before, "up-", ".txt");
       expectUploadedBytes(uploadedAbs, fileBytes);
 
@@ -491,11 +494,13 @@ test.describe("real clipboard image chain", () => {
     }
   });
 
-  for (const { extension, mimeType } of [
-    { extension: "heic", mimeType: "image/heic" },
-    { extension: "bmp", mimeType: "image/bmp" },
+  for (const { extension, mimeType, route } of [
+    { extension: "heic", mimeType: "image/heic", route: "relay" },
+    { extension: "bmp", mimeType: "image/bmp", route: "relay" },
+    { extension: "heic", mimeType: "image/heic", route: "direct" },
+    { extension: "bmp", mimeType: "image/bmp", route: "direct" },
   ]) {
-    test(`previews and uploads ${extension.toUpperCase()} through real relay/proxy without changing the original bytes`, async ({
+    test(`previews and uploads ${extension.toUpperCase()} over ${route} without changing the original bytes`, async ({
       page,
     }, testInfo) => {
       const config = backendConfig ?? requireE2ERelayRestartConfig();
@@ -508,22 +513,48 @@ test.describe("real clipboard image chain", () => {
       let uploadedAbs: string | undefined;
 
       try {
+        if (route === "relay") {
+          await page.addInitScript(() => {
+            Object.defineProperty(window, "RTCPeerConnection", { value: undefined });
+          });
+        }
         jsonSessionId = await createSession(page, { mode: "json", cwd: jsonCwd });
+        if (route === "direct") {
+          await page.evaluate(async () => {
+            await navigator.serviceWorker.register("/direct-download-sw.js");
+            await navigator.serviceWorker.ready;
+          });
+          await page.waitForFunction(
+            () =>
+              navigator.serviceWorker.controller !== null &&
+              Reflect.get(window, "__devAnywhereRelayRuntime")?.relayClientRef?.fileDirect.ready ===
+                true,
+          );
+        }
         const input = page.getByLabel("输入聊天消息");
         await expect(input).toBeVisible({ timeout: 20_000 });
 
         // This path exists only on the development machine: no HTTP or Relay mocks.
-        const inlineResponse = page.waitForResponse(
-          (response) =>
-            new URL(response.url()).pathname.startsWith("/api/remote-files/") &&
-            response.status() === 200 &&
-            response.headers()["content-type"]?.startsWith(mimeType) === true,
-        );
+        const requests: string[] = [];
+        page.on("request", (request) => {
+          if (/\/api\/remote-(files|uploads)\//.test(request.url()))
+            requests.push(request.method());
+        });
+        const inlineResponse =
+          route === "relay"
+            ? page.waitForResponse(
+                (response) =>
+                  new URL(response.url()).pathname.startsWith("/api/remote-files/") &&
+                  response.status() === 200 &&
+                  response.headers()["content-type"]?.startsWith(mimeType) === true,
+              )
+            : undefined;
         await input.fill(`inspect @${filePath}`);
         await page.locator('[data-slot="send-button"][data-variant="send"]').click();
         const thumbnail = page.locator('[data-slot="user-image-attachment"]').last();
         await expectDecodedFixtureImage(thumbnail.locator("img"));
-        expect(await (await inlineResponse).body()).toEqual(fileBytes);
+        if (inlineResponse) expect(await (await inlineResponse).body()).toEqual(fileBytes);
+        else expect(requests).toEqual([]);
         await thumbnail.click();
 
         const preview = page.locator('[data-slot="image-preview-img"]');
@@ -538,6 +569,9 @@ test.describe("real clipboard image chain", () => {
         const download = await downloadPromise;
         expect(download.suggestedFilename()).toBe(basename(filePath));
         expect(await readDownload(download)).toEqual(fileBytes);
+        expect(new URL(download.url()).pathname).toMatch(
+          route === "direct" ? /^\/api\/direct-downloads\// : /^\/api\/remote-files\//,
+        );
         await page.keyboard.press("Escape");
 
         const before = snapshotUploadRoot();
@@ -559,6 +593,7 @@ test.describe("real clipboard image chain", () => {
         await thumbnail.click();
         await expect(preview).toHaveAttribute("data-loaded", "true", { timeout: 20_000 });
         await expectDecodedFixtureImage(preview);
+        if (route === "direct") expect(requests).toEqual([]);
         await page.keyboard.press("Escape");
       } finally {
         cleanupUploadedFile(uploadedAbs);

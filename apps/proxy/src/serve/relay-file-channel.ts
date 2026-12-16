@@ -1,10 +1,7 @@
-import {
-  DIRECT_FILE_CHUNK_BYTES,
-  RelayControlSchema,
-  serializeControl,
-} from "@dev-anywhere/shared";
+import { RelayControlSchema, serializeControl } from "@dev-anywhere/shared";
 import { WebSocket } from "ws";
 import type { RelayConnection } from "./relay-connection.js";
+import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import { RemoteFileStreamManager } from "./remote-file-stream.js";
 import { RemoteFileUploadManager } from "./remote-file-upload.js";
 import type { SessionManager } from "./session-manager.js";
@@ -19,6 +16,7 @@ export class RelayFileChannel {
     private readonly relayUrl: string,
     private readonly control: Pick<RelayConnection, "sendRaw">,
     sessions: SessionManager,
+    receiver: FileUploadReceiver,
   ) {
     const sender = {
       sendRaw: (data: string) => {
@@ -31,9 +29,9 @@ export class RelayFileChannel {
     this.streams = new RemoteFileStreamManager({
       relayConnection: sender,
       sessionManager: sessions,
-      chunkBytes: DIRECT_FILE_CHUNK_BYTES,
     });
     this.uploads = new RemoteFileUploadManager({
+      receiver,
       relayConnection: sender,
       sessionManager: sessions,
     });
@@ -73,13 +71,13 @@ export class RelayFileChannel {
             this.streams.acknowledge(parsed.data);
             break;
           case "remote_file_upload_stream_request":
-            this.uploads.start(parsed.data);
+            void this.uploads.start(parsed.data);
             break;
           case "remote_file_upload_stream_complete":
             this.uploads.complete(parsed.data);
             break;
           case "remote_file_upload_stream_cancel":
-            this.uploads.cancel(parsed.data);
+            this.uploads.cancel(parsed.data.requestId);
             break;
         }
       } catch {

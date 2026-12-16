@@ -30,9 +30,7 @@ import { RelayResourceHandlers } from "./relay-resource-handlers.js";
 import { RelaySessionCreateHandler } from "./relay-session-create-handler.js";
 import type { RelaySend } from "./relay-router-types.js";
 import type { TerminalWorkerSpawner } from "./terminal-worker-spawner.js";
-import type { RemoteFileUploadManager } from "./remote-file-upload.js";
-import type { RemoteFileStreamManager } from "./remote-file-stream.js";
-import type { CloudflareFileTunnel } from "./cloudflare-file-tunnel.js";
+import { readRemoteFileMetadata } from "./remote-file-stream.js";
 import type { DirectFileTransfers } from "./direct-file-transfer.js";
 import type { RelayFileChannel } from "./relay-file-channel.js";
 import type { TerminalSubscriptionBacklog } from "./terminal-subscription-backlog.js";
@@ -66,9 +64,6 @@ interface RelayRouterDeps {
   getProviderEnv: () => NodeJS.ProcessEnv;
   getAgentCliSuggestions: () => Partial<Record<ProviderId, string[]>>;
   setAgentCliPath: (provider: ProviderId, path: string) => void;
-  remoteFileStreamManager: RemoteFileStreamManager;
-  remoteFileUploadManager: RemoteFileUploadManager;
-  cloudflareFileTunnel?: CloudflareFileTunnel;
   directFileTransfers?: DirectFileTransfers;
   relayFileChannel?: RelayFileChannel;
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
@@ -101,8 +96,6 @@ export class RelayRouter {
       relayConnection: deps.relayConnection,
       terminalSockets: deps.terminalSockets,
       jsonObserver: deps.jsonObserver,
-      remoteFileStreamManager: deps.remoteFileStreamManager,
-      remoteFileUploadManager: deps.remoteFileUploadManager,
     });
     this.resourceHandlers = new RelayResourceHandlers({
       relaySend: deps.relaySend,
@@ -208,34 +201,9 @@ export class RelayRouter {
         this.onRelayProxyLatencyPing(msg);
         return;
       case "remote_file_metadata_request":
-        this.inputHandlers.onRemoteFileMetadataRequest(msg);
-        return;
-      case "remote_file_stream_request":
-        this.inputHandlers.onRemoteFileStreamRequest(msg);
-        return;
-      case "remote_file_stream_cancel":
-        this.inputHandlers.onRemoteFileStreamCancel(msg);
-        return;
-      case "remote_file_stream_ack":
-        this.inputHandlers.onRemoteFileStreamAck(msg);
-        return;
-      case "remote_file_upload_stream_request":
-        this.inputHandlers.onRemoteFileUploadStreamRequest(msg);
-        return;
-      case "remote_file_upload_stream_complete":
-        this.inputHandlers.onRemoteFileUploadStreamComplete(msg);
-        return;
-      case "remote_file_upload_stream_cancel":
-        this.inputHandlers.onRemoteFileUploadStreamCancel(msg);
-        return;
-      case "remote_file_tunnel_warm":
-        this.deps.cloudflareFileTunnel?.setWarm(msg.enabled);
-        return;
-      case "remote_file_tunnel_request":
-        void this.deps.cloudflareFileTunnel?.issue(msg);
-        return;
-      case "remote_file_tunnel_cancel_upload":
-        void this.deps.cloudflareFileTunnel?.cancelUpload(msg);
+        this.deps.relaySend(
+          serializeControl(readRemoteFileMetadata(this.deps.sessionManager, msg)),
+        );
         return;
       case "remote_file_peer_start":
         void this.deps.directFileTransfers?.start(msg);
@@ -243,8 +211,12 @@ export class RelayRouter {
       case "remote_file_peer_answer":
         this.deps.directFileTransfers?.answer(msg);
         return;
-      case "remote_file_direct_request":
-        this.deps.directFileTransfers?.authorize(msg);
+      case "remote_file_peer_candidate":
+        this.deps.directFileTransfers?.candidate(msg);
+        return;
+      case "remote_file_peer_lease":
+      case "remote_file_peer_revoke":
+        this.deps.directFileTransfers?.binding(msg);
         return;
       case "remote_file_channel_response":
         this.deps.relayFileChannel?.open(msg.ticket);

@@ -210,6 +210,7 @@ export {
 // relay control
 export {
   RELAY_CONTROL_PROTOCOL_VERSION,
+  MAX_RELAY_UPLOAD_CHUNK_BYTES,
   ProxyInfoSchema,
   RelayClientInfoSchema,
   AgentCliAvailabilitySchema,
@@ -224,12 +225,6 @@ export {
   HistorySessionSchema,
   SessionHistoryMessageSchema,
   RelayControlSchema,
-  CloudflareFileUrlSchema,
-  FILE_TUNNEL_HEALTH_PATH,
-  FILE_TUNNEL_HEALTH_HEADER,
-  RELAY_UPLOAD_REASON_HEADER,
-  RelayUploadReasonSchema,
-  type RelayUploadReason,
   ProxyToClientRelayControlTypes,
   isProxyToClientRelayControlType,
   ClientToProxyRelayControlTypes,
@@ -353,23 +348,31 @@ export { voicePilotMessageId, isVoicePilotMessage } from "./voice-pilot-message.
 // FSM helper (createFSM / defineFSM)
 export { createFSM, defineFSM } from "./state-machine.js";
 export {
+  FILE_PEER_STUN,
+  FILE_PEER_LEASE_MS,
+  FILE_PEER_SETUP_MS,
+  MAX_ICE_CANDIDATES,
+  RemoteIceCandidates,
+  FilePeerRequestSchema,
+  FilePeerResponseSchema,
+  type FileIceCandidate,
+  type FilePeerRequest,
+  type FilePeerResponse,
+  type DirectTransfer,
+  type FileUpload,
+  type FileVersion,
+} from "./file-peer.js";
+export {
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_PEER_READY,
   DIRECT_FILE_CHUNK_BYTES,
   DirectFileChannel,
+  FilePeerTraffic,
   DirectFileConnectionError,
   expectFileControl,
   receiveDirectFile,
   sendDirectFile,
-  type DirectFileFrame,
 } from "./direct-file-transfer.js";
-export {
-  isPrivateLanIpv4,
-  lanDownloadCiphertextLength,
-  lanDownloadNonce,
-  LAN_DOWNLOAD_RECORD_BYTES,
-  LAN_DOWNLOAD_TAG_BYTES,
-} from "./lan-download.js";
 export { encodeContentDisposition } from "./file-content-disposition.js";
 export {
   parseRemoteFileRange,

@@ -1,44 +1,49 @@
-import { shouldUseRelayForSmallFile, useAppStore } from "@/stores/app-store";
-import type { CloudflareFileRoute } from "./cloudflare-file-transfer";
-import type { DirectFileRoute } from "./direct-file-transfer";
+import type { DirectDownload, DirectFileRoute } from "./direct-file-transfer";
 
-export type FileTransferRoutes = {
+type FileTransferRoutes = {
   fileDirect?: DirectFileRoute;
-  fileTunnel?: CloudflareFileRoute;
 };
 
 type TransferAttempts<Result> = {
-  direct?: (route: DirectFileRoute) => Promise<Result | undefined>;
-  cloudflare?: (origin: string) => Promise<Result | undefined>;
+  // Once a download is handed to the browser never start a second download.
+  direct?: (route: DirectFileRoute, onCommit: () => void) => Promise<Result | undefined>;
   relay: () => Result | Promise<Result>;
   signal?: AbortSignal;
 };
 
+// Browser download cancellation may arrive as a DOMException from a different realm.
+export function isTransferAbort(error: unknown): boolean {
+  return (
+    typeof error === "object" && error !== null && "name" in error && error.name === "AbortError"
+  );
+}
+
 export async function transferFile<Result>(
   routes: FileTransferRoutes,
-  size: number | undefined,
   attempts: TransferAttempts<Result>,
 ): Promise<Result> {
-  attempts.signal?.throwIfAborted();
-  if (shouldUseRelayForSmallFile(size)) return attempts.relay();
-
-  if (attempts.direct && routes.fileDirect?.ready) {
-    const result = await attempts.direct(routes.fileDirect);
-    if (result !== undefined) return result;
-    attempts.signal?.throwIfAborted();
-  }
-  const origin =
-    useAppStore.getState().cloudflareFileTransferEnabled && routes.fileTunnel?.readyOrigin;
-  if (attempts.cloudflare && origin) {
-    const result = await attempts.cloudflare(origin);
-    if (result !== undefined) return result;
-    attempts.signal?.throwIfAborted();
+  const { signal, direct } = attempts;
+  signal?.throwIfAborted();
+  if (direct && routes.fileDirect?.ready) {
+    let committed = false;
+    try {
+      const result = await direct(routes.fileDirect, () => {
+        committed = true;
+      });
+      if (result !== undefined) return result;
+      if (committed) throw new Error("未收到文件传输确认");
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (committed || isTransferAbort(error)) throw error;
+    }
+    signal?.throwIfAborted();
   }
   return attempts.relay();
 }
 
 export type RemotePreviewFile = {
   routes: FileTransferRoutes;
-  size?: number;
+  direct: DirectDownload;
+  relayUrl(): Promise<string>;
   mimeType?: string;
 };

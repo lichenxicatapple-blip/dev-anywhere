@@ -1,7 +1,16 @@
-import { createReadStream, statSync, type ReadStream } from "node:fs";
+import {
+  closeSync,
+  constants,
+  createReadStream,
+  fstatSync,
+  openSync,
+  statSync,
+  type ReadStream,
+} from "node:fs";
 import { basename } from "node:path";
 import {
   ControlErrorCode,
+  DIRECT_FILE_CHUNK_BYTES,
   encodeFileStreamFrame,
   parseRemoteFileRange,
   serializeControl,
@@ -14,13 +23,11 @@ import { guessMimeType, resolveRemoteFilePath } from "./remote-file-path.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 
-const FILE_STREAM_CHUNK_BYTES = 256 * 1024;
 const FILE_STREAM_WINDOW_CHUNKS = 4;
 
 interface RemoteFileStreamManagerDeps {
   relayConnection: Pick<RelayConnection, "sendRaw" | "sendBinary">;
   sessionManager: SessionManager;
-  chunkBytes?: number;
 }
 
 interface ActiveFileStream {
@@ -28,7 +35,6 @@ interface ActiveFileStream {
   chunkSeq: number;
   completed: boolean;
   canceled: boolean;
-  flowControl: boolean;
   acknowledgedSeq: number;
   ended: boolean;
 }
@@ -44,73 +50,69 @@ function errorCode(err: unknown): ControlErrorCodeType {
   return classifyPathError(err);
 }
 
+export function readRemoteFileMetadata(
+  sessions: Pick<SessionManager, "getSession">,
+  { requestId, sessionId, path }: ControlMessage<"remote_file_metadata_request">,
+): ControlMessage<"remote_file_metadata_response"> {
+  const response = { type: "remote_file_metadata_response", requestId, sessionId, path } as const;
+  const session = sessions.getSession(sessionId);
+  if (!session) {
+    serviceLogger.warn(
+      { sessionId, requestId },
+      "Remote file metadata rejected: session not found",
+    );
+    return {
+      ...response,
+      success: false,
+      error: "会话不存在",
+      errorCode: ControlErrorCode.SESSION_NOT_FOUND,
+    };
+  }
+
+  try {
+    const resolvedPath = resolveRemoteFilePath(path, session.cwd);
+    const stat = statSync(resolvedPath);
+    if (!stat.isFile()) {
+      return {
+        ...response,
+        success: false,
+        error: "路径不是普通文件",
+        errorCode: ControlErrorCode.INVALID_PATH,
+      };
+    }
+
+    serviceLogger.info(
+      { sessionId, requestId, path, size: stat.size },
+      "Remote file metadata resolved",
+    );
+    return {
+      ...response,
+      success: true,
+      path: resolvedPath,
+      mimeType: guessMimeType(resolvedPath),
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      fileName: basename(resolvedPath) || "download",
+    };
+  } catch (err) {
+    const code = errorCode(err);
+    serviceLogger.warn(
+      { sessionId, requestId, path, errorCode: code, error: String(err) },
+      "Remote file metadata failed",
+    );
+    return {
+      ...response,
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+      errorCode: code,
+    };
+  }
+}
+
 export class RemoteFileStreamManager {
   private readonly activeStreams = new Map<string, ActiveFileStream>();
 
   constructor(private readonly deps: RemoteFileStreamManagerDeps) {}
-
-  metadata(msg: ControlMessage<"remote_file_metadata_request">): void {
-    const { requestId, sessionId, path } = msg;
-    const session = this.deps.sessionManager.getSession(sessionId);
-    if (!session) {
-      this.sendMetadataResponse({
-        requestId,
-        sessionId,
-        success: false,
-        path,
-        error: "会话不存在",
-        errorCode: ControlErrorCode.SESSION_NOT_FOUND,
-      });
-      serviceLogger.warn(
-        { sessionId, requestId },
-        "Remote file metadata rejected: session not found",
-      );
-      return;
-    }
-
-    try {
-      const resolvedPath = resolveRemoteFilePath(path, session.cwd);
-      const stat = statSync(resolvedPath);
-      if (!stat.isFile()) {
-        this.sendMetadataResponse({
-          requestId,
-          sessionId,
-          success: false,
-          path,
-          error: "路径不是普通文件",
-          errorCode: ControlErrorCode.INVALID_PATH,
-        });
-        return;
-      }
-
-      this.sendMetadataResponse({
-        requestId,
-        sessionId,
-        success: true,
-        path: resolvedPath,
-        mimeType: guessMimeType(resolvedPath),
-        size: stat.size,
-        fileName: basename(resolvedPath) || "download",
-      });
-      serviceLogger.info(
-        { sessionId, requestId, path, size: stat.size },
-        "Remote file metadata resolved",
-      );
-    } catch (err) {
-      this.sendMetadataResponse({
-        requestId,
-        sessionId,
-        success: false,
-        path,
-        error: err instanceof Error ? err.message : String(err),
-        errorCode: errorCode(err),
-      });
-      serviceLogger.warn(
-        { sessionId, requestId, path, errorCode: errorCode(err), error: String(err) },
-        "Remote file metadata failed",
-      );
-    }
-  }
 
   start(msg: ControlMessage<"remote_file_stream_request">): void {
     const { streamId, sessionId, path } = msg;
@@ -139,9 +141,13 @@ export class RemoteFileStreamManager {
       return;
     }
 
+    let fd: number | undefined;
     try {
       const resolvedPath = resolveRemoteFilePath(path, session.cwd);
-      const stat = statSync(resolvedPath);
+      // Pin the descriptor on resumed reads so a rename between stat and open
+      // cannot splice an unrelated file onto the prefix already delivered.
+      if (msg.version) fd = openSync(resolvedPath, constants.O_RDONLY | constants.O_NONBLOCK);
+      const stat = fd === undefined ? statSync(resolvedPath) : fstatSync(fd);
       if (!stat.isFile()) {
         this.sendResponse({
           streamId,
@@ -154,7 +160,17 @@ export class RemoteFileStreamManager {
         return;
       }
 
-      // Range is only defined for GET; HEAD describes the full representation.
+      if (msg.version && (msg.version.size !== stat.size || msg.version.mtimeMs !== stat.mtimeMs)) {
+        this.sendResponse({
+          streamId,
+          sessionId,
+          success: false,
+          error: "文件版本已改变",
+          errorCode: ControlErrorCode.OPERATION_CONFLICT,
+        });
+        return;
+      }
+      // A HEAD describes the full representation.
       const range = parseRemoteFileRange(msg.head ? undefined : msg.range, stat.size);
       if (range === "invalid") {
         this.sendResponse({
@@ -178,7 +194,6 @@ export class RemoteFileStreamManager {
         fileName: basename(resolvedPath) || "download",
         statusCode: range ? 206 : 200,
         ...(range ? { contentRange: `bytes ${range.start}-${range.end}/${stat.size}` } : {}),
-        ...(msg.flowControl ? { flowControl: true } : {}),
       };
       if (msg.head || stat.size === 0) {
         this.sendResponse(response);
@@ -186,15 +201,16 @@ export class RemoteFileStreamManager {
         return;
       }
       const stream = createReadStream(resolvedPath, {
-        highWaterMark: this.deps.chunkBytes ?? FILE_STREAM_CHUNK_BYTES,
+        fd,
+        highWaterMark: DIRECT_FILE_CHUNK_BYTES,
         ...(range ?? {}),
       });
+      fd = undefined; // ReadStream owns and closes the descriptor.
       const active: ActiveFileStream = {
         stream,
         chunkSeq: 0,
         completed: false,
         canceled: false,
-        flowControl: msg.flowControl === true,
         acknowledgedSeq: -1,
         ended: false,
       };
@@ -207,10 +223,7 @@ export class RemoteFileStreamManager {
         const data = chunk instanceof Buffer ? chunk : Buffer.from(chunk);
         const seq = active.chunkSeq;
         active.chunkSeq += 1;
-        if (
-          active.flowControl &&
-          active.chunkSeq - active.acknowledgedSeq - 1 >= FILE_STREAM_WINDOW_CHUNKS
-        ) {
+        if (active.chunkSeq - active.acknowledgedSeq - 1 >= FILE_STREAM_WINDOW_CHUNKS) {
           stream.pause();
         }
         this.deps.relayConnection.sendBinary(encodeFileStreamFrame(streamId, seq, data));
@@ -218,7 +231,7 @@ export class RemoteFileStreamManager {
 
       stream.on("end", () => {
         active.ended = true;
-        if (!active.flowControl || active.acknowledgedSeq === active.chunkSeq - 1) {
+        if (active.acknowledgedSeq === active.chunkSeq - 1) {
           this.complete(streamId, true);
         }
       });
@@ -251,6 +264,8 @@ export class RemoteFileStreamManager {
         { sessionId, streamId, path, errorCode: errorCode(err), error: String(err) },
         "Remote file stream failed before start",
       );
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
   }
 
@@ -266,11 +281,7 @@ export class RemoteFileStreamManager {
 
   acknowledge(msg: ControlMessage<"remote_file_stream_ack">): void {
     const active = this.activeStreams.get(msg.streamId);
-    if (
-      !active?.flowControl ||
-      msg.chunkSeq <= active.acknowledgedSeq ||
-      msg.chunkSeq >= active.chunkSeq
-    ) {
+    if (!active || msg.chunkSeq <= active.acknowledgedSeq || msg.chunkSeq >= active.chunkSeq) {
       return;
     }
     active.acknowledgedSeq = msg.chunkSeq;
@@ -308,17 +319,6 @@ export class RemoteFileStreamManager {
     this.deps.relayConnection.sendRaw(
       serializeControl({
         type: "remote_file_stream_response",
-        ...payload,
-      }),
-    );
-  }
-
-  private sendMetadataResponse(
-    payload: Omit<ControlMessage<"remote_file_metadata_response">, "type">,
-  ): void {
-    this.deps.relayConnection.sendRaw(
-      serializeControl({
-        type: "remote_file_metadata_response",
         ...payload,
       }),
     );

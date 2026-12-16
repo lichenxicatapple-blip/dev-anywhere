@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DirectFileChannel,
   RELAY_CONTROL_PROTOCOL_VERSION,
   type PreviewScope,
   type RelayProtocolRejectReasonType,
@@ -680,14 +681,17 @@ describe("RelayClient request handling", () => {
   });
 
   it("uploads clipboard images through a remote upload URL", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        sessionId: "s1",
-        success: true,
-        path: ".dev-anywhere/clipboard/s1/shot.png",
-      }),
-    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ success: true, offset: 3 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          sessionId: "s1",
+          success: true,
+          offset: 3,
+          path: ".dev-anywhere/clipboard/s1/shot.png",
+        }),
+      );
     vi.stubGlobal("fetch", fetchMock);
     const { relay, ws } = createClient();
     const file = new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
@@ -733,40 +737,35 @@ describe("RelayClient request handling", () => {
       error: undefined,
       errorCode: undefined,
     });
-    expect(fetchMock).toHaveBeenCalledWith("/api/remote-uploads/token-1", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "image/png",
-        "x-dev-anywhere-relay-upload-reason": "cloudflare-disabled",
-      },
-      body: file,
-    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/remote-uploads/token-1",
+      expect.objectContaining({
+        method: "PUT",
+        headers: { "Content-Type": "image/png", "Upload-Offset": "0" },
+        body: expect.objectContaining({ size: 3 }),
+      }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/remote-uploads/token-1/finish",
+      expect.objectContaining({ method: "POST" }),
+    );
   });
 
   it.each([false, true])(
-    "reports Relay upload progress and observes cancellation (abort=%s)",
+    "waits for the saved path before reporting 100%% and explicitly discards on cancellation (abort=%s)",
     async (abort) => {
-      const xhr = {
-        upload: new EventTarget(),
-        open: vi.fn(),
-        send: vi.fn(),
-        setRequestHeader: vi.fn(),
-        status: 200,
-        response: { success: true, path: "/tmp/progress.bin" },
-        onload: undefined as (() => void) | undefined,
-        onloadend: undefined as (() => void) | undefined,
-        onabort: undefined as (() => void) | undefined,
-        abort: vi.fn(() => {
-          xhr.onabort?.();
-          xhr.onloadend?.();
-        }),
-      };
-      vi.stubGlobal(
-        "XMLHttpRequest",
-        vi.fn(function RelayUploadRequest() {
-          return xhr;
-        }),
-      );
+      let finish!: (response: Response) => void;
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+        if (init.method === "PUT") return Response.json({ success: true, offset: 10 });
+        if (init.method === "DELETE") return Response.json({ success: true, offset: 0 });
+        return new Promise<Response>((resolve, reject) => {
+          finish = resolve;
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
       const { relay, ws } = createClient();
       const file = new File(["abcdefghij"], "progress.bin");
       const controller = new AbortController();
@@ -779,74 +778,109 @@ describe("RelayClient request handling", () => {
         success: true,
         uploadUrl: "/api/remote-uploads/progress",
       });
-      await vi.waitFor(() => expect(xhr.send).toHaveBeenCalledExactlyOnceWith(file));
-      expect(xhr.open).toHaveBeenCalledExactlyOnceWith("PUT", "/api/remote-uploads/progress");
-      expect(xhr.setRequestHeader).toHaveBeenCalledWith(
-        "x-dev-anywhere-relay-upload-reason",
-        "cloudflare-disabled",
-      );
-      xhr.upload.dispatchEvent(new ProgressEvent("progress", { loaded: 4 }));
-      expect(onProgress).toHaveBeenCalledExactlyOnceWith(4, file.size);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(onProgress).not.toHaveBeenCalled();
       if (abort) {
         controller.abort();
         await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+          "/api/remote-uploads/progress",
+          expect.objectContaining({
+            method: "DELETE",
+            signal: expect.objectContaining({ aborted: false }),
+          }),
+        );
+        expect(onProgress).not.toHaveBeenCalled();
       } else {
-        xhr.onload?.();
-        xhr.onloadend?.();
+        finish(Response.json({ success: true, offset: 10, path: "/tmp/progress.bin" }));
         await expect(pending).resolves.toMatchObject({ success: true, path: "/tmp/progress.bin" });
+        expect(onProgress).toHaveBeenCalledExactlyOnceWith(10, 10);
         controller.abort();
-        expect(xhr.abort).not.toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
       }
     },
   );
 
-  it("falls back to Relay if the enabled Cloudflare route is unavailable", async () => {
-    const { relay, ws } = createClient();
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json({ success: true, path: "/tmp/ok" }));
-    vi.stubGlobal("fetch", fetchMock);
-    useAppStore.getState().setCloudflareFileTransferEnabled(true);
-    try {
+  it.each([1, 4_000_000, 4_000_001])(
+    "tries a ready peer before a Relay upload of %i bytes",
+    async (size) => {
+      const { relay, ws } = createClient();
+      const open = vi.spyOn(relay.fileDirect, "open").mockResolvedValue(undefined);
+      vi.spyOn(relay.fileDirect, "ready", "get").mockReturnValue(true);
+      let offset = 0;
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+        if (init.method === "GET") return Response.json({ success: true, offset });
+        if (init.method === "PUT") {
+          expect(new Headers(init.headers).get("Upload-Offset")).toBe(String(offset));
+          offset += (init.body as Blob).size;
+          return Response.json({ success: true, offset });
+        }
+        return Response.json({ success: true, path: "/tmp/saved", offset });
+      });
+      vi.stubGlobal("fetch", fetchMock);
       const onTransport = vi.fn();
-      const file = new File([new Uint8Array(4_000_001)], "a.txt");
+      const file = new File([new Uint8Array(size)], "file.bin");
       const saved = relay.uploadFile("s1", file, { onTransport });
+      expect(ws.sent).toHaveLength(0);
+      await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
+      const upload = open.mock.calls[0]![1];
+      expect(JSON.parse(ws.sent[0]!)).toMatchObject({ uploadId: expect.any(String) });
+      expect(upload).toMatchObject({ uploadId: JSON.parse(ws.sent[0]!).uploadId });
       ws.emit({
         type: "remote_file_upload_url_response",
         requestId: sentRequestId(ws),
         sessionId: "s1",
         success: true,
-        uploadUrl: "/api/remote-uploads/token",
+        uploadUrl: "/api/remote-uploads/file",
       });
-      expect(await saved).toMatchObject({ success: true, path: "/tmp/ok" });
-      expect(fetchMock.mock.calls.map((call) => call[1].method)).toEqual(["PUT"]);
-      expect(onTransport.mock.calls).toEqual([["relay", "cloudflare-no-endpoint"]]);
-      expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
-        "x-dev-anywhere-relay-upload-reason": "cloudflare-no-endpoint",
-      });
-    } finally {
-      useAppStore.getState().setCloudflareFileTransferEnabled(false);
-    }
-  });
-
-  it.each([3_999_999, 4_000_000, 4_000_001])(
-    "uses the byte threshold without negotiating a cold LAN peer for the upload (%i)",
-    async (size) => {
-      const { relay, ws } = createClient();
-      relay.fileTunnel.readyOrigin = "https://test-files.trycloudflare.com";
-      const fetchMock = vi.fn(async (_url: string, init: RequestInit) =>
-        init.method === "POST"
-          ? new Response(null, { status: 503 })
-          : Response.json({ success: true, path: "/tmp/saved" }),
+      await expect(saved).resolves.toMatchObject({ success: true, path: "/tmp/saved" });
+      expect(open).toHaveBeenCalledBefore(fetchMock);
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        1,
+        "/api/remote-uploads/file",
+        expect.objectContaining({
+          method: "GET",
+          headers: { "Upload-Takeover": "direct" },
+        }),
       );
-      const peer = vi.fn(function () {
-        throw new Error("No local peer");
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        "/api/remote-uploads/file",
+        expect.objectContaining({
+          method: "PUT",
+          body: expect.objectContaining({ size: Math.min(size, 256 * 1024) }),
+        }),
+      );
+      expect(offset).toBe(size);
+      expect(onTransport).toHaveBeenCalledExactlyOnceWith("relay");
+    },
+  );
+
+  it.each(["send failed", "receipt lost", "saved"] as const)(
+    "recovers a missing direct receipt with the same upload identity (%s)",
+    async (outcome) => {
+      const { relay, ws } = createClient();
+      const channel = new DirectFileChannel((value) => {
+        expect(value).toBe(JSON.stringify({ type: "finish" }));
+        if (outcome === "send failed") throw new Error("not queued");
+        if (outcome === "receipt lost") channel.close();
+        else channel.receive(JSON.stringify({ type: "saved", path: "/tmp/empty" }));
       });
-      vi.stubGlobal("RTCPeerConnection", peer);
+      vi.spyOn(relay.fileDirect, "ready", "get").mockReturnValue(true);
+      vi.spyOn(relay.fileDirect, "open").mockResolvedValue({
+        channel,
+        size: 0,
+        signal: new AbortController().signal,
+        close: vi.fn(),
+      });
+      const fetchMock = vi.fn(async () =>
+        Response.json({ success: true, offset: 0, path: "/tmp/retried" }),
+      );
       vi.stubGlobal("fetch", fetchMock);
-      useAppStore.getState().setCloudflareFileTransferEnabled(true);
-      try {
-        const saved = relay.uploadFile("s1", new File([new Uint8Array(size)], "file.bin"));
+      const onTransport = vi.fn();
+      const saved = relay.uploadFile("s1", new File([], "empty"), { onTransport });
+      if (outcome !== "saved") {
+        await vi.waitFor(() => expect(ws.sent).toHaveLength(1));
         ws.emit({
           type: "remote_file_upload_url_response",
           requestId: sentRequestId(ws),
@@ -854,25 +888,47 @@ describe("RelayClient request handling", () => {
           success: true,
           uploadUrl: "/api/remote-uploads/file",
         });
-        await expect(saved).resolves.toMatchObject({ success: true });
-        expect(peer).not.toHaveBeenCalled();
-        if (size > 4_000_000) {
-          expect(fetchMock.mock.calls[0]?.[1].body).toBe(
-            JSON.stringify({ transport: "cloudflare" }),
-          );
-        }
-        expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(
-          size > 4_000_000 ? ["POST", "PUT"] : ["PUT"],
+        await expect(saved).resolves.toMatchObject({ success: true, path: "/tmp/retried" });
+        expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+          "/api/remote-uploads/file",
+          expect.objectContaining({ method: "GET" }),
         );
-        expect(fetchMock.mock.lastCall?.[1].headers).toMatchObject({
-          "x-dev-anywhere-relay-upload-reason":
-            size > 4_000_000 ? "cloudflare-grant-unavailable" : "cloudflare-below-threshold",
-        });
-      } finally {
-        useAppStore.getState().setCloudflareFileTransferEnabled(false);
+        expect(onTransport.mock.calls).toEqual([["direct"], ["relay"]]);
+        return;
       }
+      await expect(saved).resolves.toMatchObject({ success: true, path: "/tmp/empty" });
+      expect(ws.sent).toHaveLength(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(onTransport).toHaveBeenCalledExactlyOnceWith("direct");
     },
   );
+
+  it("only discards when cancellation races a direct failure before ready", async () => {
+    const { relay, ws } = createClient();
+    const controller = new AbortController();
+    const cancelled = new Error("user cancelled");
+    const discard = vi.spyOn(relay.fileDirect, "discard").mockResolvedValue(true);
+    vi.spyOn(relay.fileDirect, "ready", "get").mockReturnValue(true);
+    vi.spyOn(relay.fileDirect, "open").mockImplementation(async () => {
+      controller.abort(cancelled);
+      throw new Error("connection closed");
+    });
+    const fetchMock = vi.fn(async () => Response.json({ success: true, offset: 0 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onTransport = vi.fn();
+    const pending = relay.uploadFile("s1", new File(["x"], "file.txt"), {
+      signal: controller.signal,
+      onTransport,
+    });
+    await expect(pending).rejects.toBe(cancelled);
+    expect(onTransport).not.toHaveBeenCalled();
+    expect(ws.sent).toHaveLength(0);
+    expect(discard).toHaveBeenCalledExactlyOnceWith(
+      "s1",
+      expect.objectContaining({ uploadId: expect.any(String) }),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
   it("returns upload URL failures without issuing an HTTP upload", async () => {
     const fetchMock = vi.fn();

@@ -347,7 +347,8 @@ describe("client_register protocol", () => {
 
   it.each([
     [0, RelayProtocolRejectReason.PROTOCOL_MISMATCH],
-    [2, RelayProtocolRejectReason.SERVICE_OUTDATED],
+    [1, RelayProtocolRejectReason.PAGE_OUTDATED],
+    [RELAY_CONTROL_PROTOCOL_VERSION + 1, RelayProtocolRejectReason.SERVICE_OUTDATED],
   ])(
     "rejects control protocol %s with the machine-readable reason %s",
     async (protocolVersion, expectedReason) => {
@@ -590,15 +591,86 @@ describe("client_register protocol", () => {
       client.send(
         JSON.stringify({
           type: "remote_file_upload_url_request",
+          uploadId: crypto.randomUUID(),
           requestId,
           sessionId: "s1",
           kind: "file",
+          size: 12,
           mimeType: "application/octet-stream",
         }),
       );
       expect(JSON.parse(await upload)).toMatchObject({ requestId, success: true });
     }
   });
+
+  it.each(["switch", "kick", "disconnect"])(
+    "pins ICE to the active sockets and revokes the whole binding on %s",
+    async (reason) => {
+      const proxy = connectProxy();
+      const otherProxy = connectProxy();
+      const client = connectClient();
+      const sibling = connectClient();
+      await Promise.all([proxy, otherProxy, client, sibling].map((socket) => waitForOpen(socket)));
+      const exchange = async (from: WebSocket, to: WebSocket, msg: object, type: string) => {
+        const pending = waitForMessageType(to, type);
+        from.send(JSON.stringify(msg));
+        return JSON.parse(await pending);
+      };
+      await exchange(proxy, proxy, proxyRegister("p1"), "proxy_register_response");
+      await exchange(otherProxy, otherProxy, proxyRegister("p2"), "proxy_register_response");
+      await exchange(client, client, clientRegister("owner"), "client_register_response");
+      await exchange(sibling, sibling, clientRegister("other"), "client_register_response");
+      const bind = { type: "proxy_select", proxyId: "p1" };
+      const { proxyId, bindingId } = await exchange(client, client, bind, "proxy_select_response");
+      await exchange(sibling, sibling, bind, "proxy_select_response");
+      const scope = { proxyId, bindingId };
+      const start = { type: "remote_file_peer_start", scope, peerId: crypto.randomUUID() };
+      const next = { ...start, peerId: crypto.randomUUID() };
+      await exchange(client, proxy, start, start.type);
+      expect(await exchange(client, proxy, next, next.type)).toEqual({
+        ...next,
+        clientId: "owner",
+      });
+      const delivered: unknown[] = [];
+      for (const socket of [client, sibling, proxy, otherProxy]) {
+        socket.on("message", (raw) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type.startsWith("remote_file_peer_")) delivered.push(msg);
+        });
+      }
+      const end = {
+        type: "remote_file_peer_candidate",
+        peerId: next.peerId,
+        scope,
+        candidate: null,
+      };
+      const toClient = { ...end, clientId: "owner" };
+      sibling.send(JSON.stringify(end));
+      client.send(JSON.stringify({ ...end, clientId: "other" }));
+      client.send(JSON.stringify({ ...end, peerId: start.peerId }));
+      proxy.send(JSON.stringify({ ...toClient, peerId: start.peerId }));
+      proxy.send(JSON.stringify({ ...toClient, clientId: "other" }));
+      otherProxy.send(JSON.stringify(toClient));
+      expect(await exchange(proxy, client, toClient, end.type)).toEqual(toClient);
+      expect(await exchange(client, proxy, end, end.type)).toEqual(toClient);
+      const revoked = waitForMessageType(proxy, "remote_file_peer_revoke");
+      if (reason === "switch") {
+        await exchange(client, client, { ...bind, proxyId: "p2" }, "proxy_select_response");
+      } else if (reason === "kick") {
+        await exchange(
+          sibling,
+          sibling,
+          { type: "relay_client_kick", clientId: "owner", requestId: "kick" },
+          "relay_client_kick_response",
+        );
+      } else client.close();
+      const revoke = { type: "remote_file_peer_revoke", clientId: "owner", scope };
+      expect(JSON.parse(await revoked)).toEqual(revoke);
+      proxy.send(JSON.stringify(toClient));
+      await settle(30);
+      expect(delivered).toEqual([toClient, toClient, revoke]);
+    },
+  );
 
   it("returns restored without relay-side message replay", async () => {
     // 注册 proxy

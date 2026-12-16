@@ -8,8 +8,6 @@ import {
 } from "@dev-anywhere/shared";
 import { getSeqCounterFor } from "../common/seq-counter.js";
 import { serviceLogger } from "../common/logger.js";
-import type { RemoteFileUploadManager } from "./remote-file-upload.js";
-import type { RemoteFileStreamManager } from "./remote-file-stream.js";
 import { serializeRawPtyInput } from "./pty-input.js";
 import type { JsonObserver } from "./json-observer.js";
 import type { RelayConnection } from "./relay-connection.js";
@@ -23,8 +21,6 @@ interface RelayInputHandlersDeps {
   relayConnection: RelayConnection;
   terminalSockets: Map<string, Socket>;
   jsonObserver: JsonObserver;
-  remoteFileStreamManager: RemoteFileStreamManager;
-  remoteFileUploadManager: RemoteFileUploadManager;
 }
 
 export class RelayInputHandlers {
@@ -125,35 +121,5 @@ export class RelayInputHandlers {
     }
     ts.write(serializeRawPtyInput(sessionId, data, traceId));
     serviceLogger.info({ sessionId, traceId, bytes: data.length }, "Raw PTY input forwarded");
-  }
-
-  onRemoteFileStreamRequest(msg: ControlMessage<"remote_file_stream_request">): void {
-    this.deps.remoteFileStreamManager.start(msg);
-  }
-
-  onRemoteFileMetadataRequest(msg: ControlMessage<"remote_file_metadata_request">): void {
-    this.deps.remoteFileStreamManager.metadata(msg);
-  }
-
-  onRemoteFileStreamCancel(msg: ControlMessage<"remote_file_stream_cancel">): void {
-    this.deps.remoteFileStreamManager.cancel(msg);
-  }
-
-  onRemoteFileStreamAck(msg: ControlMessage<"remote_file_stream_ack">): void {
-    this.deps.remoteFileStreamManager.acknowledge(msg);
-  }
-
-  onRemoteFileUploadStreamRequest(msg: ControlMessage<"remote_file_upload_stream_request">): void {
-    this.deps.remoteFileUploadManager.start(msg);
-  }
-
-  onRemoteFileUploadStreamComplete(
-    msg: ControlMessage<"remote_file_upload_stream_complete">,
-  ): void {
-    this.deps.remoteFileUploadManager.complete(msg);
-  }
-
-  onRemoteFileUploadStreamCancel(msg: ControlMessage<"remote_file_upload_stream_cancel">): void {
-    this.deps.remoteFileUploadManager.cancel(msg);
   }
 }

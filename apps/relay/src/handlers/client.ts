@@ -771,20 +771,12 @@ export function handleClientConnection(
         return;
       }
 
-      if (msg.type === "remote_file_peer_start" || msg.type === "remote_file_peer_answer") {
-        if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
-          const proxy = registry.getProxy(msg.scope.proxyId);
-          if (proxy?.readyState === WebSocket.OPEN) {
-            proxy.send(serializeControl({ ...msg, clientId: clientWs.clientId }));
-          }
-        }
-        return;
-      }
-
-      if (msg.type === "remote_file_tunnel_preference") {
-        if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
-          registry.setFileTunnelPreference(clientWs, msg.scope.proxyId, msg.enabled);
-        }
+      if (
+        msg.type === "remote_file_peer_start" ||
+        msg.type === "remote_file_peer_answer" ||
+        msg.type === "remote_file_peer_candidate"
+      ) {
+        registry.filePeers.fromClient(clientWs.clientId, clientWs, msg);
         return;
       }
 
@@ -889,6 +881,7 @@ export function handleClientConnection(
             sessionId: msg.sessionId,
             path: msg.path,
             disposition: msg.disposition,
+            version: msg.version,
           })
           .then((result) => {
             if (clientWs.readyState !== WebSocket.OPEN) return;
@@ -959,7 +952,19 @@ export function handleClientConnection(
           );
           return;
         }
+        if (
+          !clientWs.bindingId ||
+          !registry.isCurrentClientBinding(clientWs.clientId, clientWs, {
+            proxyId: targetProxyId,
+            bindingId: clientWs.bindingId,
+          })
+        ) {
+          sendRemoteFileUploadUrlFailure(clientWs, msg.requestId, msg.sessionId, "当前连接已失效");
+          return;
+        }
         const { uploadUrl, expiresAt } = remoteFileBridge.createUploadUrl({
+          bindingId: clientWs.bindingId,
+          uploadId: msg.uploadId,
           clientId: clientWs.clientId,
           proxyId: targetProxyId,
           sessionId: msg.sessionId,

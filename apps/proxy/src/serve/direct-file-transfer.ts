@@ -1,362 +1,227 @@
-import { randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
 import type { Socket } from "node:net";
-import type { DataChannel, PeerConnection } from "node-datachannel";
+import type { PeerConnection } from "node-datachannel";
 import {
-  DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
-  IdSchema,
-  type PreviewScope,
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_CHUNK_BYTES,
   DIRECT_FILE_PEER_READY,
-  DirectFileChannel,
-  expectFileControl,
-  isPrivateLanIpv4,
-  sendDirectFile,
+  FILE_PEER_LEASE_MS,
+  FILE_PEER_SETUP_MS,
+  RemoteIceCandidates,
   serializeControl,
   type ControlMessage,
+  type PreviewScope,
 } from "@dev-anywhere/shared";
-import { forwardDirectPreview } from "./device-preview/direct-preview-media.js";
+import { FilePeerControl } from "./file-peer-control.js";
+import { FilePeerStun } from "./file-peer-stun.js";
+import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import type { RelayConnection } from "./relay-connection.js";
-import { resolveRemoteFilePath } from "./remote-file-path.js";
-import { FileUploadReceiver } from "./file-upload-receiver.js";
-import { isLanDownloadOrigin, openLanDownload, waitForLanDownloadSaved } from "./lan-download.js";
 import type { SessionManager } from "./session-manager.js";
 
-type DirectRequest = ControlMessage<"remote_file_direct_request">;
-type PeerStart = ControlMessage<"remote_file_peer_start">;
-type PeerAnswer = ControlMessage<"remote_file_peer_answer">;
-type FilePeer = {
-  clientId: string;
-  scope: PeerStart["scope"];
+type Start = ControlMessage<"remote_file_peer_start">;
+type Binding = { clientId: string; scope: PreviewScope };
+type Pending = Binding & { candidates: RemoteIceCandidates };
+type FilePeer = Pending & {
   connection: PeerConnection;
-  control?: DataChannel;
-  ready: boolean;
-  media: Set<AbortController>;
-  grants: Map<string, { request: DirectRequest; timer: NodeJS.Timeout }>;
-  active: Set<() => void>;
+  renew(): void;
+  retire(): void;
   close(): void;
+  valid(): boolean;
 };
 
 const MAX_PEERS = 64;
-const MAX_TRANSFERS = 8;
-const SETUP_TIMEOUT_MS = 10_000;
-const TRANSFER_IDLE_TIMEOUT_MS = 60_000;
+let rtcConfigured = false;
+
+function matches(peer: Binding, msg: { clientId?: string; scope: PreviewScope }) {
+  return (
+    peer.clientId === msg.clientId &&
+    peer.scope.proxyId === msg.scope.proxyId &&
+    peer.scope.bindingId === msg.scope.bindingId
+  );
+}
 
 export class DirectFileTransfers {
   private readonly peers = new Map<string, FilePeer>();
-  private readonly pending = new Set<string>();
+  private readonly pending = new Map<string, Pending>();
+  private readonly files: FilePeerControl;
+  private readonly stun = new FilePeerStun();
 
   constructor(
-    private readonly sessions: Pick<SessionManager, "getSession">,
-    private readonly relay: Pick<RelayConnection, "sendRaw">,
-    private readonly uploads = new FileUploadReceiver(),
-    private readonly previewSource?: (
-      leaseId: string,
-      clientId: string,
-      scope: PreviewScope,
-    ) => Socket | undefined,
-  ) {}
+    sessions: Pick<SessionManager, "getSession">,
+    private readonly relay: Pick<RelayConnection, "sendRawNow" | "getProxyId">,
+    uploads: FileUploadReceiver,
+    previewSource?: (leaseId: string, clientId: string, scope: PreviewScope) => Socket | undefined,
+  ) {
+    this.files = new FilePeerControl(sessions, uploads, previewSource);
+  }
 
-  async start({ requestId, scope, clientId }: PeerStart): Promise<void> {
-    if (!clientId || this.peers.has(requestId) || this.pending.has(requestId)) return;
+  async start({ peerId, scope, clientId }: Start): Promise<void> {
+    if (
+      !clientId ||
+      scope.proxyId !== this.relay.getProxyId() ||
+      this.peers.has(peerId) ||
+      this.pending.has(peerId)
+    )
+      return;
+    const identity = { peerId, scope, clientId };
+    for (const [id, pending] of this.pending) {
+      if (matches(pending, identity)) this.pending.delete(id);
+    }
+    for (const peer of this.peers.values()) {
+      if (matches(peer, identity)) peer.retire();
+    }
     const offer = (sdp?: string) =>
-      this.relay.sendRaw(
-        serializeControl({
-          type: "remote_file_peer_offer",
-          requestId,
-          scope,
-          clientId,
-          offer: sdp,
-        }),
+      this.relay.sendRawNow(
+        serializeControl({ type: "remote_file_peer_offer", ...identity, offer: sdp }),
       );
     if (this.peers.size + this.pending.size >= MAX_PEERS) {
       offer();
       return;
     }
-    this.pending.add(requestId);
+    const pending = { clientId, scope, candidates: new RemoteIceCandidates() };
+    this.pending.set(peerId, pending);
     try {
       const rtc = await import("node-datachannel");
-      if (!this.pending.has(requestId)) return;
-      const connection = new rtc.PeerConnection(requestId, { iceServers: [] });
+      if (this.pending.get(peerId) !== pending) return;
+      // This setting is process-wide. Set it once, before creating the first
+      // connection. 450ms prevents spurious T3-rtx collapses at 80–120ms RTT
+      // while still recovering isolated losses inside preview (750ms) and file (850ms) budgets.
+      if (!rtcConfigured) {
+        rtc.setSctpSettings({ minRetransmitTimeout: 450 });
+        rtcConfigured = true;
+      }
+      const stun = this.stun.select();
+      const connection = new rtc.PeerConnection(peerId, {
+        iceServers: [stun.url],
+        maxMessageSize: DIRECT_FILE_CHUNK_BYTES,
+      });
+      const lifetime = new AbortController();
+      let expires = performance.now() + FILE_PEER_LEASE_MS;
       const peer: FilePeer = {
-        clientId,
-        scope,
+        ...pending,
         connection,
-        ready: false,
-        grants: new Map(),
-        media: new Set(),
-        active: new Set(),
+        valid: () => {
+          if (performance.now() >= expires) peer.close();
+          return this.peers.get(peerId) === peer;
+        },
+        retire: () => files.retire(),
+        renew: () => {
+          if (!peer.valid()) return;
+          expires = performance.now() + FILE_PEER_LEASE_MS;
+          lease.refresh();
+        },
         close: () => {
-          if (this.peers.get(requestId) !== peer) return;
-          this.peers.delete(requestId);
-          clearTimeout(deadline);
-          for (const { timer } of peer.grants.values()) clearTimeout(timer);
-          peer.grants.clear();
-          for (const close of peer.active) close();
-          for (const controller of peer.media) controller.abort();
-          peer.control?.close();
+          if (this.peers.get(peerId) !== peer) return;
+          this.peers.delete(peerId);
+          clearTimeout(setup);
+          clearTimeout(lease);
+          clearTimeout(health);
+          lifetime.abort();
           connection.close();
         },
       };
-      const deadline = setTimeout(peer.close, SETUP_TIMEOUT_MS);
-      deadline.unref();
-      this.peers.set(requestId, peer);
+      const health = setTimeout(() => stun.report(false), FILE_PEER_SETUP_MS).unref();
+      const setup = setTimeout(peer.close, FILE_PEER_SETUP_MS).unref();
+      const lease = setTimeout(peer.close, FILE_PEER_LEASE_MS).unref();
+      this.peers.set(peerId, peer);
       connection.onStateChange((state) => {
-        if (state === "failed" || state === "closed" || state === "disconnected") peer.close();
+        if (state === "failed" && peer.valid()) stun.report(false);
+        if (state === "failed" || state === "closed") peer.close();
       });
-      connection.onDataChannel((data) => {
-        const label = data.getLabel();
-        if (label.startsWith(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX)) {
-          const leaseId = label.slice(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX.length);
-          const source = this.previewSource;
-          const load = [...this.peers.values()].reduce((n, p) => n + p.media.size, 0);
-          if (
-            !peer.ready ||
-            !source ||
-            !IdSchema.safeParse(leaseId).success ||
-            load >= MAX_TRANSFERS
-          ) {
-            data.close();
-            return;
-          }
-          const controller = new AbortController();
-          peer.media.add(controller);
-          forwardDirectPreview(
-            data,
-            () => source(leaseId, peer.clientId, peer.scope),
-            controller.signal,
-            () => peer.media.delete(controller),
+      connection.onLocalDescription((sdp, type) => {
+        if (type === "offer" && peer.valid() && !offer(sdp)) peer.close();
+      });
+      const local = new RemoteIceCandidates();
+      local.activate((candidate) => {
+        if (peer.valid())
+          this.relay.sendRawNow(
+            serializeControl({
+              type: "remote_file_peer_candidate",
+              ...identity,
+              candidate,
+            }),
           );
-          return;
-        }
-        const grant = peer.grants.get(label);
-        if (!grant || !peer.ready) {
-          data.close();
-          return;
-        }
-        peer.grants.delete(label);
-        clearTimeout(grant.timer);
-        this.openTransfer(data, peer, grant.request);
+      });
+      connection.onLocalCandidate((raw, sdpMid) => {
+        if (!peer.valid()) return;
+        // Native emits SDP attribute lines. Browsers expect the candidate without "a=".
+        const candidate = raw.trim().replace(/^a=/u, "");
+        if (candidate.includes(" typ srflx")) stun.report(true);
+        if (candidate) local.add({ candidate, sdpMid });
       });
       connection.onGatheringStateChange((state) => {
-        if (state !== "complete" || this.peers.get(requestId) !== peer) return;
-        const description = connection.localDescription();
-        if (description?.type === "offer") offer(description.sdp);
+        if (state !== "complete" || !peer.valid()) return;
+        clearTimeout(health);
+        stun.report(false);
+        local.add(null);
       });
-      // Let the Proxy nominate the route. Android's two Wi-Fi candidates can stall
-      // the same transport when the browser is the offerer.
-      const channel = connection.createDataChannel(DIRECT_FILE_CHANNEL);
-      peer.control = channel;
+      // Proxy nominates the route. Host candidates can connect before STUN answers.
+      const control = connection.createDataChannel(DIRECT_FILE_CHANNEL);
+      const files = this.files.attach(peer, control, lifetime.signal);
+      connection.onDataChannel(files.accept);
       const opened = () => {
-        if (this.peers.get(requestId) !== peer) return;
-        clearTimeout(deadline);
-        peer.ready = true;
+        if (!peer.valid()) return;
+        clearTimeout(setup);
         try {
-          channel.sendMessage(DIRECT_FILE_PEER_READY);
+          control.sendMessage(DIRECT_FILE_PEER_READY);
         } catch {
           peer.close();
         }
       };
-      channel.onClosed(peer.close);
-      channel.onError(peer.close);
-      if (channel.isOpen()) opened();
-      else channel.onOpen(opened);
+      control.onClosed(peer.close);
+      control.onError(peer.close);
+      if (control.isOpen()) opened();
+      else control.onOpen(opened);
     } catch {
-      this.peers.get(requestId)?.close();
+      if (this.pending.get(peerId) !== pending) return;
+      this.peers.get(peerId)?.close();
       offer();
     } finally {
-      this.pending.delete(requestId);
+      if (this.pending.get(peerId) === pending) this.pending.delete(peerId);
     }
   }
 
-  answer({ requestId, clientId, scope, answer }: PeerAnswer): void {
-    const peer = this.peers.get(requestId);
+  answer(msg: ControlMessage<"remote_file_peer_answer">): void {
+    const peer = this.peers.get(msg.peerId);
     if (
-      !peer ||
-      peer.clientId !== clientId ||
-      peer.scope.proxyId !== scope.proxyId ||
-      peer.scope.bindingId !== scope.bindingId ||
+      !peer?.valid() ||
+      !matches(peer, msg) ||
       peer.connection.signalingState() !== "have-local-offer"
-    ) {
+    )
       return;
-    }
     try {
-      peer.connection.setRemoteDescription(answer, "answer");
+      peer.connection.setRemoteDescription(msg.answer, "answer");
+      peer.candidates.activate((candidate) => {
+        // Native has no end-of-candidates API and rejects empty candidates.
+        if (!candidate || !peer.valid()) return;
+        try {
+          peer.connection.addRemoteCandidate(candidate.candidate, candidate.sdpMid);
+        } catch {
+          // An unsupported interface (e.g. mDNS) must not poison other pairs.
+        }
+      });
     } catch {
       peer.close();
     }
   }
 
-  authorize(request: DirectRequest): void {
-    const { requestId, peerId, clientId, sessionId } = request;
-    const peer = this.peers.get(peerId);
-    const load = [...this.peers.values()].reduce((n, p) => n + p.grants.size + p.active.size, 0);
-    if (
-      !peer?.ready ||
-      peer.clientId !== clientId ||
-      !this.sessions.getSession(sessionId) ||
-      load >= MAX_TRANSFERS
-    ) {
-      this.relay.sendRaw(
-        serializeControl({
-          type: "remote_file_direct_response",
-          requestId,
-          error: "文件直连暂不可用",
-        }),
-      );
-      return;
-    }
-    const channelId = randomUUID();
-    const timer = setTimeout(() => peer.grants.delete(channelId), SETUP_TIMEOUT_MS);
-    timer.unref();
-    peer.grants.set(channelId, { request, timer });
-    this.relay.sendRaw(
-      serializeControl({ type: "remote_file_direct_response", requestId, channelId }),
-    );
+  candidate(msg: ControlMessage<"remote_file_peer_candidate">): void {
+    const peer = this.peers.get(msg.peerId) ?? this.pending.get(msg.peerId);
+    if (peer && matches(peer, msg)) peer.candidates.add(msg.candidate);
   }
 
-  private openTransfer(
-    data: DataChannel,
-    peer: FilePeer,
-    { sessionId, transfer }: DirectRequest,
-  ): void {
-    const session = this.sessions.getSession(sessionId);
-    if (!session) {
-      data.close();
-      return;
+  binding(msg: ControlMessage<"remote_file_peer_lease" | "remote_file_peer_revoke">): void {
+    if (msg.type === "remote_file_peer_revoke") {
+      for (const [id, pending] of this.pending) if (matches(pending, msg)) this.pending.delete(id);
     }
-    const controller = new AbortController();
-    let usingHttp = false;
-    let idle: NodeJS.Timeout | undefined;
-    const pauseIdle = () => {
-      clearTimeout(idle);
-      idle = undefined;
-    };
-    const close = () => {
-      if (!peer.active.delete(close)) return;
-      pauseIdle();
-      controller.abort();
-      channel.close();
-      data.close();
-    };
-    const markActive = () => {
-      if (controller.signal.aborted) return;
-      if (idle) idle.refresh();
-      else idle = setTimeout(close, TRANSFER_IDLE_TIMEOUT_MS).unref();
-    };
-    markActive();
-    const channel = new DirectFileChannel((value) => {
-      if (!data.isOpen()) throw new Error("文件直连已断开");
-      idle?.refresh();
-      if (typeof value === "string") data.sendMessage(value);
-      else data.sendMessageBinary(value);
-    });
-    peer.active.add(close);
-    data.onClosed(close);
-    data.onError(close);
-    data.onMessage((value) => {
-      if (!usingHttp) idle?.refresh();
-      channel.receive(typeof value === "string" ? value : new Uint8Array(value));
-    });
-    const run = () => {
-      const operation =
-        transfer.direction === "upload"
-          ? this.uploads.receive(channel, transfer)
-          : this.sendDownload(channel, session.cwd, transfer, {
-              connection: peer.connection,
-              signal: controller.signal,
-              onActivity: markActive,
-              onPermissionPrompt: pauseIdle,
-              onLanUse: () => {
-                usingHttp = true;
-              },
-            });
-      void operation.catch((error: unknown) => {
-        try {
-          channel.send({
-            type: "error",
-            message: (error instanceof Error ? error.message : "文件传输失败").slice(0, 512),
-          });
-        } catch {
-          close();
-        }
-      });
-    };
-    if (data.isOpen()) run();
-    else data.onOpen(run);
+    for (const peer of this.peers.values()) {
+      if (!matches(peer, msg)) continue;
+      if (msg.type === "remote_file_peer_revoke") peer.close();
+      else peer.renew();
+    }
   }
 
   closeAll(): void {
     this.pending.clear();
     for (const peer of this.peers.values()) peer.close();
-  }
-
-  private async sendDownload(
-    channel: DirectFileChannel,
-    cwd: string,
-    { path, range }: Extract<DirectRequest["transfer"], { direction: "download" }>,
-    network: {
-      connection: PeerConnection;
-      signal: AbortSignal;
-      onActivity: () => void;
-      onPermissionPrompt: () => void;
-      onLanUse: () => void;
-    },
-  ): Promise<void> {
-    const file = resolveRemoteFilePath(path, cwd);
-    const metadata = await stat(file);
-    if (!metadata.isFile()) throw new Error("路径不是普通文件");
-    if (range && range.size !== metadata.size) throw new Error("预览文件大小已改变");
-    const size = range ? range.end - range.start + 1 : metadata.size;
-    const pair = !range && size > 0 ? network.connection.getSelectedCandidatePair() : null;
-    const lan =
-      pair?.local.type === "host" &&
-      pair.remote.type === "host" &&
-      isPrivateLanIpv4(pair.local.address) &&
-      isPrivateLanIpv4(pair.remote.address)
-        ? { localAddress: pair.local.address, remoteAddress: pair.remote.address }
-        : undefined;
-    channel.send({ type: "ready", size, ...(lan && { lanDownload: true as const }) });
-    const ready = expectFileControl(await channel.read(), "ready");
-    if (ready.size !== size) throw new Error("接收端的文件大小不一致");
-    if (lan && ready.lanOrigin) {
-      const download = isLanDownloadOrigin(ready.lanOrigin)
-        ? await openLanDownload({
-            ...lan,
-            file,
-            size,
-            origin: ready.lanOrigin,
-            signal: network.signal,
-            onActivity: network.onActivity,
-          }).catch(() => undefined)
-        : undefined;
-      try {
-        channel.send({ type: "lan-download", source: download?.source });
-        if (download) {
-          if (ready.lanPermissionPending) network.onPermissionPrompt();
-          const decision = await channel.read();
-          network.onActivity();
-          if (decision instanceof Uint8Array || decision.type !== "lan-fallback") {
-            expectFileControl(decision, "lan-use");
-            network.onLanUse();
-            await waitForLanDownloadSaved(channel, size, network.onActivity);
-            return;
-          }
-        }
-      } finally {
-        download?.close();
-      }
-    }
-    await sendDirectFile(
-      channel,
-      createReadStream(file, {
-        start: range?.start,
-        end: range?.end,
-        highWaterMark: DIRECT_FILE_CHUNK_BYTES,
-      }),
-      size,
-    );
   }
 }

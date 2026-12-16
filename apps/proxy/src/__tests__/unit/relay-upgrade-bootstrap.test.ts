@@ -1,6 +1,9 @@
 import type { Logger } from "pino";
 import { describe, expect, it, vi } from "vitest";
-import { ProxyProtocolAdmissionDirection } from "@dev-anywhere/shared";
+import {
+  ProxyProtocolAdmissionDirection,
+  RELAY_CONTROL_PROTOCOL_VERSION,
+} from "@dev-anywhere/shared";
 import {
   createRelayUpgradeBootstrapMonitor,
   fetchRelayUpgradeBootstrap,
@@ -10,7 +13,7 @@ import {
 const bootstrapBody = {
   bootstrapVersion: 1,
   relayVersion: "0.9.1",
-  controlProtocolVersion: 1,
+  controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
 } as const;
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -125,11 +128,35 @@ describe("Relay upgrade bootstrap", () => {
       expect(onAdmission).toHaveBeenCalledWith({
         direction: ProxyProtocolAdmissionDirection.COMPATIBLE,
         relayVersion: "0.9.1",
-        relayControlProtocolVersion: 1,
+        relayControlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       }),
     );
     expect(onAdmission).toHaveBeenCalledTimes(1);
     monitor.dispose();
+  });
+
+  it("lets a v1 Proxy discover the target version when its control connection is rejected", async () => {
+    const onAdmission = vi.fn();
+    const monitor = createRelayUpgradeBootstrapMonitor({
+      relayUrl: "ws://127.0.0.1:3100",
+      logger: testLogger(),
+      onAdmission,
+      controlProtocolVersion: 1,
+      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(bootstrapBody)),
+    });
+
+    try {
+      monitor.request();
+      await vi.waitFor(() =>
+        expect(onAdmission).toHaveBeenCalledWith({
+          direction: ProxyProtocolAdmissionDirection.PROXY_OUTDATED,
+          relayVersion: bootstrapBody.relayVersion,
+          relayControlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+        }),
+      );
+    } finally {
+      monitor.dispose();
+    }
   });
 
   it("retries a transient failure until version discovery succeeds", async () => {
@@ -160,7 +187,6 @@ describe("Relay upgrade bootstrap", () => {
       const compatibleRelay = {
         ...bootstrapBody,
         relayVersion: "0.9.2",
-        controlProtocolVersion: 2,
       } as const;
       const fetchImpl = vi
         .fn<typeof fetch>()
@@ -173,7 +199,6 @@ describe("Relay upgrade bootstrap", () => {
         logger: testLogger(),
         onAdmission,
         fetchImpl,
-        controlProtocolVersion: 2,
         retryInitialMs: 5,
         retryMaxMs: 20,
       });
@@ -198,7 +223,7 @@ describe("Relay upgrade bootstrap", () => {
       expect(onAdmission).toHaveBeenLastCalledWith({
         direction: ProxyProtocolAdmissionDirection.COMPATIBLE,
         relayVersion: "0.9.2",
-        relayControlProtocolVersion: 2,
+        relayControlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       });
 
       await vi.advanceTimersByTimeAsync(60_000);
@@ -265,7 +290,7 @@ describe("Relay upgrade bootstrap", () => {
     expect(onAdmission).toHaveBeenCalledWith({
       direction: ProxyProtocolAdmissionDirection.COMPATIBLE,
       relayVersion: "0.9.1",
-      relayControlProtocolVersion: 1,
+      relayControlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
     });
     monitor.dispose();
   });

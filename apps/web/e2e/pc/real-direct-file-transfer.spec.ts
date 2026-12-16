@@ -1,48 +1,20 @@
 import { createHash, randomBytes } from "node:crypto";
-import { copyFile, readdir, unlink, readFile, writeFile } from "node:fs/promises";
+import { copyFile, readdir, unlink, readFile, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Page, Response } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import { expect, test, type LocalRuntime } from "../fixtures/local-runtime";
 import { spawnSessionViaRelay, type SessionViaRelay } from "../fixtures/relay-control";
 
 // On macOS the standalone headless shell can still use the system proxy with this flag.
 test.use({ channel: "chromium", launchOptions: { args: ["--no-proxy-server"] } });
 
-function requestFileUrl(
-  session: SessionViaRelay,
-  type: "remote_file_upload_url_request" | "remote_file_url_request",
-  options: Record<string, unknown>,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const requestId = `file-e2e-${type}`;
-    const timeout = setTimeout(() => {
-      unsubscribe();
-      reject(new Error("File URL was not issued"));
-    }, 5_000);
-    const unsubscribe = session.onJson((message) => {
-      if (message.requestId !== requestId) return;
-      clearTimeout(timeout);
-      unsubscribe();
-      const url = message.uploadUrl ?? message.url;
-      if (!message.success || typeof url !== "string") {
-        reject(new Error(`File URL request failed: ${JSON.stringify(message.error)}`));
-        return;
-      }
-      resolve(url);
-    });
-    session.send({ ...options, sessionId: session.sessionId, requestId, type });
-  });
-}
-
 const webModule = (path: string) => new URL(path, test.info().project.use.baseURL).href;
-async function bindBrowser(page: Page, relayUrl: string, proxyId: string, cloudflare = false) {
+async function bindBrowser(page: Page, relayUrl: string, proxyId: string) {
   return page.evaluateHandle(
-    async ([clientModule, wsModule, storeModule, relayUrl, proxyId, cloudflare]) => {
+    async ([clientModule, wsModule, relayUrl, proxyId]) => {
       const { RelayClient } = await import(clientModule);
       const { WebSocketManager } = await import(wsModule);
-      const { useAppStore } = await import(storeModule);
-      useAppStore.getState().setCloudflareFileTransferEnabled(cloudflare);
       const ws = new WebSocketManager();
       const client = new RelayClient(ws, crypto.randomUUID());
       ws.onStatusChange(
@@ -64,12 +36,23 @@ async function bindBrowser(page: Page, relayUrl: string, proxyId: string, cloudf
     [
       webModule("/src/services/relay-client.ts"),
       webModule("/src/services/websocket.ts"),
-      webModule("/src/stores/app-store.ts"),
       relayUrl,
       proxyId,
-      cloudflare,
     ] as const,
   );
+}
+
+async function prepareClientPage(page: Page, localRuntime: LocalRuntime) {
+  await page.goto(localRuntime.relayHttpUrl + "/health");
+  // The raw Relay page imports Vite modules without running its HTML preamble.
+  await page.evaluate(async (refreshModule) => {
+    const { injectIntoGlobalHook } = await import(refreshModule);
+    injectIntoGlobalHook(window);
+    Object.assign(window, {
+      $RefreshReg$: () => {},
+      $RefreshSig$: () => (type: unknown) => type,
+    });
+  }, webModule("/@react-refresh"));
 }
 
 async function openTerminal(page: Page, runtime: LocalRuntime, session: SessionViaRelay) {
@@ -87,6 +70,19 @@ async function openTerminal(page: Page, runtime: LocalRuntime, session: SessionV
     "data-connection-ready",
     "true",
   );
+}
+
+function observeFileRequests(page: Page) {
+  const requests: string[] = [];
+  page.on("websocket", (socket) =>
+    socket.on("framesent", ({ payload }) => {
+      if (typeof payload !== "string" || !payload.includes("remote_file_")) return;
+      const type = JSON.parse(payload).type;
+      if (type === "remote_file_url_request" || type === "remote_file_upload_url_request")
+        requests.push(type);
+    }),
+  );
+  return requests;
 }
 
 async function waitForDirectRoute(page: Page) {
@@ -113,16 +109,14 @@ async function openTerminalPreview(page: Page, session: SessionViaRelay, path: s
   await row.click({ position: { x: 30, y: 5 }, modifiers: ["Meta"], force: true });
 }
 
-async function writePreviewJpeg(page: Page, path: string, size: number) {
+async function writePreviewJpeg(page: Page, path: string) {
   const jpeg = await page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 24;
     canvas.height = 16;
     return canvas.toDataURL("image/jpeg").split(",")[1]!;
   });
-  const bytes = Buffer.alloc(size);
-  Buffer.from(jpeg, "base64").copy(bytes);
-  await writeFile(path, bytes);
+  await writeFile(path, Buffer.from(jpeg, "base64"));
 }
 
 const previewVideoFixture = new URL(
@@ -130,7 +124,7 @@ const previewVideoFixture = new URL(
   import.meta.url,
 );
 
-test("previews a terminal image over the warm LAN connection and falls back if setup fails", async ({
+test("previews a small terminal image over the warm WebRTC connection and falls back if setup fails", async ({
   localRuntime,
   page,
 }) => {
@@ -142,27 +136,39 @@ test("previews a terminal image over the warm LAN connection and falls back if s
   });
   const imagePath = join(localRuntime.profileHome, "overview.jpg");
   const requests: string[] = [];
-  let failDirect = false;
+  const fileRequests = observeFileRequests(page);
   try {
     await page.route("**/api/remote-files/*", async (route) => {
       const method = route.request().method();
       requests.push(method);
-      if (failDirect && method === "POST") await route.fulfill({ status: 503 });
-      else await route.continue();
+      await route.continue();
     });
     await openTerminal(page, localRuntime, session);
     await waitForDirectRoute(page);
-    await writePreviewJpeg(page, imagePath, 4_249_049);
+    await writePreviewJpeg(page, imagePath);
     const preview = page.locator('[data-slot="image-preview-img"]');
     const openImage = async () => {
       await openTerminalPreview(page, session, imagePath);
       await expect(preview).toHaveAttribute("data-loaded", "true");
     };
     await openImage();
-    expect(requests).toEqual(["POST"]);
+    expect(requests).toEqual([]);
+    expect(fileRequests).toEqual([]);
     await expect(preview).toHaveAttribute("src", /^blob:/);
     const source = await preview.getAttribute("src");
     expect(await preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24);
+    // Hot previews have no HTTP URL. The download action must still be enabled
+    // and deliver the original file through the same local peer.
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+    const [file] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator('[data-slot="image-preview-download"]').click(),
+    ]);
+    expect(await readFile(await file.path())).toEqual(await readFile(imagePath));
+    expect(new URL(file.url()).pathname).toMatch(/^\/api\/direct-downloads\//);
+    await file.delete();
+    expect(requests).toEqual([]);
+    expect(fileRequests).toEqual([]);
     await page.locator('[data-slot="image-preview-dialog"] [data-slot="dialog-close"]').click();
     await expect(preview).toHaveCount(0);
     expect(
@@ -176,10 +182,22 @@ test("previews a terminal image over the warm LAN connection and falls back if s
       ),
     ).toBe(false);
 
-    failDirect = true;
+    // Lose the first file ready while leaving the control channel healthy.
+    await page.evaluate(() => {
+      const create = RTCPeerConnection.prototype.createDataChannel;
+      RTCPeerConnection.prototype.createDataChannel = function (label, options) {
+        const data = create.call(this, label, options);
+        data.addEventListener("message", (event) => {
+          if (typeof event.data === "string" && JSON.parse(event.data).type === "ready")
+            event.stopImmediatePropagation();
+        });
+        return data;
+      };
+    });
     requests.length = 0;
     await openImage();
-    expect(requests).toEqual(["POST", "GET"]);
+    expect(requests).toEqual(["GET"]);
+    expect(fileRequests).toEqual(["remote_file_url_request"]);
     await expect(preview).toHaveAttribute("src", /^\/api\/remote-files\//);
   } finally {
     await session.terminate();
@@ -197,17 +215,13 @@ test("seeks a real video over LAN and resumes a partial video range over Relay",
     rows: 24,
   });
   const path = join(localRuntime.profileHome, "clip.mp4");
-  const requests: { method: string; start?: number; end?: number; range?: string }[] = [];
+  const requests: { method: string; range?: string }[] = [];
+  const fileRequests = observeFileRequests(page);
   try {
     await copyFile(previewVideoFixture, path);
     await page.route("**/api/remote-files/*", async (route) => {
       const request = route.request();
-      if (request.method() === "POST") {
-        const body = request.postDataJSON();
-        requests.push({ method: body.transport, start: body.range?.start, end: body.range?.end });
-      } else {
-        requests.push({ method: request.method(), range: request.headers().range });
-      }
+      requests.push({ method: request.method(), range: request.headers().range });
       await route.continue();
     });
     await openTerminal(page, localRuntime, session);
@@ -219,6 +233,25 @@ test("seeks a real video over LAN and resumes a partial video range over Relay",
     await expect
       .poll(() => video.evaluate((player: HTMLVideoElement) => player.duration))
       .toBeGreaterThan(40);
+    const headers = await video.evaluate(async (player: HTMLVideoElement) => {
+      const head = await fetch(player.src, { method: "HEAD", headers: { Range: "bytes=5-7" } });
+      const invalid = await fetch(player.src, { headers: { Range: "bytes=999999999-" } });
+      return {
+        status: head.status,
+        length: head.headers.get("Content-Length"),
+        range: head.headers.get("Content-Range"),
+        invalid: invalid.status,
+        total: invalid.headers.get("Content-Range"),
+      };
+    });
+    const size = (await stat(path)).size;
+    expect(headers).toEqual({
+      status: 200,
+      length: String(size),
+      range: null,
+      invalid: 416,
+      total: "bytes */" + size,
+    });
     await video.evaluate(async (player: HTMLVideoElement) => {
       player.currentTime = 33;
       await player.play();
@@ -227,8 +260,8 @@ test("seeks a real video over LAN and resumes a partial video range over Relay",
       .poll(() => video.evaluate((player: HTMLVideoElement) => player.currentTime))
       .toBeGreaterThan(33.1);
     await video.evaluate((player: HTMLVideoElement) => player.pause());
-    expect(requests.some((request) => request.method === "direct")).toBe(true);
-    expect(requests.every((request) => request.method === "direct")).toBe(true);
+    expect(requests).toEqual([]);
+    expect(fileRequests).toEqual([]);
 
     const start = 128;
     const end = 6_000_000;
@@ -265,121 +298,11 @@ test("seeks a real video over LAN and resumes a partial video range over Relay",
         .update((await readFile(path)).subarray(start, end + 1))
         .digest("hex"),
     );
-    expect(requests).toContainEqual({ method: "direct", start, end });
+    expect(fileRequests).toEqual(["remote_file_url_request"]);
     const fallback = requests.find(
       (request) => request.method === "GET" && request.range?.endsWith(`-${end}`),
     );
     expect(Number(fallback?.range?.match(/^bytes=(\d+)-/)?.[1])).toBeGreaterThan(start);
-  } finally {
-    await session.terminate();
-  }
-});
-
-test("previews an image and seeks video over public Cloudflare when LAN is unavailable", async ({
-  localRuntime,
-  page,
-}) => {
-  test.skip(
-    process.env.TEST_PUBLIC_FILE_TUNNEL !== "1",
-    "Requires cloudflared and a public Quick Tunnel",
-  );
-  test.setTimeout(150_000);
-  const session = await spawnSessionViaRelay(localRuntime, {
-    kind: "terminal",
-    mode: "pty",
-    cols: 80,
-    rows: 24,
-  });
-  const imagePath = join(localRuntime.profileHome, "overview.jpg");
-  const smallImagePath = join(localRuntime.profileHome, "small.jpg");
-  const videoPath = join(localRuntime.profileHome, "clip.mp4");
-  const relayRequests: string[] = [];
-  const cloudflareReads: Array<{ type: string; range: string }> = [];
-  try {
-    await page.addInitScript(() =>
-      localStorage.setItem("dev_anywhere_cloudflareFileTransferEnabled", "1"),
-    );
-    await page.routeWebSocket("**/client", (client) => {
-      const server = client.connectToServer();
-      client.onMessage((raw) => {
-        if (typeof raw === "string" && JSON.parse(raw).type === "remote_file_peer_start") return;
-        server.send(raw);
-      });
-    });
-    page.on("request", (request) => {
-      if (new URL(request.url()).pathname.startsWith("/api/remote-files/"))
-        relayRequests.push(request.method());
-    });
-    page.on("response", (response) => {
-      if (
-        response.ok() &&
-        new URL(response.url()).hostname.endsWith(".trycloudflare.com") &&
-        response.request().method() === "GET"
-      ) {
-        cloudflareReads.push({
-          type: response.headers()["content-type"] ?? "",
-          range: response.headers()["content-range"] ?? "",
-        });
-      }
-    });
-    await openTerminal(page, localRuntime, session);
-    await page.waitForFunction(
-      () => {
-        const runtime = (
-          window as typeof window & {
-            __devAnywhereRelayRuntime?: {
-              relayClientRef?: { fileTunnel: { readyOrigin: string | null } };
-            };
-          }
-        ).__devAnywhereRelayRuntime;
-        return !!runtime?.relayClientRef?.fileTunnel.readyOrigin;
-      },
-      undefined,
-      { timeout: 110_000 },
-    );
-
-    await writePreviewJpeg(page, smallImagePath, 4_000_000);
-    await openTerminalPreview(page, session, smallImagePath);
-    await expect(page.locator('[data-slot="image-preview-img"]')).toHaveAttribute(
-      "data-loaded",
-      "true",
-    );
-    expect(relayRequests).toEqual(["GET"]);
-    expect(cloudflareReads).toEqual([]);
-    await page.locator('[data-slot="image-preview-dialog"] [data-slot="dialog-close"]').click();
-
-    await writePreviewJpeg(page, imagePath, 4_249_049);
-    await openTerminalPreview(page, session, imagePath);
-    await expect(page.locator('[data-slot="image-preview-img"]')).toHaveAttribute(
-      "data-loaded",
-      "true",
-      { timeout: 45_000 },
-    );
-    expect(cloudflareReads.some((read) => read.type.startsWith("image/jpeg"))).toBe(true);
-    await page.locator('[data-slot="image-preview-dialog"] [data-slot="dialog-close"]').click();
-
-    await copyFile(previewVideoFixture, videoPath);
-    await openTerminalPreview(page, session, videoPath);
-    const video = page.locator('[data-slot="video-preview-player"]');
-    await expect(video).toHaveAttribute("src", /^https:\/\/[\w-]+\.trycloudflare\.com\/files\//);
-    await expect
-      .poll(() => video.evaluate((player: HTMLVideoElement) => player.duration), {
-        timeout: 20_000,
-      })
-      .toBeGreaterThan(40);
-    await video.evaluate(async (player: HTMLVideoElement) => {
-      player.currentTime = 33;
-      await player.play();
-    });
-    await expect
-      .poll(() => video.evaluate((player: HTMLVideoElement) => player.currentTime))
-      .toBeGreaterThan(33.1);
-    expect(
-      cloudflareReads.some(
-        (read) => read.type.startsWith("video/mp4") && read.range.startsWith("bytes "),
-      ),
-    ).toBe(true);
-    expect(relayRequests).toEqual(["GET", "POST", "POST"]);
   } finally {
     await session.terminate();
   }
@@ -403,6 +326,7 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
     resumeUpload = resolve;
   });
   let uploadedPath: string | undefined;
+  let savedBeforeLoss: string | undefined;
   try {
     await page.routeWebSocket("**/client", (ws) => {
       const server = ws.connectToServer();
@@ -422,8 +346,28 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
         server.send(raw);
       });
     });
-    await page.route("**/api/remote-uploads/*", async (route) => {
+    const offsets: number[] = [];
+    let statusChecks = 0;
+    await page.route("**/api/remote-uploads/**", async (route) => {
       await allowUpload;
+      const request = route.request();
+      if (request.method() === "GET") statusChecks++;
+      if (request.method() === "PUT") {
+        offsets.push(Number(request.headers()["upload-offset"]));
+        if (offsets.length === 1) {
+          // The Proxy wrote the entire first chunk, but the browser never saw its receipt.
+          const ack = await route.fetch();
+          expect((await ack.json()).offset).toBe(256 * 1024);
+          await route.abort("failed");
+          return;
+        }
+      }
+      if (request.url().endsWith("/finish") && !savedBeforeLoss) {
+        const committed = await route.fetch();
+        savedBeforeLoss = (await committed.json()).path;
+        await route.abort("failed");
+        return;
+      }
       await route.continue();
     });
     await page.goto(localRuntime.relayHttpUrl + "/#/");
@@ -461,10 +405,15 @@ test("keeps terminal input and echo live while a large Relay upload is active", 
     const success = page.getByText(`已上传 ${fileName}`, { exact: true });
     await expect(success).toBeVisible({ timeout: 90_000 });
     await expect.poll(() => uploadedPath).toMatch(/\/up-[\w-]+\.bin$/);
-    expect(await readFile(uploadedPath!)).toEqual(payload);
+    expect(offsets.slice(0, 2)).toEqual([0, 256 * 1024]);
+    expect(statusChecks).toBe(2);
+    expect(uploadedPath).toBe(savedBeforeLoss);
+    expect((await readFile(uploadedPath!)).equals(payload)).toBe(true);
   } finally {
     resumeUpload();
-    if (uploadedPath) await unlink(uploadedPath).catch(() => undefined);
+    for (const path of new Set([uploadedPath, savedBeforeLoss])) {
+      if (path) await unlink(path).catch(() => undefined);
+    }
     await session.terminate();
   }
 });
@@ -481,7 +430,7 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
     rows: 24,
   });
   const routes: string[] = [];
-  const peerIds = new Set<string>();
+  const fileRequests: string[] = [];
   const outputs = new Set<string>();
   const bytes = 24 * 1024 * 1024;
   let blockProbes = true;
@@ -498,33 +447,32 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
             probes++;
             if (blockProbes) return;
           }
-          if (message.type === "remote_file_peer_answer") sentAnswers.push(message.requestId);
+          if (message.type === "remote_file_peer_answer") sentAnswers.push(message.peerId);
+          if (
+            message.type === "remote_file_url_request" ||
+            message.type === "remote_file_upload_url_request"
+          )
+            fileRequests.push(message.type);
         }
         server.send(raw);
       });
       server.onMessage((raw) => {
         if (typeof raw === "string") {
           const message = JSON.parse(raw);
-          if (message.type === "remote_file_peer_offer") receivedOffers.push(message.requestId);
+          if (message.type === "remote_file_peer_offer") receivedOffers.push(message.peerId);
         }
         ws.send(raw);
       });
     });
-    await page.goto(localRuntime.relayHttpUrl + "/health");
-    // The raw Relay page imports Vite modules without running its HTML preamble.
-    await page.evaluate(async (refreshModule) => {
-      const { injectIntoGlobalHook } = await import(refreshModule);
-      injectIntoGlobalHook(window);
-      Object.assign(window, {
-        $RefreshReg$: () => {},
-        $RefreshSig$: () => (type: unknown) => type,
-      });
-    }, webModule("/@react-refresh"));
+    await prepareClientPage(page, localRuntime);
     page.on("request", (request) => {
       if (!/\/api\/remote-(uploads|files)\//.test(request.url())) return;
       if (request.method() === "GET") return; // Native downloads can run outside the page request events.
+      if (request.url().endsWith("/finish")) {
+        routes.push("finish");
+        return;
+      }
       routes.push(request.method());
-      if (request.method() === "POST") peerIds.add(request.postDataJSON().peerId);
     });
     const client = await bindBrowser(page, localRuntime.relayUrl, session.proxyId);
     const upload = (size: number, name: string, cancel = false, roam = false) =>
@@ -579,30 +527,44 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
       await navigator.serviceWorker.ready;
     });
     await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
-    const [relayDownload] = await Promise.all([
-      page.waitForEvent("download"),
-      client.evaluate(
-        async (relay, { module, sessionId, path }) => {
-          const { triggerFileDownload } = await import(module);
-          return triggerFileDownload({ relay, sessionId, path });
-        },
-        {
-          module: webModule("/src/lib/file-download-trigger.ts"),
-          sessionId: session.sessionId,
-          path: first,
-        },
-      ),
-    ]);
+    const downloadPath = (path: string) =>
+      Promise.all([
+        page.waitForEvent("download"),
+        client.evaluate(
+          async (relay, { module, sessionId, path }) => {
+            const { triggerFileDownload } = await import(module);
+            return triggerFileDownload({ relay, sessionId, path });
+          },
+          {
+            module: webModule("/src/lib/file-download-trigger.ts"),
+            sessionId: session.sessionId,
+            path,
+          },
+        ),
+      ]);
+    const [relayDownload] = await downloadPath(first);
     expect(await readFile(await relayDownload.path())).toEqual(Buffer.alloc(128 * 1024, 137));
     expect(new URL(relayDownload.url()).pathname).toMatch(/^\/api\/remote-files\//);
     await relayDownload.delete();
-    expect(routes).toEqual(["PUT"]);
+    expect(routes).toEqual(["PUT", "finish"]);
     expect(probes).toBe(1);
+    expect(fileRequests).toEqual(["remote_file_upload_url_request", "remote_file_url_request"]);
+    fileRequests.length = 0;
     blockProbes = false;
     await changeNetwork();
     await expect.poll(() => client.evaluate((c) => c.fileDirect.ready)).toBe(true);
     expect(receivedOffers).toHaveLength(1);
     expect(sentAnswers).toEqual(receivedOffers);
+
+    const empty = await upload(0, "empty.bin");
+    if (empty.path) outputs.add(empty.path);
+    expect(empty.modes).toEqual(["direct"]);
+    const [emptyDownload, result] = await downloadPath(empty.path!);
+    expect(result.ok).toBe(true);
+    expect(new URL(emptyDownload.url()).pathname).toMatch(/^\/api\/direct-downloads\//);
+    expect(await readFile(await emptyDownload.path())).toHaveLength(0);
+    await emptyDownload.delete();
+    expect(fileRequests).toEqual([]);
 
     const sent = await upload(bytes, "large.bin");
     if (sent.path) outputs.add(sent.path);
@@ -618,12 +580,13 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
         async (client, { source, destination, sessionId, path, cancel }) => {
           const { downloadFileDirect } = await import(source);
           const { openDirectDownloadDestination } = await import(destination);
-          const { url } = await client.requestRemoteFileUrl(sessionId, path, "download");
+          const { direct } = await client.requestRemoteFileUrl(sessionId, path, "download");
           const controller = new AbortController();
+          if (cancel) Object.assign(window, { cancelDirectDownload: () => controller.abort() });
           try {
             return await downloadFileDirect(
               client.fileDirect,
-              url,
+              direct,
               (size: number) =>
                 openDirectDownloadDestination(
                   navigator.serviceWorker.controller!,
@@ -631,12 +594,7 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
                   size,
                   controller.signal,
                 ),
-              {
-                signal: controller.signal,
-                onProgress: (n: number) => {
-                  if (cancel && n >= 1024 * 1024) controller.abort();
-                },
-              },
+              { signal: controller.signal },
             );
           } catch (error) {
             if (controller.signal.aborted) return "aborted";
@@ -660,7 +618,12 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
     ).toBe(expected);
     await file.delete();
     const [cancelled, aborted] = await Promise.all([
-      page.waitForEvent("download"),
+      // A whole credit window may be queued before Chromium exposes a download.
+      // Cancel only after the browser has actually taken ownership.
+      page.waitForEvent("download").then(async (download) => {
+        await page.evaluate(() => Reflect.get(window, "cancelDirectDownload")());
+        return download;
+      }),
       startDownload(true),
     ]);
     expect(aborted).toBe("aborted");
@@ -674,8 +637,8 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
         ),
       )
       .toEqual([]);
-    expect(routes).toEqual(["PUT", "POST", "POST", "POST", "POST"]);
-    expect(peerIds.size).toBe(1);
+    expect(routes).toEqual(["PUT", "finish"]);
+    expect(fileRequests).toEqual([]);
     expect(probes).toBe(2);
 
     blockProbes = true;
@@ -687,185 +650,251 @@ test("reuses a warm LAN peer and starts files immediately while a replacement is
         .update(await readFile(moving.path!))
         .digest("hex"),
     ).toBe(expected);
-    expect(await client.evaluate((c) => c.fileDirect.ready)).toBe(false);
+    // A network change with a healthy control pong must preserve the active peer.
+    expect(await client.evaluate((c) => c.fileDirect.ready)).toBe(true);
+    expect(fileRequests).toEqual([]);
+    await page.evaluate(() => {
+      const send = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (value) {
+        if (typeof value === "string" && value.includes('"type":"ping"')) return;
+        Reflect.apply(send, this, [value]);
+      };
+    });
+    await changeNetwork();
+    await expect.poll(() => client.evaluate((c) => c.fileDirect.ready)).toBe(false);
     await expectRelay();
-    expect(routes.at(-1)).toBe("PUT");
+    expect(routes.slice(-2)).toEqual(["PUT", "finish"]);
   } finally {
     for (const path of outputs) await unlink(path);
     await session.terminate();
   }
 });
 
-test("uploads and downloads the same file through a public Cloudflare file tunnel", async ({
+test("takes over a half-open direct upload, resumes the written prefix and recovers a missing receipt", async ({
   localRuntime,
   page,
 }) => {
-  test.skip(
-    process.env.TEST_PUBLIC_FILE_TUNNEL !== "1",
-    "Requires cloudflared and a public Quick Tunnel",
-  );
-  test.setTimeout(360_000);
   const session = await spawnSessionViaRelay(localRuntime, {
     kind: "terminal",
     mode: "pty",
     cols: 80,
     rows: 24,
   });
-  const negotiatedOrigins: string[] = [];
-  const transfers = new Map<string, Response>();
-  page.on("response", (response) => {
-    const url = new URL(response.url());
-    const method = response.request().method();
-    if (
-      response.ok() &&
-      url.pathname.startsWith("/files/") &&
-      (method === "GET" || (method === "POST" && url.searchParams.has("offset")))
-    ) {
-      transfers.set(method, response);
-    }
-  });
-  const source = Buffer.alloc(2 * 1024 * 1024, 137);
-  let path: string | undefined;
+  const outputs = new Set<string>();
   try {
-    await page.route(/\/api\/remote-(files|uploads)\//, async (route) => {
-      expect(route.request().method()).toBe("POST");
-      const url = new URL(new URL(route.request().url()).pathname, localRuntime.relayHttpUrl);
-      const response = await route.fetch({ url: url.href, timeout: 65_000 });
-      expect(response.ok()).toBe(true);
-      negotiatedOrigins.push(new URL((await response.json()).url).origin);
-      await route.fulfill({ response });
+    await prepareClientPage(page, localRuntime);
+    const client = await bindBrowser(page, localRuntime.relayUrl, session.proxyId);
+    const statuses: number[] = [];
+    const offsets: number[] = [];
+    page.on("response", (response) => {
+      if (!response.url().includes("/api/remote-uploads/")) return;
+      statuses.push(response.status());
+      if (response.request().method() === "PUT")
+        offsets.push(Number(response.request().headers()["upload-offset"]));
     });
-    // Use the real Relay origin for the browser WebSocket, as a deployed client does.
-    await page.goto(localRuntime.relayHttpUrl + "/health");
-    const browserClient = await bindBrowser(page, localRuntime.relayUrl, session.proxyId, true);
-    await expect
-      .poll(() => browserClient.evaluate((c) => c.fileTunnel.readyOrigin), {
-        timeout: 180_000,
-        intervals: [1_000],
-        message: "Browser must verify the public route before the first file",
-      })
-      .toBeTruthy();
-    const readyOrigin: string = await browserClient.evaluate((c) => c.fileTunnel.readyOrigin);
-    expect(negotiatedOrigins).toEqual([]);
-
-    const upload = await requestFileUrl(session, "remote_file_upload_url_request", {
-      kind: "file",
-      fileName: "file.bin",
-      mimeType: "application/octet-stream",
-      size: source.length,
-    });
-    path = await page.evaluate(
-      async ([moduleUrl, uploadUrl, size, origin]) => {
-        const { uploadFileViaCloudflare } = await import(moduleUrl);
-        return uploadFileViaCloudflare(
-          uploadUrl,
-          new File([new Uint8Array(size).fill(137)], "file.bin"),
-          undefined,
-          origin,
-        );
-      },
-      [
-        webModule("/src/lib/cloudflare-file-transfer.ts"),
-        upload,
-        source.length,
-        readyOrigin,
-      ] as const,
-    );
-    expect(path).toBeTruthy();
-    expect((await readFile(path!)).equals(source)).toBe(true);
-    const download = await requestFileUrl(session, "remote_file_url_request", {
-      path,
-      disposition: "download",
-    });
-    const [file] = await Promise.all([
-      page.waitForEvent("download"),
-      page.evaluate(
-        async ([moduleUrl, destinationModule, downloadUrl, origin]) => {
-          const { cloudflareDownloadUrl } = await import(moduleUrl);
-          const { downloadFromUrl } = await import(destinationModule);
-          const url = await cloudflareDownloadUrl(
-            downloadUrl,
-            new AbortController().signal,
-            origin,
-          );
-          if (!url) throw new Error("Cloudflare download is unreachable");
-          downloadFromUrl(url, "file.bin");
+    for (const failure of ["ready", "partial", "saved"] as const) {
+      await expect.poll(() => client.evaluate((c) => c.fileDirect.ready)).toBe(true);
+      offsets.length = 0;
+      statuses.length = 0;
+      const size = failure === "partial" ? 6 * 1024 * 1024 : 64 * 1024;
+      const result = await client.evaluate(
+        async (client, { sessionId, size, failure }) => {
+          const create = RTCPeerConnection.prototype.createDataChannel;
+          const send = WebSocket.prototype.send;
+          const started = performance.now();
+          let fallbackMs = 0;
+          let cut = false;
+          const modes: string[] = [];
+          const progress: number[] = [];
+          try {
+            WebSocket.prototype.send = function (value) {
+              if (typeof value === "string" && value.includes("remote_file_upload_url_request"))
+                fallbackMs = performance.now() - started;
+              return send.call(this, value);
+            };
+            RTCPeerConnection.prototype.createDataChannel = function (label, options) {
+              const data = create.call(this, label, options);
+              // Deliberately lose SCTP close so the Proxy still holds its writer on takeover.
+              data.close = () => {};
+              data.addEventListener("message", (event) => {
+                if (typeof event.data !== "string" || JSON.parse(event.data).type !== failure)
+                  return;
+                cut = true;
+                event.stopImmediatePropagation();
+                if (failure === "saved") data.dispatchEvent(new Event("close"));
+              });
+              return data;
+            };
+            const result = await client.uploadFile(
+              sessionId,
+              new File([new Uint8Array(size).fill(93)], "takeover.bin"),
+              {
+                onTransport: (mode: string) => modes.push(mode),
+                onProgress: (written: number) => {
+                  progress.push(written);
+                  if (failure === "partial" && !cut && written >= 256 * 1024) {
+                    cut = true;
+                    throw new Error("simulated direct interruption");
+                  }
+                },
+              },
+            );
+            return { path: result.path as string, modes, cut, fallbackMs, progress };
+          } finally {
+            RTCPeerConnection.prototype.createDataChannel = create;
+            WebSocket.prototype.send = send;
+          }
         },
-        [
-          webModule("/src/lib/cloudflare-file-transfer.ts"),
-          webModule("/src/lib/direct-download-destination.ts"),
-          download,
-          readyOrigin,
-        ] as const,
+        { sessionId: session.sessionId, size, failure },
+      );
+      if (result.path) outputs.add(result.path);
+      expect(result.cut).toBe(true);
+      expect(result.modes).toEqual(failure === "ready" ? ["relay"] : ["direct", "relay"]);
+      expect((await readFile(result.path)).equals(Buffer.alloc(size, 93))).toBe(true);
+      expect(result.progress.at(-1)).toBe(size);
+      expect(result.progress.filter((n) => n === size)).toHaveLength(1);
+      expect(statuses.length).toBeGreaterThan(0);
+      expect(statuses.every((status) => status === 200)).toBe(true);
+      if (failure === "ready") {
+        expect(result.fallbackMs).toBeGreaterThanOrEqual(800);
+        expect(result.fallbackMs).toBeLessThanOrEqual(1_000);
+        expect(offsets[0]).toBe(0);
+      } else if (failure === "partial") expect(offsets[0]).toBeGreaterThanOrEqual(256 * 1024);
+      else expect(offsets).toEqual([]);
+      console.log("direct recovery", failure, {
+        fallbackMs: Math.round(result.fallbackMs),
+        offset: offsets[0],
+        statuses,
+      });
+    }
+    // Issue a new binding on the wire without resetting the browser's old peer.
+    // Only an active Relay -> Proxy revocation can terminate the pending stream.
+    const path = [...outputs][0]!;
+    const revoked = await client.evaluate(
+      async (client, { sessionId, path, proxyId }) => {
+        const { direct } = await client.requestRemoteFileUrl(sessionId, path, "download");
+        const route = client.fileDirect;
+        const stream = await route.open(sessionId, {
+          direction: "download",
+          path: direct.path,
+          version: direct.version,
+        });
+        if (!stream) throw new Error("Expected a direct stream");
+        const start = performance.now();
+        client.sendControl({ type: "proxy_select", proxyId, requestId: crypto.randomUUID() });
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("revocation timeout")), 2_000);
+          stream.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return {
+          ms: Math.round(performance.now() - start),
+          stale: !!(await route.metadata(sessionId, path)),
+        };
+      },
+      { sessionId: session.sessionId, path, proxyId: session.proxyId },
+    );
+    console.log("direct revoke", revoked);
+    expect(revoked.stale).toBe(false);
+    expect(revoked.ms).toBeLessThan(1_000);
+  } finally {
+    for (const path of outputs) await unlink(path).catch(() => undefined);
+    await session.terminate();
+  }
+});
+
+test("continues a browser-owned download in place and rejects an obsolete version on the same URL", async ({
+  localRuntime,
+  page,
+}) => {
+  const session = await spawnSessionViaRelay(localRuntime, {
+    kind: "terminal",
+    mode: "pty",
+    cols: 80,
+    rows: 24,
+  });
+  const path = join(localRuntime.profileHome, "resume.bin");
+  const bytes = randomBytes(6 * 1024 * 1024 + 17);
+  const requests = observeFileRequests(page);
+  const ranges: string[] = [];
+  const downloads: string[] = [];
+  let url = "";
+  try {
+    await writeFile(path, bytes);
+    await prepareClientPage(page, localRuntime);
+    const client = await bindBrowser(page, localRuntime.relayUrl, session.proxyId);
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.register("/direct-download-sw.js");
+      await navigator.serviceWorker.ready;
+    });
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+    await expect.poll(() => client.evaluate((c) => c.fileDirect.ready)).toBe(true);
+    page.on("download", (file) => downloads.push(new URL(file.url()).pathname));
+    page.on("request", (request) => {
+      if (!request.url().includes("/api/remote-files/")) return;
+      url = request.url();
+      ranges.push(request.headers().range ?? "");
+    });
+    const [file, result] = await Promise.all([
+      page.waitForEvent("download"),
+      client.evaluate(
+        async (relay, { module, sessionId, path }) => {
+          const { triggerFileDownload } = await import(module);
+          const create = RTCPeerConnection.prototype.createDataChannel;
+          let received = 0;
+          try {
+            RTCPeerConnection.prototype.createDataChannel = function (label, options) {
+              const channel = create.call(this, label, options);
+              channel.addEventListener("message", (event) => {
+                if (typeof event.data === "string") return;
+                if (received >= 512 * 1024) {
+                  event.stopImmediatePropagation();
+                  channel.dispatchEvent(new Event("close"));
+                  return;
+                }
+                received += event.data.byteLength;
+              });
+              return channel;
+            };
+            return await triggerFileDownload({ relay, sessionId, path });
+          } finally {
+            RTCPeerConnection.prototype.createDataChannel = create;
+          }
+        },
+        {
+          module: webModule("/src/lib/file-download-trigger.ts"),
+          sessionId: session.sessionId,
+          path,
+        },
       ),
     ]);
-    expect((await readFile(await file.path())).equals(source)).toBe(true);
-    expect(negotiatedOrigins).toEqual([readyOrigin, readyOrigin]);
-    for (const method of ["POST", "GET"]) {
-      const transfer = transfers.get(method);
-      expect(transfer, `Missing public file ${method}`).toBeDefined();
-      expect(new URL(transfer!.url()).origin).toBe(readyOrigin);
-      const peer = await transfer!.serverAddr();
-      expect(peer?.port, "The browser must reach the public HTTPS endpoint").toBe(443);
-      expect(peer!.ipAddress, "The file transfer must bypass the local proxy").not.toMatch(
-        /^(?:127\.|\[?::1\]?$|\[?::ffff:127\.)/i,
-      );
-    }
+    expect(result.ok).toBe(true);
+    expect(downloads).toEqual([expect.stringMatching(/^\/api\/direct-downloads\//)]);
+    expect(requests).toEqual(["remote_file_url_request"]);
+    expect(ranges).toHaveLength(1);
+    const offset = Number(ranges[0]?.match(/^bytes=(\d+)-/)?.[1]);
+    expect(offset).toBeGreaterThan(0);
+    expect(offset).toBeLessThanOrEqual(512 * 1024);
+    expect(ranges[0]).toBe("bytes=" + offset + "-" + (bytes.length - 1));
+    expect((await readFile(await file.path())).equals(bytes)).toBe(true);
     await file.delete();
-
-    // Let the first chunk reach the real origin, then lose the public connection.
-    // The remaining control connection must clean the partial before the Relay PUT.
-    await page.unroute(/\/api\/remote-(files|uploads)\//);
-    const ext = randomBytes(3).toString("hex");
-    const fileName = "fallback." + ext;
-    const partials = async () =>
-      (await readdir(join(tmpdir(), "dev-anywhere"))).filter((name) =>
-        name.endsWith("." + ext + ".part"),
-      );
-    let beforeReset: string[] | undefined;
-    let beforeRetry: string[] | undefined;
-    const chunkBytes = 8 * 1024 * 1024;
-    await page.route(
-      (url) => url.origin === readyOrigin && url.search === "?offset=" + chunkBytes,
-      async (route) => {
-        beforeReset = await partials();
-        await route.abort("connectionreset");
-      },
-    );
-    await page.route("**/api/remote-uploads/*", async (route) => {
-      const req = route.request();
-      if (req.method() === "POST" && req.postDataJSON()?.transport === "direct") {
-        await route.fulfill({ status: 503, body: "{}" });
-        return;
-      }
-      if (req.method() === "PUT") beforeRetry = await partials();
-      await route.continue();
+    // The URL was minted before the file changed. Its version must be checked
+    // again when each Range is opened, even on a same-length file.
+    await utimes(path, 1, 1);
+    const stale = await page.request.get(url, { headers: { Range: "bytes=1-31" } });
+    expect(stale.status()).toBe(409);
+    console.log("direct download recovery", {
+      offset,
+      downloads: downloads.length,
+      stale: stale.status(),
     });
-    const fallback = await browserClient.evaluate(
-      async (client, { sessionId, size, fileName }) => {
-        const modes: string[] = [];
-        const result = await client.uploadFile(
-          sessionId,
-          new File([new Uint8Array(size).fill(92)], fileName),
-          {
-            onTransport: (mode: string) => modes.push(mode),
-          },
-        );
-        return { ...result, modes };
-      },
-      { sessionId: session.sessionId, size: chunkBytes + 1, fileName },
-    );
-    try {
-      expect(fallback.modes).toEqual(["cloudflare", "relay"]);
-      expect(beforeReset).toHaveLength(1);
-      expect(beforeRetry).toEqual([]);
-      expect(fallback.success).toBe(true);
-      expect((await readFile(fallback.path)).equals(Buffer.alloc(chunkBytes + 1, 92))).toBe(true);
-    } finally {
-      if (fallback.path) await unlink(fallback.path);
-    }
   } finally {
-    if (path) await unlink(path);
     await session.terminate();
   }
 });

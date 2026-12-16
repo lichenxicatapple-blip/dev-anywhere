@@ -168,29 +168,35 @@ describe("Proxy upgrade bootstrap", () => {
     },
   );
 
-  it("tells a newer Proxy that the Relay is outdated without sending business traffic", async () => {
-    const proxy = connectProxy();
-    await waitForOpen(proxy);
-    const messages: string[] = [];
-    proxy.on("message", (data) => messages.push(data.toString()));
-    const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
-      proxy.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
-    });
+  it.each([
+    [1, "proxy_outdated"],
+    [RELAY_CONTROL_PROTOCOL_VERSION + 1, "relay_outdated"],
+  ] as const)(
+    "rejects Proxy protocol %i with %s before routing business traffic",
+    async (protocolVersion, reason) => {
+      const proxy = connectProxy();
+      await waitForOpen(proxy);
+      const messages: string[] = [];
+      proxy.on("message", (data) => messages.push(data.toString()));
+      const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
+        proxy.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
 
-    proxy.send(
-      JSON.stringify({
-        type: "proxy_register",
-        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION + 1,
-        proxyId: "newer-proxy",
-        proxyVersion: "0.10.0",
-      }),
-    );
+      proxy.send(
+        JSON.stringify({
+          type: "proxy_register",
+          protocolVersion,
+          proxyId: "incompatible-proxy",
+          proxyVersion: "0.10.0",
+        }),
+      );
 
-    await expect(closePromise).resolves.toEqual({
-      code: RelayCloseCode.PROXY_PROTOCOL_REJECTED,
-      reason: "relay_outdated",
-    });
-    expect(messages).toEqual([]);
-    expect(relay.registry.hasProxy("newer-proxy")).toBe(false);
-  });
+      await expect(closePromise).resolves.toEqual({
+        code: RelayCloseCode.PROXY_PROTOCOL_REJECTED,
+        reason,
+      });
+      expect(messages).toEqual([]);
+      expect(relay.registry.hasProxy("incompatible-proxy")).toBe(false);
+    },
+  );
 });

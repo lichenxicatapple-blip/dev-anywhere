@@ -1,11 +1,10 @@
 import type { RelayClient } from "@/services/relay-client";
-import { cloudflareDownloadUrl } from "./cloudflare-file-transfer";
 import { toast } from "@/components/toast";
 import { describeControlError } from "./control-error-message";
 import { requestRemoteFileUrlWithFallback } from "./remote-file-url";
 import { downloadFileDirect } from "./direct-file-transfer";
 import { downloadFromUrl, openDirectDownloadDestination } from "./direct-download-destination";
-import { transferFile } from "./file-transfer-routes";
+import { isTransferAbort, transferFile } from "./file-transfer-routes";
 
 type DownloadOpts = {
   relay: RelayClient;
@@ -33,7 +32,8 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
     "download",
     opts.fallbackPath,
   );
-  if (!resp.success || !resp.url) {
+  const direct = resp.direct;
+  if (!resp.success || (!resp.url && !(direct && resp.relayUrl))) {
     const reason = describeControlError({
       errorCode: resp.errorCode,
       rawError: resp.error,
@@ -58,47 +58,37 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
     const action = { label: "取消", onClick: () => controller.abort() };
     toastId ??= toast.loading(`正在下载 ${fileName}`, { id: opts.toastId, action });
   };
-  const relayUrl = resp.url;
-  let started = false;
+  const relayUrl = resp.relayUrl ?? (async () => resp.url!);
   try {
-    return await transferFile<DownloadResult>(opts.relay, resp.size, {
+    return await transferFile<DownloadResult>(opts.relay, {
       signal: controller.signal,
-      direct: worker
-        ? async (route) => {
-            startToast();
-            try {
+      direct:
+        worker && direct
+          ? async (route, onCommit) => {
+              startToast();
               const received = await downloadFileDirect(
                 route,
-                relayUrl,
-                async (size, signal) => {
+                direct,
+                async (size) => {
                   const destination = await openDirectDownloadDestination(
                     worker,
                     fileName,
                     size,
-                    signal,
+                    controller.signal,
+                    () => controller.abort(),
                   );
-                  started = true;
+                  onCommit();
                   return destination;
                 },
-                { signal: controller.signal, allowLanDownload: true },
+                { signal: controller.signal, resumeUrl: relayUrl },
               );
               if (received) return { ok: true, path };
-            } catch (error) {
-              // The browser already owns this download. A retry would start a second file.
-              if (started || (error instanceof Error && error.name === "AbortError")) throw error;
             }
-          }
-        : undefined,
-      cloudflare: async (origin) => {
-        startToast();
-        const url = await cloudflareDownloadUrl(relayUrl, controller.signal, origin);
-        if (!url) return;
+          : undefined,
+      relay: async () => {
+        const url = await relayUrl();
         controller.signal.throwIfAborted();
         downloadFromUrl(url, fileName);
-        return { ok: true, path };
-      },
-      relay: () => {
-        downloadFromUrl(relayUrl, fileName);
         console.debug("[file-download] ok", {
           sessionId: opts.sessionId,
           path,
@@ -109,7 +99,7 @@ export async function triggerFileDownload(opts: DownloadOpts): Promise<DownloadR
       },
     });
   } catch (error) {
-    if (controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+    if (controller.signal.aborted || isTransferAbort(error)) {
       return { ok: false, cancelled: true };
     }
     return {
