@@ -8,20 +8,13 @@
 // 只要历史非空就提供 "继续上次对话" 的入口, 空态仅在 active=0 && history=0 时出现
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { useNavigate, useMatch } from "react-router";
-import {
-  ArrowLeft,
-  Bot,
-  ChevronRight,
-  Loader2,
-  MonitorSmartphone,
-  PlusCircle,
-  Terminal,
-} from "lucide-react";
+import { ArrowLeft, Bot, Loader2, MonitorSmartphone, PlusCircle, Terminal } from "lucide-react";
 import { useVoicePilotControls } from "@/voice/voice-pilot-context";
 import { useSessionStore } from "@/stores/session-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useAppStore } from "@/stores/app-store";
 import { Button } from "@/components/ui/button";
+import { CollapsibleSection } from "@/components/ui/collapsible-section";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -35,8 +28,7 @@ import {
 import { EmptyState } from "@/components/shell/empty-state";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, TerminalShell, TerminalShellOption } from "@dev-anywhere/shared";
-import { compareProvider, providerLabel, type SessionProvider } from "@/lib/session-provider";
-import { AgentProviderIcon } from "./agent-provider-icon";
+import { ActiveSessionList } from "./active-session-list";
 import { SessionRow } from "./session-row";
 import { SessionSectionHeading } from "./session-section-heading";
 import { TerminalShellIcon } from "./terminal-shell-icon";
@@ -67,7 +59,8 @@ export function SessionList({ layout }: SessionListProps) {
   const chatMatch = useMatch("/chat/:id");
   const activeSessionId = chatMatch?.params.id ?? null;
   const voice = useVoicePilotControls();
-  const hasProxy = useAppStore((s) => !!s.selectedProxyId);
+  const selectedProxyId = useAppStore((s) => s.selectedProxyId);
+  const hasProxy = !!selectedProxyId;
   const proxyListLoaded = useAppStore((s) => s.proxyListLoaded);
   const proxySwitchTarget = useAppStore((s) => s.proxySwitchTarget);
   const loadingProxyName = useSessionStore((s) => s.loadingProxyName);
@@ -84,16 +77,17 @@ export function SessionList({ layout }: SessionListProps) {
   const [pendingRename, setPendingRename] = useState<SessionInfo | null>(null);
   const [pendingTermination, setPendingTermination] = useState<SessionInfo | null>(null);
   const { creatingTerminal, creatingShell, createTerminal } = useTerminalCreator();
-  const [activeExpanded, setActiveExpanded] = useState(true);
   const [terminalExpanded, setTerminalExpanded] = useState(true);
-  const [collapsedActiveProviders, setCollapsedActiveProviders] = useState<Set<SessionProvider>>(
-    new Set(),
-  );
-  // 每分钟推一次 now，让活跃/历史会话里的相对时间跟着走；store 不动也能滚
+  // Keep relative times current every minute and on tab return.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(id);
+    const refresh = () => setNow(Date.now());
+    const timer = setInterval(refresh, 60_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, []);
 
   function handleRowClick(sessionId: string, mode: "pty" | "json") {
@@ -138,15 +132,6 @@ export function SessionList({ layout }: SessionListProps) {
     }
     renameSession(sessionId, result.name ?? name);
     toast.success("已重命名会话");
-  }
-
-  function toggleActiveProvider(provider: SessionProvider) {
-    setCollapsedActiveProviders((prev) => {
-      const next = new Set(prev);
-      if (next.has(provider)) next.delete(provider);
-      else next.add(provider);
-      return next;
-    });
   }
 
   function withDisplayState(session: SessionInfo): SessionInfo {
@@ -249,58 +234,21 @@ export function SessionList({ layout }: SessionListProps) {
     );
   }
 
-  const agents = sessions.filter((session) => session.kind === "agent");
+  const agents = sessions
+    .filter((s) => s.kind === "agent" && s.state !== "terminated")
+    .map(withDisplayState);
   const terminals = sessions.filter((session) => session.kind === "terminal");
-  const activeListElement =
-    agents.length > 0 ? (
-      <ul role="list" className="flex flex-col w-full min-w-0">
-        {groupActiveSessionsByProvider(agents).map((group) => (
-          <li key={group.provider}>
-            <button
-              type="button"
-              onClick={() => toggleActiveProvider(group.provider)}
-              aria-expanded={!collapsedActiveProviders.has(group.provider)}
-              className={cn(
-                "flex w-full items-center gap-2 px-4 pt-2 pb-1 min-h-[32px]",
-                "text-xs text-muted-foreground",
-                "text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
-              )}
-            >
-              <AgentProviderIcon provider={group.provider} />
-              <span className="font-mono">{providerLabel(group.provider)}</span>
-              <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
-              <span className="tabular-nums">{group.sessions.length}</span>
-              <ChevronRight
-                className={cn(
-                  "size-3.5 shrink-0 text-muted-foreground/80 transition-transform",
-                  !collapsedActiveProviders.has(group.provider) && "rotate-90",
-                )}
-                aria-hidden="true"
-              />
-            </button>
-            {!collapsedActiveProviders.has(group.provider) ? (
-              <ul role="list" className="flex flex-col">
-                {group.sessions.map(renderSessionRow)}
-              </ul>
-            ) : null}
-          </li>
-        ))}
-      </ul>
-    ) : (
-      <div className="px-4 py-3 text-sm text-muted-foreground/70" data-slot="active-empty">
-        暂无活跃会话
-      </div>
-    );
-
   const sections = (
     <>
-      <SessionSectionHeading
-        section="active"
-        count={agents.length}
-        expanded={activeExpanded}
-        onToggle={() => setActiveExpanded((expanded) => !expanded)}
+      <ActiveSessionList
+        key={selectedProxyId}
+        sessions={agents}
+        activeSessionId={activeSessionId}
+        now={now}
+        onOpen={handleRowClick}
+        onRename={setPendingRename}
+        onTerminate={setPendingTermination}
       />
-      {(activeExpanded || agents.length === 0) && activeListElement}
       {terminals.length > 0 && (
         <section aria-label="终端">
           <SessionSectionHeading
@@ -309,11 +257,11 @@ export function SessionList({ layout }: SessionListProps) {
             expanded={terminalExpanded}
             onToggle={() => setTerminalExpanded((expanded) => !expanded)}
           />
-          {terminalExpanded && (
+          <CollapsibleSection open={terminalExpanded}>
             <ul role="list" className="flex w-full min-w-0 flex-col">
               {terminals.map(renderSessionRow)}
             </ul>
-          )}
+          </CollapsibleSection>
         </section>
       )}
       <PreviewList />
@@ -419,18 +367,6 @@ export function SessionList({ layout }: SessionListProps) {
       />
     </>
   );
-}
-
-function groupActiveSessionsByProvider(sessions: Extract<SessionInfo, { kind: "agent" }>[]) {
-  const map = new Map<SessionProvider, SessionInfo[]>();
-  for (const session of sessions) {
-    const list = map.get(session.provider);
-    if (list) list.push(session);
-    else map.set(session.provider, [session]);
-  }
-  return Array.from(map.entries())
-    .sort(([a], [b]) => compareProvider(a, b))
-    .map(([provider, groupedSessions]) => ({ provider, sessions: groupedSessions }));
 }
 
 function useTerminalCreator() {

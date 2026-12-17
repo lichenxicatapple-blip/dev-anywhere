@@ -1,7 +1,20 @@
-import { useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { PanelLeftClose, PanelLeftOpen, Settings } from "lucide-react";
 import { BrandMark } from "@/components/brand/brand-mark";
-import { useAppStore } from "@/stores/app-store";
+import {
+  clampSidebarWidth,
+  DEFAULT_SIDEBAR_WIDTH,
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  useAppStore,
+} from "@/stores/app-store";
 import { ProxySwitcher } from "@/components/proxy/proxy-switcher";
 import { SessionList, CreateSessionButton } from "@/components/session/session-list";
 import { SettingsDialog } from "@/components/shell/settings-dialog";
@@ -16,8 +29,133 @@ interface SidebarProps {
 export function Sidebar({ className }: SidebarProps) {
   const collapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebarCollapsed = useAppStore((s) => s.toggleSidebarCollapsed);
+  const sidebarWidth = useAppStore((s) => s.sidebarWidth);
+  const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
+  const resetSidebarWidth = useAppStore((s) => s.resetSidebarWidth);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [resizing, setResizing] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : MAX_SIDEBAR_WIDTH * 2,
+  );
+  const navRef = useRef<HTMLElement | null>(null);
+  const stopResizeRef = useRef<(() => void) | null>(null);
   const scrollBoundaryGuard = useScrollBoundaryGuard();
+  const effectiveMaxWidth = clampSidebarWidth(MAX_SIDEBAR_WIDTH, viewportWidth);
+  const effectiveSidebarWidth = clampSidebarWidth(sidebarWidth, viewportWidth);
+
+  useEffect(() => {
+    const syncViewportWidth = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", syncViewportWidth);
+    return () => {
+      window.removeEventListener("resize", syncViewportWidth);
+      stopResizeRef.current?.();
+    };
+  }, []);
+
+  function handleResizePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (document.activeElement instanceof HTMLElement) {
+      if (document.activeElement.classList.contains("xterm-helper-textarea")) {
+        document.activeElement.blur();
+      }
+    }
+
+    stopResizeRef.current?.();
+    const handle = event.currentTarget;
+    const nav = navRef.current;
+    const startX = event.clientX;
+    const measuredWidth = nav ? nav.getBoundingClientRect().width : 0;
+    const startWidth = measuredWidth > 0 ? measuredWidth : sidebarWidth;
+    let latestWidth = clampSidebarWidth(startWidth, window.innerWidth);
+    let rafId = 0;
+
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // jsdom and synthetic events may not register active pointers for capture.
+    }
+
+    document.documentElement.dataset.sidebarResizing = "true";
+    setResizing(true);
+
+    const controller = new AbortController();
+    const applyWidth = (width: number) => {
+      nav?.style.setProperty("--dev-sidebar-width", `${width}px`);
+    };
+
+    const finish = (commit: boolean) => {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      delete document.documentElement.dataset.sidebarResizing;
+      setResizing(false);
+      stopResizeRef.current = null;
+      try {
+        if (handle.hasPointerCapture(event.pointerId)) {
+          handle.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore if pointer capture was already released.
+      }
+      if (commit) {
+        applyWidth(latestWidth);
+        setSidebarWidth(latestWidth);
+      } else {
+        applyWidth(sidebarWidth);
+      }
+    };
+
+    stopResizeRef.current = () => finish(false);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== event.pointerId) return;
+      latestWidth = clampSidebarWidth(startWidth + (moveEvent.clientX - startX), window.innerWidth);
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          applyWidth(latestWidth);
+        });
+      }
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      if (upEvent.pointerId !== event.pointerId) return;
+      latestWidth = clampSidebarWidth(startWidth + (upEvent.clientX - startX), window.innerWidth);
+      finish(true);
+    };
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== event.pointerId) return;
+      finish(true);
+    };
+    const onWindowBlur = (blurEvent: FocusEvent) => {
+      if (blurEvent.target === window) finish(true);
+    };
+
+    const opts = { signal: controller.signal };
+    window.addEventListener("pointermove", onMove, opts);
+    window.addEventListener("pointerup", onUp, opts);
+    window.addEventListener("pointercancel", onCancel, opts);
+    handle.addEventListener("lostpointercapture", onCancel, opts);
+    window.addEventListener("blur", onWindowBlur, opts);
+  }
+
+  function handleResizeKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const currentWidth = clampSidebarWidth(sidebarWidth, window.innerWidth);
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setSidebarWidth(clampSidebarWidth(currentWidth - 16, window.innerWidth));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setSidebarWidth(clampSidebarWidth(currentWidth + 16, window.innerWidth));
+    } else if (event.key === "Home" || event.key === "0") {
+      event.preventDefault();
+      resetSidebarWidth();
+    }
+  }
 
   if (collapsed) {
     return (
@@ -51,13 +189,16 @@ export function Sidebar({ className }: SidebarProps) {
   return (
     <>
       <nav
+        ref={navRef}
         className={cn(
-          "dev-sidebar-shell group/sidebar relative flex-col w-[280px] shrink-0 bg-card border-r border-border overflow-visible pt-[env(safe-area-inset-top)]",
+          "dev-sidebar-shell group/sidebar relative flex-col w-[min(var(--dev-sidebar-width,280px),50vw)] shrink-0 bg-card border-r border-border overflow-visible pt-[env(safe-area-inset-top)]",
           className,
         )}
+        style={{ "--dev-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
         aria-label="侧边栏"
         data-slot="sidebar"
         data-collapsed="false"
+        data-resizing={resizing ? "true" : undefined}
         {...scrollBoundaryGuard}
       >
         <div className="dev-sidebar-fade p-2.5" data-slot="sidebar-proxy-switcher">
@@ -91,6 +232,35 @@ export function Sidebar({ className }: SidebarProps) {
           <div className="min-w-0 flex-1">
             <SidebarSettingsButton onClick={() => setSettingsOpen(true)} />
           </div>
+        </div>
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧边栏宽度"
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={effectiveMaxWidth}
+          aria-valuenow={effectiveSidebarWidth}
+          tabIndex={0}
+          title={`拖动调整宽度，双击恢复默认 (${DEFAULT_SIDEBAR_WIDTH}px)`}
+          data-slot="sidebar-resize-handle"
+          data-resizing={resizing ? "true" : undefined}
+          onPointerDown={handleResizePointerDown}
+          onDoubleClick={(event) => {
+            event.preventDefault();
+            resetSidebarWidth();
+          }}
+          onKeyDown={handleResizeKeyDown}
+          className="group/resize absolute top-0 bottom-0 -right-[4px] z-20 hidden w-[9px] cursor-col-resize touch-none select-none outline-none focus-visible:ring-0 md:block"
+        >
+          <span
+            aria-hidden="true"
+            className={cn(
+              "pointer-events-none absolute inset-y-0 left-[4px] w-[2px] transition-colors",
+              resizing
+                ? "bg-primary"
+                : "bg-transparent group-hover/resize:bg-primary/55 group-focus-visible/resize:bg-primary/70",
+            )}
+          />
         </div>
       </nav>
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />

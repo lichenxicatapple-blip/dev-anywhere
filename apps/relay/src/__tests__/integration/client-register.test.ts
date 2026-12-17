@@ -348,6 +348,7 @@ describe("client_register protocol", () => {
   it.each([
     [0, RelayProtocolRejectReason.PROTOCOL_MISMATCH],
     [1, RelayProtocolRejectReason.PAGE_OUTDATED],
+    [4, RelayProtocolRejectReason.PAGE_OUTDATED],
     [RELAY_CONTROL_PROTOCOL_VERSION + 1, RelayProtocolRejectReason.SERVICE_OUTDATED],
   ])(
     "rejects control protocol %s with the machine-readable reason %s",

@@ -8,14 +8,14 @@ import {
 } from "../../index.js";
 
 describe("ProxyUpgradeBootstrapResponseSchema", () => {
-  it("lets a v3 Proxy discover a v4 Relay using bootstrap v1", () => {
+  it("lets a v4 Proxy discover a v5 Relay using bootstrap v1", () => {
     const response = ProxyUpgradeBootstrapResponseSchema.parse({
       bootstrapVersion: 1,
-      relayVersion: "0.18.5",
+      relayVersion: "0.18.6",
       controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
     });
-    expect(response.controlProtocolVersion).toBe(4);
-    expect(compareProxyRelayProtocolVersions(3, response.controlProtocolVersion)).toBe(
+    expect(response.controlProtocolVersion).toBe(5);
+    expect(compareProxyRelayProtocolVersions(4, response.controlProtocolVersion)).toBe(
       ProxyProtocolAdmissionDirection.PROXY_OUTDATED,
     );
   });

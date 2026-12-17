@@ -182,15 +182,15 @@ test("previews a small terminal image over the warm WebRTC connection and falls 
     await expect(preview).toHaveAttribute("src", /^blob:/);
     const source = await preview.getAttribute("src");
     expect(await preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24);
-    // Hot previews have no HTTP URL. The download action must still be enabled
-    // and deliver the original file through the same local peer.
-    await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+    // The explicit save reuses the already verified original, even for a
+    // hot preview with no HTTP ticket or service worker.
     const [file] = await Promise.all([
       page.waitForEvent("download"),
       page.locator('[data-slot="image-preview-download"]').click(),
     ]);
     expect(await readFile(await file.path())).toEqual(await readFile(imagePath));
-    expect(new URL(file.url()).pathname).toMatch(/^\/api\/direct-downloads\//);
+    expect(file.suggestedFilename()).toBe(basename(imagePath));
+    expect(new URL(file.url()).protocol).toBe("blob:");
     await file.delete();
     expect(requests).toEqual([]);
     expect(fileRequests).toEqual([]);
@@ -219,11 +219,20 @@ test("previews a small terminal image over the warm WebRTC connection and falls 
         return data;
       };
     });
-    requests.length = 0;
+    // Reopening first rechecks metadata but does not open a data channel.
+    // The verified Blob survives closure even though its URL was revoked.
+    await openImage();
+    expect(await preview.getAttribute("src")).not.toBe(source);
+    expect(requests).toEqual([]);
+    expect(fileRequests).toEqual([]);
+    await page.locator('[data-slot="image-preview-dialog"] [data-slot="dialog-close"]').click();
+    await expect(preview).toHaveCount(0);
+    const before = await stat(imagePath);
+    await utimes(imagePath, before.atime, new Date(before.mtimeMs + 2000));
     await openImage();
     expect(requests).toEqual(["GET"]);
     expect(fileRequests).toEqual(["remote_file_url_request"]);
-    await expect(preview).toHaveAttribute("src", /^\/api\/remote-files\//);
+    await expect(preview).toHaveAttribute("src", /^blob:/);
   } finally {
     await session.terminate();
   }

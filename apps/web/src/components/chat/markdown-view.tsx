@@ -37,6 +37,10 @@ const KATEX_OPTIONS = {
 } as const;
 const INLINE_PATH_SCHEME = "dev-anywhere-path:";
 const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
+const STANDALONE_INLINE_CODE_PATH_RE = /^(?:@)?(?:\/(?!\/)|~\/|\.{1,2}[\\/]|[a-z]:[\\/])/i;
+const STANDALONE_INLINE_CODE_FORBIDDEN_RE = /[\p{Cc}\p{Zl}\p{Zp}`"'<>|;&$*?]/u;
+const STANDALONE_INLINE_CODE_MULTI_ARG_RE =
+  /\s+(?:@?(?:\/|~\/|\.{1,2}[\\/]|[a-z]:[\\/])|--?[a-z0-9])/i;
 
 type MarkdownAstNode = {
   type: string;
@@ -156,6 +160,40 @@ function inlinePathMatches(value: string, uriOnly = false): InlineAutoLinkMatch[
   return paths;
 }
 
+function inlineCodePathMatches(value: string, insideTableCell: boolean): InlineAutoLinkMatch[] {
+  if (insideTableCell) return inlinePathMatches(value);
+  if (
+    value &&
+    value === value.trim() &&
+    STANDALONE_INLINE_CODE_PATH_RE.test(value) &&
+    !STANDALONE_INLINE_CODE_FORBIDDEN_RE.test(value)
+  ) {
+    const candidate = value.startsWith("@") ? value.slice(1) : value;
+    const stripped = stripLocalSourceLocation(candidate);
+    if (stripped && !STANDALONE_INLINE_CODE_MULTI_ARG_RE.test(stripped)) {
+      const mediaKind = getMediaPreviewKind(stripped);
+      if (mediaKind && isMediaPreviewPath(stripped)) {
+        return [
+          {
+            type: "path",
+            kind: mediaKind,
+            path: stripped,
+            text: value,
+            start: 0,
+            end: value.length,
+          },
+        ];
+      }
+      if (isFileDownloadPath(stripped, { allowBare: false })) {
+        return [
+          { type: "path", kind: "file", path: stripped, text: value, start: 0, end: value.length },
+        ];
+      }
+    }
+  }
+  return inlinePathMatches(value, true);
+}
+
 function linkifyTextNode(value: string): MarkdownAstNode[] {
   const matches: InlineAutoLinkMatch[] = [
     ...inlinePathMatches(value),
@@ -256,7 +294,7 @@ function linkifyInlinePathNodes(node: MarkdownAstNode, insideTableCell = false):
       continue;
     }
     if (child.type === "inlineCode" && typeof child.value === "string") {
-      const matches = inlinePathMatches(child.value, !insideTableCell);
+      const matches = inlineCodePathMatches(child.value, insideTableCell);
       if (matches.length) {
         nextChildren.push(...linkifyMatches(child.value, matches));
         continue;

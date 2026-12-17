@@ -4,6 +4,8 @@ import { WebSocket, type RawData } from "ws";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   ControlErrorCode,
+  canPreviewImageAsWebp,
+  isUsefulImagePreview,
   MAX_RELAY_UPLOAD_CHUNK_BYTES,
   DELEGATION_STREAM_PREFIX,
   isDelegationFileMessage,
@@ -21,6 +23,7 @@ import type { DelegationFileRoutes } from "./delegation-file-routes.js";
 import type { RelayRegistry } from "./registry.js";
 
 const REMOTE_FILE_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_IMAGE_TOKENS_PER_BINDING = 128;
 const REMOTE_FILE_METADATA_TIMEOUT_MS = 30 * 1000;
 const REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS = 30_000;
 const REMOTE_FILE_STREAM_IDLE_MS = 30_000;
@@ -35,14 +38,19 @@ const UPLOAD_WINDOW_BYTES = 1024 * 1024;
 type RemoteFileDisposition = "inline" | "download";
 type RemoteFileUploadKind = "clipboard_image" | "file";
 
-interface RemoteFileToken {
-  token: string;
+interface RemoteFileAccess {
+  imageBindingId?: string;
   clientId: string;
   proxyId: string;
   sessionId: string;
   path: string;
   disposition: RemoteFileDisposition;
   version?: FileVersion;
+}
+
+interface RemoteFileToken extends RemoteFileAccess {
+  token: string;
+  allowArt: boolean;
   expiresAt: number;
 }
 
@@ -52,19 +60,15 @@ type RemoteFileUrlResult =
       path: string;
       url: string;
       size?: number;
+      mtimeMs?: number;
+      previewUrl?: string;
       mimeType?: string;
       expiresAt: number;
     }
   | { success: false; path: string; error: string; errorCode?: ControlErrorCodeType };
 
-interface PendingUrlMetadata {
+interface PendingUrlMetadata extends RemoteFileAccess {
   requestId: string;
-  clientId: string;
-  proxyId: string;
-  sessionId: string;
-  path: string;
-  disposition: RemoteFileDisposition;
-  version?: FileVersion;
   timer: NodeJS.Timeout;
   resolve: (result: RemoteFileUrlResult) => void;
 }
@@ -77,6 +81,7 @@ interface PendingHttpStream {
   headersSent: boolean;
   finished: boolean;
   head: boolean;
+  art: boolean;
   socket: WebSocket;
   writes: Promise<void>;
   queuedWrites: number;
@@ -182,6 +187,7 @@ export class RemoteFileBridge {
   private readonly uploadTokens = new Map<string, RemoteFileUploadToken>();
   private readonly pendingUrlMetadata = new Map<string, PendingUrlMetadata>();
   private readonly pendingStreams = new Map<string, PendingHttpStream>();
+  private readonly waitingImages = new Map<() => void, string>();
   private readonly pendingUploads = new Map<string, PendingHttpUpload>();
   private readonly fileChannels = new Map<string, FileChannel>();
   private readonly fileTickets = new Map<
@@ -194,7 +200,37 @@ export class RemoteFileBridge {
     return Number.isSafeInteger(value) && value > 0 ? value : undefined;
   })();
 
-  constructor(private readonly deps: RemoteFileBridgeDeps) {}
+  constructor(private readonly deps: RemoteFileBridgeDeps) {
+    deps.registry.onBindingCleared = (bindingId) => this.revokeImages(bindingId);
+  }
+
+  private currentBinding(access: RemoteFileAccess): boolean {
+    const { clientId, imageBindingId: bindingId, proxyId } = access;
+    if (!bindingId) return true;
+    const socket = this.deps.registry.getClientBinding(clientId)?.ws;
+    return (
+      socket?.readyState === WebSocket.OPEN &&
+      this.deps.registry.isCurrentClientBinding(clientId, socket, { proxyId, bindingId })
+    );
+  }
+
+  private revokeImages(bindingId: string): void {
+    for (const [id, token] of this.tokens) {
+      if (token.imageBindingId === bindingId) this.tokens.delete(id);
+    }
+    for (const [id, pending] of this.pendingUrlMetadata) {
+      if (pending.imageBindingId !== bindingId) continue;
+      this.pendingUrlMetadata.delete(id);
+      clearTimeout(pending.timer);
+      pending.resolve({ success: false, path: pending.path, error: "图片授权已失效" });
+    }
+    for (const [cancel, scope] of this.waitingImages) {
+      if (scope === bindingId) cancel();
+    }
+    for (const [id, pending] of this.pendingStreams) {
+      if (pending.token.imageBindingId === bindingId) this.failStream(id, 410, "图片授权已失效");
+    }
+  }
 
   registerFileChannel(proxyId: string, control: WebSocket): void {
     this.fileChannels.set(proxyId, { control, waiters: new Set() });
@@ -316,7 +352,11 @@ export class RemoteFileBridge {
     }
   }
 
-  private async fileSocket(proxyId: string, res: Response): Promise<WebSocket | undefined> {
+  private async fileSocket(
+    proxyId: string,
+    res: Response,
+    imageBindingId?: string,
+  ): Promise<WebSocket | undefined> {
     const control = this.deps.registry.getProxy(proxyId);
     if (control?.readyState !== WebSocket.OPEN) {
       res.status(502).json({ error: "proxy_offline" });
@@ -331,17 +371,23 @@ export class RemoteFileBridge {
 
     // Keep the HTTP body unread while the file socket recovers. Never enqueue it on the terminal socket.
     await new Promise<void>((resolve) => {
+      const cancel = () => {
+        if (!res.destroyed) res.status(410).json({ error: "图片授权已失效" });
+        wake();
+      };
       const wake = () => {
         clearTimeout(timer);
+        this.waitingImages.delete(cancel);
         channel.waiters.delete(wake);
         res.off("close", wake);
         resolve();
       };
       const timer = setTimeout(wake, FILE_SOCKET_WAIT_MS);
       channel.waiters.add(wake);
+      if (imageBindingId) this.waitingImages.set(cancel, imageBindingId);
       res.once("close", wake);
     });
-    if (res.destroyed) return;
+    if (res.destroyed || res.writableEnded) return;
     const current = this.fileChannels.get(proxyId);
     if (current !== channel || control.readyState !== WebSocket.OPEN) {
       res.status(502).json({ error: "开发机连接已断开" });
@@ -463,14 +509,7 @@ export class RemoteFileBridge {
     );
   }
 
-  createUrl(input: {
-    clientId: string;
-    proxyId: string;
-    sessionId: string;
-    path: string;
-    disposition: RemoteFileDisposition;
-    version?: FileVersion;
-  }): Promise<RemoteFileUrlResult> {
+  createUrl(input: RemoteFileAccess): Promise<RemoteFileUrlResult> {
     this.cleanupExpiredTokens();
     const proxyWs = this.deps.registry.getProxy(input.proxyId);
     if (!proxyWs || proxyWs.readyState !== WebSocket.OPEN) {
@@ -482,6 +521,22 @@ export class RemoteFileBridge {
       });
     }
 
+    if (input.imageBindingId) {
+      let count = 0;
+      for (const pending of this.pendingUrlMetadata.values()) {
+        if (
+          pending.imageBindingId === input.imageBindingId &&
+          ++count >= MAX_IMAGE_TOKENS_PER_BINDING
+        ) {
+          return Promise.resolve({
+            success: false,
+            path: input.path,
+            error: "当前图片请求过多，请稍后重试",
+            errorCode: ControlErrorCode.STREAM_CAPACITY_EXCEEDED,
+          });
+        }
+      }
+    }
     const requestId = nanoid(21);
     return new Promise<RemoteFileUrlResult>((resolve) => {
       const timer = setTimeout(() => {
@@ -496,6 +551,7 @@ export class RemoteFileBridge {
 
       this.pendingUrlMetadata.set(requestId, {
         requestId,
+        imageBindingId: input.imageBindingId,
         clientId: input.clientId,
         proxyId: input.proxyId,
         sessionId: input.sessionId,
@@ -555,14 +611,40 @@ export class RemoteFileBridge {
     res.setHeader("X-Accel-Buffering", "no");
     const tokenValue = req.params.token;
     const token = typeof tokenValue === "string" ? this.tokens.get(tokenValue) : undefined;
-    if (!token || token.expiresAt <= Date.now()) {
+    if (!token || token.expiresAt <= Date.now() || !this.currentBinding(token)) {
       if (typeof tokenValue === "string") this.tokens.delete(tokenValue);
       res.status(404).json({ error: "remote_file_url_expired" });
       return;
     }
 
-    const proxyWs = await this.fileSocket(token.proxyId, res);
+    // Only this exact representation is addressable. Do not coerce an array
+    // of duplicate query parameters, or forward encoder options from HTTP.
+    const queryAt = req.originalUrl.indexOf("?");
+    const art = queryAt !== -1;
+    if (
+      art &&
+      (req.originalUrl.slice(queryAt) !== "?variant=art" ||
+        !token.allowArt ||
+        req.method !== "GET" ||
+        req.headers.range !== undefined)
+    ) {
+      res.status(400).json({ error: "invalid_file_representation" });
+      return;
+    }
+    if (token.imageBindingId && this.waitingImages.size >= MAX_RELAY_TRANSFERS) {
+      res.status(503).json({ error: "当前中转文件过多，请稍后重试" });
+      return;
+    }
+    const proxyWs = await this.fileSocket(token.proxyId, res, token.imageBindingId);
     if (!proxyWs || res.destroyed) return;
+    if (
+      this.tokens.get(token.token) !== token ||
+      !this.currentBinding(token) ||
+      token.expiresAt <= Date.now()
+    ) {
+      res.status(410).json({ error: "remote_file_url_expired" });
+      return;
+    }
 
     if (this.pendingStreams.size + this.pendingUploads.size >= MAX_RELAY_TRANSFERS) {
       res.status(503).json({ error: "当前中转文件过多，请稍后重试" });
@@ -580,6 +662,7 @@ export class RemoteFileBridge {
       headersSent: false,
       finished: false,
       head: req.method === "HEAD",
+      art,
       socket: proxyWs,
       writes: Promise.resolve(),
       queuedWrites: 0,
@@ -603,6 +686,9 @@ export class RemoteFileBridge {
         path: token.path,
         disposition: token.disposition,
         version: token.version,
+        ...(token.imageBindingId && {
+          representation: art ? ("webp95" as const) : ("original" as const),
+        }),
         ...(req.method === "HEAD" ? { head: true } : {}),
         ...(req.method !== "HEAD" && req.headers.range ? { range: req.headers.range } : {}),
       }),
@@ -745,27 +831,26 @@ export class RemoteFileBridge {
     });
   }
 
-  private issueUrlToken(input: {
-    clientId: string;
-    proxyId: string;
-    sessionId: string;
-    path: string;
-    disposition: RemoteFileDisposition;
-    version?: FileVersion;
-  }): { url: string; expiresAt: number } {
+  private issueUrlToken(
+    access: RemoteFileAccess,
+    allowArt: boolean,
+  ): { url: string; previewUrl?: string; expiresAt: number } {
+    if (access.imageBindingId) {
+      // Explicit opens re-stat on every click, including Blob cache hits.
+      // Bound outstanding capabilities without disturbing unrelated downloads.
+      const ids: string[] = [];
+      for (const [id, token] of this.tokens) {
+        if (token.imageBindingId === access.imageBindingId) ids.push(id);
+      }
+      for (const id of ids.slice(0, Math.max(0, ids.length - MAX_IMAGE_TOKENS_PER_BINDING + 1))) {
+        this.tokens.delete(id);
+      }
+    }
     const token = nanoid(32);
     const expiresAt = Date.now() + REMOTE_FILE_TOKEN_TTL_MS;
-    this.tokens.set(token, {
-      token,
-      clientId: input.clientId,
-      proxyId: input.proxyId,
-      sessionId: input.sessionId,
-      path: input.path,
-      disposition: input.disposition,
-      version: input.version,
-      expiresAt,
-    });
-    return { url: `/api/remote-files/${token}`, expiresAt };
+    this.tokens.set(token, { ...access, token, expiresAt, allowArt });
+    const url = `/api/remote-files/${token}`;
+    return { url, expiresAt, ...(allowArt && { previewUrl: url + "?variant=art" }) };
   }
 
   handleUrlMetadataResponse(
@@ -797,7 +882,9 @@ export class RemoteFileBridge {
 
     if (
       pending.version &&
-      (pending.version.size !== msg.size || pending.version.mtimeMs !== msg.mtimeMs)
+      (pending.version.size !== msg.size ||
+        pending.version.mtimeMs !== msg.mtimeMs ||
+        (pending.imageBindingId && pending.path !== msg.path))
     ) {
       pending.resolve({
         success: false,
@@ -809,14 +896,33 @@ export class RemoteFileBridge {
     }
     // Pin the resolved path so later seeks survive a change in the session's working directory.
     const path = msg.path;
-    const { url, expiresAt } = this.issueUrlToken({ ...pending, path });
+    const { clientId, sessionId, disposition, imageBindingId } = pending;
+    let version = pending.version;
+    if (imageBindingId) {
+      if (
+        disposition !== "inline" ||
+        !this.currentBinding(pending) ||
+        msg.sessionId !== sessionId ||
+        msg.size === undefined ||
+        msg.mtimeMs === undefined ||
+        !msg.mimeType?.startsWith("image/")
+      ) {
+        pending.resolve({ success: false, path, error: "图片授权或元数据无效" });
+        return;
+      }
+      version = { size: msg.size, mtimeMs: msg.mtimeMs };
+    }
+    const urls = this.issueUrlToken(
+      { clientId, proxyId, sessionId, disposition, imageBindingId, path, version },
+      !!imageBindingId && !!version && canPreviewImageAsWebp(msg.mimeType, version.size),
+    );
     pending.resolve({
       success: true,
       path,
-      url,
+      ...urls,
       size: msg.size,
+      mtimeMs: msg.mtimeMs,
       mimeType: msg.mimeType,
-      expiresAt,
     });
   }
 
@@ -920,8 +1026,29 @@ export class RemoteFileBridge {
       return;
     }
     try {
+      if (pending.token.imageBindingId) {
+        const representation = msg.actualRepresentation;
+        if (
+          !representation ||
+          msg.sessionId !== pending.token.sessionId ||
+          msg.path !== pending.token.path ||
+          msg.size === undefined ||
+          (pending.art && msg.statusCode !== 200) ||
+          (representation === "webp95" &&
+            (!pending.art ||
+              msg.mimeType !== "image/webp" ||
+              !isUsefulImagePreview(pending.token.version?.size ?? 0, msg.size))) ||
+          (representation === "original" &&
+            msg.statusCode === 200 &&
+            msg.size !== pending.token.version?.size)
+        ) {
+          this.failStream(pending.streamId, 502, "图片响应与请求不匹配");
+          return;
+        }
+        pending.res.setHeader("X-File-Representation", representation);
+      }
       pending.res.status(msg.statusCode);
-      pending.res.setHeader("Accept-Ranges", "bytes");
+      pending.res.setHeader("Accept-Ranges", pending.art ? "none" : "bytes");
       if (msg.statusCode === 206 && msg.contentRange) {
         pending.res.setHeader("Content-Range", msg.contentRange);
       }

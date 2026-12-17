@@ -192,7 +192,9 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     const sidebar = page.locator('[data-slot="sidebar-session-list"]');
     const activeHeading = sidebar.locator('[data-slot="active-section-header"]');
     const terminalSection = sidebar.getByRole("region", { name: "终端", exact: true });
-    await expect(sidebar.getByRole("button", { name: "Codex 1", exact: true })).toBeVisible();
+    await expect(
+      sidebar.locator('[data-slot="session-row"][data-session-id="codex-pty"]'),
+    ).toBeVisible();
     const activeLabel = await activeHeading.innerText();
     await expect(terminalSection).toHaveCount(0);
     await expect(page.locator('[data-slot="create-session-split-trigger"]')).toHaveCount(0);
@@ -214,8 +216,9 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(row.locator('[data-slot="session-mode-icon"][data-mode="pty"]')).toBeVisible();
     await expect(row.getByRole("status")).toHaveCount(0);
     await expect(row).not.toContainText(/运行中|工作中|空闲|已断开|已终止/);
+    await expect(row).toContainText("终端");
     await expect(row).toContainText("刚刚");
-    await expect(row.locator('span[aria-hidden="true"]').filter({ hasText: /^·$/ })).toHaveCount(1);
+    await expect(row.locator('span[aria-hidden="true"]').filter({ hasText: /^·$/ })).toHaveCount(0);
 
     const terminalHeading = terminalSection.getByRole("button", { name: /终端\s*· 1/ });
     await expect(terminalHeading).toHaveAttribute("aria-expanded", "true");
@@ -264,11 +267,14 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(page.locator('[data-slot="sidebar-session-list"]')).toBeVisible();
   });
 
-  test("会话分组标题显示各家 Agent 标识", async ({ page }) => {
+  test("活跃会话平铺保留行内 Agent 名称，历史分组保留各家图标", async ({ page }) => {
     await page.emulateMedia({ colorScheme: "dark" });
     const sid = page.locator('[data-slot="sidebar-session-list"]');
-    const activeCodex = sid.getByRole("button", { name: "Codex 1", exact: true });
-    await expect(activeCodex.locator('[data-slot="agent-provider-icon"]')).toBeVisible();
+    const active = sid.locator('[data-slot="active-session-list"]');
+    await expect(
+      active.locator('[data-slot="session-row"][data-session-id="codex-pty"]'),
+    ).toContainText("Codex");
+    await expect(active.locator('[data-slot="agent-provider-icon"]')).toHaveCount(0);
     await sid.locator('[data-slot="active-section-header"]').click();
 
     const providers = [
@@ -403,7 +409,7 @@ test.describe("CreateSessionDialog — 字段校验", () => {
       .locator('[data-slot="history-provider-header"]:visible')
       .filter({ hasText: "Codex" });
     await codexHeader
-      .locator("xpath=following-sibling::ul[1]")
+      .locator("xpath=..")
       .locator('[data-slot="history-group-header"]:visible')
       .filter({ hasText: "dev-anywhere" })
       .click();

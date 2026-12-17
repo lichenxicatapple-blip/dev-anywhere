@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { providerValues, ptyOwnerValues } from "../constants/enums.js";
 import { ptySemanticStateValues } from "../constants/pty.js";
+import { ActiveSessionLayoutSchema } from "../active-session-layout.js";
 import { IdSchema } from "./id.js";
 
 export const TerminalShellFamilySchema = z.enum(["bash", "zsh", "fish", "powershell", "cmd"]);
@@ -83,6 +84,7 @@ export type SessionExitInfo = z.infer<typeof SessionExitInfoSchema>;
 // 会话列表
 export const SessionListPayloadSchema = z.object({
   sessions: z.array(SessionInfoSchema),
+  layout: ActiveSessionLayoutSchema.optional(),
   recentExits: z.array(SessionExitInfoSchema).max(50).optional(),
 });
 

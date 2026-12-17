@@ -1,5 +1,5 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { createMemoryRouter, RouterProvider } from "react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider, useParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionInfo } from "@dev-anywhere/shared";
 
@@ -36,7 +36,19 @@ vi.mock("@/lib/ansi-keys", () => ({
   sendRemoteInputRaw: sendRawSpy,
 }));
 
+vi.mock("@/hooks/use-relay-setup", () => ({
+  relayClientRef: {
+    requestRemoteFileUrl: async (_sessionId: string, path: string) => ({
+      success: true,
+      path,
+      url: "/demo.mp4",
+    }),
+  },
+}));
+
 import { AppShell } from "./app-shell";
+import { usePreviewStore } from "@/stores/preview-store";
+import { MediaPreviewProvider, useMediaPreview } from "@/components/chat/media-preview";
 import { useAppStore } from "@/stores/app-store";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 
@@ -61,6 +73,22 @@ function setSessionState(sessionId: string, state: SessionInfo["state"]): void {
   }));
 }
 
+function OpenMovie() {
+  const { openMediaPreview } = useMediaPreview();
+  return <button onClick={() => openMediaPreview("/demo.mp4")}>打开视频</button>;
+}
+
+function ChatRoute() {
+  const { id } = useParams();
+  return (
+    <div data-testid="chat-route">
+      <MediaPreviewProvider sessionId={id!}>
+        <OpenMovie />
+      </MediaPreviewProvider>
+    </div>
+  );
+}
+
 function renderAppShell(initialEntry: string) {
   const router = createMemoryRouter(
     [
@@ -68,7 +96,7 @@ function renderAppShell(initialEntry: string) {
         path: "/",
         element: <AppShell />,
         children: [
-          { path: "chat/:id", element: <div data-testid="chat-route" /> },
+          { path: "chat/:id", element: <ChatRoute /> },
           {
             path: "preview/device/:id",
             element: <div data-testid="device-preview-route" />,
@@ -84,7 +112,11 @@ function renderAppShell(initialEntry: string) {
 }
 
 describe("AppShell PTY Always yes controller", () => {
-  afterEach(() => cleanup());
+  afterEach(() => {
+    cleanup();
+    usePreviewStore.getState().clear();
+    vi.restoreAllMocks();
+  });
 
   beforeEach(() => {
     sessionStorage.clear();
@@ -109,6 +141,33 @@ describe("AppShell PTY Always yes controller", () => {
       agentStatusBySessionId: {},
       ptyAutoYesBySessionKey: { [autoYesKey]: true },
     });
+  });
+
+  it("retains a pinned player across chat and list routes until the authoritative binding ends", async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    const scope = { proxyId: "proxy-1", bindingId: "one" };
+    usePreviewStore.getState().activateScope(scope);
+    const router = renderAppShell("/chat/s1?mode=json");
+    fireEvent.click(screen.getByText("打开视频"));
+    const player = await screen.findByLabelText("视频播放器");
+    fireEvent.click(screen.getByLabelText("固定预览窗口"));
+    await act(async () => router.navigate("/sessions"));
+    expect(screen.getByLabelText("视频播放器")).toBe(player);
+    await act(async () => router.navigate("/chat/s2?mode=pty"));
+    expect(screen.getByLabelText("视频播放器")).toBe(player);
+    expect(HTMLMediaElement.prototype.pause).not.toHaveBeenCalled();
+    const route = screen.getByTestId("chat-route");
+    act(() => usePreviewStore.getState().activateScope({ ...scope, bindingId: "two" }));
+    expect(player).not.toBeInTheDocument();
+    expect(screen.getByTestId("chat-route")).toBe(route);
+    fireEvent.click(screen.getByText("打开视频"));
+    await screen.findByLabelText("视频播放器");
+    fireEvent.click(screen.getByLabelText("固定预览窗口"));
+    act(() => useAppStore.getState().setProxyOnline(false));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByText("打开视频"));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("continues auto-entering enabled non-Codex PTY approvals after navigating away", async () => {

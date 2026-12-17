@@ -12,6 +12,8 @@ import { Toaster, toast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
 import { VoicePilotController } from "@/components/chat/voice-pilot-controller";
 import { PtyAutoYesController } from "@/components/chat/pty-auto-yes-controller";
+import { MediaPreviewHost } from "@/components/chat/media-preview";
+import { usePreviewStore } from "@/stores/preview-store";
 import { PtyKeepAliveProvider } from "@/components/chat/pty-keepalive-provider";
 import { ProxyIdentity } from "@/components/proxy/proxy-identity";
 import { CodexActiveWriterDialog } from "@/components/session/codex-active-writer-dialog";
@@ -65,6 +67,12 @@ function AppShellContents() {
   const setPendingToast = useAppStore((s) => s.setPendingToast);
   const topLevelRoute = location.pathname === "/" ? "proxy-select" : "sessions";
   const showRelayUnavailable = relayConnectionIssue !== null && relayClientAuthIssue === null;
+  const previewScope = usePreviewStore((s) => s.authoritative?.scope);
+  const online = useAppStore((s) => s.connected && s.proxyOnline);
+  const mediaScope =
+    online && !showRelayUnavailable && previewScope?.proxyId === selectedProxyId
+      ? (previewScope ?? null)
+      : null;
   const mobileSubtitle = getTopLevelSubtitle({
     route: topLevelRoute,
     surface: "mobile",
@@ -192,20 +200,22 @@ function AppShellContents() {
         <div className="flex flex-1 overflow-hidden">
           <Sidebar className="hidden md:flex" />
           <main className="relative flex-1 overflow-hidden" role="main">
-            <PtyKeepAliveProvider>
-              {/* 顶层移动页保留 hero 常驻；chat/session 切换仍保留轻量 fade。 */}
-              <div
-                key={isTopLevelRoute ? "top-level" : location.pathname}
-                className={cn(
-                  "h-full",
-                  !isTopLevelRoute &&
-                    "animate-in fade-in-0 duration-200 motion-reduce:animate-none",
-                )}
-                data-slot="route-content"
-              >
-                <Outlet />
-              </div>
-            </PtyKeepAliveProvider>
+            <MediaPreviewHost scope={mediaScope} routeKey={location.pathname}>
+              <PtyKeepAliveProvider>
+                {/* 顶层移动页保留 hero 常驻；chat/session 切换仍保留轻量 fade。 */}
+                <div
+                  key={isTopLevelRoute ? "top-level" : location.pathname}
+                  className={cn(
+                    "h-full",
+                    !isTopLevelRoute &&
+                      "animate-in fade-in-0 duration-200 motion-reduce:animate-none",
+                  )}
+                  data-slot="route-content"
+                >
+                  <Outlet />
+                </div>
+              </PtyKeepAliveProvider>
+            </MediaPreviewHost>
           </main>
         </div>
 

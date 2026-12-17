@@ -155,7 +155,13 @@ describe("video and audio preview", () => {
     );
     fireEvent.click(screen.getByText("预览视频"));
     const video = await screen.findByLabelText("视频播放器");
-    expect(requestRemoteFileUrl).toHaveBeenCalledWith("s1", "D:/clips/demo.mp4", "inline");
+    expect(requestRemoteFileUrl).toHaveBeenCalledWith(
+      "s1",
+      "D:/clips/demo.mp4",
+      "inline",
+      undefined,
+      expect.any(AbortSignal),
+    );
     expect(video).toHaveAttribute("controls");
     expect(video).toHaveAttribute("playsinline");
     expect(video).toHaveAttribute("preload", "metadata");
@@ -253,7 +259,13 @@ describe("video and audio preview", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.click(screen.getByText("预览视频"));
     await screen.findByLabelText("视频播放器");
-    expect(requestRemoteFileUrl).toHaveBeenLastCalledWith("s2", "D:/clips/demo.mp4", "inline");
+    expect(requestRemoteFileUrl).toHaveBeenLastCalledWith(
+      "s2",
+      "D:/clips/demo.mp4",
+      "inline",
+      undefined,
+      expect.any(AbortSignal),
+    );
   });
 
   it("resolves a reopened relative path again after the Shell changes directory", async () => {
@@ -280,7 +292,14 @@ describe("video and audio preview", () => {
     );
     expect(screen.getByText("/b/demo.mp4")).toBeVisible();
     expect(requestRemoteFileUrl).toHaveBeenCalledTimes(2);
-    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(2, "s1", "./demo.mp4", "inline");
+    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(
+      2,
+      "s1",
+      "./demo.mp4",
+      "inline",
+      undefined,
+      expect.any(AbortSignal),
+    );
   });
 
   it("retries the resolved file instead of reinterpreting its original relative path", async () => {
@@ -298,6 +317,13 @@ describe("video and audio preview", () => {
       expect(screen.getByLabelText("视频播放器")).toHaveAttribute("src", "/retry.mp4"),
     );
     expect(requestRemoteFileUrl).toHaveBeenCalledTimes(2);
-    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(2, "s1", "/a/demo.mp4", "inline");
+    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(
+      2,
+      "s1",
+      "/a/demo.mp4",
+      "inline",
+      undefined,
+      expect.any(AbortSignal),
+    );
   });
 });

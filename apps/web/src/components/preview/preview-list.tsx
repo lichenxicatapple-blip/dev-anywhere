@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 import type { DevicePreviewSummary, PreviewSummary } from "@dev-anywhere/shared";
 import { useMatch, useNavigate } from "react-router";
 import { toast } from "@/components/toast";
+import { CollapsibleSection } from "@/components/ui/collapsible-section";
 import { SessionSectionHeading } from "@/components/session/session-section-heading";
 import { listPreviewPendingOperationsForPreview } from "@/services/preview-pending-operations";
 import { previewController } from "@/services/preview-controller";
@@ -263,57 +264,59 @@ export function PreviewList() {
         expanded={expanded}
         onToggle={() => setExpanded((current) => !current)}
       />
-      <ul role="list" className="flex w-full min-w-0 flex-col" hidden={!expanded}>
-        {previews.map((preview) => (
-          <PreviewRow
-            key={preview.previewId}
-            preview={preview}
-            pendingOperation={
-              webScope ? pendingOperation(webScope, "web", preview.previewId) : undefined
-            }
-            onRename={() =>
-              webScope && setPendingRename(createDialogTarget("web", preview.previewId, webScope))
-            }
-            onReconnect={() =>
-              webScope &&
-              void reconnectPreview(createDialogTarget("web", preview.previewId, webScope))
-            }
-            onClose={() =>
-              webScope &&
-              setPendingClose({
-                ...createDialogTarget("web", preview.previewId, webScope),
-                action: "close",
-              })
-            }
-          />
-        ))}
-        {devicePreviews.map((preview) => (
-          <DevicePreviewRow
-            key={preview.previewId}
-            preview={preview}
-            selected={deviceMatch?.params.id === preview.previewId}
-            pendingOperation={
-              deviceScope ? pendingOperation(deviceScope, "device", preview.previewId) : undefined
-            }
-            onRename={() =>
-              deviceScope &&
-              setPendingRename(createDialogTarget("device", preview.previewId, deviceScope))
-            }
-            onReconnect={() =>
-              deviceScope &&
-              void reconnectDevicePreview(
-                createDialogTarget("device", preview.previewId, deviceScope),
-              )
-            }
-            onClose={() => openDeviceClose(preview.previewId, "close")}
-            onShutdown={
-              canShutdownSimulator(preview)
-                ? () => openDeviceClose(preview.previewId, "shutdown")
-                : undefined
-            }
-          />
-        ))}
-      </ul>
+      <CollapsibleSection open={expanded}>
+        <ul role="list" className="flex w-full min-w-0 flex-col">
+          {previews.map((preview) => (
+            <PreviewRow
+              key={preview.previewId}
+              preview={preview}
+              pendingOperation={
+                webScope ? pendingOperation(webScope, "web", preview.previewId) : undefined
+              }
+              onRename={() =>
+                webScope && setPendingRename(createDialogTarget("web", preview.previewId, webScope))
+              }
+              onReconnect={() =>
+                webScope &&
+                void reconnectPreview(createDialogTarget("web", preview.previewId, webScope))
+              }
+              onClose={() =>
+                webScope &&
+                setPendingClose({
+                  ...createDialogTarget("web", preview.previewId, webScope),
+                  action: "close",
+                })
+              }
+            />
+          ))}
+          {devicePreviews.map((preview) => (
+            <DevicePreviewRow
+              key={preview.previewId}
+              preview={preview}
+              selected={deviceMatch?.params.id === preview.previewId}
+              pendingOperation={
+                deviceScope ? pendingOperation(deviceScope, "device", preview.previewId) : undefined
+              }
+              onRename={() =>
+                deviceScope &&
+                setPendingRename(createDialogTarget("device", preview.previewId, deviceScope))
+              }
+              onReconnect={() =>
+                deviceScope &&
+                void reconnectDevicePreview(
+                  createDialogTarget("device", preview.previewId, deviceScope),
+                )
+              }
+              onClose={() => openDeviceClose(preview.previewId, "close")}
+              onShutdown={
+                canShutdownSimulator(preview)
+                  ? () => openDeviceClose(preview.previewId, "shutdown")
+                  : undefined
+              }
+            />
+          ))}
+        </ul>
+      </CollapsibleSection>
       <PreviewRenameDialog
         target={
           renameTarget && pendingRenamePreview

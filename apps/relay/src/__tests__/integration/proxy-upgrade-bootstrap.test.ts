@@ -172,6 +172,7 @@ describe("Proxy upgrade bootstrap", () => {
     [1, "proxy_outdated", "0.10.0"],
     [2, "proxy_outdated", "0.18.3"],
     [3, "proxy_outdated", "0.18.4"],
+    [4, "proxy_outdated", "0.18.5"],
     [RELAY_CONTROL_PROTOCOL_VERSION + 1, "relay_outdated", "0.19.0"],
   ] as const)(
     "rejects Proxy protocol %i with %s before routing business traffic",

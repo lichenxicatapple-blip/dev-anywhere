@@ -14,6 +14,7 @@ import {
   SERVICE_CONTROL_PATH,
   STOPPED_PATH,
   SESSIONS_PATH,
+  SESSION_LAYOUT_PATH,
   DATA_DIR,
   SESSION_RUNTIME_IPC_VERSION_PATH,
   HISTORY_METADATA_PATH,
@@ -183,6 +184,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   };
   const sessionManager = new SessionManager({
     persistPath: SESSIONS_PATH,
+    sessionLayoutPath: SESSION_LAYOUT_PATH,
     historyMetadataPath: HISTORY_METADATA_PATH,
     allowSessionRuntimeHandover,
     onSessionRemoved: (id, context) => {

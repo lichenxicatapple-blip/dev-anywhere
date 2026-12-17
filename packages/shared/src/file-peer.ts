@@ -54,6 +54,24 @@ export class RemoteIceCandidates {
 }
 
 const bytes = z.number().int().nonnegative().safe();
+// Only version-pinned inline reads can request an alternative representation.
+export function canPreviewImageAsWebp(mimeType: string | undefined, size: number): boolean {
+  return (
+    (mimeType === "image/png" || mimeType === "image/jpeg") &&
+    size > 350 * 1024 &&
+    size <= 32 * 1024 * 1024
+  );
+}
+
+export function isUsefulImagePreview(originalBytes: number, previewBytes: number): boolean {
+  return (
+    Number.isSafeInteger(previewBytes) &&
+    previewBytes > 0 &&
+    previewBytes <= 8 * 1024 * 1024 &&
+    previewBytes <= originalBytes * 0.8
+  );
+}
+
 export const FileVersionSchema = z.object({ size: bytes, mtimeMs: z.number().finite() });
 export type FileVersion = z.infer<typeof FileVersionSchema>;
 

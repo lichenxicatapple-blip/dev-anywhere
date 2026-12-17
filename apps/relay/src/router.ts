@@ -81,7 +81,18 @@ export function routeProxyMessage(
   const clients = registry.getClientsForProxy(proxyId);
   for (const clientWs of clients) {
     if (clientWs.readyState === WebSocket.OPEN) {
-      if (chaos) chaos.send(clientWs, raw, { direction: "proxy_to_client", type: message.type });
+      if (chaos && message.type === "session_list") {
+        // A delayed snapshot has no scope on the wire. It is valid only for
+        // the exact binding and Proxy connection that produced it.
+        const { bindingId } = clientWs;
+        const proxyWs = registry.getProxy(proxyId);
+        if (!bindingId || !proxyWs) continue;
+        const guard = () =>
+          registry.getProxy(proxyId) === proxyWs &&
+          registry.getClientForBinding({ proxyId, bindingId }) === clientWs;
+        chaos.send(clientWs, raw, { direction: "proxy_to_client", type: message.type, guard });
+      } else if (chaos)
+        chaos.send(clientWs, raw, { direction: "proxy_to_client", type: message.type });
       else clientWs.send(raw);
     }
   }

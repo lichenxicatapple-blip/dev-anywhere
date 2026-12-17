@@ -161,6 +161,7 @@ describe("RelayControlSchema", () => {
     ).toBe(true);
     expect(RelayControlSchema.safeParse(message).success).toBe(false);
     expect(RelayControlSchema.safeParse({ ...message, protocolVersion: 0 }).success).toBe(false);
+    expect(RelayControlSchema.safeParse({ ...message, protocolVersion: 4 }).success).toBe(false);
   });
 
   it.each([
@@ -554,6 +555,56 @@ describe("RelayControlSchema", () => {
     expect(isClientToProxyRelayControlType("remote_file_metadata_request")).toBe(false);
     expect(isClientToProxyRelayControlType("remote_file_stream_request")).toBe(false);
     expect(isProxyToClientRelayControlType("remote_file_metadata_response")).toBe(false);
+    expect(isProxyToClientRelayControlType("remote_file_stream_response")).toBe(false);
+  });
+
+  it("preserves image snapshot grants and restricts the two representations to the file bridge", () => {
+    const request = {
+      type: "remote_file_url_request",
+      requestId: "file",
+      sessionId: "sess",
+      path: "a.png",
+      disposition: "inline",
+      imageSnapshot: true,
+    };
+    const response = {
+      type: "remote_file_url_response",
+      requestId: "file",
+      sessionId: "sess",
+      path: "/a.png",
+      success: true,
+      size: 400000,
+      mtimeMs: 1234.56,
+      mimeType: "image/png",
+      url: "/api/remote-files/x",
+      previewUrl: "/api/remote-files/x?variant=art",
+    };
+    for (const message of [request, response])
+      expect(RelayControlSchema.parse(message)).toEqual(message);
+    const start = {
+      type: "remote_file_stream_request",
+      streamId: "img",
+      sessionId: "sess",
+      path: "/a.png",
+      disposition: "inline",
+      version: { size: 400000, mtimeMs: 1234.56 },
+      representation: "webp95",
+    };
+    const ready = {
+      type: "remote_file_stream_response",
+      streamId: "img",
+      sessionId: "sess",
+      success: true,
+      statusCode: 200,
+      actualRepresentation: "original",
+    };
+    for (const message of [start, ready])
+      expect(RelayControlSchema.parse(message)).toEqual(message);
+    expect(RelayControlSchema.safeParse({ ...start, representation: "thumb" }).success).toBe(false);
+    expect(RelayControlSchema.safeParse({ ...ready, actualRepresentation: "thumb" }).success).toBe(
+      false,
+    );
+    expect(isClientToProxyRelayControlType("remote_file_stream_request")).toBe(false);
     expect(isProxyToClientRelayControlType("remote_file_stream_response")).toBe(false);
   });
 

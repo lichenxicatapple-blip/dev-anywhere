@@ -70,6 +70,8 @@ export function SessionRenameDialog({
             </label>
             <input
               id="session-rename-title"
+              type="text"
+              enterKeyHint="done"
               value={value}
               autoFocus
               maxLength={100}

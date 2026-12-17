@@ -380,6 +380,50 @@ describe("RelayRouter preview runtime boundary", () => {
 });
 
 describe("RelayRouter input routing", () => {
+  it("acknowledges only the requesting layout scope and publishes only committed edits", () => {
+    const sessionManager = createSessionManagerFake();
+    sessionManager.sessionLayout.reconcile(["s1", "s2"], []);
+    const sent: string[] = [];
+    const broadcastSessionList = vi.fn();
+    const router = createRouter({
+      mode: "json",
+      sessionManager,
+      broadcastSessionList,
+      relaySend: (raw) => sent.push(raw),
+    });
+    const scope = { proxyId: "proxy", bindingId: "binding" };
+    const request = {
+      type: "session_layout_update",
+      scope,
+      requestId: "r1",
+      change: {
+        kind: "move_session",
+        sessionId: "s2",
+        destination: { kind: "pinned", side: "before" },
+      },
+    };
+    router.handle(request);
+    expect(RelayControlSchema.parse(JSON.parse(sent[0]!))).toMatchObject({
+      type: "session_layout_update_response",
+      requestId: "r1",
+      scope,
+      success: true,
+      layout: { pinnedSessionIds: ["s2"] },
+    });
+    router.handle({
+      ...request,
+      requestId: "r2",
+      change: { ...request.change, sessionId: "gone" },
+    });
+    expect(RelayControlSchema.parse(JSON.parse(sent[1]!))).toMatchObject({
+      requestId: "r2",
+      success: false,
+      errorCode: "OPERATION_CONFLICT",
+      layout: { pinnedSessionIds: ["s2"] },
+    });
+    expect(broadcastSessionList).toHaveBeenCalledOnce();
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllEnvs();

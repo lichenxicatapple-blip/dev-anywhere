@@ -6,6 +6,7 @@ export const STORAGE_KEYS = {
   ptyFontSize: "dev_anywhere_ptyFontSize",
   chatContentFontSize: "dev_anywhere_chatContentFontSize",
   sidebarCollapsed: "dev_anywhere_sidebarCollapsed",
+  sidebarWidth: "dev_anywhere_sidebarWidth",
   relayClientToken: "dev_anywhere_relayClientToken",
   themePreference: "dev_anywhere_theme",
   latencyMonitorEnabled: "dev_anywhere_latencyMonitorEnabled",
@@ -18,6 +19,7 @@ export const STORAGE_KEYS = {
   ipadFloatingKeyboardHintDismissed: "dev_anywhere_ipadFloatingKeyboardHintDismissed",
   ptyScrollTraceEnabled: "dev_anywhere_pty_scroll_trace",
   ptyAutoYesSessions: "dev_anywhere_pty_auto_yes_sessions",
+  mediaPreviewSize: "dev_anywhere_mediaPreviewSize",
   devicePreviewQuality: "dev_anywhere_devicePreviewQuality",
   webPreviewTunnelProvider: "dev_anywhere_web_preview_tunnel_provider",
 } as const;

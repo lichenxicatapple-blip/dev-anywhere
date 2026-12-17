@@ -45,7 +45,7 @@ export function SessionSectionHeading({
               <ChevronRight
                 aria-hidden="true"
                 className={cn(
-                  "size-3.5 shrink-0 text-foreground/70 transition-transform motion-reduce:transition-none",
+                  "size-3.5 shrink-0 text-foreground/70 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
                   expanded && "rotate-90",
                 )}
               />

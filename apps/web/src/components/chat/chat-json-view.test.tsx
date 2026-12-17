@@ -41,12 +41,18 @@ function mount() {
   // dock padding outside the virtual rows, and clamp scrollTop on every write.
   let clearance = 76;
   let trayHeight = 160;
+  let viewportHeight = 400;
   let top = 0;
   Object.defineProperties(list, {
     clientHeight: {
-      get: () => 400 - (list.parentElement?.dataset.voiceClearance === "tray" ? trayHeight : 0),
+      get: () => viewportHeight,
     },
-    scrollHeight: { get: () => rows.height + (content.style.paddingBottom ? clearance : 0) },
+    scrollHeight: {
+      get: () =>
+        rows.height +
+        (content.style.paddingBottom ? clearance : 0) +
+        (list.parentElement?.dataset.voiceClearance === "tray" ? trayHeight : 0),
+    },
     scrollTop: {
       get: () => top,
       set: (value: number) => {
@@ -79,16 +85,19 @@ function mount() {
   const resizeTray = (height: number, scrollFirst = false) => {
     trayHeight = height;
     if (scrollFirst) fireEvent.scroll(list);
-    act(() => resizes.get(list)!());
+    act(() => resizes.get(content)!());
   };
   const pinned = () => {
     fireEvent.scroll(list);
     expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBe(0);
     expect(button).toHaveAttribute("inert");
   };
+  const setViewportHeight = (height: number) => {
+    viewportHeight = height;
+  };
   settle();
   pinned();
-  return { list, button, resize, pinned, openTray, resizeTray };
+  return { list, button, resize, pinned, openTray, resizeTray, setViewportHeight };
 }
 
 describe("ChatJsonView output following", () => {
@@ -120,15 +129,16 @@ describe("ChatJsonView output following", () => {
     const { list, button, openTray, resizeTray, pinned } = mount();
     const tray = openTray();
     expect(tray).toHaveClass(
+      "pointer-events-none",
+      "absolute",
       "max-h-[55%]",
-      "shrink-0",
       "overflow-y-auto",
-      "border-t",
-      "border-border/60",
-      "bg-background/95",
+      "bg-transparent",
     );
-    expect(tray.style.marginBottom).toContain("--dev-voice-dock-clearance");
-    expect(list.scrollTop).toBe(rows.height - list.clientHeight);
+    expect(tray.style.bottom).toContain("--dev-voice-dock-clearance");
+    const content = list.firstElementChild as HTMLElement;
+    expect(content.style.paddingBottom).toContain("--dev-chat-tray-clearance");
+    expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
     pinned();
     resizeTray(180);
     pinned();
@@ -136,6 +146,24 @@ describe("ChatJsonView output following", () => {
     pinned();
     expect(button).toHaveAttribute("inert");
     expect(rows.scrollToIndex).not.toHaveBeenCalled();
+  });
+
+  it("stays pinned when viewport shrinks and tray clearance grows in the same frame before ResizeObserver", () => {
+    const { list, button, openTray, resizeTray, setViewportHeight } = mount();
+    openTray();
+    // Simulate keyboard shrinking viewport (400 -> 300) AND tray growing (160 -> 260) in one frame
+    // with scroll firing before ResizeObserver.
+    setViewportHeight(300);
+    resizeTray(260, true);
+    expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBe(0);
+    expect(button).toHaveAttribute("inert");
+
+    // Explicit upward scroll in the same frame as shrink/grow still exits follow mode.
+    const pinnedTop = list.scrollTop;
+    setViewportHeight(250);
+    list.scrollTop = pinnedTop - 120;
+    resizeTray(300, true);
+    expect(button).not.toHaveAttribute("inert");
   });
 
   it("does not pull a reader back down when the question tray opens or grows", () => {

@@ -161,7 +161,7 @@ export function CursorAskQuestionCard({ approval, sessionId }: CursorAskQuestion
     <div
       data-slot="cursor-ask-question-card"
       data-status="pending"
-      className="min-w-0 rounded-xl border border-border bg-card p-3 text-sm [overflow-wrap:anywhere]"
+      className="dev-chat-floating-card min-w-0 rounded-xl border border-border p-3 text-sm [overflow-wrap:anywhere]"
     >
       <div className="mb-3 font-medium">{prompt.title || "需要你选择"}</div>
       <div className="space-y-4">

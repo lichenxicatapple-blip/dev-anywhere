@@ -1,6 +1,7 @@
 // meta 行所有 pill (mode / 状态 / 相对时间) 统一 h-5 text-xs 对齐，避免 shadcn Badge rounded-full 跟裸 span 撞不齐的锯齿感
 // 状态点走 --color-status-* tokens; 选中态走侧栏结构光带, 不复用状态色。
-import { MessageSquare, MoreHorizontal, TerminalSquare } from "lucide-react";
+import { useRef, type ReactNode } from "react";
+import { MessageSquare, MoreHorizontal, Pin, TerminalSquare } from "lucide-react";
 import type { SessionInfo } from "@dev-anywhere/shared";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,6 +26,7 @@ interface SessionRowProps {
   onClick: () => void;
   onRename?: () => void;
   onTerminate?: () => void;
+  organize?: { pinned: boolean; groupId?: string; groupPinned?: boolean; menu: ReactNode };
 }
 
 // state → { dot bg-class, text color-class, 中文文案 }
@@ -62,8 +64,8 @@ const STATE_STYLE: Record<SessionInfo["state"], { dot: string; text: string; lab
   },
 };
 
-function SessionStateDot({ session }: { session: SessionInfo }) {
-  const style = STATE_STYLE[session.state];
+export function SessionStateDot({ state }: { state: SessionInfo["state"] }) {
+  const style = STATE_STYLE[state];
   return (
     <span
       className={cn("inline-block size-2 rounded-full shrink-0", style.dot)}
@@ -81,7 +83,7 @@ function SessionModeIcon({ mode }: { mode: SessionInfo["mode"] }) {
 
   return (
     <span
-      className="inline-flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground"
+      className="inline-flex h-5 w-3.5 shrink-0 items-center justify-center text-muted-foreground"
       role="img"
       aria-label={label}
       title={label}
@@ -100,6 +102,7 @@ export function SessionRow({
   onClick,
   onRename,
   onTerminate,
+  organize,
 }: SessionRowProps) {
   const homePath = useFileStore((s) => s.homePath);
   const lastActive = session.lastActive;
@@ -118,15 +121,29 @@ export function SessionRow({
   const isLocalTerminalPty = session.mode === "pty" && session.ptyOwner === "local-terminal";
   const terminateLabel =
     session.kind === "terminal" ? "终止终端" : isLocalTerminalPty ? "断开远程连接" : "终止会话";
+  const hasMenu = Boolean(onRename || onTerminate || organize);
+  const menuOpenedByPointerRef = useRef(false);
   return (
     <li
       className={cn(
-        "relative flex items-center gap-2 px-4 py-2 w-full min-w-0 transition-colors",
+        "relative flex items-center px-4 py-2 w-full min-w-0 transition-colors",
         "min-h-[44px]",
         "hover:bg-accent",
+        organize?.groupId && "pl-2.5",
         selected && "dev-sidebar-active-row",
       )}
       data-slot="session-row"
+      data-layout-row={
+        organize
+          ? organize.pinned
+            ? "pinned"
+            : organize.groupId
+              ? "member"
+              : "session"
+          : undefined
+      }
+      data-layout-group={organize?.groupId}
+      data-layout-pinned={organize?.groupPinned ? "true" : undefined}
       data-session-id={session.sessionId}
       data-selected={selected}
     >
@@ -140,23 +157,37 @@ export function SessionRow({
         type="button"
         data-slot="session-row-select"
         onClick={onClick}
-        className="flex min-h-11 flex-col justify-center gap-1 flex-1 min-w-0 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm md:min-h-0"
+        className="flex min-h-11 flex-col justify-center gap-1 flex-1 min-w-0 overflow-hidden text-left outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm md:min-h-0"
         aria-pressed={selected}
       >
-        <span className="flex items-center gap-2 min-w-0">
-          {session.kind !== "terminal" && <SessionStateDot session={session} />}
-          <span className="text-sm font-normal truncate flex-1" title={rawName}>
+        <span className="flex w-full items-center gap-1.5 min-w-0">
+          {session.kind !== "terminal" && <SessionStateDot state={session.state} />}
+          <span
+            className="text-sm font-normal truncate flex-1 min-w-0"
+            data-layout-label=""
+            title={rawName}
+          >
             {displayName}
           </span>
+          {organize?.pinned && (
+            <Pin className="size-3 shrink-0 text-muted-foreground" aria-label="已置顶" />
+          )}
+          {lastActiveLabel && (
+            <span className="shrink-0 text-[11px] leading-4 text-muted-foreground/80 tabular-nums">
+              {lastActiveLabel}
+            </span>
+          )}
         </span>
-        <span className="flex items-center gap-1.5 text-xs leading-5 h-5">
+        <span
+          className={cn(
+            "flex w-full min-w-0 items-center gap-1 overflow-hidden text-xs leading-5 h-5",
+            hasMenu && "pr-7",
+          )}
+        >
           <SessionModeIcon mode={session.mode} />
-          {session.kind !== "terminal" && (
+          {session.kind !== "terminal" ? (
             <>
-              <span className="text-muted-foreground/60 shrink-0" aria-hidden="true">
-                ·
-              </span>
-              <span className="font-mono text-muted-foreground shrink-0">
+              <span className="min-w-0 truncate font-mono text-muted-foreground">
                 {session.provider === "antigravity" ? "agy" : providerLabel(session.provider)}
               </span>
               <span className="text-muted-foreground/60 shrink-0" aria-hidden="true">
@@ -166,32 +197,46 @@ export function SessionRow({
                 {STATE_STYLE[session.state].label}
               </span>
             </>
-          )}
-          {lastActiveLabel && (
-            <>
-              <span className="text-muted-foreground/60 shrink-0" aria-hidden="true">
-                ·
-              </span>
-              <span className="text-muted-foreground shrink-0 tabular-nums">{lastActiveLabel}</span>
-            </>
+          ) : (
+            <span className="min-w-0 truncate text-muted-foreground">终端</span>
           )}
         </span>
       </button>
-      {(onRename || onTerminate) && (
+      {hasMenu && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
               variant="ghost"
               size="icon-xs"
-              className="size-11 md:size-6"
+              className="group/menu absolute right-0 bottom-0 size-11 shrink-0 items-end justify-end pb-1.5 pr-2.5 text-muted-foreground hover:bg-transparent hover:text-foreground focus-visible:border-transparent focus-visible:ring-0 dark:hover:bg-transparent md:right-2.5 md:bottom-1.5 md:h-6 md:w-7 md:items-center md:justify-center md:p-0"
               aria-label="会话操作"
               data-slot="session-row-menu-trigger"
+              onPointerDown={() => {
+                menuOpenedByPointerRef.current = true;
+              }}
+              onKeyDown={() => {
+                menuOpenedByPointerRef.current = false;
+              }}
               onClick={(e) => e.stopPropagation()}
             >
-              <MoreHorizontal aria-hidden="true" />
+              <span className="inline-flex h-6 w-7 items-center justify-center rounded-md transition-colors group-focus-visible/menu:ring-2 group-focus-visible/menu:ring-ring/75 md:group-hover/menu:bg-accent md:dark:group-hover/menu:bg-accent/50">
+                <MoreHorizontal className="size-4" aria-hidden="true" />
+              </span>
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" data-slot="session-row-menu">
+          <DropdownMenuContent
+            align="end"
+            data-slot="session-row-menu"
+            onCloseAutoFocus={(e) => {
+              if (
+                menuOpenedByPointerRef.current ||
+                document.activeElement?.matches('[data-slot="session-group-name"]')
+              ) {
+                menuOpenedByPointerRef.current = false;
+                e.preventDefault();
+              }
+            }}
+          >
             {session.kind === "agent" && (
               <DropdownMenuItem
                 data-slot="session-row-copy-id-item"
@@ -208,6 +253,7 @@ export function SessionRow({
                 复制会话 ID
               </DropdownMenuItem>
             )}
+            {organize?.menu}
             {onRename && (
               <DropdownMenuItem
                 data-slot="session-row-rename-item"

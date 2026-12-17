@@ -8,6 +8,7 @@ import {
   type SessionExitInfo,
   type TerminalShellFamily,
 } from "@dev-anywhere/shared";
+import { SessionLayout } from "./session-layout.js";
 import { atomicWriteFileSync } from "../common/atomic-write.js";
 import { sanitizeProviderErrorTail } from "../common/codex-session-conflict.js";
 import { serviceLogger } from "../common/logger.js";
@@ -89,6 +90,7 @@ type PersistedPtySessionRecord = Extract<PersistedSessionRecord, { mode: "pty" }
 
 interface SessionManagerOptions {
   persistPath: string;
+  sessionLayoutPath?: string;
   allowSessionRuntimeHandover: { terminal: boolean; worker: boolean };
   historyMetadataPath?: string;
   reaperIntervalMs?: number;
@@ -205,6 +207,7 @@ export class SessionManager {
   private pendingPtyReconnectMetadata: Map<string, PersistedPtySessionRecord> = new Map();
   private reaperTimer: NodeJS.Timeout | null = null;
   private readonly persistPath: string;
+  readonly sessionLayout: SessionLayout;
   private readonly historyMetadataPath?: string;
   private readonly reaperIntervalMs: number;
   private readonly onSessionRemoved?: (id: string, context?: SessionRemoveContext) => void;
@@ -236,7 +239,20 @@ export class SessionManager {
     this.managedSessionProcess = options.isManagedSessionProcess ?? isManagedSessionProcess;
     this.terminateManagedSession =
       options.terminateManagedSession ?? ((pid) => process.kill(pid, "SIGTERM"));
+    this.sessionLayout = new SessionLayout(options.sessionLayoutPath);
     this.load();
+    this.reconcileLayout();
+  }
+
+  private reconcileLayout() {
+    this.sessionLayout.reconcile(
+      Array.from(this.sessions.values())
+        .filter((s) => s.kind === "agent" && s.state !== SessionState.TERMINATED)
+        .map((s) => s.id),
+      Array.from(this.pendingPtyReconnectMetadata.values())
+        .filter((s) => s.kind === "agent")
+        .map((s) => s.id),
+    );
   }
 
   createSession(
@@ -367,6 +383,7 @@ export class SessionManager {
     if (pendingPtyMetadata === undefined) this.recentExits.delete(info.id);
     this.pendingPtyReconnectMetadata.delete(info.id);
     this.save();
+    this.reconcileLayout();
     serviceLogger.info(
       { sessionId: info.id, kind: info.kind, mode, provider, ptyOwner, name },
       "Session created",
@@ -415,6 +432,7 @@ export class SessionManager {
     this.pendingPtyReconnectMetadata.set(sessionId, record);
     this.sessions.delete(sessionId);
     this.save();
+    this.reconcileLayout();
     serviceLogger.info({ sessionId, pid: expectedPid }, "PTY binding released; awaiting reconnect");
     return true;
   }
@@ -493,6 +511,7 @@ export class SessionManager {
       return false;
     }
     session.state = newState;
+    if (newState === SessionState.TERMINATED) this.reconcileLayout();
     session.updatedAt = Date.now();
     this.save();
     serviceLogger.info({ sessionId: id, from: oldState, to: newState }, "Session state changed");
@@ -518,6 +537,7 @@ export class SessionManager {
     this.sessions.delete(id);
     this.pendingPtyReconnectMetadata.delete(id);
     this.save();
+    this.reconcileLayout();
     serviceLogger.info({ sessionId: id, mode: session.mode, pid }, "Session terminated");
     // 隔离 callback 异常: hook unregister / permission broker / 文件系统操作任意一步抛
     // 都不能让 terminateSession 把异常抛回调用方, 否则 socket close handler 上的后续
@@ -592,6 +612,7 @@ export class SessionManager {
         pids.push(session.pid);
       }
       this.sessions.delete(id);
+      this.reconcileLayout();
       this.onSessionRemoved?.(id);
     }
     this.save();

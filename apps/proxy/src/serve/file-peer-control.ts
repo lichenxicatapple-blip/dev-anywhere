@@ -10,6 +10,7 @@ import {
   type DirectFileChannel,
   FilePeerRequestSchema,
   FilePeerTraffic,
+  FileVersionConflict,
   IdSchema,
   expectFileControl,
   sendDirectFile,
@@ -291,6 +292,7 @@ export class FilePeerControl {
           channel.send({
             type: "error",
             message: (error instanceof Error ? error.message : "文件传输失败").slice(0, 512),
+            errorCode: error instanceof FileVersionConflict ? error.errorCode : undefined,
           });
         } catch {
           close();
@@ -309,10 +311,9 @@ async function sendDownload(
 ): Promise<void> {
   // An untrusted path may refer to a FIFO. Check the actual opened file
   // without waiting for a writer or re-opening a changed pathname.
-  const file = await open(
-    resolveRemoteFilePath(path, cwd),
-    constants.O_RDONLY | constants.O_NONBLOCK,
-  );
+  const resolved = resolveRemoteFilePath(path, cwd);
+  if (resolved !== path) throw new FileVersionConflict();
+  const file = await open(resolved, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
     if (!stat.isFile()) throw new Error("路径不是普通文件");
@@ -321,22 +322,30 @@ async function sendDownload(
       version.mtimeMs !== stat.mtimeMs ||
       (range && range.size !== stat.size)
     ) {
-      throw new Error("文件版本已改变");
+      throw new FileVersionConflict();
     }
     const size = range ? range.end - range.start + 1 : stat.size;
     channel.send({ type: "ready", size });
     const ready = expectFileControl(await channel.read(), "ready");
     if (ready.size !== size) throw new Error("接收端的文件大小不一致");
-    await sendDirectFile(
-      channel,
-      file.createReadStream({
-        autoClose: false,
-        start: range?.start,
-        end: range?.end,
-        highWaterMark: channel.chunkBytes,
-      }),
-      size,
-    );
+    async function* verifiedChunks() {
+      if (size)
+        yield* file.createReadStream({
+          autoClose: false,
+          start: range?.start,
+          end: range?.end ?? stat.size - 1,
+          highWaterMark: channel.chunkBytes,
+        });
+      // sendDirectFile sends finish only after exhausting the generator.
+      const end = await file.stat();
+      if (end.size !== stat.size || end.mtimeMs !== stat.mtimeMs || end.ctimeMs !== stat.ctimeMs) {
+        // sendDirectFile closes the channel as soon as the generator fails.
+        const conflict = new FileVersionConflict();
+        channel.send({ type: "error", message: conflict.message, errorCode: conflict.errorCode });
+        throw conflict;
+      }
+    }
+    await sendDirectFile(channel, verifiedChunks(), size);
   } finally {
     await file.close();
   }

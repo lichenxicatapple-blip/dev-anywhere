@@ -98,11 +98,13 @@ function pushSessionStatus(
 
 export function broadcastSessionList(relay: RelayConnection, sessionManager: SessionManager): void {
   // 统一通过 buildMessage 构造完整的 session_list envelope。
+  const { layout, revision } = sessionManager.sessionLayout.snapshot();
   const envelope = buildMessage(
     "session_list",
     null,
-    0,
+    revision,
     {
+      layout,
       sessions: sessionManager.listSessions().map(toSessionListPayload),
       recentExits: sessionManager.listRecentExits(),
     },

@@ -260,6 +260,9 @@ export class RelayRouter {
       case "session_terminate":
         this.onSessionTerminate(msg);
         return;
+      case "session_layout_update":
+        this.onSessionLayoutUpdate(msg);
+        return;
       case "session_rename":
         this.onSessionRename(msg);
         return;
@@ -425,6 +428,36 @@ export class RelayRouter {
       { sessionId: sid, success: result.success, action: result.action },
       "Session termination handled via relay",
     );
+  }
+
+  private onSessionLayoutUpdate({
+    requestId,
+    scope,
+    change,
+  }: ControlMessage<"session_layout_update">): void {
+    const { sessionLayout } = this.deps.sessionManager;
+    let success = false;
+    let failed = false;
+    try {
+      success = sessionLayout.update(change);
+    } catch (error) {
+      failed = true;
+      serviceLogger.warn({ error: String(error) }, "Session layout write failed");
+    }
+    this.deps.relaySend(
+      serializeControl({
+        type: "session_layout_update_response",
+        requestId,
+        scope,
+        success,
+        ...sessionLayout.snapshot(),
+        ...(!success && {
+          error: failed ? "无法保存会话布局" : "会话或分组已变化，请重试",
+          errorCode: failed ? ControlErrorCode.UNKNOWN : ControlErrorCode.OPERATION_CONFLICT,
+        }),
+      }),
+    );
+    if (success) this.deps.broadcastSessionList();
   }
 
   private onSessionRename(msg: ControlMessage<"session_rename">): void {

@@ -3,6 +3,7 @@ import { createRelayServer, type RelayServer } from "#src/server.js";
 import { WebSocket } from "ws";
 import { createLogger } from "@dev-anywhere/shared/logger";
 import {
+  MESSAGE_ENVELOPE_VERSION,
   RELAY_CONTROL_PROTOCOL_VERSION,
   RELAY_JSON_MESSAGE_MAX_BYTES,
   serializeControl,
@@ -731,6 +732,76 @@ describe("Message routing integration", () => {
         },
       ],
     });
+  });
+
+  it("routes layout edits by current binding and broadcasts the committed order to both viewers", async () => {
+    const { proxy, clientA, clientB } = await setupTwoClientsBoundToOneProxy();
+    const selected = waitForMessage(clientA);
+    clientA.send(JSON.stringify({ type: "proxy_select", proxyId: "p1" }));
+    const { bindingId } = JSON.parse(await selected);
+    const scope = { proxyId: "p1", bindingId };
+    const request = {
+      type: "session_layout_update",
+      scope,
+      requestId: "layout",
+      change: {
+        kind: "move_session",
+        sessionId: "a",
+        destination: { kind: "pinned", side: "after" },
+      },
+    };
+    for (const invalid of [
+      { ...scope, bindingId: "old" },
+      { ...scope, proxyId: "other" },
+    ]) {
+      const rejected = waitForMessage(clientA);
+      clientA.send(JSON.stringify({ ...request, scope: invalid }));
+      expect(JSON.parse(await rejected)).toMatchObject({
+        type: "relay_error",
+        requestId: "layout",
+      });
+    }
+    const upstream = waitForMessage(proxy);
+    clientA.send(JSON.stringify(request));
+    expect(JSON.parse(await upstream)).toEqual(request);
+    const layout = { pinnedSessionIds: ["a"], groups: [], order: [] };
+    const response = {
+      type: "session_layout_update_response",
+      scope,
+      requestId: "layout",
+      success: true,
+      layout,
+      revision: 2,
+    };
+    const ack = waitForMessage(clientA);
+    const other = waitForMessage(clientB);
+    proxy.send(JSON.stringify(response));
+    expect(JSON.parse(await ack)).toEqual(response);
+    const requester = waitForMessage(clientA);
+    const message = {
+      type: "session_list",
+      seq: 2,
+      timestamp: Date.now(),
+      version: MESSAGE_ENVELOPE_VERSION,
+      source: "proxy",
+      payload: {
+        layout,
+        sessions: [
+          {
+            kind: "agent",
+            sessionId: "a",
+            provider: "codex",
+            state: "idle",
+            cwd: "/work",
+            lastActive: 1,
+            mode: "json",
+          },
+        ],
+      },
+    };
+    proxy.send(JSON.stringify(message));
+    expect(JSON.parse(await other)).toEqual(message);
+    expect(JSON.parse(await requester)).toEqual(message);
   });
 
   it("rejects stale history trash requests and routes results only to the requesting binding", async () => {

@@ -42,7 +42,7 @@ export function CursorCreatePlanCard({ approval, sessionId }: CursorCreatePlanCa
   return (
     <div
       data-slot="cursor-create-plan-card"
-      className="min-w-0 rounded-xl border border-border bg-card p-3 text-sm [overflow-wrap:anywhere]"
+      className="dev-chat-floating-card min-w-0 rounded-xl border border-border p-3 text-sm [overflow-wrap:anywhere]"
     >
       <div className="mb-1 font-medium">{prompt.name || "执行计划"}</div>
       {prompt.overview ? (

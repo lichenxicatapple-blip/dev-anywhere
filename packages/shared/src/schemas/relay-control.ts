@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { FileIceCandidateSchema, FileUploadSchema, FileVersionSchema } from "../file-peer.js";
+import {
+  ActiveSessionLayoutChangeSchema,
+  ActiveSessionLayoutSchema,
+} from "../active-session-layout.js";
 import { IdSchema } from "./id.js";
 import {
   DelegationFileSchema,
@@ -61,7 +65,7 @@ import { PreviewScopeSchema } from "./preview-scope.js";
 // 不与任何组件的 npm 版本绑定。
 // 注册、响应和状态推送允许新增非必需的描述字段：接收方校验已知字段并剥离未知字段。
 // 改变必填字段、状态或执行语义仍属于协议变更，不能依赖未知字段被忽略。
-export const RELAY_CONTROL_PROTOCOL_VERSION = 4 as const;
+export const RELAY_CONTROL_PROTOCOL_VERSION = 5 as const;
 
 // 控制消息中复用的子类型
 export const ProxyInfoSchema = z.object({
@@ -932,6 +936,7 @@ const relayControlDefinitions = [
     path: z.string().min(1),
     disposition: RemoteFileDispositionSchema,
     version: FileVersionSchema.optional(),
+    imageSnapshot: z.literal(true).optional(),
   }),
   control("remote_file_url_response", {
     ...RequiredRequestIdShape,
@@ -940,8 +945,10 @@ const relayControlDefinitions = [
     path: z.string().optional(),
     success: z.boolean(),
     url: z.string().optional(),
+    previewUrl: z.string().optional(),
     mimeType: z.string().optional(),
     size: z.number().int().nonnegative().optional(),
+    mtimeMs: z.number().finite().optional(),
     expiresAt: z.number().int().nonnegative().optional(),
   }),
   control("remote_file_metadata_request", {
@@ -966,6 +973,7 @@ const relayControlDefinitions = [
     path: z.string().min(1),
     disposition: RemoteFileDispositionSchema,
     version: FileVersionSchema.optional(),
+    representation: z.enum(["original", "webp95"]).optional(),
     range: z.string().optional(),
     head: z.boolean().optional(),
   }),
@@ -978,6 +986,7 @@ const relayControlDefinitions = [
     mimeType: z.string().optional(),
     size: z.number().int().nonnegative().optional(),
     fileName: z.string().optional(),
+    actualRepresentation: z.enum(["original", "webp95"]).optional(),
     statusCode: z.union([z.literal(200), z.literal(206), z.literal(416)]).optional(),
     contentRange: z
       .string()
@@ -1568,6 +1577,27 @@ const relayControlDefinitions = [
 
   // 会话列表请求与权限模式变更
   strictControl("session_list_request", {}, "client_to_proxy"),
+  strictControl(
+    "session_layout_update",
+    {
+      ...RequiredRequestIdShape,
+      scope: PreviewScopeSchema,
+      change: ActiveSessionLayoutChangeSchema,
+    },
+    "client_to_proxy",
+  ),
+  strictControl(
+    "session_layout_update_response",
+    {
+      ...RequiredRequestIdShape,
+      scope: PreviewScopeSchema,
+      success: z.boolean(),
+      layout: ActiveSessionLayoutSchema,
+      revision: z.number().int().nonnegative(),
+      ...RequestErrorShape,
+    },
+    "proxy_to_client",
+  ),
   control(
     "permission_mode_change",
     {

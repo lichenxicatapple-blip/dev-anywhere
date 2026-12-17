@@ -997,6 +997,110 @@ describe("RelayClient request handling", () => {
     });
   });
 
+  it("issues image grants only for explicit image inline reads, and isolates cached blobs by binding", async () => {
+    const { relay, ws } = createClient();
+    const scope = restorePreviewScope(relay, ws);
+    const ticket = {
+      type: "remote_file_url_response",
+      sessionId: "s1",
+      path: "/real/art.png",
+      success: true,
+      size: 550000,
+      mimeType: "image/png",
+      mtimeMs: 321.345,
+      url: "/api/remote-files/image",
+      previewUrl: "/api/remote-files/image?variant=art",
+    };
+    const open = async () => {
+      ws.sent.length = 0;
+      const result = relay.requestRemoteFileUrl("s1", "art.png", "inline");
+      expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+        type: "remote_file_url_request",
+        imageSnapshot: true,
+      });
+      ws.emit({ ...ticket, requestId: sentRequestId(ws) });
+      return (await result).snapshot!;
+    };
+    const first = await open();
+    expect(first).toMatchObject({
+      proxyId: scope.proxyId,
+      path: ticket.path,
+      size: ticket.size,
+      mtimeMs: ticket.mtimeMs,
+    });
+    expect((await open()).loader).toBe(first.loader);
+    restorePreviewScope(relay, ws, scope.proxyId, "new-binding");
+    const next = await open();
+    expect(next.loader).not.toBe(first.loader);
+    relay.clearImages(scope);
+    expect((await open()).loader).toBe(next.loader);
+    relay.clearImages({ ...scope, bindingId: "new-binding" });
+    expect(() => next.loader.acquire(next, vi.fn())).toThrow();
+    expect((await open()).loader).not.toBe(next.loader);
+    expect(() => first.loader.acquire(first, vi.fn())).toThrow();
+    await expect(first.relay(new AbortController().signal)).rejects.toThrow("连接已切换");
+    for (const [path, disposition] of [
+      ["art.png", "download"],
+      ["file.mov", "inline"],
+      ["song.mp3", "inline"],
+    ] as const) {
+      ws.sent.length = 0;
+      const controller = new AbortController();
+      const pending = relay.requestRemoteFileUrl(
+        "s1",
+        path,
+        disposition,
+        undefined,
+        controller.signal,
+      );
+      expect(JSON.parse(ws.sent[0]!)).not.toHaveProperty("imageSnapshot");
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    }
+  });
+
+  it("issues no Relay image request until a direct read needs a pinned fallback", async () => {
+    const { relay, ws } = createClient();
+    const { bindingId } = restorePreviewScope(relay, ws);
+    ws.sent.length = 0;
+    const version = { size: 400000, mtimeMs: 100.001 };
+    const path = "/a/b.jpg";
+    vi.spyOn(relay.fileDirect, "ready", "get").mockReturnValue(true);
+    vi.spyOn(relay.fileDirect, "metadata").mockResolvedValue({
+      sessionId: "s1",
+      path,
+      size: version.size,
+      mimeType: "image/jpeg",
+      success: true,
+      direct: { sessionId: "s1", bindingId, version, path },
+    });
+    const { snapshot } = await relay.requestRemoteFileUrl("s1", "b.jpg", "inline");
+    expect(snapshot).toMatchObject({ path, ...version });
+    expect(ws.sent).toHaveLength(0);
+    const controller = new AbortController();
+    const fallback = snapshot!.relay(controller.signal);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      type: "remote_file_url_request",
+      path,
+      version,
+      imageSnapshot: true,
+    });
+    const grant = { url: "/api/remote-files/t", previewUrl: "/api/remote-files/t?variant=art" };
+    ws.emit({
+      ...grant,
+      type: "remote_file_url_response",
+      path,
+      success: true,
+      sessionId: "s1",
+      requestId: sentRequestId(ws),
+      mimeType: "image/jpeg",
+      ...version,
+    });
+    expect(await fallback).toEqual(grant);
+    expect(await snapshot!.relay(controller.signal)).toEqual(grant);
+    expect(ws.sent).toHaveLength(1);
+  });
+
   it("waits for matching remote file URL responses", async () => {
     const { relay, ws } = createClient();
     const promise = relay.requestRemoteFileUrl("s1", "build/out.tar.gz", "download");
@@ -1703,6 +1807,38 @@ describe("RelayClient request handling", () => {
       success: true,
       rttMs: expect.any(Number),
     });
+  });
+
+  it("sends scoped session edits and ignores acknowledgements for other bindings", async () => {
+    const { relay, ws } = createClient();
+    const scope = restorePreviewScope(relay, ws);
+    const change = {
+      kind: "move_session",
+      sessionId: "s1",
+      destination: { kind: "pinned", side: "after" },
+    } as const;
+    const promise = relay.updateSessionLayout(scope, change);
+    const requestId = sentRequestId(ws);
+    expect(JSON.parse(ws.sent[0] ?? "{}")).toEqual({
+      type: "session_layout_update",
+      scope,
+      requestId,
+      change,
+    });
+    const response = {
+      type: "session_layout_update_response",
+      scope,
+      requestId,
+      success: true,
+      revision: 2,
+      layout: { pinnedSessionIds: ["s1"], groups: [], order: [] },
+    };
+    ws.emit({ ...response, revision: 99, scope: { ...scope, bindingId: "other" } });
+    ws.emit(response);
+    await expect(promise).resolves.toMatchObject(response);
+    relay.clearBoundProxy();
+    await expect(relay.updateSessionLayout(scope, change)).rejects.toThrow("开发机连接已切换");
+    expect(ws.sent).toHaveLength(1);
   });
 
   it("requests scoped Web preview capability with explicit PATH refresh", async () => {

@@ -100,7 +100,7 @@ describe("PtyMobileControls", () => {
       ["工具详情", "详情", "Ctrl+O", "\x0f"],
       ["审查产物", "审查", "Ctrl+R", "\x12"],
       ["切换模式", "模式", "Shift+Tab", "\x1b[Z"],
-      ["换行", "换行", "Ctrl+J", "\x0a"],
+      ["交替提交", "Alt+M", "Alt+M", "\x1bm"],
       ["清空", "清空", "Esc ×2", "\x1b[27u\x1b[27u"],
     ]) {
       const button = getByRole("button", { name: `${action}（${key}）` });

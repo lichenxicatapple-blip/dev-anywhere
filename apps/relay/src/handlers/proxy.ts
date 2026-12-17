@@ -558,7 +558,10 @@ export function handleProxyConnection(
         );
         return;
       }
-      if (result.message.type === "session_history_trash_response") {
+      if (
+        result.message.type === "session_history_trash_response" ||
+        result.message.type === "session_layout_update_response"
+      ) {
         const { scope, type } = result.message;
         if (scope.proxyId !== proxyWs.proxyId || !isCurrentProxySocket(proxyWs, registry)) return;
         const clientWs = registry.getClientForBinding(scope);

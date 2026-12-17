@@ -23,27 +23,37 @@ export function useFollowOutput(
   const [isAtBottom, setIsAtBottom] = useState(opts.initialAtBottom ?? true);
   const isAtBottomRef = useRef(isAtBottom);
   const forceFollowRef = useRef(false);
+  const previousHeightRef = useRef(0);
+  const previousScrollHeightRef = useRef(0);
   // 8px 吸收 subpixel rounding 与 virtualizer 重测量噪音, 任何更大回拉即出按钮
   const thresholdRef = useRef(opts.threshold ?? FOLLOW_OUTPUT_BOTTOM_THRESHOLD);
 
   useEffect(() => {
     if (!el) return;
     forceFollowRef.current = false;
-    let previousHeight = el.clientHeight;
+    previousHeightRef.current = el.clientHeight;
+    previousScrollHeightRef.current = el.scrollHeight;
     const setBottomState = (next: boolean) => {
-      previousHeight = el.clientHeight;
+      previousHeightRef.current = el.clientHeight;
+      previousScrollHeightRef.current = el.scrollHeight;
       isAtBottomRef.current = next;
       setIsAtBottom(next);
     };
     const compute = () => {
-      // A scroll event can arrive before ResizeObserver. If the old viewport
-      // still reached the bottom, the new gap came from the tray, not a scroll up.
+      // A scroll event can arrive before ResizeObserver when the viewport shrinks,
+      // bottom clearance grows, or both happen in the same frame. Compare against
+      // the previous viewport + scrollHeight so a pinned user stays pinned while
+      // an explicit upward scroll still exits follow mode.
       const threshold = thresholdRef.current;
-      const pinnedBeforeShrink =
+      const previousHeight = previousHeightRef.current;
+      const previousScrollHeight = previousScrollHeightRef.current;
+      const geometryExpandedGap =
+        el.clientHeight < previousHeight || el.scrollHeight > previousScrollHeight;
+      const pinnedBeforeGeometryChange =
         isAtBottomRef.current &&
-        el.clientHeight < previousHeight &&
-        el.scrollTop + previousHeight >= el.scrollHeight - threshold;
-      if (forceFollowRef.current || pinnedBeforeShrink) {
+        geometryExpandedGap &&
+        el.scrollTop + previousHeight >= previousScrollHeight - threshold;
+      if (forceFollowRef.current || pinnedBeforeGeometryChange) {
         el.scrollTop = el.scrollHeight;
         setBottomState(true);
         return;
@@ -101,6 +111,8 @@ export function useFollowOutput(
         forceFollowRef.current = options.lockUntilUserInteraction;
       if (!el) return;
       el.scrollTop = el.scrollHeight;
+      previousHeightRef.current = el.clientHeight;
+      previousScrollHeightRef.current = el.scrollHeight;
       isAtBottomRef.current = true;
       setIsAtBottom(true);
     },

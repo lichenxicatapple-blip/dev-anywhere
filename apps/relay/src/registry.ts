@@ -59,6 +59,7 @@ interface ClientConnectionMetadata {
 export class RelayRegistry {
   private proxyStates = new Map<string, ProxyState>();
   readonly filePeers = new FilePeerRoutes(this);
+  onBindingCleared?: (bindingId: string) => void;
   private clientBindings = new Map<string, ClientBinding>();
   private connectedClients = new Map<WebSocket, ClientConnectionMetadata>();
 
@@ -336,14 +337,17 @@ export class RelayRegistry {
 
   private clearSocketBinding(ws: WebSocket): void {
     const socket = ws as BoundClientSocket;
-    if (socket.bindingId) this.filePeers.revoke(socket.bindingId);
+    if (socket.bindingId) {
+      this.filePeers.revoke(socket.bindingId);
+      this.onBindingCleared?.(socket.bindingId);
+    }
     delete socket.boundProxyId;
     delete socket.bindingId;
   }
 
   // 获取绑定到指定 proxy 的所有活跃客户端 WebSocket
-  getClientsForProxy(proxyId: string): WebSocket[] {
-    const clients: WebSocket[] = [];
+  getClientsForProxy(proxyId: string): BoundClientSocket[] {
+    const clients: BoundClientSocket[] = [];
     for (const [, binding] of this.clientBindings) {
       if (binding.proxyId === proxyId && binding.ws && binding.ws.readyState === WebSocket.OPEN) {
         clients.push(binding.ws);

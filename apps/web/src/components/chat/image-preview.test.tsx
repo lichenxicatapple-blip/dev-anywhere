@@ -110,7 +110,15 @@ describe("MediaPreviewProvider", () => {
       });
     });
 
-    await waitFor(() => expect(requestRemoteFileUrl).toHaveBeenCalledWith("s1", path, "inline"));
+    await waitFor(() =>
+      expect(requestRemoteFileUrl).toHaveBeenCalledWith(
+        "s1",
+        path,
+        "inline",
+        undefined,
+        expect.any(AbortSignal),
+      ),
+    );
     expect(requestRemoteFileUrl).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole("img")).toHaveAttribute(
       "src",
@@ -155,8 +163,22 @@ describe("MediaPreviewProvider", () => {
     fireEvent.click(screen.getByRole("button", { name: "open preview" }));
 
     expect(await screen.findByRole("img")).toHaveAttribute("src", url);
-    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(1, "s1", path, "inline");
-    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(2, "s1", fallbackPath, "inline");
+    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(
+      1,
+      "s1",
+      path,
+      "inline",
+      undefined,
+      expect.any(AbortSignal),
+    );
+    expect(requestRemoteFileUrl).toHaveBeenNthCalledWith(
+      2,
+      "s1",
+      fallbackPath,
+      "inline",
+      undefined,
+      expect.any(AbortSignal),
+    );
   });
 
   it("does not report the image as loaded until the browser image load event fires", async () => {
@@ -176,7 +198,15 @@ describe("MediaPreviewProvider", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "open preview" }));
 
-    await waitFor(() => expect(requestRemoteFileUrl).toHaveBeenCalledWith("s1", path, "inline"));
+    await waitFor(() =>
+      expect(requestRemoteFileUrl).toHaveBeenCalledWith(
+        "s1",
+        path,
+        "inline",
+        undefined,
+        expect.any(AbortSignal),
+      ),
+    );
     const img = await screen.findByRole("img");
     const meta = document.querySelector('[data-slot="image-preview-meta"]');
     const loading = document.querySelector('[data-slot="image-preview-loading"]');

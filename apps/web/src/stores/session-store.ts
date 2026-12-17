@@ -4,6 +4,8 @@ import { create } from "zustand";
 import { devtools } from "zustand/middleware";
 import type { PtyGeometry } from "@/lib/pty-fit-geometry";
 import type {
+  ActiveSessionLayout,
+  ActiveSessionLayoutChange,
   AgentStatusPayload,
   SessionInfo,
   SessionExitInfo,
@@ -89,7 +91,15 @@ function revokeProxyPreferences(state: SessionStoreState, proxyId: string) {
   return { ptyAutoYesBySessionKey, ...forgetVoicePreferences(state, undefined, proxyId) };
 }
 
-interface SessionStoreState {
+type LayoutSnapshot = { layout?: ActiveSessionLayout; revision: number; bindingId?: string };
+const emptyLayoutState = {
+  sessionLayout: undefined as ActiveSessionLayout | undefined,
+  layoutRevision: 0,
+  layoutBindingId: undefined as string | undefined,
+  pendingLayoutChanges: [] as ActiveSessionLayoutChange[],
+};
+
+interface SessionStoreState extends Readonly<typeof emptyLayoutState> {
   sessions: SessionInfo[];
   // 最近退出信息独立于活跃列表，由开发机随 session_list 提供，刷新后也可查看。
   recentExitsBySessionId: Record<string, SessionExitInfo>;
@@ -115,7 +125,11 @@ interface SessionStoreState {
   voiceAutoStartBySessionKey: Record<string, boolean>;
   codexActiveWriterConflict: CodexActiveWriterConflict | null;
 
-  setSessions: (sessions: SessionInfo[], recentExits?: SessionExitInfo[]) => void;
+  setSessions: (
+    sessions: SessionInfo[],
+    recentExits?: SessionExitInfo[],
+    snapshot?: LayoutSnapshot,
+  ) => void;
   addSession: (session: SessionInfo) => void;
   removeSession: (sessionId: string) => void;
   // lastActive 可选：envelope session_status 会一并写入；agent_status 不修改主生命周期时间。
@@ -142,6 +156,7 @@ interface SessionStoreState {
 export const useSessionStore = create<SessionStoreState>()(
   devtools(
     (set, get) => ({
+      ...emptyLayoutState,
       sessions: [],
       recentExitsBySessionId: {},
       sessionListLoaded: false,
@@ -160,11 +175,18 @@ export const useSessionStore = create<SessionStoreState>()(
       ),
       codexActiveWriterConflict: null,
 
-      setSessions: (sessions, recentExits) =>
+      setSessions: (sessions, recentExits, snapshot) =>
         set((state) => {
           const activeSessionIds = new Set(sessions.map((session) => session.sessionId));
           return {
             sessions,
+            sessionLayout: snapshot?.layout,
+            layoutRevision: snapshot?.revision ?? 0,
+            layoutBindingId: snapshot?.bindingId,
+            pendingLayoutChanges:
+              state.layoutBindingId === snapshot?.bindingId && state.sessionListLoaded
+                ? state.pendingLayoutChanges
+                : [],
             // An empty list during reconnect is not proof that a session ended.
             ...forgetVoicePreferences(state, [
               ...sessions
@@ -342,6 +364,7 @@ export const useSessionStore = create<SessionStoreState>()(
       },
       prepareForProxySwitch: (loadingProxyName) =>
         set((state) => ({
+          ...emptyLayoutState,
           sessions: [],
           recentExitsBySessionId: {},
           sessionListLoaded: false,
@@ -360,6 +383,7 @@ export const useSessionStore = create<SessionStoreState>()(
       clearForProxyRemoval: (proxyId) =>
         set((state) => ({
           ...revokeProxyPreferences(state, proxyId),
+          ...emptyLayoutState,
           sessions: [],
           recentExitsBySessionId: {},
           sessionListLoaded: false,

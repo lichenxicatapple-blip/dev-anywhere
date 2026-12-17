@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ControlErrorCode } from "./constants/control-errors.js";
 
 export const DIRECT_FILE_CHANNEL = "dev-anywhere-file";
 export const DIRECT_FILE_PEER_READY = "dev-anywhere-file-ready";
@@ -17,7 +18,11 @@ const controlSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ack"), bytes: z.number().int().nonnegative().safe() }),
   z.object({ type: z.literal("finish") }),
   z.object({ type: z.literal("saved"), path: z.string().min(1).optional() }),
-  z.object({ type: z.literal("error"), message: z.string().min(1).max(512) }),
+  z.object({
+    type: z.literal("error"),
+    message: z.string().min(1).max(512),
+    errorCode: z.literal(ControlErrorCode.OPERATION_CONFLICT).optional(),
+  }),
 ]);
 
 type FileControl = z.infer<typeof controlSchema>;
@@ -25,6 +30,13 @@ type DirectFileFrame = FileControl | Uint8Array;
 type WireValue = string | Uint8Array;
 
 export class DirectFileConnectionError extends Error {}
+
+export class FileVersionConflict extends Error {
+  readonly errorCode = ControlErrorCode.OPERATION_CONFLICT;
+  constructor() {
+    super("文件版本已改变");
+  }
+}
 
 // A busy SCTP stream can starve a smaller stream even when bufferedAmount is
 // low. Coalesce control sends and let each file yield at its next ACK boundary.
@@ -153,7 +165,10 @@ export function expectFileControl<T extends FileControl["type"]>(
   type: T,
 ): Extract<FileControl, { type: T }> {
   if (frame instanceof Uint8Array) throw new Error("文件传输状态无效");
-  if (frame.type === "error") throw new Error(frame.message);
+  if (frame.type === "error") {
+    if (frame.errorCode === ControlErrorCode.OPERATION_CONFLICT) throw new FileVersionConflict();
+    throw new Error(frame.message);
+  }
   if (frame.type !== type) throw new Error("文件传输状态无效");
   return frame as Extract<FileControl, { type: T }>;
 }

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { ControlErrorCode, type HistorySession, type SessionInfo } from "@dev-anywhere/shared";
 import { Button } from "@/components/ui/button";
+import { CollapsibleSection } from "@/components/ui/collapsible-section";
 import {
   Dialog,
   DialogContent,
@@ -430,131 +431,135 @@ export function HistoryList({ now }: HistoryListProps) {
           暂无会话记录
         </div>
       )}
-      {hasHistory && sectionExpanded && selection && (
-        <div className="flex items-center justify-between gap-2 px-4 py-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            disabled={trashing}
-            onClick={() =>
-              setSelection({
-                scope: selection.scope,
-                keys: new Set(
-                  selected.length === historySessions.length ? [] : historySessions.map(historyKey),
-                ),
-              })
-            }
-          >
-            {selected.length === historySessions.length ? "取消全选" : "全选"}
-          </Button>
-          <Button
-            type="button"
-            variant="destructive"
-            size="sm"
-            disabled={!selected.length || trashing}
-            onClick={() => openTrashDialog(selected, selection.scope)}
-            data-slot="history-trash-selected"
-          >
-            {selected.length ? `删除所选（${selected.length}）` : "删除所选"}
-          </Button>
-        </div>
-      )}
-      {hasHistory && sectionExpanded && (
-        <ul role="list" className="flex flex-col">
-          {providerGroups.map((providerGroup) => {
-            const providerCollapsed = collapsedProviders.has(providerGroup.provider);
-            return (
-              <li key={providerGroup.provider}>
-                <button
-                  type="button"
-                  onClick={() => toggleProvider(providerGroup.provider)}
-                  aria-expanded={!providerCollapsed}
-                  data-slot="history-provider-header"
-                  data-expanded={!providerCollapsed}
-                  className={cn(
-                    "w-full flex items-center gap-2 px-4 pt-2 pb-1 min-h-[32px]",
-                    "text-xs text-muted-foreground text-left transition-colors outline-none",
-                    "hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
-                  )}
-                >
-                  <AgentProviderIcon provider={providerGroup.provider} />
-                  <span className="font-mono">{providerLabel(providerGroup.provider)}</span>
-                  <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
-                  <span className="tabular-nums">{providerGroup.sessions.length}</span>
-                  <ChevronRight
+      {hasHistory && (
+        <CollapsibleSection open={sectionExpanded}>
+          {selection && (
+            <div className="flex items-center justify-between gap-2 px-4 py-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={trashing}
+                onClick={() =>
+                  setSelection({
+                    scope: selection.scope,
+                    keys: new Set(
+                      selected.length === historySessions.length
+                        ? []
+                        : historySessions.map(historyKey),
+                    ),
+                  })
+                }
+              >
+                {selected.length === historySessions.length ? "取消全选" : "全选"}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                disabled={!selected.length || trashing}
+                onClick={() => openTrashDialog(selected, selection.scope)}
+                data-slot="history-trash-selected"
+              >
+                {selected.length ? `删除所选（${selected.length}）` : "删除所选"}
+              </Button>
+            </div>
+          )}
+          <ul role="list" className="flex flex-col">
+            {providerGroups.map((providerGroup) => {
+              const providerCollapsed = collapsedProviders.has(providerGroup.provider);
+              return (
+                <li key={providerGroup.provider}>
+                  <button
+                    type="button"
+                    onClick={() => toggleProvider(providerGroup.provider)}
+                    aria-expanded={!providerCollapsed}
+                    data-slot="history-provider-header"
+                    data-expanded={!providerCollapsed}
                     className={cn(
-                      "size-3.5 shrink-0 text-muted-foreground/80 transition-transform",
-                      !providerCollapsed && "rotate-90",
+                      "w-full flex items-center gap-2 px-4 pt-2 pb-1 min-h-[32px]",
+                      "text-xs text-muted-foreground text-left transition-colors outline-none",
+                      "hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
                     )}
-                    aria-hidden="true"
-                  />
-                </button>
-                {!providerCollapsed && (
-                  <ul role="list" className="flex flex-col">
-                    {providerGroup.projects.map((g) => {
-                      const groupKey = historyProjectGroupKey(providerGroup.provider, g.dir);
-                      const expanded = expandedGroups.has(groupKey);
-                      return (
-                        <li key={groupKey}>
-                          <button
-                            type="button"
-                            onClick={() => toggleGroup(providerGroup.provider, g.dir)}
-                            aria-expanded={expanded}
-                            data-slot="history-group-header"
-                            data-expanded={expanded}
-                            className={cn(
-                              "w-full flex items-center gap-1.5 pl-6 pr-4 py-2 min-h-[36px]",
-                              "text-left transition-colors outline-none",
-                              "hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
-                            )}
-                          >
-                            <span
-                              className="text-sm font-mono truncate flex-1 min-w-0"
-                              title={g.dir}
-                            >
-                              {g.shortDir}
-                            </span>
-                            <span className="text-xs text-muted-foreground/80 tabular-nums shrink-0">
-                              {g.sessions.length}
-                            </span>
-                            <ChevronRight
+                  >
+                    <AgentProviderIcon provider={providerGroup.provider} />
+                    <span className="font-mono">{providerLabel(providerGroup.provider)}</span>
+                    <span className="h-px flex-1 bg-border/70" aria-hidden="true" />
+                    <span className="tabular-nums">{providerGroup.sessions.length}</span>
+                    <ChevronRight
+                      className={cn(
+                        "size-3.5 shrink-0 text-muted-foreground/80 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
+                        !providerCollapsed && "rotate-90",
+                      )}
+                      aria-hidden="true"
+                    />
+                  </button>
+                  <CollapsibleSection open={!providerCollapsed}>
+                    <ul role="list" className="flex flex-col">
+                      {providerGroup.projects.map((g) => {
+                        const groupKey = historyProjectGroupKey(providerGroup.provider, g.dir);
+                        const expanded = expandedGroups.has(groupKey);
+                        return (
+                          <li key={groupKey}>
+                            <button
+                              type="button"
+                              onClick={() => toggleGroup(providerGroup.provider, g.dir)}
+                              aria-expanded={expanded}
+                              data-slot="history-group-header"
+                              data-expanded={expanded}
                               className={cn(
-                                "size-3.5 shrink-0 text-muted-foreground/80 transition-transform",
-                                expanded && "rotate-90",
+                                "w-full flex items-center gap-1.5 pl-6 pr-4 py-2 min-h-[36px]",
+                                "text-left transition-colors outline-none",
+                                "hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
                               )}
-                              aria-hidden="true"
-                            />
-                          </button>
-                          {expanded && (
-                            <ul role="list" className="flex flex-col">
-                              {g.sessions.map((h) => (
-                                <HistoryRow
-                                  key={historyKey(h)}
-                                  session={h}
-                                  now={now}
-                                  disabled={resumingId !== null || trashing}
-                                  loading={resumingId === h.id}
-                                  onClick={() => openRestoreDialog(h)}
-                                  onDelete={() => openTrashDialog([h])}
-                                  selected={selection?.keys.has(historyKey(h))}
-                                  onSelectionChange={
-                                    selection ? () => toggleSelection(h) : undefined
-                                  }
-                                  modeTag={h.preferredMode}
-                                />
-                              ))}
-                            </ul>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+                            >
+                              <span
+                                className="text-sm font-mono truncate flex-1 min-w-0"
+                                title={g.dir}
+                              >
+                                {g.shortDir}
+                              </span>
+                              <span className="text-xs text-muted-foreground/80 tabular-nums shrink-0">
+                                {g.sessions.length}
+                              </span>
+                              <ChevronRight
+                                className={cn(
+                                  "size-3.5 shrink-0 text-muted-foreground/80 transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
+                                  expanded && "rotate-90",
+                                )}
+                                aria-hidden="true"
+                              />
+                            </button>
+                            <CollapsibleSection open={expanded}>
+                              <ul role="list" className="flex flex-col">
+                                {g.sessions.map((h) => (
+                                  <HistoryRow
+                                    key={historyKey(h)}
+                                    session={h}
+                                    now={now}
+                                    disabled={resumingId !== null || trashing}
+                                    loading={resumingId === h.id}
+                                    onClick={() => openRestoreDialog(h)}
+                                    onDelete={() => openTrashDialog([h])}
+                                    selected={selection?.keys.has(historyKey(h))}
+                                    onSelectionChange={
+                                      selection ? () => toggleSelection(h) : undefined
+                                    }
+                                    modeTag={h.preferredMode}
+                                  />
+                                ))}
+                              </ul>
+                            </CollapsibleSection>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </CollapsibleSection>
+                </li>
+              );
+            })}
+          </ul>
+        </CollapsibleSection>
       )}
       <Dialog
         open={trashTarget !== null}

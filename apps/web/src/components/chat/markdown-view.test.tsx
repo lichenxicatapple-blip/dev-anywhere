@@ -386,9 +386,9 @@ describe("MarkdownView XSS 防护", () => {
     expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/试听 1.m4a");
   });
 
-  it("links file URIs inside and outside tables without taking over ordinary inline code", () => {
+  it("links file URIs and explicit standalone paths inside inline code without taking over ordinary inline code", () => {
     const text = [
-      "`file:///tmp/a%20b.png#L10` `package.json` `data/x.py:172`",
+      "`file:///tmp/a%20b.png#L10` `/tmp/da-p019/assets/art-concept-v1.png` `~/clips/demo.wav` `package.json` `data/x.py:172` `const p = '/tmp/a.png'`",
       "",
       "| result |",
       "| --- |",
@@ -396,15 +396,48 @@ describe("MarkdownView XSS 防护", () => {
     ].join("\n");
     const { container } = render(<MarkdownView text={text} tone="on-primary" />);
     const links = within(container).getAllByRole("button");
-    expect(links).toHaveLength(2);
+    expect(links).toHaveLength(4);
     fireEvent.click(links[0]);
     expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/a b.png");
     fireEvent.click(links[1]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith(
+      "/tmp/da-p019/assets/art-concept-v1.png",
+    );
+    fireEvent.click(links[2]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("~/clips/demo.wav");
+    fireEvent.click(links[3]);
     expect(actions.download).toHaveBeenLastCalledWith("C:/Users/cat/report.md");
     const codes = container.querySelectorAll(
       '[data-slot="markdown-inline-code"][data-wrap="break-all"][data-tone="on-primary"]',
     );
-    expect(Array.from(codes, (c) => c.textContent)).toEqual(["package.json", "data/x.py:172"]);
+    expect(Array.from(codes, (c) => c.textContent)).toEqual([
+      "package.json",
+      "data/x.py:172",
+      "const p = '/tmp/a.png'",
+    ]);
+  });
+
+  it("links standalone backtick paths with spaces, @, and #L fragments while rejecting multi-arg code", () => {
+    const text =
+      "`/tmp/My Art.png` `/tmp/方案@2.png` `/tmp/a.ts#L10` `/tmp/a.png /tmp/b.png` `https://example.com/a.png`";
+    const { container } = render(<MarkdownView text={text} />);
+    const links = within(container).getAllByRole("button");
+    expect(links.map((node) => node.textContent)).toEqual([
+      "/tmp/My Art.png",
+      "/tmp/方案@2.png",
+      "/tmp/a.ts#L10",
+    ]);
+    fireEvent.click(links[0]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/My Art.png");
+    fireEvent.click(links[1]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/方案@2.png");
+    fireEvent.click(links[2]);
+    expect(actions.download).toHaveBeenLastCalledWith("/tmp/a.ts");
+    const codes = container.querySelectorAll('[data-slot="markdown-inline-code"]');
+    expect(Array.from(codes, (c) => c.textContent)).toEqual([
+      "/tmp/a.png /tmp/b.png",
+      "https://example.com/a.png",
+    ]);
   });
 
   it("renders local Markdown images as previews and keeps HTTPS images native", () => {

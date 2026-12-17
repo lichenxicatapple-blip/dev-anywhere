@@ -23,7 +23,7 @@ export function CursorTodoList({ todos }: CursorTodoListProps) {
   return (
     <div
       data-slot="cursor-todo-list"
-      className="rounded-md border border-border bg-card px-3 py-2 text-xs"
+      className="dev-chat-floating-card rounded-xl border border-border px-3 py-2 text-xs"
     >
       <div className="mb-1 font-medium">Cursor Todos</div>
       <ul className="space-y-1">

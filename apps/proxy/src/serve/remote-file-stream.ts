@@ -1,15 +1,9 @@
-import {
-  closeSync,
-  constants,
-  createReadStream,
-  fstatSync,
-  openSync,
-  statSync,
-  type ReadStream,
-} from "node:fs";
+import { constants, statSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { basename } from "node:path";
 import {
   ControlErrorCode,
+  FileVersionConflict,
   DIRECT_FILE_CHUNK_BYTES,
   encodeFileStreamFrame,
   parseRemoteFileRange,
@@ -18,6 +12,7 @@ import {
 } from "@dev-anywhere/shared";
 import type { ControlErrorCode as ControlErrorCodeType } from "@dev-anywhere/shared";
 import { serviceLogger } from "../common/logger.js";
+import { encodeImagePreview } from "./image-preview-encoder.js";
 import { classifyPathError } from "./path-errors.js";
 import { guessMimeType, resolveRemoteFilePath } from "./remote-file-path.js";
 import type { RelayConnection } from "./relay-connection.js";
@@ -31,12 +26,11 @@ interface RemoteFileStreamManagerDeps {
 }
 
 interface ActiveFileStream {
-  stream: ReadStream;
+  abort: AbortController;
   chunkSeq: number;
-  completed: boolean;
-  canceled: boolean;
   acknowledgedSeq: number;
-  ended: boolean;
+  headersSent: boolean;
+  wake?: () => void;
 }
 
 function errorCode(err: unknown): ControlErrorCodeType {
@@ -141,38 +135,86 @@ export class RemoteFileStreamManager {
       return;
     }
 
-    let fd: number | undefined;
-    try {
-      const resolvedPath = resolveRemoteFilePath(path, session.cwd);
-      // Pin the descriptor on resumed reads so a rename between stat and open
-      // cannot splice an unrelated file onto the prefix already delivered.
-      if (msg.version) fd = openSync(resolvedPath, constants.O_RDONLY | constants.O_NONBLOCK);
-      const stat = fd === undefined ? statSync(resolvedPath) : fstatSync(fd);
-      if (!stat.isFile()) {
-        this.sendResponse({
+    // Register before opening, queueing or encoding: cancellation may precede
+    // the response headers, including when the file socket is being replaced.
+    const active: ActiveFileStream = {
+      abort: new AbortController(),
+      chunkSeq: 0,
+      acknowledgedSeq: -1,
+      headersSent: false,
+    };
+    this.activeStreams.set(streamId, active);
+    void this.stream(msg, session.cwd, active).then(
+      () => {
+        if (this.activeStreams.get(streamId) !== active) return;
+        this.activeStreams.delete(streamId);
+        this.deps.relayConnection.sendRaw(
+          serializeControl({ type: "remote_file_stream_complete", streamId, success: true }),
+        );
+      },
+      (err: unknown) => {
+        if (this.activeStreams.get(streamId) !== active) return;
+        this.activeStreams.delete(streamId);
+        const failure = {
           streamId,
-          sessionId,
           success: false,
-          path,
-          error: "路径不是普通文件",
+          error: err instanceof Error ? err.message : String(err),
+          errorCode: errorCode(err),
+        };
+        if (active.headersSent) {
+          this.deps.relayConnection.sendRaw(
+            serializeControl({ type: "remote_file_stream_complete", ...failure }),
+          );
+        } else this.sendResponse({ ...failure, sessionId, path });
+        serviceLogger.warn(
+          { sessionId, streamId, errorCode: failure.errorCode },
+          "Remote file stream failed",
+        );
+      },
+    );
+  }
+
+  private async stream(
+    msg: ControlMessage<"remote_file_stream_request">,
+    cwd: string,
+    active: ActiveFileStream,
+  ): Promise<void> {
+    const { streamId, sessionId, path, representation, version } = msg;
+    const { signal } = active.abort;
+    const art = representation === "webp95";
+    if (
+      representation &&
+      (!version || msg.disposition !== "inline" || (art && (msg.head || msg.range !== undefined)))
+    ) {
+      throw new Error("图片快照请求无效");
+    }
+    const resolvedPath = resolveRemoteFilePath(path, cwd);
+    if (representation && resolvedPath !== path) throw new FileVersionConflict();
+    const file = await open(resolvedPath, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      signal.throwIfAborted();
+      const stat = await file.stat();
+      signal.throwIfAborted();
+      if (!stat.isFile()) {
+        throw Object.assign(new Error("路径不是普通文件"), {
           errorCode: ControlErrorCode.INVALID_PATH,
         });
-        return;
       }
-
-      if (msg.version && (msg.version.size !== stat.size || msg.version.mtimeMs !== stat.mtimeMs)) {
-        this.sendResponse({
-          streamId,
-          sessionId,
-          success: false,
-          error: "文件版本已改变",
-          errorCode: ControlErrorCode.OPERATION_CONFLICT,
-        });
-        return;
-      }
-      // A HEAD describes the full representation.
+      if (version && (version.size !== stat.size || version.mtimeMs !== stat.mtimeMs))
+        throw new FileVersionConflict();
+      const verify = async () => {
+        const current = await file.stat();
+        signal.throwIfAborted();
+        if (
+          current.size !== stat.size ||
+          current.mtimeMs !== stat.mtimeMs ||
+          current.ctimeMs !== stat.ctimeMs
+        )
+          throw new FileVersionConflict();
+      };
       const range = parseRemoteFileRange(msg.head ? undefined : msg.range, stat.size);
       if (range === "invalid") {
+        this.activeStreams.delete(streamId);
         this.sendResponse({
           streamId,
           sessionId,
@@ -184,135 +226,87 @@ export class RemoteFileStreamManager {
         });
         return;
       }
-      const response: Omit<ControlMessage<"remote_file_stream_response">, "type"> = {
+      const mimeType = guessMimeType(resolvedPath);
+      const preview = art ? await encodeImagePreview(file, stat.size, mimeType, signal) : undefined;
+      signal.throwIfAborted();
+      if (art) await verify();
+      const size = preview?.length ?? (range ? range.end - range.start + 1 : stat.size);
+      const fileName = basename(resolvedPath) || "download";
+      active.headersSent = true;
+      this.sendResponse({
         streamId,
         sessionId,
         success: true,
         path,
-        mimeType: guessMimeType(resolvedPath),
-        size: range ? range.end - range.start + 1 : stat.size,
-        fileName: basename(resolvedPath) || "download",
+        size,
+        actualRepresentation: representation && (preview ? "webp95" : "original"),
+        mimeType: preview ? "image/webp" : mimeType,
+        fileName: preview ? fileName + ".webp" : fileName,
         statusCode: range ? 206 : 200,
-        ...(range ? { contentRange: `bytes ${range.start}-${range.end}/${stat.size}` } : {}),
-      };
-      if (msg.head || stat.size === 0) {
-        this.sendResponse(response);
-        this.complete(streamId, true);
-        return;
+        ...(range && { contentRange: `bytes ${range.start}-${range.end}/${stat.size}` }),
+      });
+      if (msg.head || size === 0) return;
+
+      // Both representations share the same per-stream cumulative ACK window.
+      // Explicit positions let a declined transcode start at byte zero on the same fd.
+      for (let offset = 0; offset < size; ) {
+        if (active.chunkSeq - active.acknowledgedSeq - 1 >= FILE_STREAM_WINDOW_CHUNKS)
+          await this.waitForCredit(active);
+        signal.throwIfAborted();
+        const length = Math.min(DIRECT_FILE_CHUNK_BYTES, size - offset);
+        let chunk: Buffer;
+        if (preview) chunk = preview.subarray(offset, offset + length);
+        else {
+          const bytes = Buffer.allocUnsafe(length);
+          const { bytesRead } = await file.read(bytes, 0, length, (range?.start ?? 0) + offset);
+          signal.throwIfAborted();
+          if (!bytesRead) throw new FileVersionConflict();
+          chunk = bytes.subarray(0, bytesRead);
+        }
+        offset += chunk.length;
+        // Content-Length commits the browser response before stream_complete
+        // arrives. Withhold the final bytes if an in-place write raced the read.
+        if (version && offset === size) await verify();
+        signal.throwIfAborted();
+        this.deps.relayConnection.sendBinary(
+          encodeFileStreamFrame(streamId, active.chunkSeq++, chunk),
+        );
       }
-      const stream = createReadStream(resolvedPath, {
-        fd,
-        highWaterMark: DIRECT_FILE_CHUNK_BYTES,
-        ...(range ?? {}),
-      });
-      fd = undefined; // ReadStream owns and closes the descriptor.
-      const active: ActiveFileStream = {
-        stream,
-        chunkSeq: 0,
-        completed: false,
-        canceled: false,
-        acknowledgedSeq: -1,
-        ended: false,
-      };
-      this.activeStreams.set(streamId, active);
-
-      this.sendResponse(response);
-
-      stream.on("data", (chunk) => {
-        if (active.canceled) return;
-        const data = chunk instanceof Buffer ? chunk : Buffer.from(chunk);
-        const seq = active.chunkSeq;
-        active.chunkSeq += 1;
-        if (active.chunkSeq - active.acknowledgedSeq - 1 >= FILE_STREAM_WINDOW_CHUNKS) {
-          stream.pause();
-        }
-        this.deps.relayConnection.sendBinary(encodeFileStreamFrame(streamId, seq, data));
-      });
-
-      stream.on("end", () => {
-        active.ended = true;
-        if (active.acknowledgedSeq === active.chunkSeq - 1) {
-          this.complete(streamId, true);
-        }
-      });
-
-      stream.on("error", (err) => {
-        if (active.canceled) return;
-        this.complete(streamId, false, err instanceof Error ? err.message : String(err));
-      });
-
-      stream.on("close", () => {
-        if (!active.completed && !active.canceled && !active.ended) {
-          this.complete(streamId, false, "文件流提前关闭");
-        }
-      });
-
-      serviceLogger.info(
-        { sessionId, streamId, path, size: stat.size },
-        "Remote file stream started",
-      );
-    } catch (err) {
-      this.sendResponse({
-        streamId,
-        sessionId,
-        success: false,
-        path,
-        error: err instanceof Error ? err.message : String(err),
-        errorCode: errorCode(err),
-      });
-      serviceLogger.warn(
-        { sessionId, streamId, path, errorCode: errorCode(err), error: String(err) },
-        "Remote file stream failed before start",
-      );
     } finally {
-      if (fd !== undefined) closeSync(fd);
+      await file.close();
     }
+    while (!signal.aborted && active.acknowledgedSeq < active.chunkSeq - 1)
+      await this.waitForCredit(active);
+  }
+
+  private waitForCredit(active: ActiveFileStream): Promise<void> {
+    return new Promise((resolve) => {
+      active.wake = resolve;
+    });
   }
 
   cancel(msg: ControlMessage<"remote_file_stream_cancel">): void {
     const active = this.activeStreams.get(msg.streamId);
     if (!active) return;
-    active.canceled = true;
-    active.completed = true;
     this.activeStreams.delete(msg.streamId);
-    active.stream.destroy();
+    active.abort.abort();
+    active.wake?.();
     serviceLogger.info({ streamId: msg.streamId }, "Remote file stream canceled");
   }
 
   acknowledge(msg: ControlMessage<"remote_file_stream_ack">): void {
     const active = this.activeStreams.get(msg.streamId);
-    if (!active || msg.chunkSeq <= active.acknowledgedSeq || msg.chunkSeq >= active.chunkSeq) {
+    if (!active || msg.chunkSeq <= active.acknowledgedSeq || msg.chunkSeq >= active.chunkSeq)
       return;
-    }
     active.acknowledgedSeq = msg.chunkSeq;
-    if (active.ended && active.acknowledgedSeq === active.chunkSeq - 1) {
-      this.complete(msg.streamId, true);
-    } else {
-      active.stream.resume();
-    }
+    active.wake?.();
+    active.wake = undefined;
   }
 
   cancelAll(): void {
     for (const streamId of this.activeStreams.keys()) {
       this.cancel({ type: "remote_file_stream_cancel", streamId });
     }
-  }
-
-  private complete(streamId: string, success: boolean, error?: string): void {
-    const active = this.activeStreams.get(streamId);
-    if (active) {
-      active.completed = true;
-      this.activeStreams.delete(streamId);
-    }
-    this.deps.relayConnection.sendRaw(
-      serializeControl({
-        type: "remote_file_stream_complete",
-        streamId,
-        success,
-        ...(error ? { error, errorCode: ControlErrorCode.UNKNOWN } : {}),
-      }),
-    );
-    serviceLogger.info({ streamId, success, error }, "Remote file stream completed");
   }
 
   private sendResponse(payload: Omit<ControlMessage<"remote_file_stream_response">, "type">): void {

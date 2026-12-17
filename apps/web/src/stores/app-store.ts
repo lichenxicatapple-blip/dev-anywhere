@@ -45,6 +45,20 @@ export type InputModePreference = "auto" | "touch" | "hardware";
 export type RelayConnectionIssue = "unreachable" | "disconnected" | RelayProtocolIssue;
 type AdaptiveInputModality = "unknown" | "touch" | "hardware";
 
+export const DEFAULT_SIDEBAR_WIDTH = 280;
+export const MIN_SIDEBAR_WIDTH = 232;
+export const MAX_SIDEBAR_WIDTH = 480;
+
+export function clampSidebarWidth(width: number, viewportWidth?: number): number {
+  const viewportMax =
+    typeof viewportWidth === "number" && Number.isFinite(viewportWidth) && viewportWidth > 0
+      ? Math.max(MIN_SIDEBAR_WIDTH, Math.floor(viewportWidth * 0.5))
+      : MAX_SIDEBAR_WIDTH;
+  const upper = Math.min(MAX_SIDEBAR_WIDTH, viewportMax);
+  const value = Number.isFinite(width) ? Math.round(width) : DEFAULT_SIDEBAR_WIDTH;
+  return Math.max(MIN_SIDEBAR_WIDTH, Math.min(upper, value));
+}
+
 interface AppStoreState {
   phase: AppPhase;
   phaseBeforeDisconnect: AppPhase | null;
@@ -66,6 +80,7 @@ interface AppStoreState {
   ptyFontSize: number;
   chatContentFontSize: number;
   sidebarCollapsed: boolean;
+  sidebarWidth: number;
   themePreference: ThemePreference;
   latencyMonitorEnabled: boolean;
   sessionIdleNotificationsEnabled: boolean;
@@ -95,6 +110,8 @@ interface AppStoreState {
   resetChatContentFontSize: () => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebarCollapsed: () => void;
+  setSidebarWidth: (width: number) => void;
+  resetSidebarWidth: () => void;
   setThemePreference: (theme: ThemePreference) => void;
   setLatencyMonitorEnabled: (enabled: boolean) => void;
   setSessionIdleNotificationsEnabled: (enabled: boolean) => void;
@@ -144,6 +161,13 @@ function loadSidebarCollapsed(): boolean {
   return readStorageValue("local", STORAGE_KEYS.sidebarCollapsed) === "1";
 }
 
+function loadSidebarWidth(): number {
+  const raw = readStorageValue("local", STORAGE_KEYS.sidebarWidth);
+  if (raw === null || raw.trim() === "") return DEFAULT_SIDEBAR_WIDTH;
+  const stored = Number(raw);
+  return Number.isFinite(stored) ? clampSidebarWidth(stored) : DEFAULT_SIDEBAR_WIDTH;
+}
+
 function loadLatencyMonitorEnabled(): boolean {
   return readStorageValue("local", STORAGE_KEYS.latencyMonitorEnabled) === "1";
 }
@@ -191,6 +215,7 @@ export const useAppStore = create<AppStoreState>()(
       ptyFontSize: loadPtyFontSize(),
       chatContentFontSize: loadChatContentFontSize(),
       sidebarCollapsed: loadSidebarCollapsed(),
+      sidebarWidth: loadSidebarWidth(),
       themePreference: readThemePreference(),
       latencyMonitorEnabled: loadLatencyMonitorEnabled(),
       sessionIdleNotificationsEnabled: loadSessionIdleNotificationsEnabled(),
@@ -268,6 +293,15 @@ export const useAppStore = create<AppStoreState>()(
         const next = !get().sidebarCollapsed;
         writeStorageValue("local", STORAGE_KEYS.sidebarCollapsed, next ? "1" : "0");
         set({ sidebarCollapsed: next });
+      },
+      setSidebarWidth: (width) => {
+        const next = clampSidebarWidth(width);
+        writeStorageValue("local", STORAGE_KEYS.sidebarWidth, String(next));
+        set({ sidebarWidth: next });
+      },
+      resetSidebarWidth: () => {
+        writeStorageValue("local", STORAGE_KEYS.sidebarWidth, String(DEFAULT_SIDEBAR_WIDTH));
+        set({ sidebarWidth: DEFAULT_SIDEBAR_WIDTH });
       },
       setThemePreference: (theme) => {
         writeThemePreference(theme);

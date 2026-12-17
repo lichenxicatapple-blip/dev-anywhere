@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ClipboardCopy,
   Copy,
@@ -7,7 +7,6 @@ import {
   LoaderCircle,
   Minus,
   Plus,
-  XIcon,
 } from "lucide-react";
 import {
   TransformComponent,
@@ -17,22 +16,16 @@ import {
   type ReactZoomPanPinchRef,
 } from "react-zoom-pan-pinch";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { useImagePreviewSource } from "@/hooks/use-image-preview-source";
-import { copyLoadedImageToClipboard } from "@/lib/copy-image";
+import { useImageSnapshot } from "@/hooks/use-image-snapshot";
+import { downloadFromUrl } from "@/lib/direct-download-destination";
+import { copyOriginalImageToClipboard, copyLoadedImageToClipboard } from "@/lib/copy-image";
 import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
 import { cn } from "@/lib/utils";
 import { toast } from "@/components/toast";
 
-import type { MediaPreviewState } from "./media-preview";
+import type { MediaPreviewState } from "./media-preview-windows";
 import { applyImagePreviewTransform } from "./image-preview-transform";
 
 const MAX_IMAGE_SCALE = 8;
@@ -49,14 +42,12 @@ type ImagePreviewNaturalSize = ImagePreviewSize & {
   src: string;
 };
 
-export function ImagePreviewDialog({
-  open,
-  onOpenChange,
+export function ImagePreviewContent({
+  onConflict,
   sessionId,
   state,
 }: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  onConflict?: () => void;
   sessionId: string;
   state: MediaPreviewState;
 }) {
@@ -67,19 +58,28 @@ export function ImagePreviewDialog({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const transformRef = useRef<ReactZoomPanPinchRef | null>(null);
-  const source = open && state.status === "ready" ? state : undefined;
-  const preview = useImagePreviewSource(source?.url ?? "", state.path, source?.file);
+  const source = state.status === "ready" ? state : undefined;
+  const snapshot = useImageSnapshot(source?.snapshot, onConflict);
+  const preview = useImagePreviewSource(
+    source?.snapshot ? (snapshot.first ?? "") : (source?.url ?? ""),
+    state.path,
+    source?.snapshot ? undefined : source?.file,
+  );
   const src = preview.src;
   const imageLoaded = src !== "" && loadedSrc === src;
   const currentNaturalSize = naturalSize?.src === src ? naturalSize : null;
   const fitScale = getImagePreviewFitScale(stageSize, currentNaturalSize);
-  const decodeErrorMessage = preview.error;
+  const decodeErrorMessage = snapshot.error || preview.error;
   const showDecodeError = state.status === "ready" && decodeErrorMessage !== "";
   const showLoading =
     state.status === "loading" || (state.status === "ready" && !imageLoaded && !showDecodeError);
   const loadingLabel = state.status === "ready" ? "正在加载图片..." : "正在从开发机读取图片...";
-  const metaText = getImagePreviewMetaText(state, imageLoaded, showDecodeError);
-  const transformKey = `${src}:${fitScale}`;
+  const metaText =
+    snapshot.quick && imageLoaded && !showDecodeError
+      ? "高清预览"
+      : getImagePreviewMetaText(state, imageLoaded, showDecodeError);
+  const compactStage = stageSize !== null && stageSize.height < 230;
+  const narrowFooter = stageSize !== null && stageSize.width < 460;
   const imageContentStyle = currentNaturalSize
     ? { width: currentNaturalSize.width, height: currentNaturalSize.height }
     : undefined;
@@ -89,14 +89,16 @@ export function ImagePreviewDialog({
   }, [src]);
 
   useEffect(() => {
-    if (!open) return;
     const stage = stageRef.current;
     if (!stage) return;
 
     const measure = () => {
       const rect = stage.getBoundingClientRect();
       setStageSize((current) => {
-        const next = { width: rect.width, height: rect.height };
+        const next = {
+          width: stage.clientWidth || rect.width,
+          height: stage.clientHeight || rect.height,
+        };
         if (
           current &&
           Math.abs(current.width - next.width) < 0.5 &&
@@ -117,7 +119,32 @@ export function ImagePreviewDialog({
     const resizeObserver = new ResizeObserver(measure);
     resizeObserver.observe(stage);
     return () => resizeObserver.disconnect();
-  }, [open, state.status]);
+  }, [state.status]);
+
+  // Fit only on first display and actual geometry changes. A same-size source
+  // promotion must not interrupt a wheel/pinch gesture or a running pan.
+  const layout = useRef<(ImagePreviewSize & { src: string; fit: number }) | null>(null);
+  useLayoutEffect(() => {
+    const transform = transformRef.current;
+    if (!imageLoaded || !transform || !stageSize || !stageSize.width || !stageSize.height) {
+      layout.current = null;
+      return;
+    }
+    const previous = layout.current;
+    layout.current = { ...stageSize, src, fit: fitScale };
+    const { scale, positionX, positionY } = transform.state;
+    if (!previous || previous.src !== src || scale <= previous.fit + 0.0001) {
+      transform.centerView(fitScale, 0);
+      return;
+    }
+    const nextScale = Math.max(fitScale, scale);
+    applyImagePreviewTransform(
+      transform,
+      stageSize.width / 2 - ((previous.width / 2 - positionX) * nextScale) / scale,
+      stageSize.height / 2 - ((previous.height / 2 - positionY) * nextScale) / scale,
+      nextScale,
+    );
+  }, [src, imageLoaded, stageSize, fitScale]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -180,8 +207,19 @@ export function ImagePreviewDialog({
 
     setCopyingImage(true);
     const toastId = toast.loading("正在复制图片...");
-    const result = await copyLoadedImageToClipboard(image);
+    const lease = snapshot.subscription.current;
+    const result = lease
+      ? await copyOriginalImageToClipboard(
+          lease.original,
+          lease.signal,
+          snapshot.quick ? undefined : image,
+        )
+      : await copyLoadedImageToClipboard(image);
     setCopyingImage(false);
+    if (lease?.signal.aborted) {
+      toast.dismiss(toastId);
+      return;
+    }
 
     if (result === "copied") {
       toast.success("图片已复制到剪贴板", { id: toastId });
@@ -204,8 +242,26 @@ export function ImagePreviewDialog({
 
   async function downloadImage(): Promise<void> {
     const relay = relayClientRef;
-    if (!relay || !state.path) return;
-    const toastId = toast.loading(`正在下载 ${getDownloadFileName(state.path)}`);
+    const lease = snapshot.subscription.current;
+    if ((!relay && !lease) || !state.path) return;
+    const name = getDownloadFileName(state.path);
+    const toastId = toast.loading(`正在下载 ${name}`);
+    if (lease) {
+      try {
+        const url = URL.createObjectURL(await lease.download());
+        try {
+          downloadFromUrl(url, name);
+        } finally {
+          // The browser needs to consume the click before we can release it.
+          window.setTimeout(() => URL.revokeObjectURL(url), 0);
+        }
+        toast.success(`已开始下载 ${state.path}`, { id: toastId });
+      } catch {
+        toast.error("图片下载失败", { id: toastId });
+      }
+      return;
+    }
+    if (!relay) return;
     const result = await triggerFileDownload({ relay, sessionId, path: state.path, toastId });
     if (result.ok) toast.success(`已开始下载 ${state.path}`, { id: toastId });
     else if ("cancelled" in result) toast.dismiss(toastId);
@@ -213,68 +269,46 @@ export function ImagePreviewDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="dev-image-preview-dialog !top-0 !left-0 grid h-dvh min-w-0 max-h-dvh !max-w-none !translate-x-0 !translate-y-0 grid-rows-[auto_minmax(0,1fr)_auto] gap-3 overflow-hidden !rounded-none !border-0 !px-3 !pt-3 !pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:!top-[50%] sm:!left-[50%] sm:h-[min(80dvh,760px)] sm:!w-[min(92vw,72rem)] sm:max-h-[calc(100dvh-2rem)] sm:!max-w-[calc(100vw-2rem)] sm:!translate-x-[-50%] sm:!translate-y-[-50%] sm:!rounded-lg sm:!border sm:!border-border/35 sm:!px-4 sm:!pt-4 sm:!shadow-xl"
-        data-slot="image-preview-dialog"
-        focusSurfaceOnOpen
-        showCloseButton={false}
+    <>
+      <div
+        className="dev-image-preview-stage relative flex min-h-0 w-full min-w-0 max-w-full items-center justify-center overflow-hidden rounded-md border border-border/35"
+        data-slot="image-preview-stage"
+        aria-busy={showLoading}
+        ref={stageRef}
       >
-        <DialogClose
-          className="group absolute top-1 right-1 z-30 flex size-11 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          aria-label="关闭图片预览"
-        >
-          <span
-            className="flex size-7 items-center justify-center rounded-full bg-background/85 text-muted-foreground shadow-sm ring-1 ring-border/40 backdrop-blur-sm transition-[color,background-color,transform] duration-150 ease-out group-hover:bg-accent group-hover:text-foreground group-active:scale-95 motion-reduce:transition-none"
-            data-slot="image-preview-close-visual"
+        {showLoading && (
+          <ImagePreviewLoading
+            compact={compactStage}
+            dimmed={state.status === "ready"}
+            label={loadingLabel}
+          />
+        )}
+        {state.status === "error" && <ImagePreviewError error={state.error ?? "图片预览失败"} />}
+        {showDecodeError && <ImagePreviewError error={decodeErrorMessage} />}
+        {state.status === "ready" && src && !showDecodeError && (
+          // wheel / pinch / drag 一起承担缩放 + 平移; doubleClick reset 回 fit。
+          // 初始 scale 按图片自然尺寸和 stage 尺寸计算，避免移动端宽图以 1:1
+          // 内容尺寸进入 transform 后被裁切且无法横向移动。
+          <TransformWrapper
+            ref={transformRef}
+            initialScale={fitScale}
+            minScale={fitScale}
+            maxScale={MAX_IMAGE_SCALE}
+            centerOnInit
+            centerZoomedOut
+            limitToBounds
+            wheel={{ wheelDisabled: true, step: 0.15 }}
+            pinch={{ step: 5 }}
+            doubleClick={{ mode: "reset" }}
           >
-            <XIcon className="size-3.5" aria-hidden="true" />
-          </span>
-        </DialogClose>
-        <DialogHeader className="min-w-0 max-w-full pr-10 text-left">
-          <DialogTitle className="min-w-0 text-base">图片预览</DialogTitle>
-          <DialogDescription
-            className="block min-w-0 max-w-full truncate font-mono text-xs leading-5"
-            title={state.path}
-          >
-            {state.path || "等待图片路径"}
-          </DialogDescription>
-        </DialogHeader>
-
-        <div
-          className="dev-image-preview-stage relative flex min-h-[18rem] w-full min-w-0 max-w-full items-center justify-center overflow-hidden rounded-md border border-border/35 max-sm:min-h-0"
-          data-slot="image-preview-stage"
-          aria-busy={showLoading}
-          ref={stageRef}
-        >
-          {showLoading && (
-            <ImagePreviewLoading dimmed={state.status === "ready"} label={loadingLabel} />
-          )}
-          {state.status === "error" && <ImagePreviewError error={state.error ?? "图片预览失败"} />}
-          {showDecodeError && <ImagePreviewError error={decodeErrorMessage} />}
-          {state.status === "ready" && src && !showDecodeError && (
-            // wheel / pinch / drag 一起承担缩放 + 平移; doubleClick reset 回 fit。
-            // 初始 scale 按图片自然尺寸和 stage 尺寸计算，避免移动端宽图以 1:1
-            // 内容尺寸进入 transform 后被裁切且无法横向移动。
-            <TransformWrapper
-              ref={transformRef}
-              key={transformKey}
-              initialScale={fitScale}
-              minScale={fitScale}
-              maxScale={MAX_IMAGE_SCALE}
-              centerOnInit
-              centerZoomedOut
-              limitToBounds
-              wheel={{ wheelDisabled: true, step: 0.15 }}
-              pinch={{ step: 5 }}
-              doubleClick={{ mode: "reset" }}
+            <TransformComponent
+              wrapperClass="!h-full !w-full cursor-grab active:cursor-grabbing"
+              contentClass="flex items-center justify-center"
+              contentStyle={imageContentStyle}
             >
-              <TransformComponent
-                wrapperClass="!h-full !w-full cursor-grab active:cursor-grabbing"
-                contentClass="flex items-center justify-center"
-                contentStyle={imageContentStyle}
-              >
+              {!snapshot.promoted && (
                 <img
+                  key="first"
                   ref={imageRef}
                   src={src}
                   alt={state.path}
@@ -282,6 +316,15 @@ export function ImagePreviewDialog({
                   data-slot="image-preview-img"
                   data-loaded={imageLoaded ? "true" : "false"}
                   draggable={false}
+                  onContextMenu={snapshot.quick ? (event) => event.preventDefault() : undefined}
+                  onCopy={
+                    snapshot.quick
+                      ? (event) => {
+                          event.preventDefault();
+                          void copyImage();
+                        }
+                      : undefined
+                  }
                   onLoad={(event) => {
                     setNaturalSize({
                       src,
@@ -290,67 +333,101 @@ export function ImagePreviewDialog({
                     });
                     event.currentTarget.dataset.loaded = "true";
                     setLoadedSrc(src);
+                    snapshot.subscription.current?.displayed();
                   }}
-                  onError={preview.onError}
+                  onError={snapshot.quick ? snapshot.failedPreview : preview.onError}
                 />
-              </TransformComponent>
-              {imageLoaded && <ImagePreviewZoomControls minScale={fitScale} />}
-            </TransformWrapper>
-          )}
-        </div>
-
-        <div
-          className="flex min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden"
-          data-slot="image-preview-footer"
-        >
-          <span
-            className="min-w-0 truncate text-xs text-muted-foreground max-sm:sr-only"
-            data-slot="image-preview-meta"
-          >
-            {metaText}
-          </span>
-          <div className="grid w-full shrink-0 grid-cols-3 gap-2 sm:w-80">
-            <Button
-              variant="outline"
-              size="sm"
-              className="w-full"
-              onClick={() => void downloadImage()}
-              disabled={!source?.url && !source?.file}
-              data-slot="image-preview-download"
-            >
-              <Download aria-hidden="true" />
-              下载
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="w-full"
-              onClick={() => void copyImage()}
-              disabled={!imageLoaded || showDecodeError || copyingImage}
-              data-slot="image-preview-copy-image"
-            >
-              {copyingImage ? (
-                <LoaderCircle aria-hidden="true" className="animate-spin" />
-              ) : (
-                <ClipboardCopy aria-hidden="true" />
               )}
-              {copyingImage ? "复制中" : "复制图片"}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="w-full"
-              onClick={copyPath}
-              disabled={!state.path}
-              data-slot="image-preview-copy-path"
-            >
-              <Copy aria-hidden="true" />
-              复制路径
-            </Button>
-          </div>
+              {snapshot.candidate && currentNaturalSize && (
+                <img
+                  key="original"
+                  ref={snapshot.promoted ? imageRef : undefined}
+                  src={snapshot.candidate}
+                  className={
+                    snapshot.promoted
+                      ? "relative z-10 block h-auto max-h-none max-w-none object-contain"
+                      : "invisible absolute pointer-events-none"
+                  }
+                  draggable={false}
+                  aria-hidden={snapshot.promoted ? undefined : true}
+                  alt={snapshot.promoted ? state.path : ""}
+                  data-slot={snapshot.promoted ? "image-preview-img" : undefined}
+                  data-loaded={snapshot.promoted ? "true" : undefined}
+                  onLoad={(event) =>
+                    void snapshot.confirm(
+                      event.currentTarget,
+                      currentNaturalSize.width,
+                      currentNaturalSize.height,
+                    )
+                  }
+                  onError={snapshot.failedCandidate}
+                />
+              )}
+            </TransformComponent>
+            {imageLoaded && <ImagePreviewZoomControls minScale={fitScale} />}
+          </TransformWrapper>
+        )}
+      </div>
+
+      <div
+        className="flex min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden"
+        data-slot="image-preview-footer"
+      >
+        <span
+          className={cn(
+            "min-w-0 truncate text-xs text-muted-foreground max-sm:sr-only",
+            narrowFooter && "sr-only",
+          )}
+          data-slot="image-preview-meta"
+        >
+          {metaText}
+        </span>
+        <div
+          className={cn(
+            "grid w-full shrink-0 grid-cols-3 gap-2",
+            narrowFooter ? "gap-1.5" : "sm:w-80",
+          )}
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            className="w-full"
+            onClick={() => void downloadImage()}
+            disabled={!source?.url && !source?.file && !source?.snapshot}
+            data-slot="image-preview-download"
+          >
+            <Download aria-hidden="true" />
+            下载
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="w-full"
+            onClick={() => void copyImage()}
+            disabled={!imageLoaded || showDecodeError || copyingImage}
+            data-slot="image-preview-copy-image"
+          >
+            {copyingImage ? (
+              <LoaderCircle aria-hidden="true" className="animate-spin" />
+            ) : (
+              <ClipboardCopy aria-hidden="true" />
+            )}
+            {copyingImage ? "复制中" : "复制图片"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="w-full"
+            onClick={copyPath}
+            disabled={!state.path}
+            data-slot="image-preview-copy-path"
+          >
+            <Copy aria-hidden="true" />
+            复制路径
+          </Button>
         </div>
-      </DialogContent>
-    </Dialog>
+      </div>
+    </>
   );
 }
 
@@ -412,25 +489,42 @@ function ImagePreviewZoomControls({ minScale }: { minScale: number }) {
   );
 }
 
-function ImagePreviewLoading({ dimmed = false, label }: { dimmed?: boolean; label: string }) {
+function ImagePreviewLoading({
+  compact = false,
+  dimmed = false,
+  label,
+}: {
+  compact?: boolean;
+  dimmed?: boolean;
+  label: string;
+}) {
   return (
     <div
       className={cn(
-        "absolute inset-0 z-0 flex h-full w-full flex-col items-center justify-center gap-4 p-8 transition-opacity duration-200 motion-reduce:transition-none",
+        "absolute inset-0 z-0 flex h-full w-full flex-col items-center justify-center transition-opacity duration-200 motion-reduce:transition-none",
+        compact ? "gap-2.5 p-3" : "gap-3.5 p-5",
         dimmed && "opacity-55",
       )}
       data-slot="image-preview-loading"
       role="status"
       aria-live="polite"
     >
-      <div className="dev-image-preview-loading-card dev-image-preview-shimmer flex h-48 w-full max-w-md items-center justify-center rounded-md border border-border/55 shadow-inner">
-        <ImageIcon aria-hidden="true" className="relative z-10 size-8 text-muted-foreground/70" />
-      </div>
-      <div className="flex w-full max-w-xs flex-col items-center gap-2">
-        <div className="h-2 w-44 rounded-full bg-muted-foreground/20">
+      {compact ? (
+        <div className="dev-image-preview-loading-card dev-image-preview-shimmer flex size-10 shrink-0 items-center justify-center rounded-lg border border-border/55 shadow-inner">
+          <ImageIcon aria-hidden="true" className="relative z-10 size-4 text-muted-foreground/75" />
+        </div>
+      ) : (
+        <div className="dev-image-preview-loading-card dev-image-preview-shimmer flex min-h-20 max-h-48 w-full max-w-md flex-1 items-center justify-center rounded-md border border-border/55 shadow-inner">
+          <ImageIcon aria-hidden="true" className="relative z-10 size-8 text-muted-foreground/70" />
+        </div>
+      )}
+      <div className="flex w-full max-w-xs shrink-0 flex-col items-center gap-1.5">
+        <div
+          className={cn("rounded-full bg-muted-foreground/20", compact ? "h-1.5 w-32" : "h-2 w-44")}
+        >
           <div className="dev-image-preview-shimmer h-full w-full rounded-full bg-primary/20" />
         </div>
-        <span className="text-xs text-muted-foreground">{label}</span>
+        <span className="max-w-full truncate text-xs text-muted-foreground">{label}</span>
       </div>
     </div>
   );

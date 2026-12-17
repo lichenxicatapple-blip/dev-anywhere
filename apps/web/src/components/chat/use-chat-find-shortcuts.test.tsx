@@ -71,6 +71,22 @@ describe("useChatFindShortcuts", () => {
     await waitFor(() => expect(contentButton).toHaveFocus());
   });
 
+  it("leaves Escape inside a focused preview to that window", () => {
+    render(
+      <>
+        <FindShortcutHarness onPrevious={vi.fn()} onNext={vi.fn()} />
+        <div data-preview-window="1" tabIndex={-1}>
+          preview
+        </div>
+      </>,
+    );
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const preview = screen.getByText("preview");
+    preview.focus();
+    expect(fireEvent.keyDown(preview, { key: "Escape" })).toBe(true);
+    expect(screen.getByRole("searchbox")).toBeInTheDocument();
+  });
+
   it("opens and focuses search when a menu request changes", () => {
     const onPrevious = vi.fn();
     const onNext = vi.fn();

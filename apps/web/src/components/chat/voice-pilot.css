@@ -78,6 +78,10 @@
   bottom: calc(1rem + var(--dev-voice-dock-clearance));
 }
 
+[data-voice-dock-host] [data-voice-clearance="tray"] [data-slot="back-to-bottom"] {
+  bottom: calc(1rem + var(--dev-voice-dock-clearance) + var(--dev-chat-tray-clearance, 0px));
+}
+
 .dev-voice-rail {
   position: absolute;
   inset-inline: 0 var(--dev-chat-scrollbar-compensation, 0px);

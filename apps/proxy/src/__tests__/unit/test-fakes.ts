@@ -6,6 +6,7 @@ import type { Socket } from "node:net";
 import type { Logger } from "pino";
 import type { RelayConnection } from "#src/serve/relay-connection.js";
 import type { WorkerRegistry } from "#src/serve/worker-registry.js";
+import { SessionLayout } from "#src/serve/session-layout.js";
 import type { SessionInfo, SessionManager } from "#src/serve/session-manager.js";
 import type { JsonObserver } from "#src/serve/json-observer.js";
 import {
@@ -107,11 +108,17 @@ export function createWorkerRegistryFake(options?: {
 
 export function createSessionManagerFake(sessions: SessionInfo[] = []): SessionManager {
   const currentSessions = sessions.map((session) => ({ ...session }));
+  const sessionLayout = new SessionLayout();
+  sessionLayout.reconcile(
+    currentSessions.filter((s) => s.kind === "agent" && s.state !== "terminated").map((s) => s.id),
+    [],
+  );
 
   return {
     getSession: vi.fn((id: string) => currentSessions.find((session) => session.id === id)),
     listSessions: vi.fn(() => currentSessions),
     listRecentExits: vi.fn(() => []),
+    sessionLayout,
     recordSessionExit: vi.fn(() => false),
     terminateSession: vi.fn(() => ({ success: true })),
     setClaudeSessionId: vi.fn(),

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { MessageEnvelope, SessionExitInfo, SessionInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
+import { usePreviewStore } from "@/stores/preview-store";
 import { useChatStore } from "@/stores/chat-store";
 import { STORAGE_KEYS } from "@/lib/storage-keys";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
@@ -44,6 +45,47 @@ describe("session-dispatcher lifecycle reconciliation", () => {
       codexActiveWriterConflict: null,
     });
     useChatStore.getState().clearAllSessions();
+  });
+
+  it("keeps newer layout snapshots in the same millisecond, resetting revisions and pending edits on rebind", () => {
+    const preview = usePreviewStore.getState();
+    const scope = { proxyId: "proxy-1", bindingId: "binding-a" };
+    preview.activateScope(scope);
+    try {
+      const handle = createSessionMessageHandler();
+      const layout = { pinnedSessionIds: ["s1"], order: [], groups: [] };
+      const list = envelope("session_list", { sessions: [session("s1")], layout }, 500);
+      handle({ ...list, seq: 8 });
+      const older = envelope(
+        "session_list",
+        { sessions: [], layout: { ...layout, pinnedSessionIds: [] } },
+        500,
+      );
+      handle({ ...older, seq: 7 });
+      expect(useSessionStore.getState()).toMatchObject({
+        layoutRevision: 8,
+        sessionLayout: layout,
+        sessions: [session("s1")],
+      });
+      const edit = {
+        kind: "move_session",
+        sessionId: "s1",
+        destination: { kind: "top", side: "before" },
+      } as const;
+      useSessionStore.setState({ pendingLayoutChanges: [edit] });
+      handle({ ...list, seq: 9 });
+      expect(useSessionStore.getState().pendingLayoutChanges).toEqual([edit]);
+      preview.activateScope({ ...scope, bindingId: "binding-b" });
+      handle({ ...older, seq: 1, timestamp: 100 });
+      expect(useSessionStore.getState()).toMatchObject({
+        layoutRevision: 1,
+        sessions: [],
+        pendingLayoutChanges: [],
+        layoutBindingId: "binding-b",
+      });
+    } finally {
+      usePreviewStore.setState(usePreviewStore.getInitialState(), true);
+    }
   });
 
   it("keeps voice preferences through reconnect and prunes scoped exits, status and explicit termination", () => {

@@ -5,6 +5,7 @@ import {
   FILE_PEER_SETUP_MS,
   DirectFileChannel,
   DirectFileConnectionError,
+  FileVersionConflict,
   RemoteIceCandidates,
   expectFileControl,
   receiveDirectFile,
@@ -192,7 +193,7 @@ export class DirectFileRoute {
     else void this.verify(peer);
   }
 
-  async metadata(sessionId: string, path: string) {
+  async metadata(sessionId: string, path: string, signal?: AbortSignal) {
     const peer = this.peer;
     const bindingId = this.bindingId;
     if (!peer || !bindingId || !this.ready) return;
@@ -200,7 +201,9 @@ export class DirectFileRoute {
     try {
       const response = await peer.request(
         { type: "metadata", requestId: createClientUuid(), sessionId, path },
-        AbortSignal.timeout(OPEN_MS),
+        signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(OPEN_MS)])
+          : AbortSignal.timeout(OPEN_MS),
       );
       if (response.type === "error")
         return {
@@ -220,6 +223,7 @@ export class DirectFileRoute {
         mimeType: response.mimeType,
       };
     } catch {
+      signal?.throwIfAborted();
       this.suspect(peer);
       return;
     }
@@ -409,7 +413,7 @@ export class DirectFileRoute {
       };
     } catch (error) {
       signal?.throwIfAborted();
-      if (isTransferAbort(error)) throw error;
+      if (isTransferAbort(error) || error instanceof FileVersionConflict) throw error;
       if (error instanceof DirectFileConnectionError || closed) this.suspect(peer);
       return;
     } finally {

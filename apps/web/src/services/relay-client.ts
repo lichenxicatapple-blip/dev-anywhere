@@ -4,11 +4,13 @@ import { createClientUuid } from "@/lib/client-operation-id";
 import type { WebSocketManager } from "@/services/websocket";
 import {
   MessageEnvelopeSchema,
+  FileVersionConflict,
   RELAY_CONTROL_PROTOCOL_VERSION,
   RelayControlSchema,
   RelayProtocolRejectReason,
 } from "@dev-anywhere/shared";
 import type {
+  ActiveSessionLayoutChange,
   AgentStatusPayload,
   AgentCliStatus,
   CommandEntry,
@@ -54,6 +56,8 @@ import { measureInitialPtyGeometry } from "@/lib/pty-initial-geometry";
 import { samePreviewScope } from "@/services/preview-scope";
 import { useAppStore } from "@/stores/app-store";
 import { transferFile } from "@/lib/file-transfer-routes";
+import { getMediaPreviewKind } from "@/lib/media-preview-path";
+import { ImagePreviewLoader, type ImageSnapshot } from "@/lib/image-preview-loader";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 // Allow a provider's 10s history timeout to reach the client before its transport timer expires.
@@ -126,6 +130,9 @@ type RemoteFileUploadKind = Extract<
   { type: "remote_file_upload_url_request" }
 >["kind"];
 type RemoteFileUrlResult = {
+  snapshot?: ImageSnapshot;
+  previewUrl?: string;
+  mtimeMs?: number;
   direct?: DirectDownload;
   relayUrl?: () => Promise<string>;
   sessionId: string;
@@ -353,6 +360,7 @@ export class RelayClient {
     { type: "client_register_response" }
   >["devicePreviewCapabilities"];
   readonly fileDirect = new DirectFileRoute();
+  private imageLoader?: ImagePreviewLoader;
 
   constructor(ws: RelayTransport, clientId: string) {
     this.ws = ws;
@@ -369,6 +377,7 @@ export class RelayClient {
         return;
       }
       if (parsed.type === "client_register_response") {
+        this.clearImages();
         this.registered = true;
         this.devicePreviewCapabilities = parsed.devicePreviewCapabilities;
         if (parsed.status === "restored" || parsed.status === "proxy_offline") {
@@ -557,6 +566,7 @@ export class RelayClient {
       requestId,
     ).then((resp) => {
       if (resp.success) {
+        this.clearImages();
         this.boundProxyId = resp.proxyId;
         this.previewScope = Object.freeze({
           proxyId: resp.proxyId,
@@ -646,43 +656,89 @@ export class RelayClient {
     return this.uploadRemoteFile(sessionId, file, "clipboard_image", options);
   }
 
-  requestRemoteFileUrl(
+  async requestRemoteFileUrl(
     sessionId: string,
     path: string,
     disposition: RemoteFileDisposition,
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    signal?: AbortSignal,
   ): Promise<RemoteFileUrlResult> {
-    if (!this.fileDirect.ready)
-      return this.requestRelayFileUrl(sessionId, path, disposition, timeoutMs);
     const scope = this.previewScope;
-    return this.fileDirect.metadata(sessionId, path).then((metadata) => {
+    const image = disposition === "inline" && getMediaPreviewKind(path) === "image";
+    const check = () => {
       if (scope !== this.previewScope) throw new Error("开发机连接已切换");
-      if (!metadata) return this.requestRelayFileUrl(sessionId, path, disposition, timeoutMs);
-      if (!metadata.success) return metadata;
-      const { direct } = metadata;
-      let pending: Promise<string> | undefined;
-      const relayUrl = async () => {
-        if (scope !== this.previewScope) throw new Error("开发机连接已切换");
-        pending ??= this.requestRelayFileUrl(
-          sessionId,
-          direct.path,
-          disposition,
-          timeoutMs,
-          direct.version,
-        )
-          .then((result) => {
-            if (scope !== this.previewScope) throw new Error("开发机连接已切换");
-            if (!result.success || !result.url) throw new Error(result.error ?? "无法获取文件地址");
-            return result.url;
-          })
-          .catch((error: unknown) => {
-            pending = undefined;
-            throw error;
-          });
-        return pending;
+    };
+    signal?.throwIfAborted();
+    const metadata = this.fileDirect.ready
+      ? await this.fileDirect.metadata(sessionId, path, signal)
+      : undefined;
+    signal?.throwIfAborted();
+    check();
+    if (metadata && !metadata.success) return metadata;
+    const direct = metadata?.direct;
+    let pending: Promise<RemoteFileUrlResult> | undefined;
+    const urls = async (abort?: AbortSignal) => {
+      check();
+      pending ??= this.requestRelayFileUrl(
+        sessionId,
+        direct?.path ?? path,
+        disposition,
+        timeoutMs,
+        direct?.version,
+        image,
+        abort,
+      ).catch((error: unknown) => {
+        pending = undefined;
+        throw error;
+      });
+      const result = await pending;
+      check();
+      return result;
+    };
+    const relay = async (abort?: AbortSignal) => {
+      const result = await urls(abort);
+      if (!result.success || !result.url) {
+        pending = undefined;
+        if (result.errorCode === "OPERATION_CONFLICT") throw new FileVersionConflict();
+        throw new Error(result.error ?? "无法获取文件地址");
+      }
+      return { url: result.url, previewUrl: result.previewUrl };
+    };
+    const result: RemoteFileUrlResult =
+      metadata && direct
+        ? {
+            ...metadata,
+            mtimeMs: direct.version.mtimeMs,
+            relayUrl: async () => {
+              const ticket = await relay();
+              return ticket.previewUrl ?? ticket.url;
+            },
+          }
+        : await urls(signal);
+    check();
+    if (scope && image && result.success) {
+      if (
+        !result.path ||
+        result.size === undefined ||
+        result.mtimeMs === undefined ||
+        !result.mimeType
+      )
+        throw new Error("图片元数据无效");
+      return {
+        ...result,
+        snapshot: {
+          loader: (this.imageLoader ??= new ImagePreviewLoader()),
+          proxyId: scope.proxyId,
+          path: result.path,
+          size: result.size,
+          mtimeMs: result.mtimeMs,
+          mimeType: result.mimeType,
+          relay,
+          direct: direct && { route: this.fileDirect, source: direct },
+        },
       };
-      return { ...metadata, relayUrl };
-    });
+    }
+    return result;
   }
 
   private requestRelayFileUrl(
@@ -691,6 +747,8 @@ export class RelayClient {
     disposition: RemoteFileDisposition,
     timeoutMs: number,
     version?: FileVersion,
+    imageSnapshot = false,
+    signal?: AbortSignal,
   ): Promise<RemoteFileUrlResult> {
     const requestId = nextRequestId("remote-file-url");
     return this.waitForMessage(
@@ -707,11 +765,13 @@ export class RelayClient {
             path,
             disposition,
             version,
+            imageSnapshot: imageSnapshot || undefined,
           }),
         ),
       "读取文件地址超时",
       timeoutMs,
       requestId,
+      signal,
     ).then((resp) => ({
       sessionId: resp.sessionId,
       success: resp.success,
@@ -719,6 +779,8 @@ export class RelayClient {
       url: resp.url,
       mimeType: resp.mimeType,
       size: resp.size,
+      mtimeMs: resp.mtimeMs,
+      previewUrl: resp.previewUrl,
       expiresAt: resp.expiresAt,
       error: resp.error,
       errorCode: resp.errorCode,
@@ -1927,6 +1989,26 @@ export class RelayClient {
     );
   }
 
+  updateSessionLayout(scope: PreviewScope, change: ActiveSessionLayoutChange) {
+    const requestId = nextRequestId("session-layout");
+    return this.waitForMessage(
+      (msg): msg is Extract<RelayControlMessage, { type: "session_layout_update_response" }> =>
+        msg.type === "session_layout_update_response" &&
+        msg.requestId === requestId &&
+        samePreviewScope(msg.scope, scope),
+      () => {
+        if (!this.previewScope || !samePreviewScope(this.previewScope, scope))
+          throw new Error("开发机连接已切换");
+        return this.ws.send(
+          JSON.stringify({ type: "session_layout_update", requestId, scope, change }),
+        );
+      },
+      "保存会话布局超时",
+      DEFAULT_REQUEST_TIMEOUT_MS,
+      requestId,
+    );
+  }
+
   renameSession(
     sessionId: string,
     name: string,
@@ -2057,7 +2139,14 @@ export class RelayClient {
     });
   }
 
+  clearImages(scope?: PreviewScope): void {
+    if (scope && (!this.previewScope || !samePreviewScope(scope, this.previewScope))) return;
+    this.imageLoader?.dispose();
+    this.imageLoader = undefined;
+  }
+
   resetFileRoutes(): void {
+    this.clearImages();
     for (const route of this.inputRoutes.values()) route.close();
     this.inputRoutes.clear();
     this.fileDirect.reset();

@@ -1,4 +1,12 @@
-import { mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import {
+  realpathSync,
+  statSync,
+  utimesSync,
+  mkdtempSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -112,6 +120,33 @@ describe("remote file streaming backpressure", () => {
     expect(sequences).toEqual(
       Array.from({ length: size / DIRECT_FILE_CHUNK_BYTES }, (_, index) => index),
     );
+  });
+
+  it("withholds the last block and reports a conflict when a paused snapshot is overwritten", async () => {
+    const name = join(dir, "art.png");
+    const data = Buffer.alloc(5 * DIRECT_FILE_CHUNK_BYTES);
+    writeFileSync(name, data);
+    manager.start({
+      type: "remote_file_stream_request",
+      streamId: "stream",
+      sessionId: "s1",
+      path: realpathSync(name),
+      disposition: "inline",
+      representation: "original",
+      version: { size: data.length, mtimeMs: statSync(name).mtimeMs },
+    });
+    await vi.waitFor(() => expect(sequences).toHaveLength(4));
+    writeFileSync(name, data.fill(3));
+    utimesSync(name, 1, 1);
+    acknowledge(3);
+    await vi.waitFor(() =>
+      expect(controls.at(-1)).toMatchObject({
+        type: "remote_file_stream_complete",
+        success: false,
+        errorCode: "OPERATION_CONFLICT",
+      }),
+    );
+    expect(sequences).toHaveLength(4);
   });
 
   it("destroys paused disk streams when disconnected, ignoring late credits", async () => {

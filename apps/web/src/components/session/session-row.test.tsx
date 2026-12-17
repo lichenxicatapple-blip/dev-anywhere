@@ -63,8 +63,9 @@ describe("SessionRow", () => {
         screen.queryByText(/^(运行中|空闲|工作中|压缩中|等待审批|出错|已断开|已终止)$/),
       ).toBeNull();
       expect(screen.getByRole("img", { name: "终端视图" })).toBeTruthy();
+      expect(screen.getByText("终端")).toBeTruthy();
       expect(screen.getByText("1 分钟前")).toBeTruthy();
-      expect(screen.getAllByText("·")).toHaveLength(1);
+      expect(screen.queryAllByText("·")).toHaveLength(0);
     },
   );
 
@@ -96,7 +97,7 @@ describe("SessionRow", () => {
       );
       expect(screen.getByText(label).className).toContain(`text-[var(--color-status-${color})]`);
       expect(screen.getByText(name)).toBeTruthy();
-      expect(screen.getAllByText("·")).toHaveLength(3);
+      expect(screen.getAllByText("·")).toHaveLength(1);
     },
   );
 

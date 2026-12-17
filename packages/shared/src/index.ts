@@ -53,6 +53,13 @@ export type {
   ToolResultPayload,
 } from "./schemas/tool.js";
 export {
+  ActiveSessionLayoutSchema,
+  normalizeActiveSessionLayout,
+  applyActiveSessionLayoutChange,
+  type ActiveSessionLayout,
+  type ActiveSessionLayoutChange,
+} from "./active-session-layout.js";
+export {
   TerminalShellFamilySchema,
   SessionInfoSchema,
   SessionExitInfoSchema,
@@ -365,6 +372,8 @@ export { voicePilotMessageId, isVoicePilotMessage } from "./voice-pilot-message.
 // FSM helper (createFSM / defineFSM)
 export { createFSM, defineFSM } from "./state-machine.js";
 export {
+  canPreviewImageAsWebp,
+  isUsefulImagePreview,
   FILE_PEER_STUN_SERVERS,
   FILE_PEER_LEASE_MS,
   FILE_PEER_SETUP_MS,
@@ -386,6 +395,7 @@ export {
   DirectFileChannel,
   FilePeerTraffic,
   DirectFileConnectionError,
+  FileVersionConflict,
   expectFileControl,
   receiveDirectFile,
   sendDirectFile,

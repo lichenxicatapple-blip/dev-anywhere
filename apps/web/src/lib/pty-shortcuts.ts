@@ -73,11 +73,16 @@ const codexMenuOnly = [
 // https://antigravity.google/docs/cli/using#keybindings
 const antigravityDetails = { ...ctrlO, action: "工具详情", mobileLabel: "详情" };
 const antigravityReview = { ...ctrlR, action: "审查产物", mobileLabel: "审查" };
+const antigravitySubmitAlternate = {
+  ...key("alt-m", "Alt+M", "⌥M", "\x1bm", "交替提交"),
+  mobileLabel: "Alt+M",
+};
 const antigravityNewline = key("ctrl-j", "Ctrl+J", "^J", "\x0a", "换行");
 // agy recognizes two explicit Escape sequences in one PTY write. Two bare ESC bytes
 // sent together leave the draft in place.
 const antigravityClear = key("clear", "Esc ×2", "Esc", "\x1b[27u\x1b[27u", "清空");
 const antigravityEditing = [
+  antigravityNewline,
   { ...ctrlA, action: "移到行首" },
   { ...ctrlE, action: "移到行尾" },
   key("ctrl-g", "Ctrl+G", "^G", "\x07", "在编辑器中打开"),
@@ -98,13 +103,13 @@ const agentPresets: Record<SessionProvider, PtyShortcutPreset> = {
       antigravityDetails,
       antigravityReview,
       switchMode,
-      antigravityNewline,
+      antigravitySubmitAlternate,
       antigravityClear,
       ...antigravityEditing,
     ],
     menuWithMobileControls: antigravityEditing,
     mobileShiftTab: switchMode,
-    mobile: [antigravityDetails, antigravityReview, antigravityClear, antigravityNewline],
+    mobile: [antigravityDetails, antigravityReview, antigravityClear, antigravitySubmitAlternate],
   },
   cursor: {
     menu: [shiftTab, ctrlR, ctrlD, ctrlT, ctrlS],

@@ -71,7 +71,10 @@ export function ToolApprovalCard({
   function renderContainer(content: ReactNode) {
     if (container === "floating") return content;
     return (
-      <div data-slot="tool-approval-row" className="dev-message-rail mx-auto w-full min-w-0">
+      <div
+        data-slot="tool-approval-row"
+        className="dev-message-rail pointer-events-auto mx-auto w-full min-w-0"
+      >
         {content}
       </div>
     );
@@ -137,7 +140,7 @@ export function ToolApprovalCard({
       data-slot="tool-approval-card"
       data-status="pending"
       className={cn(
-        "rounded-md border border-border bg-card p-3 flex flex-col gap-3 ring-2 ring-[var(--color-status-warning)]/40",
+        "dev-chat-floating-card rounded-xl border border-[var(--color-status-warning)]/45 p-3 flex flex-col gap-3 ring-1 ring-[var(--color-status-warning)]/20",
         container === "inline" && "w-full min-w-0 max-w-full",
         container === "floating" && "fixed bottom-4 right-4 w-[360px] max-w-[90vw] shadow-lg z-20",
       )}

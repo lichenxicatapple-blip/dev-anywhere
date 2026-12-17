@@ -580,14 +580,14 @@ test.describe("real clipboard image chain", () => {
           body: await page.locator('[data-slot="image-preview-dialog"]').screenshot(),
           contentType: "image/png",
         });
+        const beforeDownload = requests.slice();
         const downloadPromise = page.waitForEvent("download");
         await page.locator('[data-slot="image-preview-download"]').click();
         const download = await downloadPromise;
         expect(download.suggestedFilename()).toBe(basename(filePath));
         expect(await readDownload(download)).toEqual(fileBytes);
-        expect(new URL(download.url()).pathname).toMatch(
-          route === "direct" ? /^\/api\/direct-downloads\// : /^\/api\/remote-files\//,
-        );
+        expect(new URL(download.url()).protocol).toBe("blob:");
+        expect(requests).toEqual(beforeDownload);
         await page.keyboard.press("Escape");
 
         const before = snapshotUploadRoot();

@@ -5,6 +5,7 @@
 // request-scoped session_history_response 由发起请求的 loader 独占处理，dispatcher 只显式忽略。
 // 未选 proxy 时短路, 避免跨 proxy 残留. 去重: chat-dispatcher 不消费这些类型, 无 race.
 import type { MessageEnvelope, RelayControlMessage } from "@dev-anywhere/shared";
+import { usePreviewStore } from "@/stores/preview-store";
 import { useSessionStore } from "@/stores/session-store";
 import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useChatStore } from "@/stores/chat-store";
@@ -21,7 +22,10 @@ function handleSessionList(env: Extract<MessageEnvelope, { type: "session_list" 
   // A restarted Proxy can first publish an empty list and then republish its reconnected local
   // terminals. Relay chaos may reorder those envelopes. Once a list has loaded for this binding,
   // never let an older snapshot erase newer session lifecycle state.
-  if (!sessionStore.sessionListLoaded) latestSessionListTimestampByProxy.delete(proxyId);
+  const bindingId = usePreviewStore.getState().authoritative?.scope.bindingId;
+  const sameBinding = sessionStore.sessionListLoaded && sessionStore.layoutBindingId === bindingId;
+  if (!sameBinding) latestSessionListTimestampByProxy.delete(proxyId);
+  if (sameBinding && env.payload.layout && env.seq < sessionStore.layoutRevision) return;
   const latestTimestamp = latestSessionListTimestampByProxy.get(proxyId);
   if (latestTimestamp !== undefined && env.timestamp < latestTimestamp) return;
   latestSessionListTimestampByProxy.set(proxyId, env.timestamp);
@@ -32,7 +36,11 @@ function handleSessionList(env: Extract<MessageEnvelope, { type: "session_list" 
     if (!activeSessionIds.has(sessionId)) chatStore.clearSession(sessionId);
   }
   useSessionControlsStore.getState().retainSessions(activeSessionIds);
-  sessionStore.setSessions(env.payload.sessions, env.payload.recentExits ?? []);
+  sessionStore.setSessions(env.payload.sessions, env.payload.recentExits ?? [], {
+    layout: env.payload.layout,
+    revision: env.payload.layout ? env.seq : 0,
+    bindingId,
+  });
 }
 
 function handleSessionStatus(env: Extract<MessageEnvelope, { type: "session_status" }>): void {

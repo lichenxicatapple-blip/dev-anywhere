@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { utimesSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Socket } from "node:net";
@@ -244,6 +244,37 @@ describe("Proxy file peer authority", () => {
     for (const p of native) expect(p.close).toHaveBeenCalledOnce();
   });
 
+  it("never sends finish if a direct source changes during transmission", async () => {
+    await transfers.start(start());
+    const peer = native[0]!;
+    const meta = peer.control.request({
+      type: "metadata",
+      sessionId: "session",
+      path: "sample.mp4",
+    })!;
+    const grant = peer.control.request({
+      type: "open",
+      sessionId: "session",
+      transfer: {
+        direction: "download",
+        path: meta.path,
+        version: meta.version,
+      },
+    });
+    const file = new Channel(String(grant?.channelId));
+    file.sendMessageBinary.mockImplementationOnce(() => {
+      utimesSync(join(directory, "sample.mp4"), 1, 1);
+      return true;
+    });
+    peer.emit("data", file);
+    await vi.waitFor(() => expect(file.replies.at(-1)).toMatchObject({ type: "ready", size: 6 }));
+    file.emit("message", JSON.stringify({ type: "ready", size: 6 }));
+    await vi.waitFor(() => expect(file.close).toHaveBeenCalled());
+    expect(file.sendMessageBinary).toHaveBeenCalledOnce();
+    expect(file.replies.some((msg) => msg.type === "finish")).toBe(false);
+    expect(file.replies.at(-1)).toMatchObject({ type: "error", errorCode: "OPERATION_CONFLICT" });
+  });
+
   it("checks the session, rejects same-size mtime drift, and consumes each grant at most once", async () => {
     await transfers.start(start());
     const peer = native[0]!;
@@ -272,7 +303,9 @@ describe("Proxy file peer authority", () => {
     peer.emit("data", replay);
     expect(replay.close).toHaveBeenCalledOnce();
     await vi.waitFor(() =>
-      expect(file.replies).toEqual([{ type: "error", message: "文件版本已改变" }]),
+      expect(file.replies).toEqual([
+        { type: "error", message: "文件版本已改变", errorCode: "OPERATION_CONFLICT" },
+      ]),
     );
     expect(file.sendMessageBinary).not.toHaveBeenCalled();
   });

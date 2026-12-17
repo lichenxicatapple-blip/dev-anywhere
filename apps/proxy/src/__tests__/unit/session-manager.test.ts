@@ -42,6 +42,172 @@ describe("SessionManager", () => {
     vi.useRealTimers();
   });
 
+  describe("active session layout", () => {
+    it("persists singletons, excludes Shell, and protects live PTY membership across IPC loss and daemon restart", () => {
+      const path = join(persistPath, "..", "session-layout.json");
+      const restart = () =>
+        new SessionManager({
+          persistPath,
+          sessionLayoutPath: path,
+          allowSessionRuntimeHandover: { terminal: true, worker: true },
+          isManagedSessionProcess: () => true,
+        });
+      const current = restart();
+      const a = current.createSession(
+        "agent",
+        "pty",
+        "claude",
+        "/work",
+        ALIVE_PID,
+        undefined,
+        undefined,
+        "local-terminal",
+      );
+      const b = current.createSession("agent", "json", "codex", "/other", ALIVE_PID);
+      const shell = current.createSession(
+        "terminal",
+        "pty",
+        "claude",
+        "/work",
+        ALIVE_PID,
+        undefined,
+        undefined,
+        "proxy-hosted",
+      );
+      const layout = current.sessionLayout;
+      expect(layout.snapshot().layout.order).toEqual(
+        [a, b].map((s) => ({ kind: "session", sessionId: s.id })),
+      );
+      expect(
+        layout.update({
+          kind: "move_session",
+          sessionId: shell.id,
+          destination: { kind: "pinned", side: "after" },
+        }),
+      ).toBe(false);
+      expect(
+        layout.update({
+          kind: "create_group",
+          sessionId: b.id,
+          withSessionId: a.id,
+          groupId: "g",
+          name: "跨机",
+        }),
+      ).toBe(true);
+      current.releasePtyBinding(a.id, ALIVE_PID);
+      expect(layout.snapshot().layout.groups[0]?.sessionIds).toEqual([b.id]);
+      expect(
+        layout.update({
+          kind: "move_session",
+          sessionId: b.id,
+          destination: { kind: "pinned", side: "after" },
+        }),
+      ).toBe(true);
+      expect(layout.snapshot().layout.groups).toEqual([]);
+      const read = () => JSON.parse(readFileSync(path, "utf8"));
+      expect(read().groups[0].sessionIds).toEqual([a.id]);
+      const restored = restart();
+      expect(restored.sessionLayout.snapshot().layout.pinnedSessionIds).toEqual([b.id]);
+      expect(read().groups[0].sessionIds).toEqual([a.id]);
+      restored.claimPtySession({
+        sessionId: a.id,
+        kind: "agent",
+        provider: "claude",
+        ptyOwner: "local-terminal",
+        cwd: a.cwd,
+        pid: ALIVE_PID,
+      });
+      expect(restored.sessionLayout.snapshot().layout.groups[0]).toEqual({
+        groupId: "g",
+        name: "跨机",
+        sessionIds: [a.id],
+      });
+      restored.terminateSession(a.id);
+      expect(read()).toEqual({ pinnedSessionIds: [b.id], groups: [], order: [] });
+      restored.terminateSession(b.id);
+      expect(read()).toEqual({ pinnedSessionIds: [], groups: [], order: [] });
+    });
+
+    it("recovers valid base layout when optional pinnedOrder on disk is corrupt and preserves unparseable files on reconcile", () => {
+      const path = join(persistPath, "..", "session-layout.json");
+      const current = new SessionManager({
+        persistPath,
+        sessionLayoutPath: path,
+        allowSessionRuntimeHandover: { terminal: true, worker: true },
+        isManagedSessionProcess: () => true,
+      });
+      const a = current.createSession("agent", "json", "claude", "/work", ALIVE_PID);
+      const b = current.createSession("agent", "json", "codex", "/work", ALIVE_PID);
+
+      // Corrupt only optional pinnedOrder (empty groupId) while groups and pinnedSessionIds are valid.
+      writeFileSync(
+        path,
+        JSON.stringify({
+          pinnedSessionIds: [a.id],
+          pinnedOrder: [{ kind: "group", groupId: "" }],
+          groups: [{ groupId: "g1", name: "设计组", sessionIds: [b.id] }],
+          order: [{ kind: "group", groupId: "g1" }],
+        }),
+      );
+      const recovered = new SessionManager({
+        persistPath,
+        sessionLayoutPath: path,
+        allowSessionRuntimeHandover: { terminal: true, worker: true },
+        isManagedSessionProcess: () => true,
+      });
+      expect(recovered.sessionLayout.snapshot().layout).toEqual({
+        pinnedSessionIds: [a.id],
+        groups: [{ groupId: "g1", name: "设计组", sessionIds: [b.id] }],
+        order: [{ kind: "group", groupId: "g1" }],
+      });
+
+      // Completely corrupt file must NOT be silently overwritten by startup reconcile until explicit update.
+      const corruptRaw = "{not-valid-json";
+      writeFileSync(path, corruptRaw);
+      const preserved = new SessionManager({
+        persistPath,
+        sessionLayoutPath: path,
+        allowSessionRuntimeHandover: { terminal: true, worker: true },
+        isManagedSessionProcess: () => true,
+      });
+      expect(readFileSync(path, "utf8")).toBe(corruptRaw);
+
+      // Once user explicitly updates layout, the file is rewritten cleanly.
+      expect(
+        preserved.sessionLayout.update({
+          kind: "move_session",
+          sessionId: a.id,
+          destination: { kind: "pinned", side: "after" },
+        }),
+      ).toBe(true);
+      expect(JSON.parse(readFileSync(path, "utf8")).pinnedSessionIds).toEqual([a.id]);
+    });
+
+    it("never publishes a failed disk write or reorders rows on activity", () => {
+      const path = join(persistPath, "..", "layout.json");
+      const current = new SessionManager({
+        persistPath,
+        sessionLayoutPath: path,
+        allowSessionRuntimeHandover: { terminal: true, worker: true },
+      });
+      const a = current.createSession("agent", "json", "codex", "/work", ALIVE_PID);
+      current.createSession("agent", "json", "codex", "/work", ALIVE_PID);
+      const before = current.sessionLayout.snapshot();
+      current.touchSession(a.id, Date.now() + 60000);
+      const original = readFileSync(path, "utf8");
+      mkdirSync(path + ".tmp");
+      expect(() =>
+        current.sessionLayout.update({
+          kind: "move_session",
+          sessionId: a.id,
+          destination: { kind: "pinned", side: "after" },
+        }),
+      ).toThrow();
+      expect(current.sessionLayout.snapshot()).toEqual(before);
+      expect(readFileSync(path, "utf8")).toBe(original);
+    });
+  });
+
   describe("createSession", () => {
     it("preserves the actual shell family when a terminal reconnects after a daemon restart", () => {
       const session = manager.createSession(

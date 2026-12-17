@@ -11,6 +11,7 @@ import {
   TERMINAL_IPC_PROTOCOL_VERSION,
 } from "#src/ipc/ipc-protocol.js";
 import { handleTerminalConnection } from "#src/serve/terminal-ipc.js";
+import { SessionLayout } from "#src/serve/session-layout.js";
 import { SessionManager, type SessionInfo } from "#src/serve/session-manager.js";
 
 describe("local terminal IPC state ownership", () => {
@@ -226,6 +227,7 @@ describe("local terminal IPC state ownership", () => {
           expect.objectContaining({
             type: "session_list",
             payload: {
+              layout: { pinnedSessionIds: [], groups: [], order: [] },
               sessions: [],
               recentExits: [
                 expect.objectContaining({ sessionId: session.id, reason: "connection-lost" }),
@@ -246,6 +248,11 @@ describe("local terminal IPC state ownership", () => {
           expect.objectContaining({
             type: "session_list",
             payload: {
+              layout: {
+                pinnedSessionIds: [],
+                groups: [],
+                order: [{ kind: "session", sessionId: session.id }],
+              },
               sessions: [expect.objectContaining({ sessionId: session.id })],
               recentExits: [],
             },
@@ -346,6 +353,7 @@ describe("local terminal IPC state ownership", () => {
           clearSessionConnectionLoss: vi.fn(),
           listSessions: vi.fn(() => []),
           listRecentExits: vi.fn(() => []),
+          sessionLayout: new SessionLayout(),
           getSession: vi.fn(),
           claimPtySession,
           terminateSession: vi.fn(),
@@ -416,6 +424,7 @@ describe("local terminal IPC state ownership", () => {
           claimPtySession: vi.fn(() => ({ session, source: "active" })),
           listSessions: vi.fn(() => [session]),
           listRecentExits: vi.fn(() => []),
+          sessionLayout: new SessionLayout(),
           recordSessionExit: vi.fn(),
           clearSessionConnectionLoss: vi.fn(),
           updateState,
@@ -509,6 +518,7 @@ describe("local terminal IPC state ownership", () => {
           claimPtySession: vi.fn(() => ({ session, source: "active" })),
           listSessions: vi.fn(() => [session]),
           listRecentExits: vi.fn(() => []),
+          sessionLayout: new SessionLayout(),
           recordSessionExit: vi.fn(),
           clearSessionConnectionLoss: vi.fn(),
         },
@@ -579,6 +589,7 @@ describe("local terminal IPC state ownership", () => {
           recordSessionExit: vi.fn(),
           listSessions: vi.fn(() => []),
           listRecentExits: vi.fn(() => []),
+          sessionLayout: new SessionLayout(),
           getSession: vi.fn(),
           claimPtySession,
         },
@@ -846,6 +857,7 @@ describe("local terminal IPC state ownership", () => {
         expect.objectContaining({
           type: "session_list",
           payload: {
+            layout: { pinnedSessionIds: [], groups: [], order: [] },
             sessions: [],
             recentExits: [
               expect.objectContaining({

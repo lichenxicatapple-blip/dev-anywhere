@@ -1,7 +1,14 @@
 import type { Page } from "@playwright/test";
 import { expect } from "@playwright/test";
-import { MESSAGE_ENVELOPE_VERSION, RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
+import {
+  applyActiveSessionLayoutChange,
+  normalizeActiveSessionLayout,
+  MESSAGE_ENVELOPE_VERSION,
+  RELAY_CONTROL_PROTOCOL_VERSION,
+} from "@dev-anywhere/shared";
 import type {
+  ActiveSessionLayout,
+  ActiveSessionLayoutChange,
   SessionExitInfo,
   CommandEntry,
   ProviderId,
@@ -57,6 +64,11 @@ export type FakeVoiceSocketPayload = string | ArrayBufferLike | Blob | ArrayBuff
 
 declare global {
   interface Window {
+    __applySessionLayout: (
+      saved: ActiveSessionLayout | null,
+      ids: string[],
+      change: ActiveSessionLayoutChange,
+    ) => Promise<{ layout: ActiveSessionLayout; success: boolean }>;
     __devAnywhereE2E?: {
       sent: string[];
       socket: {
@@ -99,6 +111,8 @@ type FakeSessionResources = Record<
 
 // 安装一个协议级 Fake Relay。它不是 mock 组件树，而是在浏览器 WebSocket 层模拟
 // relay/proxy 的真实控制消息，让测试像用户一样点 UI，同时避免依赖本机真实 CLI。
+const layoutBindings = new WeakSet<Page>();
+
 export async function installFakeRelay(
   page: Page,
   options: {
@@ -107,6 +121,19 @@ export async function installFakeRelay(
     resources?: FakeSessionResources;
   } = {},
 ): Promise<void> {
+  // Playwright serializes the init script. Keep the real shared reducer on
+  // its Node side instead of copying a second layout algorithm into the page.
+  if (!layoutBindings.has(page)) {
+    await page.exposeFunction(
+      "__applySessionLayout",
+      (saved: ActiveSessionLayout | null, ids: string[], change: ActiveSessionLayoutChange) => {
+        const base = normalizeActiveSessionLayout(saved ?? undefined, ids);
+        const updated = applyActiveSessionLayoutChange(base, change);
+        return { layout: updated ?? base, success: !!updated };
+      },
+    );
+    layoutBindings.add(page);
+  }
   await page.route("**/health", async (route) => {
     await route.fulfill({
       status: 200,
@@ -184,6 +211,7 @@ export async function installFakeRelay(
     let imagePreviewDataBase64 =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
     let imagePreviewMimeType = "image/png";
+    let imagePreviewMtime = now;
     const initialized = sessionStorage.getItem(initializedKey) === "1";
     if (!initialized) {
       localStorage.clear();
@@ -366,14 +394,22 @@ export async function installFakeRelay(
       };
     }
 
+    let selectedProxyId = "proxy-1";
+    let layoutRevision = now;
+    function layoutKey() {
+      return `__dev_anywhere_e2e_layout_${selectedProxyId}`;
+    }
+    function savedLayout() {
+      return JSON.parse(localStorage.getItem(layoutKey()) ?? "null") as ActiveSessionLayout | null;
+    }
     function sessionListEnvelope() {
       return {
-        seq: Date.now(),
+        seq: layoutRevision,
         timestamp: Date.now(),
         source: "proxy",
         version: currentEnvelopeVersion,
         type: "session_list",
-        payload: { sessions, recentExits },
+        payload: { sessions, recentExits, layout: savedLayout() ?? undefined },
       };
     }
 
@@ -582,6 +618,7 @@ export async function installFakeRelay(
             break;
           case "proxy_select":
             setTimeout(() => {
+              selectedProxyId = String(msg.proxyId);
               this.emitJson({
                 type: "proxy_select_response",
                 requestId: msg.requestId,
@@ -620,6 +657,30 @@ export async function installFakeRelay(
               success,
               ...(success ? {} : { error: "客户端不在线" }),
             });
+            break;
+          }
+          case "session_layout_update": {
+            if (!msg.scope || typeof msg.scope !== "object" || !msg.change || !msg.requestId) {
+              throw new Error("invalid session_layout_update fixture input");
+            }
+            const key = layoutKey();
+            const ids = sessions
+              .filter((s) => s.kind === "agent" && s.state !== "terminated")
+              .map((s) => s.sessionId);
+            void window
+              .__applySessionLayout(savedLayout(), ids, msg.change as ActiveSessionLayoutChange)
+              .then((result) => {
+                if (key !== layoutKey()) return;
+                localStorage.setItem(key, JSON.stringify(result.layout));
+                this.emitJson({
+                  type: "session_layout_update_response",
+                  requestId: msg.requestId,
+                  scope: msg.scope,
+                  revision: ++layoutRevision,
+                  ...result,
+                });
+                this.emitJson(sessionListEnvelope());
+              });
             break;
           }
           case "session_list_request":
@@ -886,6 +947,11 @@ export async function installFakeRelay(
                 sessionId: sid,
                 success: true,
                 path: String(msg.path),
+                ...(msg.imageSnapshot === true && {
+                  size: atob(imagePreviewDataBase64).length,
+                  mimeType: imagePreviewMimeType,
+                  mtimeMs: imagePreviewMtime,
+                }),
                 url:
                   msg.disposition === "inline"
                     ? `data:${imagePreviewMimeType};base64,${imagePreviewDataBase64}`
@@ -1406,6 +1472,7 @@ export async function installFakeRelay(
       setImagePreviewDataBase64(value: string, mimeType = "image/png") {
         imagePreviewDataBase64 = value;
         imagePreviewMimeType = mimeType;
+        imagePreviewMtime++;
       },
       setProxySelectDelay(ms: number) {
         proxySelectDelayMs = Math.max(0, ms);

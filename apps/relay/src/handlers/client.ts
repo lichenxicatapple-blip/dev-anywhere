@@ -881,8 +881,22 @@ export function handleClientConnection(
           );
           return;
         }
+        const imageBindingId = msg.imageSnapshot ? clientWs.bindingId : undefined;
+        if (
+          msg.imageSnapshot &&
+          (msg.disposition !== "inline" ||
+            !imageBindingId ||
+            !registry.isCurrentClientBinding(clientWs.clientId, clientWs, {
+              proxyId: targetProxyId,
+              bindingId: imageBindingId,
+            }))
+        ) {
+          sendRemoteFileUrlFailure(clientWs, msg.requestId, msg.sessionId, "当前图片授权已失效");
+          return;
+        }
         void remoteFileBridge
           .createUrl({
+            imageBindingId,
             clientId: clientWs.clientId,
             proxyId: targetProxyId,
             sessionId: msg.sessionId,
@@ -892,6 +906,10 @@ export function handleClientConnection(
           })
           .then((result) => {
             if (clientWs.readyState !== WebSocket.OPEN) return;
+            if (imageBindingId && clientWs.bindingId !== imageBindingId) {
+              rejectStaleBinding(clientWs, msg.requestId);
+              return;
+            }
             if (!result.success) {
               sendRemoteFileUrlFailure(
                 clientWs,
@@ -910,7 +928,9 @@ export function handleClientConnection(
                 path: result.path,
                 success: true,
                 url: result.url,
+                previewUrl: result.previewUrl,
                 size: result.size,
+                mtimeMs: result.mtimeMs,
                 mimeType: result.mimeType,
                 expiresAt: result.expiresAt,
               }),
@@ -1066,7 +1086,7 @@ export function handleClientConnection(
         return;
       }
 
-      if (msg.type === "session_history_trash_request") {
+      if (msg.type === "session_history_trash_request" || msg.type === "session_layout_update") {
         if (!validatePreviewScope(clientWs, registry, msg.requestId, msg.scope)) return;
         const proxyWs = registry.getProxy(msg.scope.proxyId);
         if (proxyWs?.readyState !== WebSocket.OPEN) {

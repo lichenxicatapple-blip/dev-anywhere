@@ -219,7 +219,7 @@ beforeEach(() => {
         provider: "claude",
         state: "idle",
         cwd: "/project",
-        lastActive: 1,
+        lastActive: Date.now(),
       },
     ],
     agentStatusBySessionId: {},

@@ -1,199 +1,93 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { relayClientRef } from "@/hooks/use-relay-setup";
-import { describeControlError } from "@/lib/control-error-message";
-import type { RemotePreviewFile } from "@/lib/file-transfer-routes";
-import { getMediaPreviewKind, type MediaPreviewKind } from "@/lib/media-preview-path";
-import { requestRemoteFileUrlWithFallback } from "@/lib/remote-file-url";
-import { ImagePreviewDialog } from "./image-preview";
-import { AudioPreviewDialog, VideoPreviewDialog } from "./video-preview";
+import type { PreviewScope } from "@/services/preview-scope";
+import { MediaPreviewLayer } from "./media-preview-layer";
+import { MediaPreviewWindows, type PreviewUrl } from "./media-preview-windows";
 
-export type MediaPreviewState = {
-  status: "loading" | "ready" | "error";
-  path: string;
-  url?: string;
-  size?: number;
-  error?: string;
-  file?: RemotePreviewFile;
-};
+export type { PreviewUrl } from "./media-preview-windows";
 
-export type PreviewUrl = { url?: string; path: string; file?: RemotePreviewFile };
 type MediaPreviewContextValue = {
   openMediaPreview: (path: string, fallbackPath?: string) => void;
   requestMediaPreviewUrl: (path: string) => Promise<PreviewUrl>;
 };
-type PreviewUrlCacheEntry = {
-  sessionId: string;
-  expiresAt: number;
-  request: Promise<PreviewUrl>;
-};
 
-const MediaPreviewContext = createContext<MediaPreviewContextValue | null>(null);
-const NOOP_MEDIA_PREVIEW_CONTEXT: MediaPreviewContextValue = {
+const Host = createContext<MediaPreviewWindows | null>(null);
+const MediaPreviewContext = createContext<MediaPreviewContextValue>({
   openMediaPreview: () => undefined,
   requestMediaPreviewUrl: () => Promise.reject(new Error("文件预览不可用")),
-};
+});
 
 export function useMediaPreview(): MediaPreviewContextValue {
-  return useContext(MediaPreviewContext) ?? NOOP_MEDIA_PREVIEW_CONTEXT;
+  return useContext(MediaPreviewContext);
 }
 
-export function MediaPreviewProvider({
-  sessionId,
-  active = true,
+// Only the layer belongs to a binding. Replacing the host's children would
+// also tear down the router outlet and all kept-alive terminals.
+export function MediaPreviewHost({
+  scope,
+  routeKey,
   children,
 }: {
-  sessionId: string;
-  active?: boolean;
+  scope?: PreviewScope | null;
+  routeKey?: string;
   children: ReactNode;
 }) {
-  const [preview, setPreview] = useState<{
-    sessionId: string;
-    kind: MediaPreviewKind;
-    state: MediaPreviewState;
-  } | null>(null);
-  const requestSeqRef = useRef(0);
-  const activeRef = useRef(active);
-  const previewUrlCacheRef = useRef(new Map<string, PreviewUrlCacheEntry>());
-
-  const requestMediaPreviewUrl = useCallback(
-    (path: string, fallbackPath?: string): Promise<PreviewUrl> => {
-      const key = JSON.stringify([path, fallbackPath]);
-      const cached = previewUrlCacheRef.current.get(key);
-      if (cached?.sessionId === sessionId && cached.expiresAt > Date.now()) return cached.request;
-      const relay = relayClientRef;
-      if (!relay) return Promise.reject(new Error("请先连接开发机"));
-      const entry: PreviewUrlCacheEntry = {
-        sessionId,
-        expiresAt: Infinity,
-        request: requestRemoteFileUrlWithFallback(
-          relay,
-          sessionId,
-          path,
-          "inline",
-          fallbackPath,
-        ).then(({ path: requestedPath, response: result }) => {
-          const file =
-            result.direct && result.relayUrl
-              ? {
-                  routes: relay,
-                  direct: result.direct,
-                  relayUrl: result.relayUrl,
-                  mimeType: result.mimeType,
-                }
-              : undefined;
-          if (!result.success || (!result.url && !file)) {
-            throw new Error(
-              describeControlError({
-                errorCode: result.errorCode,
-                rawError: result.error,
-                fallback: "文件预览失败",
-              }),
-            );
-          }
-          entry.expiresAt = result.expiresAt ?? Date.now() + 60_000;
-          return {
-            url: result.url,
-            path: result.path || requestedPath,
-            file,
-          };
-        }),
-      };
-      entry.request = entry.request.catch((error: unknown) => {
-        if (previewUrlCacheRef.current.get(key) === entry) previewUrlCacheRef.current.delete(key);
-        throw error;
-      });
-      previewUrlCacheRef.current.set(key, entry);
-      return entry.request;
-    },
-    [sessionId],
-  );
-
-  const closePreview = useCallback(() => {
-    requestSeqRef.current += 1;
-    setPreview(null);
-  }, []);
-
-  const openMediaPreview = useCallback(
-    (path: string, fallbackPath?: string) => {
-      const kind = getMediaPreviewKind(path);
-      if (!activeRef.current || !kind) return;
-      const requestSeq = ++requestSeqRef.current;
-      // A Shell may have changed cwd since the last preview of this relative path.
-      // Explicit opens resolve it again; thumbnails can still share cached requests.
-      previewUrlCacheRef.current.delete(JSON.stringify([path, fallbackPath]));
-      setPreview({ sessionId, kind, state: { status: "loading", path } });
-      void requestMediaPreviewUrl(path, fallbackPath)
-        .then((result) => {
-          if (requestSeqRef.current !== requestSeq) return;
-          setPreview({ sessionId, kind, state: { status: "ready", ...result } });
-        })
-        .catch((error: unknown) => {
-          if (requestSeqRef.current !== requestSeq) return;
-          setPreview({
-            sessionId,
-            kind,
-            state: {
-              status: "error",
-              path,
-              error: error instanceof Error ? error.message : String(error),
-            },
-          });
-        });
-    },
-    [sessionId, requestMediaPreviewUrl],
-  );
-
-  useEffect(() => {
-    closePreview();
-    previewUrlCacheRef.current.clear();
-    return () => {
-      requestSeqRef.current += 1;
-    };
-  }, [sessionId, closePreview]);
-
+  const proxyId = scope?.proxyId;
+  const bindingId = scope?.bindingId;
+  const key = scope === null ? "offline" : JSON.stringify([proxyId, bindingId]);
+  const windows = useMemo(() => new MediaPreviewWindows(key !== "offline"), [key]);
   useLayoutEffect(() => {
-    activeRef.current = active;
-    if (!active) closePreview();
-  }, [active, closePreview]);
+    return () => {
+      windows.clear();
+      if (proxyId && bindingId) relayClientRef?.clearImages?.({ proxyId, bindingId });
+    };
+  }, [windows, proxyId, bindingId]);
+  useLayoutEffect(() => () => windows.closeTemporary(), [windows, routeKey]);
 
-  const value = useMemo(
-    () => ({ openMediaPreview, requestMediaPreviewUrl }),
-    [openMediaPreview, requestMediaPreviewUrl],
-  );
-  const visible = active && preview?.sessionId === sessionId ? preview : null;
-  const PlayerDialog = visible?.kind === "audio" ? AudioPreviewDialog : VideoPreviewDialog;
   return (
-    <MediaPreviewContext.Provider value={value}>
+    <Host.Provider value={windows}>
       {children}
-      {visible?.kind === "image" && (
-        <ImagePreviewDialog
-          open
-          onOpenChange={closePreview}
-          sessionId={sessionId}
-          state={visible.state}
-        />
-      )}
-      {visible && visible.kind !== "image" && (
-        <PlayerDialog
-          state={visible.state}
-          sessionId={sessionId}
-          onClose={closePreview}
-          onRetry={() => {
-            // A loaded preview belongs to the resolved file even if the Shell later cd's.
-            openMediaPreview(visible.state.path);
-          }}
-        />
-      )}
-    </MediaPreviewContext.Provider>
+      <MediaPreviewLayer key={key} windows={windows} />
+    </Host.Provider>
   );
+}
+
+type SessionProps = { sessionId: string; active?: boolean; children: ReactNode };
+
+export function MediaPreviewProvider(props: SessionProps) {
+  const host = useContext(Host);
+  if (host) return <SessionPreview {...props} />;
+  return (
+    <MediaPreviewHost>
+      <SessionPreview {...props} />
+    </MediaPreviewHost>
+  );
+}
+
+function SessionPreview({ sessionId, active = true, children }: SessionProps) {
+  const windows = useContext(Host)!;
+  const owner = useMemo(() => Symbol(sessionId), [sessionId]);
+  const activeSession = useRef<{ owner: symbol; windows: MediaPreviewWindows } | null>(null);
+  useLayoutEffect(() => {
+    activeSession.current = active ? { owner, windows } : null;
+    return () => {
+      activeSession.current = null;
+      windows.closeTemporary(owner);
+    };
+  }, [active, owner, windows]);
+
+  const value = useMemo<MediaPreviewContextValue>(() => {
+    const isCurrent = () =>
+      activeSession.current?.owner === owner && activeSession.current.windows === windows;
+    return {
+      openMediaPreview(path, fallbackPath) {
+        if (isCurrent()) windows.open(owner, sessionId, path, fallbackPath);
+      },
+      requestMediaPreviewUrl(path) {
+        if (!isCurrent()) return Promise.reject(new DOMException("会话已切换", "AbortError"));
+        return windows.thumbnail(sessionId, path);
+      },
+    };
+  }, [owner, sessionId, windows]);
+  return <MediaPreviewContext.Provider value={value}>{children}</MediaPreviewContext.Provider>;
 }

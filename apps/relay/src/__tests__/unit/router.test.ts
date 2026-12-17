@@ -148,6 +148,35 @@ describe("routeProxyMessage", () => {
     expect(client2.send).toHaveBeenCalledWith(raw);
   });
 
+  it("drops delayed session layouts after a rebind even on the same client socket", () => {
+    const client = createMockWs();
+    registry.registerProxy("p1", createMockWs(), "0.18.5");
+    registry.bindClientById("c1", "p1", client);
+    const raw = JSON.stringify({
+      type: "session_list",
+      version: validEnvelope.version,
+      seq: 10,
+      timestamp: Date.now(),
+      source: "proxy",
+      payload: { sessions: [], layout: { pinnedSessionIds: [], groups: [], order: [] } },
+    });
+    let current: (() => boolean) | undefined;
+    const deliver = () =>
+      routeProxyMessage(raw, "p1", registry, logger, {
+        send: (_ws, _raw, meta) => {
+          current = meta.guard;
+        },
+      });
+    deliver();
+    expect(current?.()).toBe(true);
+    registry.bindClientById("c1", "p1", client);
+    expect(current?.()).toBe(false);
+    deliver();
+    expect(current?.()).toBe(true);
+    registry.registerProxy("p1", createMockWs(), "0.18.5");
+    expect(current?.()).toBe(false);
+  });
+
   it("logs warning for invalid JSON and does not forward", () => {
     const proxyWs = createMockWs();
     const client1 = createMockWs();

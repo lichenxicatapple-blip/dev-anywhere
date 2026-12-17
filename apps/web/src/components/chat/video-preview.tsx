@@ -1,43 +1,25 @@
 import { useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
-import { Copy, Download, LoaderCircle, RotateCcw, XIcon } from "lucide-react";
+import { Copy, Download, LoaderCircle, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { toast } from "@/components/toast";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { openDirectVideoPreview } from "@/lib/direct-video-preview";
 import { getDownloadFileName, triggerFileDownload } from "@/lib/file-download-trigger";
 import { transferFile, type RemotePreviewFile } from "@/lib/file-transfer-routes";
-import type { MediaPreviewState } from "./media-preview";
+import type { MediaPreviewState } from "./media-preview-windows";
 
 type PlayerKind = "video" | "audio";
 type PreviewProps = {
   state: MediaPreviewState;
   sessionId: string;
-  onClose: () => void;
   onRetry: () => void;
 };
 const labels = { video: "视频", audio: "音频" };
 
-export function AudioPreviewDialog(props: PreviewProps) {
-  return <PlaybackDialog {...props} kind="audio" />;
-}
-
-export function VideoPreviewDialog(props: PreviewProps) {
-  return <PlaybackDialog {...props} kind="video" />;
-}
-
-function PlaybackDialog({
+export function PlaybackPreviewContent({
   kind,
   state,
   sessionId,
-  onClose,
   onRetry,
 }: PreviewProps & { kind: PlayerKind }) {
   const label = labels[kind];
@@ -65,85 +47,52 @@ function PlaybackDialog({
   }
 
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <DialogContent
+    <>
+      <div
         className={
           kind === "audio"
-            ? "min-w-0 grid-cols-[minmax(0,1fr)] gap-4 p-4 sm:max-w-md"
-            : "dev-image-preview-dialog !top-0 !left-0 grid h-dvh min-w-0 max-h-dvh !max-w-none !translate-x-0 !translate-y-0 grid-rows-[auto_minmax(0,1fr)_auto] gap-3 overflow-hidden !rounded-none !border-0 !px-3 !pt-3 !pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:!top-[50%] sm:!left-[50%] sm:h-[min(80dvh,760px)] sm:!w-[min(92vw,72rem)] sm:max-h-[calc(100dvh-2rem)] sm:!max-w-[calc(100vw-2rem)] sm:!translate-x-[-50%] sm:!translate-y-[-50%] sm:!rounded-lg sm:!border sm:!border-border/35 sm:!px-4 sm:!pt-4 sm:!shadow-xl"
+            ? "flex min-h-14 min-w-0 items-center justify-center"
+            : "relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden rounded-md bg-black"
         }
-        data-slot={`${kind}-preview-dialog`}
-        focusSurfaceOnOpen
-        showCloseButton={false}
+        data-slot={`${kind}-preview-stage`}
       >
-        <DialogClose
-          className="group absolute top-1 right-1 z-30 flex size-11 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          aria-label={`关闭${label}预览`}
+        {state.status === "loading" && (
+          <MediaLoading kind={kind} label={`正在从开发机读取${label}...`} />
+        )}
+        {state.status === "error" && (
+          <MediaError kind={kind} message={state.error ?? `${label}预览失败`} onRetry={onRetry} />
+        )}
+        {state.status === "ready" && (state.url || state.file) && (
+          <RemoteMediaPlayer
+            kind={kind}
+            key={JSON.stringify([state.path, state.mtimeMs, state.size, state.url])}
+            url={state.url ?? ""}
+            file={state.file}
+            onRetry={onRetry}
+          />
+        )}
+      </div>
+      <div className="flex min-w-0 justify-end gap-2" data-slot={`${kind}-preview-footer`}>
+        <Button
+          className="flex-1 sm:flex-none"
+          variant="outline"
+          size="sm"
+          onClick={() => void downloadMedia()}
         >
-          <span className="flex size-7 items-center justify-center rounded-full bg-background/85 text-muted-foreground shadow-sm ring-1 ring-border/40 group-hover:bg-accent group-hover:text-foreground">
-            <XIcon className="size-3.5" aria-hidden="true" />
-          </span>
-        </DialogClose>
-        <DialogHeader className="min-w-0 max-w-full pr-10 text-left">
-          <DialogTitle className="text-base">{label}预览</DialogTitle>
-          <DialogDescription
-            className="block min-w-0 truncate font-mono text-xs leading-5"
-            title={state.path}
-          >
-            {state.path}
-          </DialogDescription>
-        </DialogHeader>
-        <div
-          className={
-            kind === "audio"
-              ? "flex min-h-14 min-w-0 items-center justify-center"
-              : "relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden rounded-md bg-black"
-          }
-          data-slot={`${kind}-preview-stage`}
+          <Download aria-hidden="true" />
+          下载
+        </Button>
+        <Button
+          className="flex-1 sm:flex-none"
+          variant="outline"
+          size="sm"
+          onClick={() => void copyPath()}
         >
-          {state.status === "loading" && (
-            <MediaLoading kind={kind} label={`正在从开发机读取${label}...`} />
-          )}
-          {state.status === "error" && (
-            <MediaError kind={kind} message={state.error ?? `${label}预览失败`} onRetry={onRetry} />
-          )}
-          {state.status === "ready" && (state.url || state.file) && (
-            <RemoteMediaPlayer
-              kind={kind}
-              key={state.url ?? state.path}
-              url={state.url ?? ""}
-              file={state.file}
-              onRetry={onRetry}
-            />
-          )}
-        </div>
-        <div className="flex min-w-0 justify-end gap-2" data-slot={`${kind}-preview-footer`}>
-          <Button
-            className="flex-1 sm:flex-none"
-            variant="outline"
-            size="sm"
-            onClick={() => void downloadMedia()}
-          >
-            <Download aria-hidden="true" />
-            下载
-          </Button>
-          <Button
-            className="flex-1 sm:flex-none"
-            variant="outline"
-            size="sm"
-            onClick={() => void copyPath()}
-          >
-            <Copy aria-hidden="true" />
-            复制路径
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
+          <Copy aria-hidden="true" />
+          复制路径
+        </Button>
+      </div>
+    </>
   );
 }
 

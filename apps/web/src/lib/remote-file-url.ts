@@ -7,8 +7,13 @@ export async function requestRemoteFileUrlWithFallback(
   path: string,
   disposition: "inline" | "download",
   fallbackPath?: string,
+  signal?: AbortSignal,
 ) {
-  const response = await relay.requestRemoteFileUrl(sessionId, path, disposition);
+  const request = (value: string) =>
+    signal
+      ? relay.requestRemoteFileUrl(sessionId, value, disposition, undefined, signal)
+      : relay.requestRemoteFileUrl(sessionId, value, disposition);
+  const response = await request(path);
   if (
     fallbackPath &&
     !response.success &&
@@ -16,7 +21,7 @@ export async function requestRemoteFileUrlWithFallback(
       response.errorCode === ControlErrorCode.PATH_NOT_FOUND ||
       response.errorCode === ControlErrorCode.PATH_NOT_DIRECTORY)
   ) {
-    const fallback = await relay.requestRemoteFileUrl(sessionId, fallbackPath, disposition);
+    const fallback = await request(fallbackPath);
     if (fallback.success && (fallback.url || fallback.direct))
       return { path: fallbackPath, response: fallback };
   }

@@ -55,6 +55,7 @@ export function useChatFindShortcuts({
     if (!enabled) return;
 
     const handleKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.target instanceof Element && event.target.closest("[data-preview-window]")) return;
       const commandModifier = (event.metaKey || event.ctrlKey) && !event.altKey;
       const key = event.key.toLowerCase();
 

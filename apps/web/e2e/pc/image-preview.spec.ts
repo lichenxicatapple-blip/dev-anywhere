@@ -318,7 +318,7 @@ test.describe("image preview", () => {
           )
           .toEqual({ width: 96, height: 64 });
         await expect(page.locator('[data-slot="image-preview-loading"]')).toBeHidden();
-        await expect(page.locator('[data-slot="image-preview-meta"]')).toHaveText("图片已加载");
+        await expect(page.locator('[data-slot="image-preview-meta"]')).toContainText("图片已加载");
         const decoded = await page.locator('[data-slot="image-preview-img"]').evaluate((el) => {
           const image = el as HTMLImageElement;
           const canvas = document.createElement("canvas");
@@ -370,17 +370,21 @@ test.describe("image preview", () => {
           ),
         ).toEqual([{ type: "image/png", width: 96, height: 64 }]);
 
-        await page.locator('[data-slot="image-preview-download"]').click();
-        await expect
-          .poll(async () =>
-            (await sentFakeRelayMessages(page)).some(
-              (message) =>
-                message.type === "remote_file_url_request" &&
-                message.path === path &&
-                message.disposition === "download",
-            ),
-          )
-          .toBe(true);
+        const [download] = await Promise.all([
+          page.waitForEvent("download"),
+          page.locator('[data-slot="image-preview-download"]').click(),
+        ]);
+        expect(download.suggestedFilename()).toBe(`four-colors.${extension}`);
+        expect(readFileSync(await download.path()).toString("base64")).toBe(base64);
+        await download.delete();
+        expect(
+          (await sentFakeRelayMessages(page)).filter(
+            (message) =>
+              message.type === "remote_file_url_request" &&
+              message.path === path &&
+              message.disposition === "download",
+          ),
+        ).toHaveLength(0);
       });
     }
 
@@ -443,7 +447,7 @@ test.describe("image preview", () => {
 
       await page.evaluate(() => window.__devAnywhereE2E?.releaseImagePreviews());
       await expectPreviewReady(page, path);
-      await expect(page.locator('[data-slot="image-preview-meta"]')).toHaveText("图片已加载");
+      await expect(page.locator('[data-slot="image-preview-meta"]')).toContainText("图片已加载");
     });
 
     test("writes the loaded image itself to the image Clipboard API", async ({ page }) => {

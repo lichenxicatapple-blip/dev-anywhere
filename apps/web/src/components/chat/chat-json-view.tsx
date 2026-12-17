@@ -125,7 +125,21 @@ export function ChatJsonView({
   const findHistoryLoadingRef = useRef(false);
   const [historyErrorFor, setHistoryErrorFor] = useState<string | null>(null);
   const [historyRetry, setHistoryRetry] = useState(0);
-  const preservePrependRef = useRef<{ previousScrollHeight: number } | null>(null);
+  const preservePrependRef = useRef<{
+    previousScrollHeight: number;
+    previousBottomClearance: number;
+  } | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const scrollContentRef = useRef<HTMLDivElement | null>(null);
+  const [trayEl, setTrayEl] = useState<HTMLDivElement | null>(null);
+  const readBottomClearance = useCallback(() => {
+    const content = scrollContentRef.current;
+    if (content) {
+      const paddingBottom = Number.parseFloat(getComputedStyle(content).paddingBottom);
+      if (Number.isFinite(paddingBottom) && paddingBottom > 0) return paddingBottom;
+    }
+    return trayEl ? Math.ceil(trayEl.getBoundingClientRect().height) : 0;
+  }, [trayEl]);
   const lastTraceGeometryRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null);
   const traceJsonScrollRef = useRef<
     (event: string, extra?: Partial<Parameters<typeof appendJsonScrollTrace>[0]>) => void
@@ -245,7 +259,10 @@ export function ChatJsonView({
     if (!relay || !sessionId || !connected || !proxyOnline) return;
     if (!history.hasMore || !history.nextBefore || history.loading) return;
     historyStateRef.current = { ...history, loading: true };
-    preservePrependRef.current = { previousScrollHeight: scrollEl?.scrollHeight ?? 0 };
+    preservePrependRef.current = {
+      previousScrollHeight: scrollEl?.scrollHeight ?? 0,
+      previousBottomClearance: readBottomClearance(),
+    };
     traceJsonScrollRef.current("history-prepend:request");
     setHistoryLoading(sessionId, true);
     void relay
@@ -270,7 +287,7 @@ export function ChatJsonView({
         historyStateRef.current = { ...historyStateRef.current, loading: false };
         useChatStore.getState().setHistoryLoading(sessionId, false);
       });
-  }, [connected, proxyOnline, scrollEl, sessionId, setHistoryLoading]);
+  }, [connected, proxyOnline, readBottomClearance, scrollEl, sessionId, setHistoryLoading]);
 
   const loadAllHistoryForFind = useCallback(async (): Promise<void> => {
     const relay = relayClientRef;
@@ -458,24 +475,40 @@ export function ChatJsonView({
       if (frame !== null) cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         frame = null;
-        scrollEl
-          .querySelector<HTMLElement>('[data-slot="message-row"][data-find-active="true"]')
-          ?.scrollIntoView({ block: "center", inline: "nearest", behavior: "auto" });
+        const match = scrollEl.querySelector<HTMLElement>(
+          '[data-slot="message-row"][data-find-active="true"]',
+        );
+        if (!match) return;
+        const listRect = scrollEl.getBoundingClientRect();
+        const matchRect = match.getBoundingClientRect();
+        if (listRect.height <= 0 || matchRect.height <= 0) {
+          match.scrollIntoView({ block: "center", inline: "nearest", behavior: "auto" });
+          return;
+        }
+        const visibleHeight = Math.max(1, listRect.height - readBottomClearance());
+        const matchCenterInList = matchRect.top - listRect.top + matchRect.height / 2;
+        const targetScrollTop = Math.max(
+          0,
+          scrollEl.scrollTop + (matchCenterInList - visibleHeight / 2),
+        );
+        scrollEl.scrollTop = targetScrollTop;
       });
     };
 
-    // Focusing the find input can resize the message viewport while the soft
-    // keyboard animates in. Keep the selected result centered in the resized
-    // scroll area instead of retaining coordinates from the pre-keyboard layout.
+    // Focusing the find input or opening a floating tray / voice dock can reduce
+    // the unobstructed message area. Keep the active match centered in the visible
+    // viewport above both floating overlays.
     const observer = new ResizeObserver(centerActiveMatch);
     observer.observe(scrollEl);
+    if (trayEl) observer.observe(trayEl);
+    if (scrollContentRef.current) observer.observe(scrollContentRef.current, { box: "border-box" });
     centerActiveMatch();
 
     return () => {
       observer.disconnect();
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [activeFindMessageId, scrollEl]);
+  }, [activeFindMessageId, readBottomClearance, scrollEl, trayEl]);
 
   const navigateFindResult = useCallback(
     (direction: "previous" | "next"): void => {
@@ -603,7 +636,8 @@ export function ChatJsonView({
     const firstRaf = requestAnimationFrame(() => {
       virtualizer.measure();
       secondRaf = requestAnimationFrame(() => {
-        const delta = scrollEl.scrollHeight - preserve.previousScrollHeight;
+        const clearanceDelta = readBottomClearance() - preserve.previousBottomClearance;
+        const delta = scrollEl.scrollHeight - preserve.previousScrollHeight - clearanceDelta;
         traceJsonScrollRef.current("prepend-preserve:apply", {
           scrollHeightDelta: delta,
         });
@@ -618,7 +652,7 @@ export function ChatJsonView({
       cancelAnimationFrame(firstRaf);
       cancelAnimationFrame(secondRaf);
     };
-  }, [messages.length, scrollEl, virtualizer]);
+  }, [messages.length, readBottomClearance, scrollEl, virtualizer]);
 
   // Reapply the starting position while estimated rows are replaced by measured rows.
   const initialScrollDoneRef = useRef(false);
@@ -710,8 +744,26 @@ export function ChatJsonView({
   const hasPendingApprovals = pendingApprovalQueue.length > 0;
   const hasTray = hasPendingApprovals || cursorTodos.length > 0;
 
-  // Pin in the same commit that moves the dock clearance to the tray.
-  // useFollowOutput observes subsequent changes in the scroll viewport.
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    if (!hasTray || !trayEl) {
+      stage.style.setProperty("--dev-chat-tray-clearance", "0px");
+      return;
+    }
+    const sync = () => {
+      const height = Math.ceil(trayEl.getBoundingClientRect().height);
+      stage.style.setProperty("--dev-chat-tray-clearance", `${height}px`);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(trayEl);
+    return () => observer.disconnect();
+  }, [hasTray, trayEl]);
+
+  // Pin in the same commit that opens the floating tray and adds bottom clearance.
+  // useFollowOutput observes subsequent changes in content height / viewport.
   useLayoutEffect(() => {
     if (hasTray && isAtBottomSnapshot.current && !preservePrependRef.current) scrollToBottom();
   }, [hasTray, scrollToBottom]);
@@ -801,7 +853,11 @@ export function ChatJsonView({
   return (
     <div className="flex flex-col h-full">
       {historyError}
-      <div className="flex-1 relative min-h-0" data-voice-clearance={hasTray ? "tray" : "messages"}>
+      <div
+        ref={stageRef}
+        className="flex-1 relative min-h-0"
+        data-voice-clearance={hasTray ? "tray" : "messages"}
+      >
         {findOpen ? (
           <ChatFindBar
             query={findQuery}
@@ -825,9 +881,12 @@ export function ChatJsonView({
             // min-h-full + flex-1 filler 让 totalSize<clientHeight 时内容贴底显示,
             // 溢出时 filler basis=0 shrink→0, virtualizer 从顶部开始正常滚动
             <div
+              ref={scrollContentRef}
               className="flex flex-col min-h-full"
               style={{
-                paddingBottom: hasTray ? undefined : "var(--dev-voice-dock-clearance, 0px)",
+                paddingBottom: hasTray
+                  ? "calc(var(--dev-voice-dock-clearance, 0px) + var(--dev-chat-tray-clearance, 0px))"
+                  : "var(--dev-voice-dock-clearance, 0px)",
               }}
             >
               <div className="flex-1" aria-hidden />
@@ -897,46 +956,55 @@ export function ChatJsonView({
           }}
         />
         {traceEnabled ? <JsonScrollTraceButton /> : null}
+        {hasTray && (
+          <div
+            ref={setTrayEl}
+            data-slot="chat-tray"
+            style={{ bottom: "var(--dev-voice-dock-clearance, 0px)" }}
+            className="dev-render-scroll dev-chat-rail-inset pointer-events-none absolute inset-x-0 z-10 flex max-h-[55%] flex-col gap-2 overflow-x-hidden overflow-y-auto bg-transparent pt-5 pb-3"
+            aria-live="polite"
+          >
+            {cursorTodos.length > 0 ? (
+              <div className="dev-message-rail pointer-events-auto mx-auto w-full min-w-0">
+                <CursorTodoList todos={cursorTodos} />
+              </div>
+            ) : null}
+            {pendingApprovalQueue.length > 1 && (
+              <div className="dev-message-rail mx-auto w-full min-w-0">
+                <span className="dev-chat-floating-card pointer-events-auto inline-flex items-center rounded-full border border-border/70 px-2.5 py-0.5 text-xs text-muted-foreground">
+                  {pendingApprovalQueue.length} 个工具审批待处理
+                </span>
+              </div>
+            )}
+            {pendingApprovalQueue.map((approval, index) =>
+              approval.cursorPrompt?.type === "ask_question" ? (
+                <div
+                  key={approval.requestId}
+                  className="dev-message-rail pointer-events-auto mx-auto w-full min-w-0"
+                >
+                  <CursorAskQuestionCard approval={approval} sessionId={sessionId} />
+                </div>
+              ) : approval.cursorPrompt?.type === "create_plan" ? (
+                <div
+                  key={approval.requestId}
+                  className="dev-message-rail pointer-events-auto mx-auto w-full min-w-0"
+                >
+                  <CursorCreatePlanCard approval={approval} sessionId={sessionId} />
+                </div>
+              ) : (
+                <ToolApprovalCard
+                  key={approval.requestId}
+                  approval={approval}
+                  sessionId={sessionId}
+                  container="inline"
+                  queuePosition={index + 1}
+                  queueSize={pendingApprovalQueue.length}
+                />
+              ),
+            )}
+          </div>
+        )}
       </div>
-      {hasTray && (
-        <div
-          data-slot="chat-tray"
-          style={{ marginBottom: "var(--dev-voice-dock-clearance, 0px)" }}
-          className="dev-render-scroll dev-chat-rail-inset flex max-h-[55%] shrink-0 flex-col gap-2 overflow-x-hidden overflow-y-auto border-t border-border/60 bg-background/95 py-2"
-          aria-live="polite"
-        >
-          {cursorTodos.length > 0 ? (
-            <div className="dev-message-rail mx-auto w-full min-w-0">
-              <CursorTodoList todos={cursorTodos} />
-            </div>
-          ) : null}
-          {pendingApprovalQueue.length > 1 && (
-            <div className="dev-message-rail mx-auto w-full min-w-0 px-1 text-xs text-muted-foreground">
-              {pendingApprovalQueue.length} 个工具审批待处理
-            </div>
-          )}
-          {pendingApprovalQueue.map((approval, index) =>
-            approval.cursorPrompt?.type === "ask_question" ? (
-              <div key={approval.requestId} className="dev-message-rail mx-auto w-full min-w-0">
-                <CursorAskQuestionCard approval={approval} sessionId={sessionId} />
-              </div>
-            ) : approval.cursorPrompt?.type === "create_plan" ? (
-              <div key={approval.requestId} className="dev-message-rail mx-auto w-full min-w-0">
-                <CursorCreatePlanCard approval={approval} sessionId={sessionId} />
-              </div>
-            ) : (
-              <ToolApprovalCard
-                key={approval.requestId}
-                approval={approval}
-                sessionId={sessionId}
-                container="inline"
-                queuePosition={index + 1}
-                queueSize={pendingApprovalQueue.length}
-              />
-            ),
-          )}
-        </div>
-      )}
     </div>
   );
 }

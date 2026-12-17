@@ -606,6 +606,186 @@ code.hljs,
   animation: dev-sidebar-rail-scale 220ms ease-out both;
 }
 
+.dev-chat-floating-card {
+  background: color-mix(in srgb, var(--card) 82%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
+  box-shadow:
+    0 8px 20px -4px rgb(0 0 0 / 0.24),
+    0 2px 6px -1px rgb(0 0 0 / 0.14);
+}
+
+.dev-floating-preview-window {
+  contain: layout paint;
+}
+
+@keyframes dev-preview-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.dev-preview-fade-in {
+  animation: dev-preview-fade-in 150ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dev-preview-fade-in {
+    animation: none;
+  }
+}
+
+.dev-floating-preview-window[data-interacting="true"],
+.dev-floating-preview-window[data-interacting="true"] * {
+  transition: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.dev-floating-preview-window[data-interacting="true"] [data-slot$="-preview-stage"] {
+  pointer-events: none;
+}
+
+[data-slot="active-session-list"] {
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+[data-slot="active-session-list"] input {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+[data-slot="active-session-list"][data-dragging] {
+  touch-action: none;
+}
+
+[data-slot="active-session-list"][data-dragging],
+[data-slot="active-session-list"][data-dragging] * {
+  cursor: grabbing !important;
+}
+
+.dev-session-drag-overlay {
+  will-change: transform;
+}
+
+.dev-session-drag-card {
+  overflow: hidden;
+  border-radius: 0.5rem;
+  background-color: color-mix(in oklab, var(--card) 94%, var(--primary));
+  border: 1px solid color-mix(in oklab, var(--primary) 52%, var(--border));
+  box-shadow:
+    0 18px 36px -8px rgb(0 0 0 / 0.55),
+    0 4px 12px -2px rgb(0 0 0 / 0.35),
+    0 0 0 1px color-mix(in oklab, var(--primary) 24%, transparent);
+  backdrop-filter: blur(10px);
+  transform: scale(1.02);
+  transform-origin: center center;
+  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@starting-style {
+  .dev-session-drag-card {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dev-session-drag-card {
+    transform: none;
+    transition: none;
+  }
+}
+
+[data-slot="active-session-list"] [data-drag-source] {
+  opacity: 0.26;
+  border-radius: 0.375rem;
+  background-color: color-mix(in oklab, var(--muted) 45%, transparent);
+  outline: 1.5px dashed color-mix(in oklab, var(--primary) 42%, var(--border));
+  outline-offset: -3px;
+}
+
+[data-slot="active-session-list"] [data-drop-indicator="merge"] {
+  border-radius: 0.375rem;
+  background-color: color-mix(in oklab, var(--primary) 14%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--primary);
+}
+
+[data-slot="active-session-list"] [data-drop-indicator="merge"]::after {
+  content: "合并建组";
+  position: absolute;
+  right: 0.625rem;
+  top: 50%;
+  z-index: 2;
+  transform: translateY(-50%);
+  border-radius: 9999px;
+  padding: 0.125rem 0.5rem;
+  font-size: 11px;
+  line-height: 1.25;
+  font-weight: 500;
+  color: var(--primary-foreground);
+  background: var(--primary);
+  pointer-events: none;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.28);
+}
+
+[data-slot="active-session-list"] [data-layout-row="group"][data-drop-indicator="merge"]::after {
+  content: "加入分组";
+}
+
+[data-slot="active-session-list"]
+  [data-slot="active-section-header"][data-drop-indicator="merge"]::after {
+  content: "置顶";
+}
+
+[data-slot="active-session-list"] [data-drop-indicator] {
+  position: relative;
+}
+
+[data-slot="active-session-list"]
+  :is([data-drop-indicator="before"], [data-drop-indicator="after"])::before {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  left: 0.625rem;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  border: 2px solid var(--primary);
+  background: var(--background);
+  pointer-events: none;
+}
+
+[data-slot="active-session-list"]
+  :is([data-drop-indicator="before"], [data-drop-indicator="after"])::after {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  left: calc(0.625rem + 6px);
+  right: 0.75rem;
+  height: 2px;
+  border-radius: 9999px;
+  background: var(--primary);
+  pointer-events: none;
+}
+
+[data-slot="active-session-list"] [data-drop-indicator="before"]::before {
+  top: -2.5px;
+}
+
+[data-slot="active-session-list"] [data-drop-indicator="before"]::after {
+  top: 0;
+}
+
+[data-slot="active-session-list"] [data-drop-indicator="after"]::before {
+  bottom: -2.5px;
+}
+
+[data-slot="active-session-list"] [data-drop-indicator="after"]::after {
+  bottom: 0;
+}
+
 .dev-sidebar-active-row {
   background: linear-gradient(
     90deg,
@@ -635,7 +815,18 @@ code.hljs,
     border-color 180ms ease-out;
 }
 
-.dev-sidebar-shell > * {
+.dev-sidebar-shell[data-resizing="true"],
+.dev-sidebar-shell[data-resizing="true"]::after {
+  transition: none !important;
+}
+
+html[data-sidebar-resizing="true"],
+html[data-sidebar-resizing="true"] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+.dev-sidebar-shell > :not([data-slot="sidebar-resize-handle"]) {
   position: relative;
   z-index: 1;
 }
@@ -646,7 +837,7 @@ code.hljs,
     bottom: 0;
     left: 0;
     z-index: 0;
-    width: 280px;
+    width: min(var(--dev-sidebar-width, 280px), 50vw);
     height: var(--dev-safe-area-bottom, env(safe-area-inset-bottom));
     border-right: 1px solid var(--border);
     background: var(--card);
