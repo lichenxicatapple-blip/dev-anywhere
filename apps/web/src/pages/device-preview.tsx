@@ -18,6 +18,7 @@ import {
 import { useNavigate, useParams } from "react-router";
 import type { DevicePreviewInput, DevicePreviewQuality } from "@dev-anywhere/shared";
 import { Button } from "@/components/ui/button";
+import { SidebarToggle } from "@/components/shell/sidebar-toggle";
 import {
   Select,
   SelectContent,
@@ -754,7 +755,8 @@ export function DevicePreviewPage() {
 
   if (!preview) {
     return (
-      <div className="flex h-full items-center justify-center p-6 text-center">
+      <div className="relative flex h-full items-center justify-center p-6 text-center">
+        <SidebarToggle placement="corner" />
         {!listLoaded ? (
           <Loader2 className="size-5 animate-spin text-muted-foreground" aria-label="加载中" />
         ) : (
@@ -780,7 +782,8 @@ export function DevicePreviewPage() {
         preview.interactive ? (currentAccess?.controlMode ?? "none") : "unavailable"
       }
     >
-      <header className="flex min-h-14 shrink-0 items-center gap-2 border-b px-3 md:px-4">
+      <header className="flex min-h-14 shrink-0 items-center gap-2 border-b px-3 md:min-h-12 md:px-4">
+        <SidebarToggle placement="header" />
         <Button
           variant="ghost"
           size="icon"

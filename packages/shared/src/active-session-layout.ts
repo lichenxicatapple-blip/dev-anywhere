@@ -71,19 +71,12 @@ export function normalizeActiveSessionLayout(
   // Set deletion also preserves the input order for new agents that have not been placed yet.
   const remaining = new Set(activeAgentIds);
   const take = (id: string) => remaining.delete(id);
-  const pinnedSessionSet = new Set<string>();
   const pinnedSessionIds: string[] = [];
-  const takePinnedSession = (id: string) => {
-    if (!take(id)) return false;
-    pinnedSessionSet.add(id);
-    pinnedSessionIds.push(id);
-    return true;
-  };
   for (const item of layout?.pinnedOrder ?? []) {
-    if (item.kind === "session") takePinnedSession(item.sessionId);
+    if (item.kind === "session" && take(item.sessionId)) pinnedSessionIds.push(item.sessionId);
   }
   for (const id of layout?.pinnedSessionIds ?? []) {
-    takePinnedSession(id);
+    if (take(id)) pinnedSessionIds.push(id);
   }
   const groups = new Map<string, Group>();
   for (const entry of layout?.groups ?? []) {
@@ -92,45 +85,33 @@ export function normalizeActiveSessionLayout(
     const sessionIds = entry.sessionIds.filter(take);
     if (sessionIds.length) groups.set(entry.groupId, { groupId: entry.groupId, name, sessionIds });
   }
+  // v5 has separate pinned and ordinary lists. Stable-partition each of them
+  // so older mixed snapshots and edits using cross-kind anchors converge too.
+  // The resulting groups array is the complete upper zone in display order.
   const placed: Group[] = [];
   const pinnedOrder: Item[] = [];
-  const placedPinnedSessions = new Set<string>();
-  let hasPinnedGroup = false;
-  function placeGroup(id: string, target: Item[], asPinned: boolean) {
+  function placeGroup(id: string, target: Item[]) {
     const entry = groups.get(id);
     if (!entry) return;
     groups.delete(id);
     placed.push(entry);
     target.push(group(id));
-    if (asPinned) hasPinnedGroup = true;
   }
   for (const item of layout?.pinnedOrder ?? []) {
-    if (item.kind === "group") {
-      placeGroup(item.groupId, pinnedOrder, true);
-    } else if (pinnedSessionSet.has(item.sessionId) && !placedPinnedSessions.has(item.sessionId)) {
-      placedPinnedSessions.add(item.sessionId);
-      pinnedOrder.push(item);
-    }
-  }
-  for (const id of pinnedSessionIds) {
-    if (!placedPinnedSessions.has(id)) {
-      placedPinnedSessions.add(id);
-      pinnedOrder.push(session(id));
-    }
+    if (item.kind === "group") placeGroup(item.groupId, pinnedOrder);
   }
   const order: Item[] = [];
   for (const item of layout?.order ?? []) {
-    if (item.kind === "group") placeGroup(item.groupId, order, false);
-    else if (take(item.sessionId)) order.push(item);
+    if (item.kind === "group") placeGroup(item.groupId, order);
   }
-  for (const id of groups.keys()) placeGroup(id, order, false);
+  for (const id of groups.keys()) placeGroup(id, order);
+  for (const item of layout?.order ?? []) {
+    if (item.kind === "session" && take(item.sessionId)) order.push(item);
+  }
   for (const id of remaining) order.push(session(id));
-  const normalizedPinnedSessionIds = pinnedOrder
-    .filter((item): item is { kind: "session"; sessionId: string } => item.kind === "session")
-    .map((item) => item.sessionId);
-  return hasPinnedGroup
-    ? { pinnedSessionIds: normalizedPinnedSessionIds, pinnedOrder, groups: placed, order }
-    : { pinnedSessionIds: normalizedPinnedSessionIds, groups: placed, order };
+  if (!pinnedOrder.length) return { pinnedSessionIds, groups: placed, order };
+  for (const id of pinnedSessionIds) pinnedOrder.push(session(id));
+  return { pinnedSessionIds, pinnedOrder, groups: placed, order };
 }
 
 function insert<T>(

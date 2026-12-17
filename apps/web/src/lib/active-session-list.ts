@@ -50,21 +50,20 @@ export function projectActiveSessions(
   let layout = normalizeActiveSessionLayout(saved, byId.keys());
   for (const change of edits) layout = applyActiveSessionLayoutChange(layout, change) ?? layout;
   const pinned = new Set(layout.pinnedSessionIds);
-  const pinnedOrder: ActiveSessionLayout["order"] =
-    layout.pinnedOrder ??
-    layout.pinnedSessionIds.map((sessionId) => ({ kind: "session", sessionId }));
   const pinnedGroups = new Set(
-    pinnedOrder.flatMap((item) => (item.kind === "group" ? [item.groupId] : [])),
+    layout.pinnedOrder?.flatMap((item) => (item.kind === "group" ? [item.groupId] : [])),
   );
-  const groups = new Map(layout.groups.map((group) => [group.groupId, group]));
+  const ungroupedIds = [...layout.pinnedSessionIds];
+  for (const item of layout.order) {
+    if (item.kind === "session") ungroupedIds.push(item.sessionId);
+  }
   const membership = new Map<string, string>();
   for (const group of layout.groups) {
     for (const id of group.sessionIds) membership.set(id, group.groupId);
   }
-  return { layout, byId, pinned, pinnedOrder, pinnedGroups, groups, membership };
+  return { layout, byId, pinned, pinnedGroups, ungroupedIds, membership };
 }
 
-export type DragSource = ActiveSessionLayout["order"][number];
 export type DropTarget =
   | { kind: "session"; sessionId: string }
   | { kind: "group"; groupId: string; pinned?: boolean }
@@ -72,7 +71,10 @@ export type DropTarget =
   | { kind: "member"; sessionId: string; groupId: string; pinned?: boolean }
   | { kind: "gap"; groupId: string; pinned?: boolean }
   | { kind: "pin" }
+  | { kind: "divider" }
   | { kind: "end" };
+
+export type DragSource = Extract<DropTarget, { kind: "session" | "pinned" | "member" | "group" }>;
 
 export type DropAction =
   | ActiveSessionLayoutChange
@@ -87,100 +89,74 @@ export function sessionDrop(
   action: DropAction;
 } | null {
   const side = fraction < 0.5 ? "before" : "after";
-  const middle = fraction >= 0.25 && fraction < 0.75;
   if (target.kind === "pin") {
-    return source.kind === "group"
-      ? {
-          indicator: "merge",
-          action: {
-            kind: "move_group",
-            groupId: source.groupId,
-            destination: { kind: "pinned", side: "after" },
-          },
-        }
-      : {
-          indicator: "merge",
-          action: {
-            kind: "move_session",
-            sessionId: source.sessionId,
-            destination: { kind: "pinned", side: "after" },
-          },
-        };
-  }
-  if (target.kind === "member" || target.kind === "pinned") {
-    if (source.kind === "group") {
-      if (target.kind === "pinned") {
-        return {
-          indicator: side,
-          action: {
-            kind: "move_group",
-            groupId: source.groupId,
-            destination: {
-              kind: "pinned",
-              anchor: { kind: "session", sessionId: target.sessionId },
-              side,
-            },
-          },
-        };
-      }
-      return sessionDrop(
-        source,
-        { kind: "group", groupId: target.groupId, pinned: target.pinned },
-        fraction,
-      );
-    }
-    if (target.sessionId === source.sessionId) return null;
-    const placement = { anchor: target.sessionId, side } as const;
+    const destination = { kind: "pinned", side: "before" } as const;
     return {
-      indicator: side,
+      indicator: "merge",
+      action:
+        source.kind === "group"
+          ? { kind: "move_group", groupId: source.groupId, destination }
+          : { kind: "move_session", sessionId: source.sessionId, destination },
+    };
+  }
+
+  if (source.kind === "group") {
+    const { groupId } = source;
+    if (!("groupId" in target)) {
+      // Every point below the group zone snaps to its end, even a pinned session.
+      return {
+        indicator: "after",
+        action: { kind: "move_group", groupId, destination: { kind: "top", side: "after" } },
+      };
+    }
+    if (groupId === target.groupId) return null;
+    const anchor = { kind: "group", groupId: target.groupId } as const;
+    const placement = target.kind === "gap" ? "after" : side;
+    return {
+      indicator: placement,
       action: {
-        kind: "move_session",
-        sessionId: source.sessionId,
-        destination:
-          target.kind === "member"
-            ? { kind: "group", groupId: target.groupId, ...placement }
-            : { kind: "pinned", ...placement },
+        kind: "move_group",
+        groupId,
+        destination: { kind: target.pinned ? "pinned" : "top", anchor, side: placement },
       },
     };
   }
-  if (source.kind === "session") {
-    const { sessionId } = source;
-    if (target.kind === "session") {
-      if (target.sessionId === sessionId) return null;
-      if (middle)
-        return {
-          indicator: "merge",
-          action: { kind: "merge", sessionId, withSessionId: target.sessionId },
-        };
-    }
-    if (target.kind === "group" && middle)
-      return {
-        indicator: "merge",
-        action: {
-          kind: "move_session",
-          sessionId,
-          destination: { kind: "group", groupId: target.groupId, side: "after" },
-        },
-      };
+
+  const { sessionId } = source;
+  if (target.kind === "group" || target.kind === "gap") {
+    return {
+      indicator: "merge",
+      action: {
+        kind: "move_session",
+        sessionId,
+        destination: { kind: "group", groupId: target.groupId, side: "after" },
+      },
+    };
   }
-  const anchor =
-    target.kind === "gap" || target.kind === "group"
-      ? ({ kind: "group", groupId: target.groupId } as const)
-      : target.kind === "end"
-        ? undefined
-        : target;
-  if (source.kind === "group" && anchor?.kind === "group" && anchor.groupId === source.groupId)
-    return null;
-  const targetPinned = (target.kind === "group" || target.kind === "gap") && Boolean(target.pinned);
-  const resolvedSide = target.kind === "gap" || target.kind === "end" ? "after" : side;
-  const destination = targetPinned
-    ? ({ kind: "pinned", anchor, side: resolvedSide } as const)
-    : ({ kind: "top", anchor, side: resolvedSide } as const);
-  return {
-    indicator: destination.side,
-    action:
-      source.kind === "group"
-        ? { kind: "move_group", groupId: source.groupId, destination }
-        : { kind: "move_session", sessionId: source.sessionId, destination },
-  };
+  if (target.kind === "end" || target.kind === "divider") {
+    const placement = target.kind === "end" ? "after" : "before";
+    return {
+      indicator: placement,
+      action: { kind: "move_session", sessionId, destination: { kind: "top", side: placement } },
+    };
+  }
+  if (target.sessionId === sessionId) return null;
+  if (
+    source.kind === "session" &&
+    target.kind === "session" &&
+    fraction >= 0.25 &&
+    fraction < 0.75
+  ) {
+    return {
+      indicator: "merge",
+      action: { kind: "merge", sessionId, withSessionId: target.sessionId },
+    };
+  }
+  const destination =
+    target.kind === "member"
+      ? ({ kind: "group", groupId: target.groupId, anchor: target.sessionId, side } as const)
+      : target.kind === "pinned"
+        ? ({ kind: "pinned", anchor: target.sessionId, side } as const)
+        : ({ kind: "top", anchor: target, side } as const);
+  return { indicator: side, action: { kind: "move_session", sessionId, destination } };
 }

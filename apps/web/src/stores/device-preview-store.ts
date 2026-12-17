@@ -105,9 +105,11 @@ function reduceAuthoritative(
   return result;
 }
 
+const EMPTY_DEVICE_PREVIEWS: readonly DevicePreviewSummary[] = Object.freeze([]);
+
 export const selectDevicePreviews = (
   state: DevicePreviewStoreState,
-): readonly DevicePreviewSummary[] => state.authoritative?.previews ?? [];
+): readonly DevicePreviewSummary[] => state.authoritative?.previews ?? EMPTY_DEVICE_PREVIEWS;
 
 export const useDevicePreviewStore = create<DevicePreviewStoreState>()(
   devtools(

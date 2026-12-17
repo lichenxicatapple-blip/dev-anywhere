@@ -123,10 +123,8 @@ function measureTerminalCell(fontSize: number): { width: number; height: number 
 
 function visibleSidebarWidth(): number {
   if (typeof document === "undefined") return 0;
-  const sidebar = document.querySelector<HTMLElement>(
-    '[data-slot="sidebar"], [data-slot="sidebar-rail"]',
-  );
-  if (!sidebar) return 0;
+  const sidebar = document.querySelector<HTMLElement>('[data-slot="sidebar"]');
+  if (!sidebar || sidebar.dataset.collapsed === "true") return 0;
   const rect = sidebar.getBoundingClientRect();
   return rect.width > 0 && rect.height > 0 ? rect.width : 0;
 }

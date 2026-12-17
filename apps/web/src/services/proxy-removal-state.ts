@@ -5,6 +5,7 @@ import { useCommandStore } from "@/stores/command-store";
 import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useFileStore } from "@/stores/file-store";
 import { useSessionStore } from "@/stores/session-store";
+import { forgetSidebarSections } from "@/stores/sidebar-sections";
 import { previewController } from "@/services/preview-controller";
 import { readStorageValue, removeStorageValue, STORAGE_KEYS } from "@/lib/storage-keys";
 import { clearLastChatRoute } from "@/lib/route-restore";
@@ -67,6 +68,7 @@ export function applyExplicitProxyRemovalState(proxyId: string, relay: RelayClie
     previewController.dispose();
   }
   relay.clearBoundProxy(proxyId);
+  forgetSidebarSections(proxyId);
   useSessionStore.getState().revokeProxyAuthorizations(proxyId);
   clearPendingProxyRemoval(proxyId);
 

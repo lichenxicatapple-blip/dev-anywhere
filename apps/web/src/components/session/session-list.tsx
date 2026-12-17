@@ -11,6 +11,7 @@ import { useNavigate, useMatch } from "react-router";
 import { ArrowLeft, Bot, Loader2, MonitorSmartphone, PlusCircle, Terminal } from "lucide-react";
 import { useVoicePilotControls } from "@/voice/voice-pilot-context";
 import { useSessionStore } from "@/stores/session-store";
+import { useSidebarSections } from "@/stores/sidebar-sections";
 import { useChatStore } from "@/stores/chat-store";
 import { useAppStore } from "@/stores/app-store";
 import { Button } from "@/components/ui/button";
@@ -77,7 +78,10 @@ export function SessionList({ layout }: SessionListProps) {
   const [pendingRename, setPendingRename] = useState<SessionInfo | null>(null);
   const [pendingTermination, setPendingTermination] = useState<SessionInfo | null>(null);
   const { creatingTerminal, creatingShell, createTerminal } = useTerminalCreator();
-  const [terminalExpanded, setTerminalExpanded] = useState(true);
+  const {
+    sections: { terminal: terminalExpanded },
+    toggleSection,
+  } = useSidebarSections(selectedProxyId);
   // Keep relative times current every minute and on tab return.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -255,7 +259,7 @@ export function SessionList({ layout }: SessionListProps) {
             section="terminal"
             count={terminals.length}
             expanded={terminalExpanded}
-            onToggle={() => setTerminalExpanded((expanded) => !expanded)}
+            onToggle={() => toggleSection("terminal")}
           />
           <CollapsibleSection open={terminalExpanded}>
             <ul role="list" className="flex w-full min-w-0 flex-col">
@@ -265,7 +269,7 @@ export function SessionList({ layout }: SessionListProps) {
         </section>
       )}
       <PreviewList />
-      <HistoryList now={now} />
+      <HistoryList key={`history:${selectedProxyId}`} now={now} />
     </>
   );
 
@@ -474,7 +478,7 @@ function shouldChooseTerminalShell(): boolean {
 }
 
 // 未绑定 proxy 时: 视觉置灰 (aria-disabled + 手动 class), 但点击触发 Tooltip 解释原因
-export function CreateSessionButton({ compact = false }: { compact?: boolean }) {
+export function CreateSessionButton() {
   const [typeMenuOpen, setTypeMenuOpen] = useState(false);
   const [shellOpen, setShellOpen] = useState(false);
   const [open, setOpen] = useState(false);
@@ -532,9 +536,7 @@ export function CreateSessionButton({ compact = false }: { compact?: boolean }) 
       variant="outline"
       data-slot="create-session-trigger"
       className={cn(
-        compact
-          ? "h-11 w-11 justify-center border-border px-0"
-          : "h-[46px] w-full justify-center gap-2 border-border px-3",
+        "h-[46px] w-full justify-center gap-2 border-border px-3",
         !canCreate && "opacity-50 hover:bg-background",
       )}
       aria-label="新建"
@@ -542,7 +544,7 @@ export function CreateSessionButton({ compact = false }: { compact?: boolean }) 
       onClick={!canCreate ? handleBlockedTrigger : undefined}
     >
       <PlusCircle className="size-4 text-muted-foreground" aria-hidden="true" />
-      {!compact && <span className="truncate">新建</span>}
+      <span className="truncate">新建</span>
     </Button>
   );
 
@@ -550,7 +552,7 @@ export function CreateSessionButton({ compact = false }: { compact?: boolean }) 
     <DropdownMenu open={typeMenuOpen} onOpenChange={setTypeMenuOpen}>
       <DropdownMenuTrigger asChild>{triggerButton}</DropdownMenuTrigger>
       <DropdownMenuContent
-        align={compact ? "end" : "start"}
+        align="start"
         className="w-80"
         data-slot="create-session-type-menu"
         onCloseAutoFocus={(event) => {

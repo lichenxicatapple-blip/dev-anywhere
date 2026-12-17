@@ -134,7 +134,7 @@ type RemoteFileUrlResult = {
   previewUrl?: string;
   mtimeMs?: number;
   direct?: DirectDownload;
-  relayUrl?: () => Promise<string>;
+  relayUrl?: (signal?: AbortSignal) => Promise<string>;
   sessionId: string;
   success: boolean;
   path?: string;
@@ -709,8 +709,8 @@ export class RelayClient {
         ? {
             ...metadata,
             mtimeMs: direct.version.mtimeMs,
-            relayUrl: async () => {
-              const ticket = await relay();
+            relayUrl: async (abort) => {
+              const ticket = await relay(abort);
               return ticket.previewUrl ?? ticket.url;
             },
           }

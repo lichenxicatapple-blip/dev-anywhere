@@ -189,7 +189,8 @@ export class RemoteFileStreamManager {
       throw new Error("图片快照请求无效");
     }
     const resolvedPath = resolveRemoteFilePath(path, cwd);
-    if (representation && resolvedPath !== path) throw new FileVersionConflict();
+    if ((representation || (version && /\.html?$/i.test(path))) && resolvedPath !== path)
+      throw new FileVersionConflict();
     const file = await open(resolvedPath, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
       signal.throwIfAborted();

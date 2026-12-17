@@ -7,7 +7,14 @@ import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import "katex/dist/katex.min.css";
 import "highlight.js/styles/github-dark.css";
-import { Children, memo, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import {
+  Children,
+  lazy,
+  memo,
+  Suspense,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
 import { Download, ExternalLink, Film, Image as ImageIcon, Music } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { decodeLocalFileUri, FILE_URI_RE, stripLocalSourceLocation } from "@/lib/local-file-uri";
@@ -16,13 +23,20 @@ import { getMediaPreviewKind, isMediaPreviewPath } from "@/lib/media-preview-pat
 import { findInlinePathLinks, type InlinePathLinkKind } from "@/lib/inline-path-links";
 import { delegatedPaths } from "@/lib/user-message-attachments";
 import { findInlineWebLinks } from "@/lib/inline-web-links";
+import { isLocalAssetPath } from "@/lib/visualize-file";
+import { AssistantImageStrip, InlineAssistantImage } from "./assistant-image";
 import { useFileDownload } from "./file-download-link";
 import { useMediaPreview } from "./media-preview";
 import { remarkCjkFriendly } from "./remark-cjk-friendly";
 import { remarkChatMath } from "./remark-chat-math";
+import { parseVisualization, remarkVisualize } from "./remark-visualize";
+
+const VisualizeWidget = lazy(() => import("./visualize-widget"));
 
 interface MarkdownViewProps {
   text: string;
+  assistantMessageId?: string;
+  isPartial?: boolean;
   tone?: "default" | "on-primary";
   trailingInline?: ReactNode;
   preserveSoftBreaks?: boolean;
@@ -111,14 +125,14 @@ function decodeLocalPathHref(href: string): { kind: InlinePathLinkKind; path: st
     : stripLocalSourceLocation(safeDecodeHrefPath(href));
   if (!path || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(path)) return null;
   const mediaKind = getMediaPreviewKind(path);
-  if (mediaKind && isMediaPreviewPath(path)) return { kind: mediaKind, path };
+  if (mediaKind && isLocalAssetPath(path)) return { kind: mediaKind, path };
   if (isFileDownloadPath(path, { allowBare: true })) return { kind: "file", path };
   return null;
 }
 
 function markdownUrlTransform(value: string, key: string, node: unknown): string {
   if (key === "src" && !/^(?:https?:)?\/\//i.test(value)) {
-    // Local Markdown images are explicit user actions, never automatic requests.
+    // Never hand a filesystem path to a native <img> as a same-origin URL.
     const local = decodeLocalPathHref(value);
     return local ? encodeInlinePathHref(local.kind, local.path) : "";
   }
@@ -161,6 +175,7 @@ function inlinePathMatches(value: string, uriOnly = false): InlineAutoLinkMatch[
 }
 
 function inlineCodePathMatches(value: string, insideTableCell: boolean): InlineAutoLinkMatch[] {
+  if (value.includes("\ue200visualize")) return [];
   if (insideTableCell) return inlinePathMatches(value);
   if (
     value &&
@@ -335,6 +350,73 @@ function remarkInlinePathLinks(paths: string[] = []) {
   };
 }
 
+type HtmlNode = {
+  type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  value?: string;
+  children?: HtmlNode[];
+};
+
+const MAX_ASSISTANT_IMAGES = 12;
+
+// Reuse already parsed and linkified Markdown, including resolved references.
+// Never regex-scan the raw message, where code fences and widget JSON live.
+function rehypeAssistantImages() {
+  return (tree: HtmlNode) => {
+    const mentioned = new Set<string>();
+    const inline = new Set<string>();
+    let remaining = MAX_ASSISTANT_IMAGES;
+    function visit(node: HtmlNode, inLink = false) {
+      const tag = node.tagName;
+      if (tag === "pre" || tag === "samp") return;
+      if (tag === "a" || tag === "img") {
+        const url = node.properties?.[tag === "a" ? "href" : "src"];
+        if (typeof url === "string") {
+          const asset = decodeInlinePathHref(url) ?? decodeLocalPathHref(url);
+          if (
+            asset?.kind === "image" &&
+            isLocalAssetPath(asset.path) &&
+            getMediaPreviewKind(asset.path) === "image"
+          ) {
+            if (tag === "a") mentioned.add(asset.path);
+            else {
+              // Spend the per-message budget on intentional Markdown images
+              // first. Excess images remain ordinary clickable path actions.
+              inline.add(asset.path);
+              if (remaining && node.properties) {
+                node.properties.dataAssistantImage = true;
+                remaining--;
+              }
+            }
+          }
+        }
+      } else if (tag === "code" && !inLink) {
+        const value = node.children?.[0]?.value;
+        if (
+          value &&
+          !/[\s"'<>]/u.test(value) &&
+          isLocalAssetPath(value) &&
+          getMediaPreviewKind(value) === "image"
+        ) {
+          mentioned.add(value);
+        }
+        return;
+      }
+      node.children?.forEach((child) => visit(child, inLink || tag === "a"));
+    }
+    visit(tree);
+    const paths = [...mentioned].filter((path) => !inline.has(path)).slice(0, remaining);
+    if (paths.length)
+      tree.children?.push({
+        type: "element",
+        tagName: "samp",
+        properties: { dataMentionedImages: paths },
+        children: [],
+      });
+  };
+}
+
 const pathGraphemes =
   typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
@@ -476,10 +558,19 @@ function reactNodeText(node: ReactNode): string {
 
 export const MarkdownView = memo(function MarkdownView({
   text,
+  assistantMessageId,
+  isPartial = false,
   tone = "default",
   trailingInline,
   preserveSoftBreaks = false,
 }: MarkdownViewProps) {
+  const assistant = assistantMessageId !== undefined && tone === "default";
+  const showImages = assistant && !isPartial;
+  const placeholder = (
+    <span data-slot="visualize-pending" className="my-2 block text-xs text-muted-foreground">
+      正在生成可视化组件…
+    </span>
+  );
   return (
     <div
       data-slot="markdown-view"
@@ -496,10 +587,12 @@ export const MarkdownView = memo(function MarkdownView({
           [remarkMath, { singleDollarTextMath: false }],
           remarkChatMath,
           remarkCjkFriendly,
+          ...(assistant ? [remarkVisualize] : []),
           [remarkInlinePathLinks, tone === "on-primary" ? delegatedPaths(text) : []],
           ...(trailingInline ? [remarkTrailingInline] : []),
         ]}
         rehypePlugins={[
+          ...(showImages ? [rehypeAssistantImages] : []),
           [rehypeKatex, KATEX_OPTIONS],
           [rehypeHighlight, { detect: true, ignoreMissing: true }],
         ]}
@@ -512,6 +605,26 @@ export const MarkdownView = memo(function MarkdownView({
           // 这里让 <pre> 透传, 由 code 分支的 CodeBlock 独占包装
           pre: ({ children }) => <>{children}</>,
           wbr: () => <>{trailingInline}</>,
+          samp: ({ node }) => {
+            if (!assistant) return null;
+            const paths = node?.properties.dataMentionedImages;
+            if (Array.isArray(paths)) return <AssistantImageStrip paths={paths.map(String)} />;
+            const raw = node?.properties.dataVisualize;
+            if (typeof raw !== "string") return null;
+            if (isPartial && !raw.endsWith("\ue201")) return placeholder;
+            const widget = parseVisualization(raw);
+            if (!widget)
+              return <span className="text-xs text-muted-foreground">无法解析可视化组件</span>;
+            if (isPartial) return placeholder;
+            return (
+              <Suspense fallback={placeholder}>
+                <VisualizeWidget
+                  spec={widget}
+                  instance={JSON.stringify([assistantMessageId, node?.properties.dataOffset])}
+                />
+              </Suspense>
+            );
+          },
           p: ({ children, className, ...rest }) => (
             <p className={cn(className, preserveSoftBreaks && "whitespace-pre-wrap")} {...rest}>
               {children}
@@ -527,15 +640,18 @@ export const MarkdownView = memo(function MarkdownView({
               {children}
             </InlinePathAction>
           ),
-          img: ({ src, alt, title }) => {
+          img: ({ src, alt, title, node }) => {
             if (!src || typeof src !== "string") return <span>{alt}</span>;
             const local = decodeInlinePathHref(src);
             if (local) {
-              return (
+              const fallback = (
                 <InlinePathAction href={src} tone={tone}>
                   {alt || local.path}
                 </InlinePathAction>
               );
+              if (showImages && local.kind === "image" && node?.properties.dataAssistantImage)
+                return <InlineAssistantImage path={local.path} alt={alt} fallback={fallback} />;
+              return fallback;
             }
             return <img src={src} alt={alt} title={title} />;
           },

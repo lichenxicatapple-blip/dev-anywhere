@@ -1,6 +1,7 @@
 import {
   realpathSync,
   statSync,
+  symlinkSync,
   utimesSync,
   mkdtempSync,
   rmSync,
@@ -122,32 +123,63 @@ describe("remote file streaming backpressure", () => {
     );
   });
 
-  it("withholds the last block and reports a conflict when a paused snapshot is overwritten", async () => {
-    const name = join(dir, "art.png");
-    const data = Buffer.alloc(5 * DIRECT_FILE_CHUNK_BYTES);
-    writeFileSync(name, data);
-    manager.start({
-      type: "remote_file_stream_request",
-      streamId: "stream",
-      sessionId: "s1",
-      path: realpathSync(name),
-      disposition: "inline",
-      representation: "original",
-      version: { size: data.length, mtimeMs: statSync(name).mtimeMs },
-    });
-    await vi.waitFor(() => expect(sequences).toHaveLength(4));
-    writeFileSync(name, data.fill(3));
-    utimesSync(name, 1, 1);
-    acknowledge(3);
-    await vi.waitFor(() =>
-      expect(controls.at(-1)).toMatchObject({
-        type: "remote_file_stream_complete",
-        success: false,
-        errorCode: "OPERATION_CONFLICT",
-      }),
-    );
-    expect(sequences).toHaveLength(4);
-  });
+  it.skipIf(process.platform === "win32")(
+    "rejects a versioned HTML path replaced by a symlink even with identical metadata",
+    async () => {
+      const path = join(realpathSync(dir), "chart.html");
+      const other = join(dir, "other.html");
+      writeFileSync(other, "unrelated file");
+      symlinkSync(other, path);
+      const { size, mtimeMs } = statSync(other);
+      manager.start({
+        type: "remote_file_stream_request",
+        streamId: "stream",
+        sessionId: "s1",
+        path,
+        disposition: "download",
+        version: { size, mtimeMs },
+      });
+      await vi.waitFor(() =>
+        expect(controls.at(-1)).toMatchObject({
+          type: "remote_file_stream_response",
+          success: false,
+          errorCode: "OPERATION_CONFLICT",
+        }),
+      );
+      expect(bytesRead).toBe(0);
+    },
+  );
+
+  it.each(["chart.html", "art.png"])(
+    "withholds the last block when a paused %s snapshot is overwritten",
+    async (fileName) => {
+      const name = join(dir, fileName);
+      const data = Buffer.alloc(5 * DIRECT_FILE_CHUNK_BYTES);
+      writeFileSync(name, data);
+      manager.start({
+        type: "remote_file_stream_request",
+        streamId: "stream",
+        sessionId: "s1",
+        path: realpathSync(name),
+        ...(fileName === "chart.html"
+          ? { disposition: "download" as const }
+          : { disposition: "inline" as const, representation: "original" as const }),
+        version: { size: data.length, mtimeMs: statSync(name).mtimeMs },
+      });
+      await vi.waitFor(() => expect(sequences).toHaveLength(4));
+      writeFileSync(name, data.fill(3));
+      utimesSync(name, 1, 1);
+      acknowledge(3);
+      await vi.waitFor(() =>
+        expect(controls.at(-1)).toMatchObject({
+          type: "remote_file_stream_complete",
+          success: false,
+          errorCode: "OPERATION_CONFLICT",
+        }),
+      );
+      expect(sequences).toHaveLength(4);
+    },
+  );
 
   it("destroys paused disk streams when disconnected, ignoring late credits", async () => {
     start();

@@ -224,5 +224,8 @@ describe("preview-store", () => {
       capabilityStatus: "idle",
     });
     expect(selectWebPreviews(usePreviewStore.getState())).toEqual([]);
+    expect(selectWebPreviews(usePreviewStore.getState())).toBe(
+      selectWebPreviews(usePreviewStore.getState()),
+    );
   });
 });

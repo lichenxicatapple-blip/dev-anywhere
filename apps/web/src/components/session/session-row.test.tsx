@@ -70,7 +70,13 @@ describe("SessionRow", () => {
   );
 
   it.each([
-    { provider: "antigravity", name: "agy", state: "idle", label: "空闲", color: "success" },
+    {
+      provider: "antigravity",
+      name: "Antigravity",
+      state: "idle",
+      label: "空闲",
+      color: "success",
+    },
     { provider: "codex", name: "Codex", state: "working", label: "工作中", color: "working" },
   ] as const)(
     "shows $name with the agent $state status and color",

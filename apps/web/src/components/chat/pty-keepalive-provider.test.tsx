@@ -1,5 +1,5 @@
 import type { PtyResizeRequest } from "@/lib/pty-fit-geometry";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useSessionStore } from "@/stores/session-store";
 import { PtyKeepAliveProvider, PtyKeepAliveViewport } from "./pty-keepalive-provider";
@@ -30,14 +30,19 @@ vi.mock("./chat-pty-view", () => ({
   ),
 }));
 
-class ResizeObserverMock {
-  observe(): void {}
-  disconnect(): void {}
-}
-
 describe("PtyKeepAliveProvider", () => {
+  const resize = new WeakMap<Element, () => void>();
   beforeEach(() => {
-    globalThis.ResizeObserver = ResizeObserverMock as unknown as typeof ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private measure: () => void) {}
+        observe(node: Element) {
+          resize.set(node, this.measure);
+        }
+        disconnect() {}
+      },
+    );
     useSessionStore.setState({
       sessions: [
         {
@@ -61,6 +66,7 @@ describe("PtyKeepAliveProvider", () => {
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -79,6 +85,27 @@ describe("PtyKeepAliveProvider", () => {
       );
       expect(entry?.getAttribute("data-active")).toBe("true");
     });
+  });
+
+  it("gives a live terminal the full viewport on sidebar collapse without remounting it", () => {
+    const { container } = render(
+      <PtyKeepAliveProvider>
+        <PtyKeepAliveViewport sessionId="pty-1" />
+      </PtyKeepAliveProvider>,
+    );
+    const viewport = container.querySelector<HTMLElement>('[data-slot="pty-keepalive-viewport"]')!;
+    const entry = container.querySelector<HTMLElement>('[data-slot="pty-keepalive-entry"]')!;
+    const terminal = entry.querySelector('[data-slot="mock-chat-pty-view"]')!;
+    const bounds = vi.spyOn(viewport, "getBoundingClientRect");
+    // The browser window itself does not resize when the sidebar disappears.
+    for (const left of [280, 0, 280]) {
+      bounds.mockReturnValue(new DOMRect(left, 48, 1280 - left, 752));
+      act(() => resize.get(viewport)!());
+      expect(entry.style.left).toBe(`${left}px`);
+      expect(entry.style.width).toBe(`${1280 - left}px`);
+      expect(terminal).toBeInTheDocument();
+      expect(terminal).toHaveAttribute("data-active", "true");
+    }
   });
 
   it("passes the session provider through the keep-alive layer", async () => {

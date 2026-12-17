@@ -28,6 +28,8 @@ export default defineConfig({
     root: __dirname,
     include,
     environment: "jsdom",
+    // The visualization stylesheet is embedded in srcdoc, not a page side effect.
+    css: { include: [/visualize-frame\.css(?:\?.*)?$/] },
     setupFiles: ["src/test/setup-storage.ts"],
   },
 });

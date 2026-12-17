@@ -1873,6 +1873,72 @@ describe("readSessionMessages", () => {
     },
   );
 
+  it("merges adjacent Codex user mirror copies across small write timestamp skew", async () => {
+    const records = [
+      {
+        type: "response_item",
+        timestamp: "2026-12-17T17:12:42.496Z",
+        payload: {
+          type: "message",
+          id: "msg-user-1",
+          role: "user",
+          content: [{ type: "input_text", text: "课件就是这个了 @/tmp/slide.jpg" }],
+          internal_chat_message_metadata_passthrough: { turn_id: "turn-skew" },
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: "2026-12-17T17:12:42.498Z",
+        payload: {
+          type: "item_completed",
+          turn_id: "turn-skew",
+          item: {
+            type: "UserMessage",
+            id: "evt-user-1",
+            content: [{ type: "text", text: "课件就是这个了 @/tmp/slide.jpg" }],
+          },
+        },
+      },
+      {
+        type: "response_item",
+        timestamp: "2026-12-17T17:12:45.000Z",
+        payload: {
+          type: "message",
+          id: "msg-user-2",
+          role: "user",
+          content: [{ type: "input_text", text: "继续" }],
+          internal_chat_message_metadata_passthrough: { turn_id: "turn-far" },
+        },
+      },
+      {
+        type: "event_msg",
+        timestamp: "2026-12-17T17:12:47.500Z",
+        payload: {
+          type: "item_completed",
+          turn_id: "turn-far",
+          item: {
+            type: "UserMessage",
+            id: "evt-user-2",
+            content: [{ type: "text", text: "继续" }],
+          },
+        },
+      },
+    ];
+    writeCodexConversation(
+      "codex-user-skew-history",
+      records.map((record) => JSON.stringify(record)),
+    );
+
+    const full = await readSessionMessages("codex-user-skew-history", "codex");
+    expect(full.map(({ text }) => text)).toEqual([
+      "课件就是这个了 @/tmp/slide.jpg",
+      "继续",
+      "继续",
+    ]);
+    const page = await readSessionMessagesPage("codex-user-skew-history", { limit: 10 }, "codex");
+    expect(page.messages.map(({ cursor: _cursor, ...message }) => message)).toEqual(full);
+  });
+
   it("restores only marked slash skills from adjacent native $skill history mirrors", async () => {
     const text = "$审查 文件.ts";
     const token = "/审查";

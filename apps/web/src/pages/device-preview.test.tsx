@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { STORAGE_KEYS } from "@/lib/storage-keys";
+import { useAppStore } from "@/stores/app-store";
 import type { InboundMessage } from "@/services/relay-client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
@@ -307,9 +308,46 @@ describe("DevicePreviewPage", () => {
 
   afterEach(() => {
     cleanup();
+    useAppStore.setState({ sidebarCollapsed: false });
+    localStorage.removeItem(STORAGE_KEYS.sidebarCollapsed);
     localStorage.removeItem(STORAGE_KEYS.devicePreviewQuality);
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("restores the sidebar from the device header without restarting the active preview", async () => {
+    useAppStore.setState({ sidebarCollapsed: true });
+    requestDevicePreviewStream.mockReturnValue(new Promise(() => {}));
+    const { container } = renderPage();
+    const toggle = container.querySelector<HTMLElement>(
+      'header [data-slot="sidebar-expand-trigger"]',
+    )!;
+    expect(toggle).toHaveClass("hidden", "md:inline-flex");
+    expect(container.querySelector('header [aria-label="返回"]')).toHaveClass("md:hidden");
+    await waitFor(() => expect(requestDevicePreviewStream).toHaveBeenCalledOnce());
+    fireEvent.click(toggle);
+    expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+    expect(container.querySelector('[data-slot="sidebar-expand-trigger"]')).toBeNull();
+    expect(requestDevicePreviewStream).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the expand button reachable while loading and after a missing preview", () => {
+    useAppStore.setState({ sidebarCollapsed: true });
+    useDevicePreviewStore.getState().clear();
+    useDevicePreviewStore.getState().activateScope(previewScope);
+    const { getByLabelText, getByText } = renderPage();
+    expect(getByLabelText("加载中")).toBeInTheDocument();
+    expect(getByLabelText("展开侧边栏")).toHaveClass("absolute");
+    act(() => {
+      useDevicePreviewStore.getState().replaceSnapshot(previewScope, {
+        epoch: "device-epoch",
+        revision: 1,
+        previews: [],
+      });
+    });
+    expect(getByText("无法找到该预览")).toBeInTheDocument();
+    fireEvent.click(getByLabelText("展开侧边栏"));
+    expect(useAppStore.getState().sidebarCollapsed).toBe(false);
   });
 
   it("keeps iOS playback idle through tool preparation and falls back once if the first IDR cannot play", async () => {

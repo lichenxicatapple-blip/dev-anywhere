@@ -4,6 +4,7 @@
 //   no-session   — ChatPage 未拿到 :id 的 fallback (异常导航)
 //   no-messages  — 会话内消息为空
 import type { ReactNode } from "react";
+import { SidebarToggle } from "./sidebar-toggle";
 
 type Variant =
   | "no-proxy"
@@ -53,7 +54,8 @@ export function EmptyState({ variant, action }: EmptyStateProps) {
   }
 
   return (
-    <div className="flex h-full w-full flex-col items-center justify-center gap-6 px-6 text-center animate-in fade-in-0 duration-200 motion-reduce:animate-none">
+    <div className="relative flex h-full w-full flex-col items-center justify-center gap-6 px-6 text-center animate-in fade-in-0 duration-200 motion-reduce:animate-none">
+      {variant !== "no-proxy" && <SidebarToggle placement="corner" />}
       <h2 className="text-2xl font-semibold">{heading}</h2>
       {body && <p className="max-w-md text-sm text-muted-foreground">{body}</p>}
       {action && <div>{action}</div>}

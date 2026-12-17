@@ -10,6 +10,7 @@ function readTarget(row: HTMLElement): DropTarget | null {
   const { layoutRow, layoutGroup: groupId, layoutPinned, sessionId } = row.dataset;
   const pinned = layoutPinned === "true";
   if (layoutRow === "end") return { kind: "end" };
+  if (layoutRow === "divider") return { kind: "divider" };
   if (row.dataset.slot === "active-section-header") return { kind: "pin" };
   if ((layoutRow === "group" || layoutRow === "gap") && groupId)
     return { kind: layoutRow, groupId, pinned };
@@ -32,13 +33,21 @@ function hitTest(root: HTMLElement, source: DragSource, x: number, y: number) {
   const box = measure.getBoundingClientRect();
   const result = sessionDrop(source, target, (y - box.top) / Math.max(1, box.height));
   if (!result) return null;
-  // The line after an expanded group belongs below its members.
-  const marker =
-    block &&
-    result.indicator !== "merge" &&
-    (source.kind === "group" || target.kind === "group" || target.kind === "gap")
-      ? block
-      : row;
+  // Preview the actual insertion point, including drops across the boundary.
+  let marker = row;
+  if (source.kind === "group" && target.kind !== "pin") {
+    if (block) marker = block;
+    else {
+      const groups = root.querySelectorAll<HTMLElement>("[data-layout-block]");
+      if (!groups.length) return null;
+      marker = groups[groups.length - 1];
+    }
+  } else if (target.kind === "divider") {
+    marker =
+      root.querySelector<HTMLElement>('[data-layout-row="session"],[data-layout-row="end"]') ?? row;
+  } else if (block && result.indicator === "merge") {
+    marker = block.querySelector<HTMLElement>("[data-layout-card]") ?? row;
+  }
   return { ...result, marker };
 }
 
@@ -58,11 +67,14 @@ const TOUCH_SCROLL_CANCEL_PX = 6;
 // A normal click or touch scroll must reach SessionRow / scroll container intact.
 export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
   const latest = useRef(commit);
-  const cancel = useRef<(() => void) | undefined>(undefined);
+  const drag = useRef<{ valid: () => boolean; stop: () => void } | undefined>(undefined);
   useLayoutEffect(() => {
     latest.current = commit;
+    // A remote edit can move a row into a different zone mid-drag. In particular,
+    // a newly pinned source must not finish a merge started as a flat session.
+    if (drag.current && !drag.current.valid()) drag.current.stop();
   });
-  useLayoutEffect(() => () => cancel.current?.(), []);
+  useLayoutEffect(() => () => drag.current?.stop(), []);
   return (event: ReactPointerEvent<HTMLDivElement>) => {
     if (
       event.button !== 0 ||
@@ -83,10 +95,9 @@ export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
     const start = readTarget(row);
     if (!start || !("sessionId" in start || start.kind === "group")) return;
     const isTouch = event.pointerType === "touch";
-    const source: DragSource =
-      start.kind === "group" ? start : { kind: "session", sessionId: start.sessionId };
+    const source: DragSource = start;
     const sourceVisual =
-      source.kind === "group" ? (row.closest<HTMLElement>("[data-layout-block]") ?? row) : row;
+      source.kind === "group" ? (row.closest<HTMLElement>("[data-layout-card]") ?? row) : row;
     const sourceRect = sourceVisual.getBoundingClientRect();
     const grabWidth = sourceRect.width > 0 ? sourceRect.width : 264;
     const grabOffsetX =
@@ -97,7 +108,7 @@ export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
       sourceRect.height > 0
         ? Math.min(Math.max(10, event.clientY - sourceRect.top), sourceRect.height - 10)
         : 22;
-    cancel.current?.();
+    drag.current?.stop();
     const { pointerId, clientX, clientY } = event;
     const lifetime = new AbortController();
     const options = { signal: lifetime.signal, capture: true };
@@ -141,19 +152,15 @@ export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
         const container = document.createElement("div");
         const header = sourceVisual.querySelector<HTMLElement>('[data-layout-row="group"]');
         if (header) container.appendChild(sanitizeClone(header));
-        const members = Array.from(
-          sourceVisual.querySelectorAll<HTMLElement>('[data-layout-row="member"]'),
-        ).slice(0, 2);
-        if (members.length > 0) {
-          const list = document.createElement("ul");
-          list.className = "ml-[18px] min-w-0 border-l-2 border-border/80 pl-0.5";
-          list.style.margin = "0 0 0 18px";
-          list.style.listStyle = "none";
-          for (const member of members) list.appendChild(sanitizeClone(member));
+        const members = sourceVisual.querySelector<HTMLElement>("ul");
+        if (members && !members.closest("[inert]")) {
+          const list = members.cloneNode(false) as HTMLElement;
+          for (const member of [members.children[0], members.children[1]]) {
+            if (member instanceof HTMLElement) list.appendChild(sanitizeClone(member));
+          }
           container.appendChild(list);
         }
-        container.style.maxHeight = "148px";
-        container.style.overflow = "hidden";
+        container.className = "bg-card";
         card.appendChild(container);
       } else {
         const clone = sanitizeClone(row!);
@@ -241,7 +248,7 @@ export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
         holdTimer = 0;
       }
       lifetime.abort();
-      cancel.current = undefined;
+      drag.current = undefined;
       if (frame) cancelAnimationFrame(frame);
       if (!isTouch && root.hasPointerCapture?.(pointerId)) root.releasePointerCapture(pointerId);
       if (marker) delete marker.dataset.dropIndicator;
@@ -270,7 +277,10 @@ export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
       root.addEventListener("pointerdown", cleanupClickGuard, true);
       clickGuardTimer = window.setTimeout(cleanupClickGuard, isTouch ? 350 : 0);
     }
-    cancel.current = stop;
+    drag.current = {
+      valid: () => root.contains(row) && row.dataset.layoutRow === source.kind,
+      stop,
+    };
     if (isTouch) {
       const initialScroll = scrollParent(root);
       holdTimer = window.setTimeout(activateDrag, TOUCH_LONG_PRESS_MS);

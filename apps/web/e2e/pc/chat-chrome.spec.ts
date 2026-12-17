@@ -497,7 +497,19 @@ test.describe("AppShell Settings slot", () => {
     }
 
     await page.locator('[data-slot="sidebar-collapse-trigger"]').click();
-    await expect(page.locator('[data-slot="sidebar-rail"]')).toBeVisible();
+    await expect(page.locator('[data-slot="sidebar-rail"]')).toHaveCount(0);
+    await expect(page.locator('[data-slot="sidebar"]')).toHaveAttribute("data-collapsed", "true");
+    await expect(page.locator('[data-slot="sidebar"]')).toBeHidden();
+    const expand = page.locator('[data-slot="chat-header"] [data-slot="sidebar-expand-trigger"]');
+    await expect(expand).toBeVisible();
+    await expect(expand).toHaveAccessibleName("展开侧边栏");
+    await expect
+      .poll(() => page.getByRole("main").evaluate((node) => node.clientWidth === window.innerWidth))
+      .toBe(true);
+    await expand.click();
+    await expect(expand).toHaveCount(0);
+    await expect(page.locator('[data-slot="sidebar"]')).toHaveAttribute("data-collapsed", "false");
+    await expect(page.locator('[data-slot="sidebar"]')).toBeVisible();
     await expectMatchingActionHeights();
   });
 });

@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "./sidebar";
+import { BrandHero } from "@/components/brand/brand-hero";
+import { EmptyState } from "./empty-state";
 import {
   DEFAULT_SIDEBAR_WIDTH,
   MAX_SIDEBAR_WIDTH,
@@ -15,11 +17,7 @@ vi.mock("@/components/proxy/proxy-switcher", () => ({
 }));
 
 vi.mock("@/components/session/session-list", () => ({
-  CreateSessionButton: ({ compact }: { compact?: boolean }) => (
-    <button type="button" data-compact={compact ? "true" : "false"}>
-      新建会话
-    </button>
-  ),
+  CreateSessionButton: () => <button type="button">新建会话</button>,
   SessionList: () => <div data-testid="session-list" />,
 }));
 
@@ -31,6 +29,7 @@ describe("Sidebar", () => {
   afterEach(() => {
     cleanup();
     localStorage.removeItem(STORAGE_KEYS.sidebarWidth);
+    localStorage.removeItem(STORAGE_KEYS.sidebarCollapsed);
     delete document.documentElement.dataset.sidebarResizing;
     useAppStore.setState({ sidebarCollapsed: false, sidebarWidth: DEFAULT_SIDEBAR_WIDTH });
   });
@@ -44,7 +43,9 @@ describe("Sidebar", () => {
       </TooltipProvider>,
     );
 
-    expect(screen.getByLabelText("侧边栏").className).toContain("pt-[env(safe-area-inset-top)]");
+    expect(container.querySelector('[data-slot="sidebar-panel"]')?.className).toContain(
+      "pt-[env(safe-area-inset-top)]",
+    );
     expect(container.querySelector('[data-slot="sidebar-session-list"]')?.className).toContain(
       "min-h-0",
     );
@@ -56,22 +57,60 @@ describe("Sidebar", () => {
     );
   });
 
-  it("keeps the collapsed sidebar rail below standalone app status bars", () => {
-    useAppStore.setState({ sidebarCollapsed: true });
-
-    render(
+  it("collapses the sidebar smoothly to zero width and reopens it from the welcome page at its saved width", () => {
+    useAppStore.setState({ sidebarCollapsed: false, sidebarWidth: 355 });
+    const { container } = render(
       <TooltipProvider>
         <Sidebar />
+        <BrandHero subtitle={null} />
       </TooltipProvider>,
     );
-
-    expect(screen.getByLabelText("侧边栏").className).toContain(
-      "pt-[max(0.5rem,env(safe-area-inset-top))]",
+    const sidebar = screen.getByRole("navigation", { name: "侧边栏" });
+    expect(sidebar).toHaveAttribute("data-collapsed", "false");
+    expect(sidebar).not.toHaveAttribute("aria-hidden");
+    expect(sidebar).not.toHaveAttribute("inert");
+    const collapse = screen.getByRole("button", { name: "收起侧边栏" });
+    expect(collapse.querySelector("g")).toHaveAttribute("transform", "rotate(180 10 10)");
+    fireEvent.click(collapse);
+    expect(container.querySelector('[data-slot="sidebar-rail"]')).toBeNull();
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    expect(sidebar).toHaveAttribute("aria-hidden", "true");
+    expect(sidebar).toHaveAttribute("inert");
+    expect(screen.queryByRole("navigation", { name: "侧边栏" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "设置" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "新建会话" })).toBeNull();
+    const expand = screen.getByRole("button", { name: "展开侧边栏" });
+    expect(expand).toHaveClass("hidden", "md:inline-flex", "absolute");
+    expect(expand.querySelector("g")).not.toHaveAttribute("transform");
+    expect(expand.querySelector("path")).toHaveAttribute("stroke-opacity", "0.45");
+    expect(localStorage.getItem(STORAGE_KEYS.sidebarCollapsed)).toBe("1");
+    fireEvent.click(expand);
+    expect(screen.queryByRole("button", { name: "展开侧边栏" })).toBeNull();
+    expect(screen.getByRole("navigation", { name: "侧边栏" })).toHaveAttribute(
+      "data-collapsed",
+      "false",
     );
-    expect(screen.getByLabelText("侧边栏").className).toContain(
-      "pb-[calc(var(--dev-safe-area-bottom,env(safe-area-inset-bottom))+0.5rem)]",
-    );
+    expect(sidebar).not.toHaveAttribute("aria-hidden");
+    expect(sidebar).not.toHaveAttribute("inert");
+    expect(sidebar.style.getPropertyValue("--dev-sidebar-width")).toBe("355px");
+    expect(localStorage.getItem(STORAGE_KEYS.sidebarCollapsed)).toBe("0");
   });
+
+  it.each(["client-token-invalid", "client-token-missing", "no-session"] as const)(
+    "keeps settings within reach in the %s fallback",
+    (variant) => {
+      useAppStore.setState({ sidebarCollapsed: true });
+      render(
+        <TooltipProvider>
+          <Sidebar />
+          <EmptyState variant={variant} />
+        </TooltipProvider>,
+      );
+      expect(screen.queryByRole("button", { name: "设置" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "展开侧边栏" }));
+      expect(screen.getByRole("button", { name: "设置" })).toBeInTheDocument();
+    },
+  );
 
   it("blurs the PTY helper textarea before sidebar interactions", () => {
     useAppStore.setState({ sidebarCollapsed: false });

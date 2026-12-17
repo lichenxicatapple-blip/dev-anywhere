@@ -217,7 +217,12 @@ export const MessageBubble = memo(function MessageBubble({
           className="w-fit max-w-[88%] min-w-0 rounded-md bg-card text-foreground px-4 py-2 [overflow-wrap:anywhere]"
           style={contentStyle}
         >
-          <MarkdownView text={message.text} trailingInline={streamingCursor} />
+          <MarkdownView
+            text={message.text}
+            assistantMessageId={role === "assistant" ? message.id : undefined}
+            isPartial={message.isPartial}
+            trailingInline={streamingCursor}
+          />
           {turnControl ? (
             <div data-slot="assistant-turn-control" className="mt-2 flex justify-end">
               {turnControl}

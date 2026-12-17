@@ -55,6 +55,7 @@ vi.mock("@/hooks/use-screen-wake-lock", () => ({
 import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { createChatMessageHandler } from "@/services/chat-dispatcher";
 import { ChatHeader } from "./chat-header";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { useAppStore } from "@/stores/app-store";
 import { useChatStore } from "@/stores/chat-store";
@@ -65,6 +66,7 @@ describe("ChatHeader PTY upload menu", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
+    useAppStore.setState({ sidebarCollapsed: false });
     useFileStore.setState({ homePath: "/Users/dev" });
     sessionStorage.clear();
     window.history.replaceState({}, "", "/");
@@ -127,6 +129,29 @@ describe("ChatHeader PTY upload menu", () => {
     if (!input) throw new Error("hidden upload input not rendered");
     return input;
   }
+
+  it.each(["json", "pty"] as const)(
+    "uses the existing left slot to reopen a collapsed desktop sidebar in %s",
+    (mode) => {
+      useAppStore.setState({ sidebarCollapsed: true });
+      const { container } = render(
+        <TooltipProvider>
+          <ChatHeader onFind={() => {}} sessionId="s1" mode={mode} />
+        </TooltipProvider>,
+      );
+      const rail = container.querySelector('[data-slot="chat-header-rail"]')!;
+      const expand = screen.getByLabelText("展开侧边栏");
+      const title = container.querySelector('[data-slot="chat-session-title"]');
+      expect(rail.children[0]).toContainElement(expand);
+      expect(rail.children[1]).toBe(title);
+      expect(expand).toHaveClass("hidden", "md:inline-flex");
+      expect(screen.getByLabelText("返回会话列表")).toHaveClass("md:hidden");
+      fireEvent.click(expand);
+      expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+      expect(screen.queryByLabelText("展开侧边栏")).toBeNull();
+      expect(rail.children[1]).toBe(title);
+    },
+  );
 
   it("offers Voice Pilot for a JSON agent when the optional route mode is omitted", async () => {
     useSessionStore.setState({

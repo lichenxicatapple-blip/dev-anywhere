@@ -129,7 +129,7 @@ export function SessionRow({
         "relative flex items-center px-4 py-2 w-full min-w-0 transition-colors",
         "min-h-[44px]",
         "hover:bg-accent",
-        organize?.groupId && "pl-2.5",
+        organize?.groupId && "pl-3.5 pr-[7px]",
         selected && "dev-sidebar-active-row",
       )}
       data-slot="session-row"
@@ -188,7 +188,7 @@ export function SessionRow({
           {session.kind !== "terminal" ? (
             <>
               <span className="min-w-0 truncate font-mono text-muted-foreground">
-                {session.provider === "antigravity" ? "agy" : providerLabel(session.provider)}
+                {providerLabel(session.provider)}
               </span>
               <span className="text-muted-foreground/60 shrink-0" aria-hidden="true">
                 ·
@@ -208,7 +208,10 @@ export function SessionRow({
             <Button
               variant="ghost"
               size="icon-xs"
-              className="group/menu absolute right-0 bottom-0 size-11 shrink-0 items-end justify-end pb-1.5 pr-2.5 text-muted-foreground hover:bg-transparent hover:text-foreground focus-visible:border-transparent focus-visible:ring-0 dark:hover:bg-transparent md:right-2.5 md:bottom-1.5 md:h-6 md:w-7 md:items-center md:justify-center md:p-0"
+              className={cn(
+                "group/menu absolute right-0 bottom-0 size-11 shrink-0 items-end justify-end pb-1.5 pr-2.5 text-muted-foreground hover:bg-transparent hover:text-foreground focus-visible:border-transparent focus-visible:ring-0 dark:hover:bg-transparent md:right-2.5 md:bottom-1.5 md:h-6 md:w-7 md:items-center md:justify-center md:p-0",
+                organize?.groupId && "pr-px md:right-px",
+              )}
               aria-label="会话操作"
               data-slot="session-row-menu-trigger"
               onPointerDown={() => {

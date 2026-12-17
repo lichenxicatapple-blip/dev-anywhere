@@ -7,6 +7,7 @@ export const STORAGE_KEYS = {
   chatContentFontSize: "dev_anywhere_chatContentFontSize",
   sidebarCollapsed: "dev_anywhere_sidebarCollapsed",
   sidebarWidth: "dev_anywhere_sidebarWidth",
+  sidebarSections: "dev_anywhere_sidebarSections",
   relayClientToken: "dev_anywhere_relayClientToken",
   themePreference: "dev_anywhere_theme",
   latencyMonitorEnabled: "dev_anywhere_latencyMonitorEnabled",

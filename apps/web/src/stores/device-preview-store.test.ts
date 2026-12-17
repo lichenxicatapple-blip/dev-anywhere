@@ -243,4 +243,10 @@ describe("device-preview-store", () => {
       previews: [],
     });
   });
+
+  it("returns a referentially stable empty list when no scope is active", () => {
+    const state = useDevicePreviewStore.getState();
+    expect(state.authoritative).toBeNull();
+    expect(selectDevicePreviews(state)).toBe(selectDevicePreviews(state));
+  });
 });

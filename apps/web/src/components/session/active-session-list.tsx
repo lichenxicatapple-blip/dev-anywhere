@@ -26,7 +26,9 @@ import {
 import { createClientUuid } from "@/lib/client-operation-id";
 import { cn } from "@/lib/utils";
 import { submitSessionLayoutChange } from "@/services/session-layout";
+import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
+import { useSidebarSections } from "@/stores/sidebar-sections";
 import { SessionRow, SessionStateDot } from "./session-row";
 import { SessionSectionHeading } from "./session-section-heading";
 import { useSessionLayoutDrag } from "./use-session-layout-drag";
@@ -42,14 +44,12 @@ function OrganizeMenu({
   sessionId,
   pinned,
   groupId,
-  groupPinned,
   groups,
   onCreate,
 }: {
   sessionId: string;
   pinned: boolean;
   groupId?: string;
-  groupPinned?: boolean;
   groups: Group[];
   onCreate: () => void;
 }) {
@@ -58,11 +58,7 @@ function OrganizeMenu({
   const targets = groups.filter((group) => group.groupId !== groupId);
   return (
     <>
-      <DropdownMenuItem
-        onSelect={() =>
-          move(pinned ? { kind: "top", side: "before" } : { kind: "pinned", side: "after" })
-        }
-      >
+      <DropdownMenuItem onSelect={() => move({ kind: pinned ? "top" : "pinned", side: "before" })}>
         {pinned ? "取消置顶" : "置顶"}
       </DropdownMenuItem>
       <DropdownMenuSub>
@@ -81,15 +77,7 @@ function OrganizeMenu({
         </DropdownMenuPortal>
       </DropdownMenuSub>
       {groupId && (
-        <DropdownMenuItem
-          onSelect={() =>
-            move(
-              groupPinned
-                ? { kind: "top", side: "before" }
-                : { kind: "top", anchor: { kind: "group", groupId }, side: "after" },
-            )
-          }
-        >
+        <DropdownMenuItem onSelect={() => move({ kind: "top", side: "before" })}>
           移出分组
         </DropdownMenuItem>
       )}
@@ -143,7 +131,7 @@ function GroupTitle({
 
   if (editing)
     return (
-      <div className="px-4 pt-2 pb-1">
+      <div className="bg-muted/70 px-2 py-1 dark:bg-secondary">
         <input
           ref={inputRef}
           type="text"
@@ -187,7 +175,7 @@ function GroupTitle({
   const FolderIcon = collapsed ? Folder : FolderOpen;
   return (
     <div
-      className="relative"
+      className="relative bg-muted/70 dark:bg-secondary"
       data-layout-row="group"
       data-layout-group={groupId}
       data-layout-pinned={pinned ? "true" : undefined}
@@ -197,24 +185,8 @@ function GroupTitle({
         data-slot="session-group-toggle"
         aria-expanded={!collapsed}
         onClick={onToggle}
-        className="flex min-h-11 w-full items-center gap-2 px-4 py-2 text-left text-sm text-foreground/90 outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:min-h-[36px]"
+        className="flex min-h-11 w-full min-w-0 items-center gap-1.5 py-2 pl-2 pr-11 text-left text-sm text-foreground outline-none hover:bg-foreground/5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:min-h-9 md:pr-8"
       >
-        <FolderIcon
-          aria-hidden="true"
-          className={cn(
-            "size-4 shrink-0 transition-colors",
-            collapsed ? "text-muted-foreground" : "text-primary/85",
-          )}
-        />
-        <span data-layout-label="" className="truncate font-medium" title={name}>
-          {name}
-        </span>
-        {pinned && <Pin className="size-3.5 shrink-0 text-muted-foreground" aria-label="已置顶" />}
-        <span className="min-w-3 flex-1 border-t border-border/70" aria-hidden="true" />
-        {attention && <SessionStateDot state={attention} />}
-        <span className="mr-11 text-xs tabular-nums text-muted-foreground md:mr-6">
-          {group.sessionIds.length}
-        </span>
         <ChevronRight
           aria-hidden="true"
           className={cn(
@@ -222,13 +194,30 @@ function GroupTitle({
             !collapsed && "rotate-90",
           )}
         />
+        <FolderIcon
+          aria-hidden="true"
+          className={cn(
+            "size-4 shrink-0 stroke-[1.7] transition-colors",
+            collapsed
+              ? "fill-muted-foreground/20 text-muted-foreground"
+              : "fill-primary/20 text-primary",
+          )}
+        />
+        <span data-layout-label="" className="min-w-0 flex-1 truncate font-medium" title={name}>
+          {name}
+        </span>
+        {pinned && <Pin className="size-3.5 shrink-0 text-primary/90" aria-label="已置顶" />}
+        {attention && <SessionStateDot state={attention} />}
+        <span className="min-w-5 shrink-0 rounded-full bg-foreground/[0.08] px-1.5 text-center text-[11px] font-medium leading-4 tabular-nums text-foreground/70">
+          {group.sessionIds.length}
+        </span>
       </button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
             variant="ghost"
             size="icon-xs"
-            className="group/gmenu absolute top-1/2 right-9 size-11 -translate-y-1/2 text-muted-foreground hover:bg-transparent hover:text-foreground focus-visible:border-transparent focus-visible:ring-0 dark:hover:bg-transparent md:size-6"
+            className="group/gmenu absolute top-1/2 right-0 size-11 -translate-y-1/2 justify-end pr-px text-muted-foreground hover:bg-transparent hover:text-foreground focus-visible:border-transparent focus-visible:ring-0 dark:hover:bg-transparent md:right-px md:h-6 md:w-7 md:justify-center md:p-0"
             aria-label="分组操作"
             data-slot="session-group-menu-trigger"
             onPointerDown={() => {
@@ -238,7 +227,7 @@ function GroupTitle({
               menuOpenedByPointerRef.current = false;
             }}
           >
-            <span className="inline-flex size-6 items-center justify-center rounded-md transition-colors group-focus-visible/gmenu:ring-2 group-focus-visible/gmenu:ring-ring/75 md:group-hover/gmenu:bg-accent md:dark:group-hover/gmenu:bg-accent/50">
+            <span className="inline-flex h-6 w-7 items-center justify-center rounded-md transition-colors group-focus-visible/gmenu:ring-2 group-focus-visible/gmenu:ring-ring/75 md:group-hover/gmenu:bg-accent md:dark:group-hover/gmenu:bg-accent/50">
               <MoreHorizontal className="size-4" aria-hidden="true" />
             </span>
           </Button>
@@ -261,9 +250,7 @@ function GroupTitle({
               submit({
                 kind: "move_group",
                 groupId,
-                destination: pinned
-                  ? { kind: "top", side: "before" }
-                  : { kind: "pinned", side: "after" },
+                destination: { kind: pinned ? "top" : "pinned", side: "before" },
               })
             }
           >
@@ -296,11 +283,14 @@ export function ActiveSessionList({
 }) {
   const saved = useSessionStore((state) => state.sessionLayout);
   const edits = useSessionStore((state) => state.pendingLayoutChanges);
-  const [expanded, setExpanded] = useState(true);
-  const [collapsed, setCollapsed] = useState(() => new Set<string>());
+  const proxyId = useAppStore((state) => state.selectedProxyId);
+  const { sections, toggleSection, setGroupCollapsed } = useSidebarSections(proxyId);
   const [editing, setEditing] = useState<string | null>(null);
-  const { layout, pinned, pinnedOrder, pinnedGroups, byId, groups, membership } =
-    projectActiveSessions(sessions, saved, edits);
+  const { layout, pinned, pinnedGroups, byId, ungroupedIds, membership } = projectActiveSessions(
+    sessions,
+    saved,
+    edits,
+  );
 
   function createGroup(sessionId: string, withSessionId?: string) {
     const first = byId.get(sessionId);
@@ -314,6 +304,7 @@ export function ActiveSessionList({
       sessionId,
       withSessionId,
     });
+    setGroupCollapsed(groupId, false);
     setEditing(groupId);
   }
   const onPointerDown = useSessionLayoutDrag((action) => {
@@ -352,39 +343,36 @@ export function ActiveSessionList({
       />
     );
   }
-  function renderItem(item: ActiveSessionLayout["order"][number]) {
-    if (item.kind === "session") return row(item.sessionId);
-    const group = groups.get(item.groupId)!;
+  function renderGroup(group: Group) {
     const { groupId, sessionIds: ids } = group;
-    const folded = collapsed.has(groupId);
+    const folded = sections.collapsedGroups.includes(groupId);
     const groupPinned = pinnedGroups.has(groupId);
     return (
-      <li key={`group:${groupId}`} data-layout-block="" className="relative min-w-0">
-        <GroupTitle
-          group={group}
-          members={ids.map((id) => byId.get(id)!)}
-          pinned={groupPinned}
-          collapsed={folded}
-          editing={editing === groupId}
-          onEdit={(edit) => setEditing(edit ? groupId : null)}
-          onToggle={() =>
-            setCollapsed((prev) => {
-              const next = new Set(prev);
-              if (!next.delete(groupId)) next.add(groupId);
-              return next;
-            })
-          }
-        />
-        <CollapsibleSection open={!folded}>
-          <ul className="ml-[18px] min-w-0 border-l-2 border-border/80 pl-0.5">{ids.map(row)}</ul>
-        </CollapsibleSection>
+      <li
+        key={`group:${groupId}`}
+        data-layout-block=""
+        data-layout-row="gap"
+        data-layout-group={groupId}
+        data-layout-pinned={groupPinned ? "true" : undefined}
+        className="relative min-w-0 px-2 pb-1.5"
+      >
         <div
-          aria-hidden="true"
-          data-layout-row="gap"
-          data-layout-group={groupId}
-          data-layout-pinned={groupPinned ? "true" : undefined}
-          className="h-1.5"
-        />
+          data-layout-card=""
+          className="overflow-hidden rounded-[10px] border border-border/90 bg-card shadow-xs"
+        >
+          <GroupTitle
+            group={group}
+            members={ids.map((id) => byId.get(id)!)}
+            pinned={groupPinned}
+            collapsed={folded}
+            editing={editing === groupId}
+            onEdit={(edit) => setEditing(edit ? groupId : null)}
+            onToggle={() => setGroupCollapsed(groupId, !folded)}
+          />
+          <CollapsibleSection open={!folded}>
+            <ul className="min-w-0 border-t border-border/80">{ids.map(row)}</ul>
+          </CollapsibleSection>
+        </div>
       </li>
     );
   }
@@ -399,17 +387,31 @@ export function ActiveSessionList({
       <SessionSectionHeading
         section="active"
         count={byId.size}
-        expanded={expanded}
-        onToggle={() => setExpanded((prev) => !prev)}
+        expanded={sections.active}
+        onToggle={() => toggleSection("active")}
       />
       {byId.size === 0 ? (
         <div className="px-4 py-3 text-sm text-muted-foreground/70" data-slot="active-empty">
           暂无活跃会话
         </div>
       ) : (
-        <CollapsibleSection open={expanded}>
-          <ul role="list" className="flex w-full min-w-0 flex-col">
-            {[...pinnedOrder, ...layout.order].map(renderItem)}
+        <CollapsibleSection open={sections.active}>
+          <ul
+            role="list"
+            className={cn("flex w-full min-w-0 flex-col", layout.groups.length > 0 && "pt-1.5")}
+          >
+            {layout.groups.map(renderGroup)}
+            {layout.groups.length > 0 && ungroupedIds.length > 0 && (
+              <li
+                data-slot="ungrouped-session-label"
+                data-layout-row="divider"
+                className="flex items-center gap-2 px-3 py-1 text-[11px] font-medium text-muted-foreground/85"
+              >
+                未分组会话
+                <span className="min-w-0 flex-1 border-t border-border/60" aria-hidden="true" />
+              </li>
+            )}
+            {ungroupedIds.map(row)}
             <li data-layout-row="end" aria-hidden="true" className="h-2" />
           </ul>
         </CollapsibleSection>

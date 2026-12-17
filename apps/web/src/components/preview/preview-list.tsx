@@ -10,6 +10,7 @@ import { samePreviewScope, type PreviewScope } from "@/services/preview-scope";
 import { useDevicePreviewStore } from "@/stores/device-preview-store";
 import { usePreviewOperationStore } from "@/stores/preview-operation-store";
 import { usePreviewStore } from "@/stores/preview-store";
+import { useSidebarSections } from "@/stores/sidebar-sections";
 import { DevicePreviewCloseDialog } from "./device-preview-close-dialog";
 import { DevicePreviewRow } from "./device-preview-row";
 import { PreviewCloseDialog } from "./preview-close-dialog";
@@ -103,7 +104,10 @@ export function PreviewList() {
     deviceScope && deviceAuthoritative ? deviceAuthoritative.previews : NO_DEVICE_PREVIEWS;
   const deviceMatch = useMatch("/preview/device/:id");
   const navigate = useNavigate();
-  const [expanded, setExpanded] = useState(true);
+  const {
+    sections: { preview: expanded },
+    toggleSection,
+  } = useSidebarSections(activeScope?.proxyId);
   const [pendingClose, setPendingClose] = useState<PreviewCloseTarget | null>(null);
   const [pendingRename, setPendingRename] = useState<PreviewDialogTarget | null>(null);
 
@@ -262,7 +266,7 @@ export function PreviewList() {
         count={previews.length + devicePreviews.length}
         id={headingId}
         expanded={expanded}
-        onToggle={() => setExpanded((current) => !current)}
+        onToggle={() => toggleSection("preview")}
       />
       <CollapsibleSection open={expanded}>
         <ul role="list" className="flex w-full min-w-0 flex-col">

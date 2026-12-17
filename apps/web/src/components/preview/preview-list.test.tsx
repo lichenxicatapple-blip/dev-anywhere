@@ -212,6 +212,29 @@ describe("PreviewList", () => {
     expect(document.querySelector('[data-slot="preview-section"]')).not.toBeInTheDocument();
   });
 
+  it("restores collapsed previews across remounts and new bindings of the same proxy only", () => {
+    const target = devicePreview("ready");
+    replaceDeviceSnapshot(target);
+    const header = () => screen.getByRole("button", { name: /预览 · 1/ });
+    const first = renderList();
+    fireEvent.click(header());
+    first.unmount();
+    renderList();
+    expect(header()).toHaveAttribute("aria-expanded", "false");
+    const switchTo = (proxyId: string) =>
+      act(() => {
+        const scope = { proxyId, bindingId: "new-binding" };
+        scopeState.current = scope;
+        useDevicePreviewStore.getState().activateScope(scope);
+        replaceDeviceSnapshot(target, scope);
+      });
+    switchTo("proxy-b");
+    expect(header()).toHaveAttribute("aria-expanded", "true");
+    switchTo(activeScope.proxyId);
+    expect(header()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(header());
+  });
+
   it("renders a ready device without offering a resource-level reconnect", async () => {
     replaceDeviceSnapshot(devicePreview("ready", "Checkout flow"));
     renderList();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, Check, Loader2, RefreshCw, Smartphone } from "lucide-react";
+import { AlertCircle, Check, Loader2, Smartphone } from "lucide-react";
 import type {
   DevicePreviewPlatform,
   DevicePreviewTarget,
@@ -276,7 +276,6 @@ export function CreateDevicePreviewDialog({
           onClick={() => void detect(true)}
           data-slot="device-preview-refresh"
         >
-          <RefreshCw className="size-4" aria-hidden="true" />
           重新检测
         </Button>
         <Button

@@ -1,4 +1,4 @@
-// 桌面端有常驻侧栏，返回入口只在移动端显示。
+// 左侧槽位在桌面侧栏收起时提供展开入口，移动端只显示返回按钮。
 import {
   ArrowLeft,
   Columns3,
@@ -27,6 +27,7 @@ import {
   type SessionControlsState,
 } from "@dev-anywhere/shared";
 import { useNavigate } from "react-router";
+import { SidebarToggle } from "@/components/shell/sidebar-toggle";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -363,6 +364,7 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
           data-slot="chat-header-rail"
         >
           <div className="flex justify-start">
+            <SidebarToggle placement="header" />
             <Button
               variant="ghost"
               size="icon-sm"

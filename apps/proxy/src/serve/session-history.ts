@@ -931,6 +931,8 @@ function singleCodexMessage(items: ExtractedHistoryItem[]): ExtractedMessage | u
   return item?.kind === "message" && item.codex ? item : undefined;
 }
 
+const CODEX_USER_MIRROR_MAX_SKEW_MS = 1_000;
+
 /** Only adjacent cross-source mirrors are copies, never repeated text elsewhere in a turn. */
 function mergeCodexMessageCopies(
   first: ExtractedMessage | undefined,
@@ -953,13 +955,16 @@ function mergeCodexMessageCopies(
   if (a.turnId && a.turnId === b.turnId && (a.skillInput || b.skillInput)) {
     return a.skillInput ? first : second;
   }
-  const sameTimestamp =
-    first.message.timestamp !== undefined && first.message.timestamp === second.message.timestamp;
-  // Current UserMessage events have a different ID from their response_item copy, but
-  // share the turn and exact timestamp. AgentMessage copies share their message ID.
+  const withinMirrorWindow =
+    first.message.timestamp !== undefined &&
+    second.message.timestamp !== undefined &&
+    Math.abs(first.message.timestamp - second.message.timestamp) <= CODEX_USER_MIRROR_MAX_SKEW_MS;
+  // Current UserMessage events have a different ID from their response_item copy, and
+  // their rollout timestamps can drift by a few milliseconds while sharing the same turn.
+  // AgentMessage copies share their message ID.
   const sameIdentity =
     (a.id && a.id === b.id) ||
-    (first.message.role === "user" && a.turnId && a.turnId === b.turnId && sameTimestamp);
+    (first.message.role === "user" && a.turnId && a.turnId === b.turnId && withinMirrorWindow);
   return sameIdentity ? (a.source === "response_item" ? first : second) : undefined;
 }
 

@@ -1101,6 +1101,48 @@ describe("RelayClient request handling", () => {
     expect(ws.sent).toHaveLength(1);
   });
 
+  it("pins a widget's deferred Relay download to the direct version and cancels a pending ticket", async () => {
+    const { relay, ws } = createClient();
+    const { bindingId } = restorePreviewScope(relay, ws);
+    ws.sent.length = 0;
+    const version = { size: 54, mtimeMs: 100.5 };
+    const path = "/a/chart.html";
+    vi.spyOn(relay.fileDirect, "ready", "get").mockReturnValue(true);
+    vi.spyOn(relay.fileDirect, "metadata").mockResolvedValue({
+      sessionId: "s1",
+      path,
+      size: version.size,
+      mimeType: "text/html",
+      success: true,
+      direct: { sessionId: "s1", bindingId, version, path },
+    });
+    const info = await relay.requestRemoteFileUrl("s1", "chart.html", "download");
+    expect(info).toMatchObject({ path, ...version });
+    expect(ws.sent).toHaveLength(0);
+    const controller = new AbortController();
+    const pending = info.relayUrl!(controller.signal);
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      type: "remote_file_url_request",
+      path,
+      version,
+      disposition: "download",
+    });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    const retry = info.relayUrl!();
+    ws.emit({
+      type: "remote_file_url_response",
+      requestId: sentRequestId(ws, 1),
+      path,
+      sessionId: "s1",
+      success: true,
+      url: "/api/remote-files/html",
+      ...version,
+    });
+    expect(await retry).toBe("/api/remote-files/html");
+    expect(ws.sent).toHaveLength(2);
+  });
+
   it("waits for matching remote file URL responses", async () => {
     const { relay, ws } = createClient();
     const promise = relay.requestRemoteFileUrl("s1", "build/out.tar.gz", "download");

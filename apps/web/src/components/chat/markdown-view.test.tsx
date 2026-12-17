@@ -1,14 +1,21 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { fireEvent, render, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { MarkdownView } from "./markdown-view";
 
-const actions = vi.hoisted(() => ({ download: vi.fn(), openMediaPreview: vi.fn() }));
+const actions = vi.hoisted(() => ({
+  download: vi.fn(),
+  openMediaPreview: vi.fn(),
+  requestMediaPreviewUrl: vi.fn(),
+}));
 vi.mock("./file-download-link", () => ({ useFileDownload: () => actions }));
 vi.mock("./media-preview", () => ({ useMediaPreview: () => actions }));
 
 const originalMatchMedia = window.matchMedia;
 
 afterEach(() => {
+  cleanup();
+  actions.requestMediaPreviewUrl.mockReset();
+  vi.unstubAllGlobals();
   window.matchMedia = originalMatchMedia;
 });
 
@@ -440,7 +447,7 @@ describe("MarkdownView XSS 防护", () => {
     ]);
   });
 
-  it("renders local Markdown images as previews and keeps HTTPS images native", () => {
+  it("keeps non-assistant local Markdown images click-only and HTTPS images native", () => {
     const paths = ["file:///tmp/猫%20A.png", "/Users/cat/image.png", "C:/Users/cat/image.png"];
     const text =
       paths.map((p) => `![打开](${p})`).join(" ") +
@@ -448,6 +455,7 @@ describe("MarkdownView XSS 防护", () => {
     actions.openMediaPreview.mockClear();
     const { container } = render(<MarkdownView text={text} />);
     expect(actions.openMediaPreview).not.toHaveBeenCalled();
+    expect(actions.requestMediaPreviewUrl).not.toHaveBeenCalled();
     expect(container.querySelectorAll("img")).toHaveLength(1);
     expect(container.querySelector("img")?.src).toBe("https://example.org/demo.png");
     const links = within(container).getAllByRole("button");
@@ -580,5 +588,121 @@ describe("MarkdownView XSS 防护", () => {
     const table = container.querySelector("table");
     expect(table).not.toBeNull();
     expect(table?.parentElement?.getAttribute("data-overflow")).toBe("horizontal");
+  });
+});
+
+describe("assistant Markdown images", () => {
+  it("waits for a final message near the viewport and opens the viewer only on click", async () => {
+    let intersect!: IntersectionObserverCallback;
+    const observe = vi.fn();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          intersect = callback;
+        }
+        observe = observe;
+        disconnect = vi.fn();
+      },
+    );
+    const text = "![猫](file:///tmp/猫%20A.png) ![外网](https://example.com/photo.png)";
+    const view = (isPartial: boolean) => (
+      <MarkdownView text={text} assistantMessageId="a" isPartial={isPartial} />
+    );
+    actions.openMediaPreview.mockClear();
+    actions.requestMediaPreviewUrl.mockResolvedValue({
+      path: "/tmp/猫 A.png",
+      url: "/snapshot?variant=art",
+    });
+    const { container, rerender } = render(view(true));
+    expect(observe).not.toHaveBeenCalled();
+    rerender(view(false));
+    expect(observe).toHaveBeenCalledOnce();
+    expect(actions.requestMediaPreviewUrl).not.toHaveBeenCalled();
+    expect(container.querySelectorAll("img")).toHaveLength(1);
+    expect(container.querySelector("img")?.src).toBe("https://example.com/photo.png");
+    await act(async () =>
+      intersect(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      ),
+    );
+    const image = container.querySelector('img[alt="猫"]')!;
+    expect(image).toHaveAttribute("src", "/snapshot?variant=art");
+    fireEvent.load(image);
+    expect(image).toHaveClass("object-contain", "max-h-96");
+    expect(actions.openMediaPreview).not.toHaveBeenCalled();
+    fireEvent.click(image);
+    expect(actions.openMediaPreview).toHaveBeenCalledWith("/tmp/猫 A.png");
+    expect(actions.requestMediaPreviewUrl).toHaveBeenCalledOnce();
+  });
+
+  it("deduplicates prose, URI links, lists and inline code and excludes full images and fences", async () => {
+    const text = [
+      "文件 /tmp/a.png 和 file:///tmp/a.png，参见 [样例](file:///tmp/b%20c.png)",
+      "- `/tmp/a.png`、`old.png`、`dir/x.webp`",
+      "- [原图](/tmp/full.png) ![图](/tmp/full.png)",
+      "- [外部](https://example.org/foo.jpg) ![拒绝](file://remote/bad.png)",
+      "",
+      "~~~md",
+      "/tmp/ignored.jpg ![no](/tmp/example.png)",
+      "~~~",
+    ].join("\n");
+    actions.requestMediaPreviewUrl.mockImplementation(async (path: string) => {
+      if (path === "old.png") throw new Error("missing");
+      return { path, url: "/url/" + path };
+    });
+    const { container } = render(<MarkdownView assistantMessageId="a" text={text} />);
+    await waitFor(() => expect(container.querySelectorAll("img")).toHaveLength(4));
+    const paths = actions.requestMediaPreviewUrl.mock.calls.map(([p]) => p);
+    expect(paths.sort()).toEqual(
+      ["/tmp/a.png", "/tmp/b c.png", "old.png", "dir/x.webp", "/tmp/full.png"].sort(),
+    );
+    const strip = container.querySelector('[data-slot="assistant-image-strip"]')!;
+    expect(strip.querySelectorAll("img")).toHaveLength(3);
+    for (const image of strip.querySelectorAll("img")) fireEvent.load(image);
+    expect(within(container).getByRole("button", { name: "预览 /tmp/b c.png" })).toBeTruthy();
+    fireEvent.click(strip.querySelector("img")!);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/a.png");
+  });
+
+  it("hides failed probes, falls back to text and caps automatic image loads at twelve including in-place images", async () => {
+    const text = [
+      "![原图](a.png) ![不存在](missing.png)",
+      ...Array.from({ length: 16 }, (_, i) => "/tmp/art-" + i + ".png"),
+    ].join(" ");
+    actions.requestMediaPreviewUrl.mockImplementation(async (path: string) => {
+      if (path === "a.png" || path === "/tmp/art-0.png") return { path, url: "/broken" };
+      throw new Error("missing");
+    });
+    const { container } = render(<MarkdownView assistantMessageId="a" text={text} />);
+    await waitFor(() => expect(container.querySelectorAll("img")).toHaveLength(2));
+    expect(actions.requestMediaPreviewUrl).toHaveBeenCalledTimes(12);
+    expect(actions.requestMediaPreviewUrl).not.toHaveBeenCalledWith("/tmp/art-10.png");
+    for (const image of container.querySelectorAll("img")) fireEvent.error(image);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector('[data-slot="assistant-image-strip"]')).toBeNull();
+    const fallback = within(container).getByRole("button", { name: "预览 a.png" });
+    expect(fallback).toHaveTextContent("原图");
+    fireEvent.click(fallback);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("a.png");
+    expect(within(container).getByRole("button", { name: "预览 missing.png" })).toHaveTextContent(
+      "不存在",
+    );
+  });
+
+  it("does not treat file-shaped labels on external links as local paths", () => {
+    const text = "[`old.png`](https://example.org/guides) ![图](https://example.org/art.png)";
+    const { container } = render(<MarkdownView text={text} assistantMessageId="m" />);
+    expect(container.querySelector("img")?.src).toBe("https://example.org/art.png");
+    expect(actions.requestMediaPreviewUrl).not.toHaveBeenCalled();
+  });
+
+  it("does not probe partial, non-assistant or on-primary content", () => {
+    const text = "![图](/tmp/img.png) `pic.png` /path/old.png";
+    const { rerender } = render(<MarkdownView text={text} assistantMessageId="m" isPartial />);
+    rerender(<MarkdownView text={text} assistantMessageId="m" tone="on-primary" />);
+    rerender(<MarkdownView text={text} />);
+    expect(actions.requestMediaPreviewUrl).not.toHaveBeenCalled();
   });
 });

@@ -109,6 +109,42 @@ describe("terminal shell creation choices", () => {
   });
   afterEach(cleanup);
 
+  it("remembers terminal collapse across mobile remounts and isolates machines", () => {
+    useSessionStore.setState({
+      sessions: [
+        {
+          sessionId: "shell",
+          kind: "terminal",
+          mode: "pty",
+          state: "idle",
+          ptyOwner: "proxy-hosted",
+          provider: "claude",
+          cwd: "/",
+          lastActive: 1,
+        },
+      ],
+    });
+    const mount = () =>
+      render(
+        <MemoryRouter initialEntries={["/sessions"]}>
+          <TooltipProvider>
+            <SessionList layout="page" />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    const terminal = () => screen.getByRole("button", { name: /终端 · 1/ });
+    const initial = mount();
+    fireEvent.click(terminal());
+    initial.unmount();
+    mount();
+    expect(terminal()).toHaveAttribute("aria-expanded", "false");
+    act(() => useAppStore.setState({ selectedProxyId: "linux" }));
+    expect(terminal()).toHaveAttribute("aria-expanded", "true");
+    act(() => useAppStore.setState({ selectedProxyId: "windows" }));
+    expect(terminal()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(terminal());
+  });
+
   it.each([
     ["desktop", "powershell", "PowerShell 7"],
     ["desktop", "cmd", "CMD"],

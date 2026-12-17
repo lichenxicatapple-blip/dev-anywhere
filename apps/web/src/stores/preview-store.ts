@@ -95,8 +95,10 @@ function reduceAuthoritative(
   return result;
 }
 
+const EMPTY_WEB_PREVIEWS: readonly WebPreviewSummary[] = Object.freeze([]);
+
 export const selectWebPreviews = (state: PreviewStoreState): readonly WebPreviewSummary[] =>
-  state.authoritative?.previews ?? [];
+  state.authoritative?.previews ?? EMPTY_WEB_PREVIEWS;
 
 export const usePreviewStore = create<PreviewStoreState>()(
   devtools(

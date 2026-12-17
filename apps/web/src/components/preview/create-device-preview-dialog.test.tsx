@@ -658,4 +658,19 @@ describe("CreateDevicePreviewDialog", () => {
     });
     expect(createDevicePreview.mock.calls[1]?.[2]?.operationId).toBe(operationId);
   });
+
+  it("stays stable without infinite re-renders when the device preview store clears", () => {
+    const { baseElement, rerender } = render(
+      <CreateDevicePreviewDialog open platform="android" onOpenChange={vi.fn()} />,
+    );
+    expect(slot(baseElement, "device-preview-refresh").querySelector("svg")).toBeNull();
+    expect(slot(baseElement, "create-device-preview-submit").querySelector("svg")).toBeNull();
+
+    rerender(<CreateDevicePreviewDialog open={false} platform="android" onOpenChange={vi.fn()} />);
+    expect(() => {
+      act(() => {
+        useDevicePreviewStore.getState().clear();
+      });
+    }).not.toThrow();
+  });
 });

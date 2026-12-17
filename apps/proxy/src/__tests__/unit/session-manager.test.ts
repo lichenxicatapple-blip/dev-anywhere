@@ -43,6 +43,46 @@ describe("SessionManager", () => {
   });
 
   describe("active session layout", () => {
+    it("persists the two zones from a mixed 0.19.0 layout without losing pins on restart", () => {
+      const path = join(persistPath, "..", "session-layout.json");
+      const restart = () =>
+        new SessionManager({
+          persistPath,
+          sessionLayoutPath: path,
+          allowSessionRuntimeHandover: { terminal: true, worker: true },
+          isManagedSessionProcess: () => true,
+        });
+      const current = restart();
+      const flat = (sessionId: string) => ({ kind: "session", sessionId });
+      const group = (groupId: string) => ({ kind: "group", groupId });
+      const [a, b, c, d, e] = Array.from(
+        { length: 5 },
+        () => current.createSession("agent", "json", "codex", "/work", ALIVE_PID).id,
+      );
+      const groups = [
+        { groupId: "g", name: "置顶组", sessionIds: [c, a] },
+        { groupId: "h", name: "普通组", sessionIds: [e] },
+      ];
+      writeFileSync(
+        path,
+        JSON.stringify({
+          pinnedSessionIds: [b],
+          pinnedOrder: [flat(b), group("g")],
+          groups,
+          order: [flat(d), group("h")],
+        }),
+      );
+      const expected = {
+        pinnedSessionIds: [b],
+        pinnedOrder: [group("g"), flat(b)],
+        groups,
+        order: [group("h"), flat(d)],
+      };
+      expect(restart().sessionLayout.snapshot().layout).toEqual(expected);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(expected);
+      expect(restart().sessionLayout.snapshot().layout).toEqual(expected);
+    });
+
     it("persists singletons, excludes Shell, and protects live PTY membership across IPC loss and daemon restart", () => {
       const path = join(persistPath, "..", "session-layout.json");
       const restart = () =>

@@ -1,0 +1,370 @@
+/* Used only inside the opaque srcdoc. Do not import into the application's CSS. */
+:root {
+  color-scheme: light;
+  --background: #fff;
+  --foreground: #1a1c1f;
+  --popover: var(--background);
+  --primary: #1475ce;
+  --primary-foreground: #fff;
+  --secondary: #f5f6f7;
+  --muted-foreground: #636970;
+  --accent: #e5f2ff;
+  --destructive: #c22d29;
+  --blue: #2085e8;
+  --orange: #df5607;
+  --green: #008a3a;
+  --red: #df3232;
+  --purple: #924ff7;
+  --yellow: #e5ac00;
+  --viz-series-1: #339cff;
+  --viz-series-2: #f3883b;
+  --viz-series-3: #5dc977;
+  --viz-series-4: #eb77b1;
+  --viz-series-5: #9b79ec;
+  --viz-series-6: #3ab9b1;
+  --card: color-mix(in srgb, var(--foreground) 5%, var(--background));
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --secondary-foreground: var(--foreground);
+  --muted: color-mix(in srgb, var(--foreground) 9%, transparent);
+  --accent-foreground: var(--primary);
+  --border: color-mix(in srgb, var(--foreground) 15%, transparent);
+  --input: var(--border);
+  --ring: var(--primary);
+  --font-size-base: 14px;
+  --font-sans: ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, monospace;
+  font: var(--font-size-base)/1.5 var(--font-sans);
+  background: var(--background);
+  color: var(--foreground);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #252526;
+  --foreground: #f5f5f5;
+  --popover: #303031;
+  --primary: #83c3ff;
+  --primary-foreground: #151515;
+  --secondary: #363637;
+  --muted-foreground: #afb3bb;
+  --accent: #113d5a;
+  --destructive: #ff7773;
+  --blue: #69b8ff;
+  --orange: #ff894b;
+  --green: #40c977;
+  --red: #ff6764;
+  --purple: #ad7bf9;
+  --yellow: #ffd240;
+  --viz-series-1: #83c3ff;
+  --viz-series-2: #f59a56;
+  --viz-series-3: #74d58b;
+  --viz-series-4: #f08fc0;
+  --viz-series-5: #aa91ef;
+  --viz-series-6: #5acbc2;
+}
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+body {
+  display: flow-root;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+h1,
+h2,
+h3,
+p,
+figure {
+  margin: 0;
+}
+h1,
+h2,
+h3 {
+  font-weight: 600;
+  line-height: 1.25;
+}
+h1 {
+  font-size: 1.65rem;
+}
+h2 {
+  font-size: 1.4rem;
+}
+h3 {
+  font-size: 1.2rem;
+}
+hr {
+  border: none;
+  border-top: 1px solid var(--border);
+}
+a {
+  color: var(--primary);
+}
+img,
+video,
+canvas,
+svg {
+  max-width: 100%;
+}
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  color: inherit;
+  accent-color: var(--primary);
+}
+button,
+.btn,
+.cursor-interaction {
+  cursor: pointer;
+}
+:disabled,
+[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+.card,
+.btn,
+.viz-badge,
+.nav-pills,
+.nav-link,
+.form-control,
+.form-select {
+  border-radius: 9px;
+}
+.card,
+.viz-stat {
+  min-width: 0;
+  background: var(--card);
+  padding: 1rem;
+}
+.viz-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.75rem;
+}
+.viz-controls,
+.viz-row,
+.nav,
+.form-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.viz-controls > .form-label {
+  flex: 1 1 min(100%, 15rem);
+}
+.viz-stat-value {
+  font-size: 1.7rem;
+  font-weight: 500;
+}
+.viz-badge {
+  background: var(--accent);
+  color: var(--accent-foreground);
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  font-size: 12px;
+}
+.viz-stat-value,
+.tabular-nums,
+.table {
+  font-variant-numeric: tabular-nums;
+}
+.btn,
+.nav-link {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.42em 0.84em;
+  background: var(--secondary);
+  border: 1px solid var(--border);
+  font-weight: 500;
+  text-decoration: none;
+  line-height: 1.45;
+}
+.btn-ghost,
+.nav-link {
+  border-color: transparent;
+  background: transparent;
+}
+.btn:hover,
+.nav-link:hover {
+  background: var(--muted);
+}
+.btn-primary,
+.btn[aria-pressed="true"],
+.btn[aria-selected="true"],
+.btn.is-selected {
+  color: var(--primary-foreground);
+  background: var(--primary);
+  border-color: transparent;
+}
+.btn-block,
+.btn.viz-tile {
+  width: 100%;
+}
+.btn.viz-tile {
+  background: var(--card);
+  color: inherit;
+}
+.btn.viz-tile:is([aria-pressed="true"], [aria-selected="true"], .is-selected) {
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+.nav-pills {
+  width: fit-content;
+  max-width: 100%;
+  gap: 0.2em;
+  padding: 0.2em;
+  background: var(--muted);
+}
+.nav-justified {
+  width: 100%;
+}
+.nav-justified .nav-link {
+  flex: 1;
+}
+.nav-link.active,
+.nav-link[aria-selected="true"] {
+  background: var(--popover);
+  box-shadow: 0 1px 3px #0001;
+}
+[hidden] {
+  display: none !important;
+}
+.progress {
+  height: 0.55rem;
+  overflow: hidden;
+  border-radius: 1em;
+  background: var(--muted);
+}
+.progress-bar {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--primary);
+}
+.table-responsive {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.table th,
+.table td {
+  border-bottom: 1px solid var(--border);
+  padding: 0.6rem 0.5rem;
+}
+.table-sm th,
+.table-sm td {
+  padding: 0.3rem;
+}
+.text-small {
+  font-size: 12px;
+}
+.text-muted {
+  color: var(--muted-foreground);
+}
+.text-destructive {
+  color: var(--destructive);
+}
+.text-center {
+  text-align: center;
+}
+.text-end {
+  text-align: end;
+}
+.text-nowrap {
+  white-space: nowrap;
+}
+.form-label {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.form-control,
+.form-select,
+.form-range {
+  width: 100%;
+  min-width: 0;
+}
+.form-control,
+.form-select {
+  padding: 0.5rem 0.65rem;
+  background: var(--background);
+  border: 1px solid var(--input);
+}
+.form-control-color {
+  width: 3rem;
+  height: 2.5rem;
+  padding: 0.25rem;
+}
+.form-check-input {
+  width: 1.15em;
+  height: 1.15em;
+  margin: 0;
+}
+.form-switch input {
+  appearance: none;
+  width: 2.3em;
+  height: 1.3em;
+  padding: 0.15em;
+  background: var(--border);
+  border-radius: 1em;
+}
+.form-switch input:checked {
+  background: var(--primary);
+}
+.form-switch input::before {
+  content: "";
+  display: block;
+  background: var(--background);
+  width: 1em;
+  height: 1em;
+  border-radius: 50%;
+}
+.form-switch input:checked::before {
+  transform: translateX(1em);
+}
+.sr-only {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.tooltip {
+  position: fixed;
+  pointer-events: none;
+  z-index: 1000;
+  background: var(--foreground);
+  color: var(--background);
+  border-radius: 0.5rem;
+  padding: 0.3rem 0.55rem;
+  font-size: 12px;
+  max-width: min(85vw, 20rem);
+}
+@media (pointer: coarse) {
+  .btn,
+  .nav-link,
+  .form-check,
+  .form-select,
+  .form-control,
+  .form-range {
+    min-height: 44px;
+  }
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}

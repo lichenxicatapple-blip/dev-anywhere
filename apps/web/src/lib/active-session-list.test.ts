@@ -63,7 +63,8 @@ describe("active session projection", () => {
     expect(view.byId.has("end")).toBe(false);
     expect(view.layout.pinnedSessionIds).toEqual(["p"]);
     expect(view.layout.groups).toEqual(layout.groups);
-    expect(view.layout.order.slice(0, 2)).toEqual(layout.order);
+    expect(view.layout.order.slice(0, 2)).toEqual([layout.order[1], layout.order[0]]);
+    expect(view.ungroupedIds).toEqual(["p", "d", "lunch", "working", "pending", "failed", "busy"]);
     expect(view.membership.get("b")).toBe("g");
   });
 
@@ -77,7 +78,7 @@ describe("active session projection", () => {
       },
       { kind: "move_session", sessionId: "a", destination: { kind: "pinned", side: "after" } },
     ]);
-    expect(view.groups.get("g")?.sessionIds).toEqual(["b", "d", "c"]);
+    expect(view.layout.groups[0]?.sessionIds).toEqual(["b", "d", "c"]);
     expect(view.layout.pinnedSessionIds).toEqual(["p", "a"]);
     expect(layout.groups[0]?.sessionIds).toEqual(["b", "a", "c"]);
   });
@@ -110,9 +111,9 @@ describe("drop placement", () => {
     [0.25, "merge"],
     [0.749, "merge"],
     [0.75, "after"],
-  ] as const)("uses quarters for top-level sessions and headers at %s", (at, indicator) => {
-    for (const target of [flat, group])
-      expect(sessionDrop(source, target, at)?.indicator).toBe(indicator);
+  ] as const)("uses quarters only between ordinary ungrouped sessions at %s", (at, indicator) => {
+    expect(sessionDrop(source, flat, at)?.indicator).toBe(indicator);
+    expect(sessionDrop(source, group, at)?.indicator).toBe("merge");
   });
   it("merges at a flat target and appends on a header, never on its children or pinned rows", () => {
     expect(sessionDrop(source, flat, 0.5)?.action).toEqual({
@@ -138,50 +139,59 @@ describe("drop placement", () => {
       destination: { kind: "pinned" },
     });
     expect(sessionDrop(source, { kind: "gap", groupId: "g" }, 0)?.action).toMatchObject({
-      destination: { kind: "top", anchor: group, side: "after" },
+      destination: { kind: "group", groupId: "g", side: "after" },
     });
     expect(sessionDrop(source, { kind: "end" }, 0)?.action).toMatchObject({
       destination: { kind: "top", side: "after" },
     });
     expect(sessionDrop(source, source, 0.5)).toBeNull();
   });
-  it("moves a group across top-level and pinned blocks without nesting", () => {
+  it("ungroups and unpins into ordinary rows without merging, and pins at the front", () => {
+    for (const origin of [pinned, member]) {
+      expect(sessionDrop(origin, flat, 0.5)).toMatchObject({
+        indicator: "after",
+        action: { destination: { kind: "top", anchor: flat, side: "after" } },
+      });
+      expect(sessionDrop(origin, { kind: "divider" }, 0.2)?.action).toMatchObject({
+        destination: { kind: "top", side: "before" },
+      });
+    }
+    expect(sessionDrop(source, { kind: "pin" }, 0.8)?.action).toMatchObject({
+      destination: { kind: "pinned", side: "before" },
+    });
+    expect(sessionDrop(source, { ...group, pinned: true }, 0.01)?.action).toMatchObject({
+      destination: { kind: "group", groupId: "g", side: "after" },
+    });
+  });
+
+  it("moves groups only relative to other groups, snapping below the last one on all lower targets", () => {
     const other = { kind: "group", groupId: "other" } as const;
-    expect(sessionDrop(other, member, 0.5)?.action).toEqual({
-      kind: "move_group",
-      groupId: "other",
-      destination: { kind: "top", anchor: group, side: "after" },
-    });
-    expect(sessionDrop(other, flat, 0.4)?.action).toMatchObject({
-      kind: "move_group",
-      destination: { kind: "top", anchor: flat, side: "before" },
-    });
+    for (const row of [member, group]) {
+      expect(sessionDrop(other, row, 0.5)?.action).toEqual({
+        kind: "move_group",
+        groupId: "other",
+        destination: { kind: "top", anchor: group, side: "after" },
+      });
+      expect(sessionDrop(other, { ...row, pinned: true }, 0.2)?.action).toMatchObject({
+        destination: { kind: "pinned", anchor: group, side: "before" },
+      });
+    }
+    for (const row of [flat, pinned, { kind: "divider" }, { kind: "end" }] as const) {
+      expect(sessionDrop(other, row, 0.1)).toEqual({
+        indicator: "after",
+        action: {
+          kind: "move_group",
+          groupId: "other",
+          destination: { kind: "top", side: "after" },
+        },
+      });
+    }
     expect(sessionDrop(other, { kind: "pin" }, 0)).toEqual({
       indicator: "merge",
       action: {
         kind: "move_group",
         groupId: "other",
-        destination: { kind: "pinned", side: "after" },
-      },
-    });
-    expect(sessionDrop(other, pinned, 0.2)).toEqual({
-      indicator: "before",
-      action: {
-        kind: "move_group",
-        groupId: "other",
-        destination: {
-          kind: "pinned",
-          anchor: { kind: "session", sessionId: "p" },
-          side: "before",
-        },
-      },
-    });
-    expect(sessionDrop(source, { kind: "group", groupId: "g", pinned: true }, 0.1)).toEqual({
-      indicator: "before",
-      action: {
-        kind: "move_session",
-        sessionId: "s",
-        destination: { kind: "pinned", anchor: group, side: "before" },
+        destination: { kind: "pinned", side: "before" },
       },
     });
     expect(sessionDrop(other, other, 0.5)).toBeNull();

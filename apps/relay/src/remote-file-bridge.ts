@@ -38,6 +38,13 @@ const UPLOAD_WINDOW_BYTES = 1024 * 1024;
 type RemoteFileDisposition = "inline" | "download";
 type RemoteFileUploadKind = "clipboard_image" | "file";
 
+function isHtml(path: string, mimeType?: string) {
+  return (
+    /\.html?$/i.test(path) ||
+    /^\s*(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/i.test(mimeType ?? "")
+  );
+}
+
 interface RemoteFileAccess {
   imageBindingId?: string;
   clientId: string;
@@ -50,6 +57,7 @@ interface RemoteFileAccess {
 
 interface RemoteFileToken extends RemoteFileAccess {
   token: string;
+  html: boolean;
   allowArt: boolean;
   expiresAt: number;
 }
@@ -831,10 +839,11 @@ export class RemoteFileBridge {
     });
   }
 
-  private issueUrlToken(
-    access: RemoteFileAccess,
-    allowArt: boolean,
-  ): { url: string; previewUrl?: string; expiresAt: number } {
+  private issueUrlToken(access: RemoteFileAccess & { html: boolean; allowArt: boolean }): {
+    url: string;
+    previewUrl?: string;
+    expiresAt: number;
+  } {
     if (access.imageBindingId) {
       // Explicit opens re-stat on every click, including Blob cache hits.
       // Bound outstanding capabilities without disturbing unrelated downloads.
@@ -848,9 +857,9 @@ export class RemoteFileBridge {
     }
     const token = nanoid(32);
     const expiresAt = Date.now() + REMOTE_FILE_TOKEN_TTL_MS;
-    this.tokens.set(token, { ...access, token, expiresAt, allowArt });
+    this.tokens.set(token, { ...access, token, expiresAt });
     const url = `/api/remote-files/${token}`;
-    return { url, expiresAt, ...(allowArt && { previewUrl: url + "?variant=art" }) };
+    return { url, expiresAt, ...(access.allowArt && { previewUrl: url + "?variant=art" }) };
   }
 
   handleUrlMetadataResponse(
@@ -880,11 +889,12 @@ export class RemoteFileBridge {
       return;
     }
 
+    const html = isHtml(msg.path, msg.mimeType) || isHtml(pending.path);
     if (
       pending.version &&
       (pending.version.size !== msg.size ||
         pending.version.mtimeMs !== msg.mtimeMs ||
-        (pending.imageBindingId && pending.path !== msg.path))
+        ((pending.imageBindingId || html) && pending.path !== msg.path))
     ) {
       pending.resolve({
         success: false,
@@ -900,6 +910,7 @@ export class RemoteFileBridge {
     let version = pending.version;
     if (imageBindingId) {
       if (
+        html ||
         disposition !== "inline" ||
         !this.currentBinding(pending) ||
         msg.sessionId !== sessionId ||
@@ -911,11 +922,25 @@ export class RemoteFileBridge {
         return;
       }
       version = { size: msg.size, mtimeMs: msg.mtimeMs };
+    } else if (html) {
+      if (msg.sessionId !== sessionId || msg.size === undefined || msg.mtimeMs === undefined) {
+        pending.resolve({ success: false, path, error: "HTML 文件元数据无效" });
+        return;
+      }
+      // An embedded fragment is cached by this exact version, even on a cold Relay GET.
+      version = { size: msg.size, mtimeMs: msg.mtimeMs };
     }
-    const urls = this.issueUrlToken(
-      { clientId, proxyId, sessionId, disposition, imageBindingId, path, version },
-      !!imageBindingId && !!version && canPreviewImageAsWebp(msg.mimeType, version.size),
-    );
+    const urls = this.issueUrlToken({
+      clientId,
+      proxyId,
+      sessionId,
+      disposition: html ? "download" : disposition,
+      imageBindingId,
+      path,
+      version,
+      html,
+      allowArt: !!imageBindingId && !!version && canPreviewImageAsWebp(msg.mimeType, version.size),
+    });
     pending.resolve({
       success: true,
       path,
@@ -1026,6 +1051,15 @@ export class RemoteFileBridge {
       return;
     }
     try {
+      if (
+        pending.token.html &&
+        (msg.sessionId !== pending.token.sessionId ||
+          msg.path !== pending.token.path ||
+          (msg.statusCode === 200 && msg.size !== pending.token.version?.size))
+      ) {
+        this.failStream(pending.streamId, 502, "HTML 响应与请求不匹配");
+        return;
+      }
       if (pending.token.imageBindingId) {
         const representation = msg.actualRepresentation;
         if (
@@ -1052,6 +1086,16 @@ export class RemoteFileBridge {
       if (msg.statusCode === 206 && msg.contentRange) {
         pending.res.setHeader("Content-Range", msg.contentRange);
       }
+      // Never serve an executable document on the Relay origin, even if the
+      // stream MIME differs from metadata or the client requested inline.
+      const html =
+        pending.token.html || isHtml(msg.path ?? "", msg.mimeType) || isHtml(msg.fileName ?? "");
+      if (html) {
+        pending.res.setHeader(
+          "Content-Security-Policy",
+          "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        );
+      }
       pending.res.setHeader("Content-Type", msg.mimeType ?? "application/octet-stream");
       pending.res.setHeader("Cache-Control", "no-store");
       pending.res.setHeader("X-Content-Type-Options", "nosniff");
@@ -1060,7 +1104,10 @@ export class RemoteFileBridge {
       }
       pending.res.setHeader(
         "Content-Disposition",
-        encodeContentDisposition(pending.token.disposition, msg.fileName ?? "download"),
+        encodeContentDisposition(
+          html ? "download" : pending.token.disposition,
+          msg.fileName ?? "download",
+        ),
       );
       pending.res.flushHeaders();
       pending.headersSent = true;
