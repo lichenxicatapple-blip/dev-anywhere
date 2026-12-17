@@ -349,6 +349,15 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   const follow = usePtyFollowState();
   const traceEnabled = usePtyScrollTraceEnabled();
   const { openMediaPreview } = useMediaPreview();
+  const openMediaPreviewRef = useRef(openMediaPreview);
+  useLayoutEffect(() => {
+    openMediaPreviewRef.current = openMediaPreview;
+  }, [openMediaPreview]);
+  // Keep xterm and selection handlers stable across Relay reconnects when
+  // MediaPreviewHost rotates its binding-scoped window manager.
+  const openPtyMediaPreview = useCallback((path: string, fallbackPath?: string) => {
+    openMediaPreviewRef.current(path, fallbackPath);
+  }, []);
 
   // === 私有 ref（仅供 hook 内部使用，不暴露给 JSX）===
   const terminalRef = useRef<Terminal | null>(null);
@@ -752,7 +761,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     onTap: handlePtyTap,
     isTapCandidate: isPtyTapCandidate,
     onDownloadPath: downloadPtyPath,
-    onPreviewPath: openMediaPreview,
+    onPreviewPath: openPtyMediaPreview,
   });
   const clearManagedPtySelection = selection.clearManagedPtySelection;
   const clearPtySelection = selection.clearPtySelection;
@@ -954,7 +963,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           refreshProjectedSearchSelection();
         });
         setFindReady(true);
-        const mediaLinkRegistration = registerMediaPreviewLinkProvider(xterm, openMediaPreview);
+        const mediaLinkRegistration = registerMediaPreviewLinkProvider(xterm, openPtyMediaPreview);
         mediaLinkDispose = mediaLinkRegistration.dispose;
         registerPtyLinkProvider(sessionId, "image-preview", mediaLinkRegistration.provider);
         const fileDownloadLinkRegistration = registerFileDownloadLinkProvider(
@@ -1207,7 +1216,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     getPtyPlainEnterBehavior,
     isPtyPhysicalKeyboardMode,
     downloadPtyPath,
-    openMediaPreview,
+    openPtyMediaPreview,
     suppressPtyFocus,
     scheduleRawInputFollow,
     scheduleResumeRestore,
