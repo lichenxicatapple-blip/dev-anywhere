@@ -1,7 +1,22 @@
 import type { FileHandle } from "node:fs/promises";
 import { crc32 } from "node:zlib";
-import sharp from "sharp";
 import { canPreviewImageAsWebp, isUsefulImagePreview } from "@dev-anywhere/shared";
+
+type SharpFactory = typeof import("sharp");
+let sharpPromise: Promise<SharpFactory> | undefined;
+
+function loadSharp(): Promise<SharpFactory> {
+  if (!sharpPromise) {
+    sharpPromise = import("sharp").then(
+      (mod) => mod.default,
+      (error) => {
+        sharpPromise = undefined;
+        throw error;
+      },
+    );
+  }
+  return sharpPromise;
+}
 
 const MAX_PIXELS = 16 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
@@ -107,6 +122,8 @@ export async function encodeImagePreview(
     }
     if (!(mimeType === "image/png" ? staticPng(data) : singleJpeg(data))) return;
     try {
+      const sharp = await loadSharp();
+      signal.throwIfAborted();
       const image = sharp(data, { limitInputPixels: MAX_PIXELS, failOn: "warning" });
       const meta = await image.metadata();
       signal.throwIfAborted();
