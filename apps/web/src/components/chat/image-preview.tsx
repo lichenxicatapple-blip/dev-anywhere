@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ClipboardCopy,
   Copy,
@@ -121,12 +121,21 @@ export function ImagePreviewContent({
     return () => resizeObserver.disconnect();
   }, [state.status]);
 
-  // Fit only on first display and actual geometry changes. A same-size source
-  // promotion must not interrupt a wheel/pinch gesture or a running pan.
+  // Fit only on first display and actual geometry changes. Run in useEffect so
+  // child TransformComponent.init, TransformWrapper.update (minScale), and
+  // ImagePreviewZoomControls's onChange subscription are all active first.
   const layout = useRef<(ImagePreviewSize & { src: string; fit: number }) | null>(null);
-  useLayoutEffect(() => {
+  useEffect(() => {
     const transform = transformRef.current;
-    if (!imageLoaded || !transform || !stageSize || !stageSize.width || !stageSize.height) {
+    if (
+      !imageLoaded ||
+      !transform ||
+      !transform.instance.wrapperComponent ||
+      !transform.instance.contentComponent ||
+      !stageSize ||
+      !stageSize.width ||
+      !stageSize.height
+    ) {
       layout.current = null;
       return;
     }
