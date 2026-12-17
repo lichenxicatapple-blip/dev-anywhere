@@ -246,6 +246,58 @@ describe("PreviewWorkerClient real local IPC", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
+  it("writes the exact preview4 identity before the first input on a separate local socket", async () => {
+    const path = await endpoint();
+    const streams: PreviewWorkerMessage[][] = [];
+    const errors: Error[] = [];
+    await listen(path, (socket) => {
+      const messages: PreviewWorkerMessage[] = [];
+      streams.push(messages);
+      readPreviewWorkerMessages(
+        socket,
+        (message) => {
+          messages.push(message);
+          if (message.type === "serve_preview_hello") writePreviewWorkerMessage(socket, HELLO);
+        },
+        (error) => errors.push(error),
+      );
+    });
+    const attachment = new PreviewWorkerClient({
+      relay: { ...RELAY, supportsDirectPreview: true },
+      socketPath: path,
+      profile: PROFILE,
+      send: vi.fn(),
+      spawn: vi.fn(),
+    });
+    clients.push(attachment);
+    const identity = { clientId: "viewer", scope: SCOPE, leaseId: "lease", peerId: "peer" };
+    const input = { type: "serve_preview_input" as const, ...identity };
+    expect(attachment.openDirectChannel(input)).toBeUndefined();
+    attachment.register("connection");
+    const quality = {
+      type: "device_preview_quality" as const,
+      leaseId: "lease",
+      scope: SCOPE,
+      quality: "smooth" as const,
+    };
+    await attachment.handle(quality);
+    const source = track(attachment.openDirectChannel(input)!);
+    const event = {
+      type: "serve_preview_input_event",
+      event: { inputSeq: 1, grantEpoch: 2, input: { kind: "button", button: "home" } },
+    } as const;
+    writePreviewWorkerMessage(source, event);
+    await vi.waitFor(() => expect(streams[1]).toHaveLength(2));
+    expect(streams[0]).toMatchObject([
+      { type: "serve_preview_hello", protocolVersion: 2 },
+      { type: "preview_worker_configure", relay: { connectionId: "connection" } },
+      { type: "preview_worker_request", message: quality },
+    ]);
+    expect(streams[1]).toEqual([{ ...input, connectionId: "connection" }, event]);
+    attachment.disconnectRelay();
+    expect(attachment.openDirectChannel(input)).toBeUndefined();
+    expect(errors).toEqual([]);
+  });
   it("drops a request waiting for hello when the Relay attachment generation changes", async () => {
     const path = await endpoint();
     const host = await worker(path, { automaticHello: false });

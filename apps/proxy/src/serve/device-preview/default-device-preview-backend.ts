@@ -1,4 +1,6 @@
+import { DEVICE_PREVIEW_FRAME_MAX_BYTES } from "@dev-anywhere/shared";
 import type {
+  DevicePreviewStreamFormat,
   DevicePreviewCapability,
   DevicePreviewInput,
   DevicePreviewTarget,
@@ -17,15 +19,27 @@ import {
 } from "./ios-adapter.js";
 import type { DevicePreviewBackend, DevicePreviewFrame } from "./types.js";
 
-const FRAME_WIDTH = 720;
-const STANDARD_JPEG_OPTIONS = { quality: 70 };
-// Keep the same quantised coefficients and chroma sampling. Progressive scan optimisation
-// reduces transport bytes without changing the decoded pixels.
-const HIGH_FRAME_RATE_JPEG_OPTIONS = {
-  ...STANDARD_JPEG_OPTIONS,
-  optimiseScans: true,
-  optimiseCoding: true,
-};
+import { IOS_ENCODERS, type CaptureProfile } from "./capture-profile.js";
+import { IosH264Stream } from "./ios-h264.js";
+
+// idb has already scaled and compressed the JPEG. Re-encode only when the
+// actual result exceeds the wire limit, preserving resolution where possible.
+async function boundedJpeg(jpeg: Buffer, profile: CaptureProfile) {
+  const image = sharp(jpeg, { limitInputPixels: 32_768 * 32_768 });
+  const { width, height } = await image.metadata();
+  if (jpeg.length <= DEVICE_PREVIEW_FRAME_MAX_BYTES && Math.max(width, height) <= 3072)
+    return { data: jpeg, info: { width, height } };
+  const quality = Math.round(IOS_ENCODERS[profile.tier].compressionQuality * 100);
+  for (const edge of [3072, 2048, 1280]) {
+    const output = await image
+      .clone()
+      .resize({ width: edge, height: edge, fit: "inside", withoutEnlargement: true })
+      .jpeg({ quality, optimiseCoding: true })
+      .toBuffer({ resolveWithObject: true });
+    if (output.data.length <= DEVICE_PREVIEW_FRAME_MAX_BYTES) return output;
+  }
+  throw new Error("iOS 模拟器画面超过传输大小限制");
+}
 
 interface IosRuntimeTarget {
   platform: "ios";
@@ -34,8 +48,8 @@ interface IosRuntimeTarget {
 }
 
 interface ActiveIosCaptureBinding {
-  signal: AbortSignal;
-  highFrameRate: boolean;
+  outputs: Map<DevicePreviewStreamFormat, AbortSignal>;
+  profile: CaptureProfile;
   nativeId: string;
   adapter: IosSimulatorAdapter;
 }
@@ -203,6 +217,13 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
       ((adapterOptions) => new ScrcpyVideoAdapter(adapterOptions));
   }
 
+  streamFormat(
+    target: DevicePreviewTarget,
+    requested: DevicePreviewStreamFormat,
+  ): DevicePreviewStreamFormat {
+    return target.platform === "android" ? "h264_annex_b" : requested;
+  }
+
   isPreparingTargetTool(targetId: string): boolean {
     return targetId.startsWith("ios:") && !hasManagedIdbCompanion();
   }
@@ -311,6 +332,7 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     targetId: string,
     signal: AbortSignal,
     onFrame: (frame: DevicePreviewFrame) => void | Promise<void>,
+    options: CaptureProfile & { format: DevicePreviewStreamFormat },
   ): Promise<void> {
     const runtime = this.runtimeTargets.get(targetId);
     if (!runtime) throw new Error("模拟器没有运行");
@@ -332,6 +354,8 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
             });
           },
           runtime.transportId,
+          options.fps > 30 ? 60 : 30,
+          options.tier,
         );
       } finally {
         if (this.activeAndroidCaptures.get(targetId) === binding) {
@@ -341,48 +365,69 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
       return;
     }
 
-    const previousCapture = this.activeIosCaptures.get(targetId);
-    if (previousCapture && !previousCapture.signal.aborted) {
-      throw new Error("该 iOS 模拟器画面已在采集中");
-    }
-    const binding: ActiveIosCaptureBinding = {
-      signal,
-      highFrameRate: false,
-      nativeId: runtime.nativeId,
-      adapter: runtime.adapter,
-    };
-    this.retainIosAdapter(runtime.adapter);
+    const { format } = options;
+    const active = this.activeIosCaptures.get(targetId);
+    const binding =
+      active && [...active.outputs.values()].some((output) => !output.aborted)
+        ? active
+        : {
+            outputs: new Map<DevicePreviewStreamFormat, AbortSignal>(),
+            profile: { fps: options.fps, tier: options.tier },
+            nativeId: runtime.nativeId,
+            adapter: runtime.adapter,
+          };
+    const previous = binding.outputs.get(format);
+    if (previous && !previous.aborted) throw new Error("该 iOS 模拟器画面已在采集中");
+    const { adapter, nativeId } = binding;
+    this.retainIosAdapter(adapter);
+    binding.outputs.set(format, signal);
     this.activeIosCaptures.set(targetId, binding);
+    const h264 =
+      format === "h264_annex_b"
+        ? new IosH264Stream((width, height) => adapter.updateFrameSize(nativeId, width, height))
+        : undefined;
     try {
-      for await (const jpeg of runtime.adapter.streamMjpeg({ udid: runtime.nativeId, signal })) {
+      for await (const data of adapter.streamVideo({
+        udid: nativeId,
+        signal,
+        profile: binding.profile,
+        format,
+      })) {
         throwIfAborted(signal);
-        // idb composites the live image in the interface orientation, which may differ from the
-        // simulator's physical orientation (for example, an app can remain portrait-locked).
-        const { data, info } = await sharp(jpeg, { limitInputPixels: 32_768 * 32_768 })
-          .resize({ width: FRAME_WIDTH, withoutEnlargement: true })
-          .jpeg(binding.highFrameRate ? HIGH_FRAME_RATE_JPEG_OPTIONS : STANDARD_JPEG_OPTIONS)
-          .toBuffer({ resolveWithObject: true });
-        throwIfAborted(signal);
-        runtime.adapter.updateFrameSize(runtime.nativeId, info.width, info.height);
-        await onFrame({ format: "jpeg", jpeg: data });
+        if (h264) {
+          for (const packet of h264.parse(data, binding.profile.fps)) {
+            throwIfAborted(signal);
+            await onFrame(packet);
+          }
+        } else {
+          const frame = await boundedJpeg(data, binding.profile);
+          throwIfAborted(signal);
+          if (!binding.outputs.has("h264_annex_b"))
+            adapter.updateFrameSize(nativeId, frame.info.width, frame.info.height);
+          await onFrame({ format: "jpeg", jpeg: frame.data });
+        }
       }
     } finally {
-      if (this.activeIosCaptures.get(targetId) === binding) {
+      if (binding.outputs.get(format) === signal) binding.outputs.delete(format);
+      if (!binding.outputs.size && this.activeIosCaptures.get(targetId) === binding)
         this.activeIosCaptures.delete(targetId);
-      }
-      this.releaseIosAdapter(runtime.adapter);
+      this.releaseIosAdapter(adapter);
     }
   }
 
-  async setJpegCaptureFrameRate(targetId: string, fps: number): Promise<void> {
+  async setIosCaptureProfile(targetId: string, profile: CaptureProfile): Promise<void> {
     const capture = this.activeIosCaptures.get(targetId);
-    if (capture) {
-      await capture.adapter.setCaptureFrameRate(capture.nativeId, fps);
-      capture.highFrameRate = fps > 15;
-    }
+    if (!capture) throw new Error("iOS 模拟器画面尚未开始采集");
+    await capture.adapter.setCaptureProfile(capture.nativeId, profile);
+    capture.profile = profile;
   }
 
   async requestKeyframe(targetId: string): Promise<void> {
+    const ios = this.activeIosCaptures.get(targetId);
+    if (ios) {
+      ios.adapter.requestKeyframe(ios.nativeId);
+      return;
+    }
     const capture = this.activeAndroidCaptures.get(targetId);
     if (!capture) throw new Error("Android 模拟器画面尚未开始采集");
     await capture.videoAdapter.requestVideoReset(capture.nativeId);
@@ -424,6 +469,11 @@ export class DefaultDevicePreviewBackend implements DevicePreviewBackend {
     } finally {
       this.releaseIosAdapter(runtime.adapter);
     }
+  }
+
+  isTouchActive(targetId: string): boolean | undefined {
+    const capture = this.activeIosCaptures.get(targetId);
+    return capture?.adapter.isTouchActive(capture.nativeId);
   }
 
   async releaseInput(targetId: string): Promise<void> {

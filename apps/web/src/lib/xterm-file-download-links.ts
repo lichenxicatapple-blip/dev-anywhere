@@ -1,5 +1,5 @@
 import type { ILink, ILinkProvider, Terminal } from "@xterm/xterm";
-import { extractFileDownloadPaths } from "./file-download-path";
+import { findFileDownloadPathMatches as matchPaths } from "./file-download-path";
 import { getMediaPreviewKind } from "./media-preview-path";
 import { clearPathHoverSegments, createPathLinkHover } from "./xterm-path-link-hover";
 import {
@@ -13,7 +13,7 @@ import {
 const DUPLICATE_ACTIVATION_WINDOW_MS = 750;
 
 export function findFileDownloadPathMatches(line: string): XtermPathMatch[] {
-  return findXtermPathMatches(line, extractFileDownloadPaths);
+  return findXtermPathMatches(line, matchPaths);
 }
 
 export function findFileDownloadPathMatchesInWrappedBuffer(
@@ -23,7 +23,7 @@ export function findFileDownloadPathMatchesInWrappedBuffer(
   return findXtermPathMatchesInWrappedBuffer(
     terminal,
     bufferLineNumber,
-    extractFileDownloadPaths,
+    matchPaths,
     (path) => getMediaPreviewKind(path) === null,
   );
 }

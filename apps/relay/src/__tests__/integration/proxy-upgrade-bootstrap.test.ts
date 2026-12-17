@@ -169,12 +169,13 @@ describe("Proxy upgrade bootstrap", () => {
   );
 
   it.each([
-    [1, "proxy_outdated"],
-    [2, "proxy_outdated"],
-    [RELAY_CONTROL_PROTOCOL_VERSION + 1, "relay_outdated"],
+    [1, "proxy_outdated", "0.10.0"],
+    [2, "proxy_outdated", "0.18.3"],
+    [3, "proxy_outdated", "0.18.4"],
+    [RELAY_CONTROL_PROTOCOL_VERSION + 1, "relay_outdated", "0.19.0"],
   ] as const)(
     "rejects Proxy protocol %i with %s before routing business traffic",
-    async (protocolVersion, reason) => {
+    async (protocolVersion, reason, proxyVersion) => {
       const proxy = connectProxy();
       await waitForOpen(proxy);
       const messages: string[] = [];
@@ -188,7 +189,7 @@ describe("Proxy upgrade bootstrap", () => {
           type: "proxy_register",
           protocolVersion,
           proxyId: "incompatible-proxy",
-          proxyVersion: protocolVersion === 2 ? "0.18.3" : "0.10.0",
+          proxyVersion,
         }),
       );
 

@@ -39,7 +39,12 @@ function createPlayer() {
     drawImage,
     clearRect,
   } as unknown as CanvasRenderingContext2D);
-  const options = { onSize: vi.fn(), onStart: vi.fn(), onError: vi.fn() };
+  const options = {
+    onSize: vi.fn(),
+    onStart: vi.fn(),
+    onError: vi.fn(),
+    onResyncRequired: vi.fn(),
+  };
   const player = new DevicePreviewWebCodecsPlayer(canvas, options);
   return { player, options, clearRect, drawImage };
 }
@@ -107,6 +112,29 @@ describe("DevicePreviewWebCodecsPlayer", () => {
     player.destroy();
   });
 
+  it("keeps the prior pixels through a scale change and ignores output from a retired generation", () => {
+    const { player, drawImage, clearRect, options } = createPlayer();
+    player.feed(configuration());
+    player.feed(frame(true));
+    const first = MockDecoder.instances[0]!;
+    first.init.output(decodedFrame(904, 1966).frame);
+    player.feed(configuration());
+    player.feed(frame(true));
+    expect(MockDecoder.instances).toHaveLength(1);
+    const replacement = parameterSets.slice();
+    replacement[7] = 0x34;
+    player.feed(configuration(replacement));
+    first.init.output(decodedFrame(904, 1966).frame);
+    expect(clearRect).not.toHaveBeenCalled();
+    expect(drawImage).toHaveBeenCalledOnce();
+    player.feed(frame(true));
+    MockDecoder.instances[1]!.init.output(decodedFrame(2622, 1206).frame);
+    expect(options.onSize).toHaveBeenLastCalledWith({ width: 2622, height: 1206 });
+    expect(options.onStart).toHaveBeenCalledOnce();
+    expect(clearRect).not.toHaveBeenCalled();
+    player.destroy();
+  });
+
   it("erases the revoked lease's pixels and rejects late output on the same canvas", () => {
     const { player, drawImage, clearRect } = createPlayer();
     player.feed(configuration());
@@ -122,7 +150,7 @@ describe("DevicePreviewWebCodecsPlayer", () => {
   });
 
   it("drops an overloaded decoder and resumes at the next IDR without replaying its old output", () => {
-    const { player, drawImage } = createPlayer();
+    const { player, drawImage, options } = createPlayer();
     player.feed(configuration());
     player.feed(frame(true));
     const decoder = MockDecoder.instances[0]!;
@@ -131,6 +159,8 @@ describe("DevicePreviewWebCodecsPlayer", () => {
     expect(decoder.close).toHaveBeenCalledOnce();
     player.feed(frame(false));
     expect(MockDecoder.instances).toHaveLength(1);
+    expect(options.onResyncRequired).toHaveBeenCalledOnce();
+    expect(options.onError).not.toHaveBeenCalled();
     player.feed(frame(true));
     expect(MockDecoder.instances).toHaveLength(2);
     const late = decodedFrame();
@@ -139,6 +169,33 @@ describe("DevicePreviewWebCodecsPlayer", () => {
     expect(drawImage).not.toHaveBeenCalled();
     player.destroy();
   });
+
+  it.each(["age", "bytes"])(
+    "requests a new GOP on compressed packet %s overload and can use an immediately available keyframe",
+    (reason) => {
+      vi.useFakeTimers();
+      const { player, options } = createPlayer();
+      try {
+        player.feed(configuration());
+        player.feed(frame(true));
+        const decoder = MockDecoder.instances[0]!;
+        decoder.decodeQueueSize = 1;
+        if (reason === "age") vi.advanceTimersByTime(151);
+        const delta = frame(false);
+        if (reason === "bytes") delta.data = new Uint8Array(2 * 1024 * 1024);
+        player.feed(delta);
+        expect(options.onResyncRequired).toHaveBeenCalledOnce();
+        player.feed(frame(true));
+        MockDecoder.instances[1]!.decodeQueueSize = 6;
+        player.feed(frame(true));
+        expect(MockDecoder.instances).toHaveLength(3);
+        expect(options.onResyncRequired).toHaveBeenCalledOnce();
+      } finally {
+        player.destroy();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("reports decoder failures and ignores late callbacks so the caller can switch players", () => {
     const { player, options } = createPlayer();

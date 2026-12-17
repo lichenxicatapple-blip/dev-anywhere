@@ -4,11 +4,19 @@ import {
   type ControlErrorCode as ControlErrorCodeType,
   type DevicePreviewCapability,
   type DevicePreviewInput,
+  type ControlMessage,
+  type DevicePreviewQuality,
   type DevicePreviewStreamFormat,
   type DevicePreviewSummary,
   type DevicePreviewTarget,
   type PreviewScope,
 } from "@dev-anywhere/shared";
+import {
+  viewerProfile,
+  mergeProfiles,
+  sameProfile,
+  type CaptureProfile,
+} from "./capture-profile.js";
 import { nanoid } from "nanoid";
 import { serviceLogger } from "../../common/logger.js";
 import {
@@ -31,20 +39,31 @@ const MAX_DEVICE_PREVIEWS = 16;
 const MAX_DEVICE_VIEWERS = 8;
 const INPUT_RESULT_CACHE_SIZE = 64;
 const MAX_OUTSTANDING_INPUTS_PER_LEASE = 32;
+const MAX_INPUTS_PER_SECOND = 120;
 const DEFAULT_MAX_FPS = 15;
 const MIN_MAX_FPS = 1;
-const MAX_MAX_FPS = 30;
+const MAX_MAX_FPS = 60;
+const DIRECT_ATTACH_GRACE_MS = 1_200;
+const EARLY_DIRECT_CHANNEL_MS = 2_500;
+const DIRECT_CONGESTION_MS = 3_000;
+const DIRECT_SLOW_CREDIT_MS = 200;
+const DIRECT_CONGESTION_GAP_MS = 1_250;
 const DEFAULT_JPEG_BYTES_PER_SECOND = 200_000;
 const MAX_JPEG_BYTES_PER_SECOND = 340_000;
 const MAX_JPEG_PACING_INTERVAL_MS = 1_000;
-const JPEG_CAPTURE_RETRY_MS = 1_000;
+const DIRECT_RECOVERY_MS = 8_000;
+const PROFILE_RETRY_MS = 1_000;
+const QUALITY_DEBOUNCE_MS = 140;
 const MAX_H264_QUEUE_PACKETS = 4;
+const MAX_H264_QUEUE_BYTES = 512 * 1024;
+const MAX_H264_QUEUE_AGE_MS = 150;
 const H264_KEYFRAME_REQUEST_COOLDOWN_MS = 500;
 const H264_KEYFRAME_RESPONSE_TIMEOUT_MS = 2_500;
 const MAX_H264_KEYFRAME_REQUEST_ATTEMPTS = 2;
 const MAX_PUBLIC_ERROR_LENGTH = 1_024;
 
 interface PreviewRecord {
+  grantEpoch?: number;
   summary: DevicePreviewSummary;
 }
 
@@ -58,18 +77,34 @@ interface Viewer {
   directMaxFps: number;
   paused: boolean;
   relayPaused: boolean;
-  owner?: { clientId: string; scope: PreviewScope };
+  owner?: { clientId: string; scope: PreviewScope; peerId?: string };
+  waitForDirect?: NodeJS.Timeout;
+  confirmedDirect?: DirectPreviewTransport;
   direct?: DirectPreviewTransport;
   pendingDirect?: DirectPreviewTransport;
   stopped: boolean;
-  sending: boolean;
+  sending?: symbol;
   frameSequence: number;
   nextJpegFrameAt: number;
+  waitingForCreditAt?: number;
+  congestion?: { first: number; last: number; limited: boolean };
   pendingFrame?: DevicePreviewJpegFrame;
-  h264Queue: DevicePreviewH264Packet[];
+  h264Queue: { packet: DevicePreviewH264Packet; queuedAt: number }[];
+  keyframeSequence?: number;
   needsKeyframe: boolean;
   sendTimer?: NodeJS.Timeout;
+  quality: DevicePreviewQuality;
   inputAbort: AbortController;
+  inputChannel?: { close(): void };
+}
+
+interface EarlyChannel {
+  leaseId: string;
+  peerId: string;
+  clientId: string;
+  scope: PreviewScope;
+  transport: DirectPreviewTransport;
+  timer: NodeJS.Timeout;
 }
 
 interface CaptureGroup {
@@ -77,9 +112,13 @@ interface CaptureGroup {
   androidBootId?: string;
   viewers: Set<string>;
   abort: AbortController;
-  task: Promise<void>;
+  platform: "ios" | "android";
+  profile: CaptureProfile;
+  tuning?: { next: CaptureProfile; timer: NodeJS.Timeout };
+  retryAfter?: number;
+  outputs: Map<DevicePreviewStreamFormat, { encoder: AbortController; task: Promise<void> }>;
+  switching?: AbortController;
   latestFrame?: DevicePreviewJpegFrame;
-  jpegCaptureRate?: { fps: number; retryAfter?: number };
   h264Configuration?: DevicePreviewH264Packet;
   keyframeRequestInFlight: boolean;
   keyframeRequestGeneration: number;
@@ -90,6 +129,9 @@ interface CaptureGroup {
 }
 
 interface PendingStreamStart {
+  directPeerId?: string;
+  scope?: PreviewScope;
+  quality: DevicePreviewQuality;
   streamId: string;
   leaseId: string;
   previewId: string;
@@ -98,9 +140,13 @@ interface PendingStreamStart {
 }
 
 interface LeaseInputState {
+  grantEpoch: number;
+  recent: number[];
+  lastTouchChannel?: Viewer["inputChannel"];
   highestSequence: number;
   results: Map<number, Promise<void>>;
   pendingSequences: Set<number>;
+  queuedMove?: { update: (input: DevicePreviewInput) => void; execution: Promise<void> };
 }
 
 interface ActiveTouchState {
@@ -154,24 +200,6 @@ function validateInputSequence(value: number): void {
   }
 }
 
-function expectedFormat(platform: DevicePreviewTarget["platform"]): DevicePreviewStreamFormat {
-  return platform === "android" ? "h264_annex_b" : "jpeg";
-}
-
-function validateStreamProfile(
-  input: DevicePreviewStreamStart,
-  platform: DevicePreviewTarget["platform"],
-): DevicePreviewStreamFormat {
-  const expected = expectedFormat(platform);
-  const format = input.format;
-  if (format !== expected) {
-    throw new DevicePreviewOperationError(
-      platform === "android" ? "Android 模拟器画面仅支持 H.264" : "iOS 模拟器画面仅支持 JPEG",
-    );
-  }
-  return format;
-}
-
 export class DevicePreviewManager {
   readonly epoch = nanoid();
   private revision = 0;
@@ -184,7 +212,9 @@ export class DevicePreviewManager {
   private readonly pendingStarts = new Map<string, PendingStreamStart>();
   private readonly viewers = new Map<string, Viewer>();
   private readonly leaseViewers = new Map<string, Viewer>();
+  private readonly earlyChannels = new Set<EarlyChannel>();
   private readonly captures = new Map<string, CaptureGroup>();
+  private readonly captureTasks = new Set<Promise<void>>();
   private readonly targetAvailabilityProbes = new Map<string, Promise<void>>();
   private readonly leaseInputs = new Map<string, LeaseInputState>();
   private readonly targetInputQueues = new Map<string, Promise<void>>();
@@ -385,6 +415,9 @@ export class DevicePreviewManager {
     }
 
     const start: PendingStreamStart = {
+      directPeerId: input.directPeerId,
+      scope: input.scope,
+      quality: input.quality ?? "auto",
       streamId: input.streamId,
       leaseId: input.leaseId,
       previewId: input.previewId,
@@ -393,6 +426,7 @@ export class DevicePreviewManager {
     this.pendingStarts.set(start.streamId, start);
     const operation = this.startStreamOnce(input, start).finally(() => {
       if (this.pendingStarts.get(start.streamId) === start) {
+        if (!this.leaseViewers.has(start.leaseId)) this.dropEarlyForLease(start.leaseId);
         this.pendingStarts.delete(start.streamId);
       }
     });
@@ -423,8 +457,13 @@ export class DevicePreviewManager {
       this.updateState(record, "disconnected");
       throw new DevicePreviewOperationError("模拟器没有运行");
     }
-    // Each target has one canonical wire format. Android requires the Scrcpy H.264 pipeline.
-    const format = validateStreamProfile(input, target.platform);
+    const format =
+      this.backend.streamFormat?.(target, input.format) ??
+      (target.platform === "android" ? "h264_annex_b" : input.format);
+    if (format !== input.format)
+      throw new DevicePreviewOperationError(
+        format === "h264_annex_b" ? "当前模拟器画面仅支持 H.264" : "当前模拟器画面仅支持 JPEG",
+      );
 
     const relayFps = boundedMaxFps(input.format === "jpeg" ? input.maxFps : undefined);
     const viewer: Viewer = {
@@ -442,25 +481,37 @@ export class DevicePreviewManager {
       relayPaused: false,
       owner:
         input.clientId && input.scope
-          ? { clientId: input.clientId, scope: input.scope }
+          ? { clientId: input.clientId, scope: input.scope, peerId: start.directPeerId }
           : undefined,
       stopped: false,
-      sending: false,
       frameSequence: 0,
       nextJpegFrameAt: 0,
       h264Queue: [],
       needsKeyframe: format === "h264_annex_b",
+      quality: start.quality,
       inputAbort: new AbortController(),
     };
     this.viewers.set(viewer.streamId, viewer);
     this.leaseViewers.set(viewer.leaseId, viewer);
-    this.leaseInputs.set(viewer.leaseId, {
-      highestSequence: -1,
-      results: new Map(),
-      pendingSequences: new Set(),
-    });
-    this.addViewerToCapture(viewer);
-    this.updateJpegCaptureRate(viewer.targetId);
+    // A grant can overtake discovery for an older stream. A late start
+    // may still display frames but must never reclaim the device.
+    if (
+      input.controlMode === "controller" &&
+      this.reserveGrant(viewer.previewId, input.grantEpoch)
+    ) {
+      this.enableInput(viewer, input.grantEpoch);
+    }
+    if (viewer.owner?.peerId) {
+      // Start capture immediately, but hold the first decodable record(s)
+      // while the authenticated DataChannel races the HTTP request.
+      viewer.waitForDirect = setTimeout(
+        () => this.startStandby(viewer),
+        DIRECT_ATTACH_GRACE_MS,
+      ).unref();
+    }
+    this.consumeEarlyChannels(viewer);
+    this.addViewerToCapture(viewer, target.platform);
+    this.updateCaptureProfile(viewer.targetId);
     if (record.summary.state !== "ready") this.updateState(record, "ready");
 
     return this.describeStartedStream(viewer);
@@ -492,73 +543,386 @@ export class DevicePreviewManager {
     return !!viewer && !viewer.stopped;
   }
 
+  /** connectionId has already been checked by PreviewRuntime. Its disconnect
+   * disposes this bounded pool before a subsequent Serve can issue requests. */
   attachDirectTransport(
     leaseId: string,
     clientId: string,
     scope: PreviewScope,
     transport: DirectPreviewTransport,
+    peerId: string,
   ): (() => void) | undefined {
     const viewer = this.leaseViewers.get(leaseId);
+    if (viewer && !this.ownedBy(viewer, clientId, scope)) return;
+    if (viewer && viewer.owner?.peerId === peerId) {
+      if (!this.installDirect(viewer, transport)) return;
+      return () => this.detachDirectTransport(viewer, transport);
+    }
     if (
-      !viewer ||
-      viewer.stopped ||
-      viewer.direct ||
-      viewer.pendingDirect ||
-      viewer.owner?.clientId !== clientId ||
-      viewer.owner.scope.proxyId !== scope.proxyId ||
-      viewer.owner.scope.bindingId !== scope.bindingId
+      this.shuttingDown ||
+      this.earlyChannels.size >= MAX_DEVICE_VIEWERS ||
+      [...this.earlyChannels].some((item) => item.leaseId === leaseId && item.peerId === peerId)
     )
       return;
+    const item: EarlyChannel = {
+      leaseId,
+      clientId,
+      scope,
+      peerId,
+      transport,
+      timer: setTimeout(() => this.dropEarly(item), EARLY_DIRECT_CHANNEL_MS).unref(),
+    };
+    this.earlyChannels.add(item);
+    return () => {
+      clearTimeout(item.timer);
+      if (this.earlyChannels.delete(item)) return;
+      const current = this.leaseViewers.get(leaseId);
+      if (current) this.detachDirectTransport(current, transport);
+    };
+  }
 
-    if (viewer.format === "h264_annex_b") {
-      // Continue delivering Relay deltas until a complete GOP exists for the new route.
-      viewer.pendingDirect = transport;
-      const capture = this.captures.get(viewer.targetId);
-      if (capture?.h264Configuration) this.requestH264Keyframe(capture);
-    } else {
-      viewer.direct = transport;
-      this.updateJpegCaptureRate(viewer.targetId);
-      this.applyFlow(viewer, false, true);
+  private ownedBy(viewer: Viewer, clientId: string, scope: PreviewScope): boolean {
+    return (
+      !viewer.stopped &&
+      viewer.owner?.clientId === clientId &&
+      viewer.owner.scope.proxyId === scope.proxyId &&
+      viewer.owner.scope.bindingId === scope.bindingId
+    );
+  }
+
+  private dropEarly(item: EarlyChannel) {
+    if (!this.earlyChannels.delete(item)) return;
+    clearTimeout(item.timer);
+    item.transport.close();
+  }
+
+  private dropEarlyForLease(leaseId: string, peerId?: string) {
+    for (const item of this.earlyChannels)
+      if (item.leaseId === leaseId && (!peerId || item.peerId === peerId)) this.dropEarly(item);
+  }
+
+  private consumeEarlyChannels(viewer: Viewer) {
+    for (const item of this.earlyChannels) {
+      if (item.leaseId !== viewer.leaseId) continue;
+      if (
+        !this.ownedBy(viewer, item.clientId, item.scope) ||
+        (viewer.owner?.peerId && viewer.owner.peerId !== item.peerId)
+      ) {
+        this.dropEarly(item);
+      } else if (viewer.owner?.peerId === item.peerId) {
+        this.earlyChannels.delete(item);
+        clearTimeout(item.timer);
+        if (!this.installDirect(viewer, item.transport)) item.transport.close();
+      }
     }
-    return () => this.detachDirectTransport(viewer, transport);
+  }
+
+  setDirectRoute(
+    message: ControlMessage<"device_preview_direct_attach" | "device_preview_direct_detach">,
+  ) {
+    const viewer = this.leaseViewers.get(message.leaseId);
+    const attaching = message.type === "device_preview_direct_attach";
+    if (!viewer) {
+      const pending = [...this.pendingStarts.values()].find(
+        (start) => start.leaseId === message.leaseId,
+      );
+      if (
+        !pending?.scope ||
+        pending.scope.proxyId !== message.scope.proxyId ||
+        pending.scope.bindingId !== message.scope.bindingId
+      )
+        return;
+      if (attaching) pending.directPeerId = message.peerId;
+      else if (pending.directPeerId === message.peerId) {
+        pending.directPeerId = undefined;
+        this.dropEarlyForLease(message.leaseId, message.peerId);
+      }
+      return;
+    }
+    if (!viewer.owner || !this.ownedBy(viewer, viewer.owner.clientId, message.scope)) return;
+    const samePeer = viewer.owner.peerId === message.peerId;
+    if (attaching ? samePeer : !samePeer) return;
+    const previous = viewer.direct ?? viewer.pendingDirect;
+    viewer.owner.peerId = attaching ? message.peerId : undefined;
+    if (previous) this.detachDirectTransport(viewer, previous);
+    if (attaching) this.consumeEarlyChannels(viewer);
+    else {
+      this.dropEarlyForLease(message.leaseId, message.peerId);
+      this.startStandby(viewer);
+    }
+  }
+
+  private startStandby(viewer: Viewer) {
+    if (!viewer.waitForDirect || viewer.stopped) return;
+    clearTimeout(viewer.waitForDirect);
+    viewer.waitForDirect = undefined;
+    this.updateCaptureProfile(viewer.targetId);
+    this.flushInitialFrames(viewer);
+  }
+
+  private installDirect(viewer: Viewer, transport: DirectPreviewTransport) {
+    if (viewer.stopped || viewer.direct || viewer.pendingDirect) return false;
+    const hot = !!viewer.waitForDirect;
+    clearTimeout(viewer.waitForDirect);
+    viewer.waitForDirect = undefined;
+    const capture = this.captures.get(viewer.targetId);
+    if (viewer.format === "h264_annex_b" && !hot) {
+      // A late upgrade keeps the HTTP GOP intact up to the new IDR.
+      viewer.pendingDirect = transport;
+    } else {
+      if (!hot) this.resetRoute(viewer);
+      viewer.direct = transport;
+      viewer.paused = false;
+    }
+    this.updateCaptureProfile(viewer.targetId);
+    if (viewer.format === "jpeg") this.applyFlow(viewer, false, true);
+    else if (hot) this.flushInitialFrames(viewer);
+    else if (capture?.h264Configuration) this.requestH264Keyframe(capture);
+    return true;
+  }
+
+  private flushInitialFrames(viewer: Viewer) {
+    // A retained configuration/IDR pair is still current on a static screen.
+    // If movement invalidated that short chain, request exactly one fresh IDR
+    // now that a route is known, not on every packet during negotiation.
+    for (const entry of viewer.h264Queue) entry.queuedAt = this.now();
+    const capture = this.captures.get(viewer.targetId);
+    if (viewer.needsKeyframe && capture?.h264Configuration) this.requestH264Keyframe(capture);
+    this.flushViewer(viewer);
+  }
+
+  confirmDirect(leaseId: string, transport: DirectPreviewTransport, sequence: number) {
+    const viewer = this.leaseViewers.get(leaseId);
+    if (
+      !viewer?.owner?.peerId ||
+      viewer.direct !== transport ||
+      viewer.confirmedDirect === transport
+    )
+      return;
+    viewer.confirmedDirect = transport;
+    this.streamTransport.directStarted?.(viewer.streamId, leaseId, viewer.owner.peerId, sequence);
+  }
+
+  attachInputChannel(
+    leaseId: string,
+    clientId: string,
+    scope: PreviewScope,
+    peerId: string,
+    channel: { close(): void },
+  ) {
+    const viewer = this.leaseViewers.get(leaseId);
+    if (
+      !viewer?.direct ||
+      viewer.owner?.peerId !== peerId ||
+      !this.ownedBy(viewer, clientId, scope) ||
+      viewer.inputChannel
+    )
+      return;
+    viewer.inputChannel = channel;
+    return () => this.detachInput(viewer, channel);
+  }
+
+  private detachInput(viewer: Viewer, channel: NonNullable<Viewer["inputChannel"]>) {
+    if (viewer.inputChannel !== channel) return;
+    viewer.inputChannel = undefined;
+    channel.close();
+    const state = this.leaseInputs.get(viewer.leaseId);
+    if (state?.lastTouchChannel !== channel) return;
+    // Release after already-admitted points. A subsequent touch on WS can
+    // take over the same gesture before this barrier runs.
+    const pending = this.targetInputQueues.get(viewer.targetId) ?? Promise.resolve();
+    const release = pending
+      .catch(() => undefined)
+      .then(async () => {
+        if (
+          state.lastTouchChannel === channel &&
+          this.activeTouches.get(viewer.targetId)?.leaseId === viewer.leaseId
+        ) {
+          this.activeTouches.delete(viewer.targetId);
+          await this.releaseInputBestEffort(viewer.targetId);
+        }
+      });
+    this.targetInputQueues.set(viewer.targetId, release);
+    void release.then(() => this.cleanupInputQueue(viewer.targetId, release));
   }
 
   private detachDirectTransport(viewer: Viewer, transport: DirectPreviewTransport): void {
     if (viewer.stopped) return;
     if (viewer.pendingDirect === transport) {
       viewer.pendingDirect = undefined;
+      this.updateCaptureProfile(viewer.targetId);
       transport.close();
       const capture = this.captures.get(viewer.targetId);
       if (capture) this.cancelSatisfiedKeyframeRequest(capture);
       return;
     }
     if (viewer.direct !== transport) return;
+    if (viewer.inputChannel) this.detachInput(viewer, viewer.inputChannel);
+    viewer.confirmedDirect = undefined;
+    this.resetRoute(viewer);
     viewer.direct = undefined;
-    this.updateJpegCaptureRate(viewer.targetId);
+    this.updateCaptureProfile(viewer.targetId);
     transport.close();
     this.applyFlow(viewer, viewer.relayPaused, true);
   }
 
-  private updateJpegCaptureRate(targetId: string): void {
-    const capture = this.captures.get(targetId);
-    if (!capture || !this.backend.setJpegCaptureFrameRate) return;
-    let fps = DEFAULT_MAX_FPS;
-    for (const id of capture.viewers) {
-      const other = this.viewers.get(id);
-      if (other) fps = Math.max(fps, other.direct ? other.directMaxFps : other.maxFps);
+  private resetRoute(viewer: Viewer): void {
+    // A completion from the old socket must never flush or fail the new route.
+    viewer.sending = undefined;
+    viewer.nextJpegFrameAt = 0;
+    viewer.waitingForCreditAt = undefined;
+    viewer.congestion = undefined;
+    viewer.keyframeSequence = undefined;
+    this.clearH264Queue(viewer);
+  }
+
+  requestDirectKeyframe(
+    leaseId: string,
+    transport: DirectPreviewTransport,
+    sequence: number,
+  ): void {
+    const viewer = this.leaseViewers.get(leaseId);
+    if (
+      !viewer ||
+      viewer.stopped ||
+      viewer.direct !== transport ||
+      viewer.keyframeSequence === undefined ||
+      viewer.needsKeyframe
+    )
+      return;
+    // Only packets sent on this socket since the last IDR can invalidate the current GOP.
+    if (
+      (sequence - viewer.keyframeSequence) >>> 0 >=
+      (viewer.frameSequence - viewer.keyframeSequence) >>> 0
+    )
+      return;
+    this.applyFlow(viewer, false, true);
+  }
+
+  private noteCongestion(viewer: Viewer): void {
+    if (!viewer.direct) return;
+    const now = this.now();
+    const previous = viewer.congestion;
+    if (previous?.limited) {
+      previous.last = now;
+      return;
     }
-    const previous = capture.jpegCaptureRate;
-    if (fps === (previous?.fps ?? DEFAULT_MAX_FPS) && previous?.retryAfter === undefined) return;
-    const rate: NonNullable<CaptureGroup["jpegCaptureRate"]> = { fps };
-    capture.jpegCaptureRate = rate;
-    void this.backend.setJpegCaptureFrameRate(targetId, fps).catch((error) => {
-      if (capture.abort.signal.aborted || capture.jpegCaptureRate !== rate) return;
-      rate.retryAfter = this.now() + JPEG_CAPTURE_RETRY_MS;
-      serviceLogger.warn(
-        { targetId, error: publicError(error) },
-        "Could not retune iOS capture frame rate",
-      );
-    });
+    if (!previous || now - previous.last > DIRECT_CONGESTION_GAP_MS) {
+      viewer.congestion = { first: now, last: now, limited: false };
+      return;
+    }
+    previous.last = now;
+    if (now - previous.first < DIRECT_CONGESTION_MS) return;
+    // Only sustained credit starvation or repeated discarded GOPs reduce
+    // this route's requested rate. A new direct generation starts at full speed.
+    previous.limited = true;
+    this.updateCaptureProfile(viewer.targetId);
+  }
+
+  private directFps(viewer: Viewer): number {
+    return viewer.congestion?.limited ? Math.min(30, viewer.directMaxFps) : viewer.directMaxFps;
+  }
+
+  private profileFor(viewer: Viewer): CaptureProfile {
+    const direct = !!(viewer.direct || viewer.pendingDirect || viewer.waitForDirect);
+    const fps =
+      viewer.format === "jpeg"
+        ? Math.max(DEFAULT_MAX_FPS, direct ? viewer.directMaxFps : viewer.maxFps)
+        : 60;
+    return viewerProfile(viewer.quality, direct && !viewer.congestion?.limited, fps);
+  }
+
+  private requestedProfile(capture: CaptureGroup): CaptureProfile {
+    let merged: CaptureProfile | undefined;
+    for (const id of capture.viewers) {
+      const viewer = this.viewers.get(id);
+      if (!viewer || viewer.stopped) continue;
+      const profile = this.profileFor(viewer);
+      if (this.leaseInputs.has(viewer.leaseId)) return profile;
+      merged = merged ? mergeProfiles(merged, profile) : profile;
+    }
+    return merged ?? capture.profile;
+  }
+
+  private inputBusy(targetId: string): boolean {
+    if (this.targetInputQueues.has(targetId)) return true;
+    if (!this.activeTouches.has(targetId)) return false;
+    // A host rotation or an HID RPC error can already have released the contact.
+    if (this.backend.isTouchActive?.(targetId) !== false) return true;
+    this.activeTouches.delete(targetId);
+    return false;
+  }
+
+  private updateCaptureProfile(targetId: string, debounce = false): void {
+    const capture = this.captures.get(targetId);
+    if (!capture?.viewers.size || capture.abort.signal.aborted) return;
+    const next = this.requestedProfile(capture);
+    if (capture.tuning) {
+      if (sameProfile(capture.tuning.next, next)) return;
+      clearTimeout(capture.tuning.timer);
+      capture.tuning = undefined;
+    }
+    if (sameProfile(capture.profile, next) && capture.retryAfter === undefined) return;
+    // Both scrcpy's control socket and an in-flight rotation must keep their
+    // coordinate space through UP. Queue cleanup re-evaluates the latest choice.
+    if (this.inputBusy(targetId)) return;
+    const delay = debounce
+      ? QUALITY_DEBOUNCE_MS
+      : capture.platform === "android" && capture.profile.fps > next.fps
+        ? 1000
+        : 0;
+    if (delay) {
+      const timer = setTimeout(() => {
+        capture.tuning = undefined;
+        if (this.captures.get(targetId) !== capture || !capture.viewers.size) return;
+        if (!sameProfile(this.requestedProfile(capture), next)) this.updateCaptureProfile(targetId);
+        else this.applyProfile(capture, next);
+      }, delay).unref();
+      capture.tuning = { timer, next };
+    } else this.applyProfile(capture, next);
+  }
+
+  private applyProfile(capture: CaptureGroup, profile: CaptureProfile): void {
+    const { targetId } = capture;
+    if (this.inputBusy(targetId)) return;
+    capture.profile = profile;
+    capture.retryAfter = undefined;
+    if (capture.platform === "ios") {
+      // Replace only video subscriptions. Keep the companion and HID session alive.
+      void this.backend.setIosCaptureProfile?.(targetId, profile).catch((error) => {
+        if (capture.abort.signal.aborted || capture.profile !== profile) return;
+        capture.retryAfter = this.now() + PROFILE_RETRY_MS;
+        serviceLogger.warn({ targetId, error: publicError(error) }, "Could not retune iOS capture");
+      });
+      return;
+    }
+    const output = capture.outputs.get("h264_annex_b");
+    if (!output) return;
+    this.clearKeyframeRequest(capture);
+    capture.h264Configuration = undefined;
+    for (const id of capture.viewers) {
+      const viewer = this.viewers.get(id);
+      if (!viewer) continue;
+      viewer.needsKeyframe = true;
+      this.clearH264Queue(viewer);
+    }
+    capture.lastKeyframeRequestAt = -Infinity;
+    if (!capture.switching) {
+      capture.switching = new AbortController();
+      // Bound the input gate even if a replacement server opens its sockets
+      // but never sends a usable picture. Use the existing IDR recovery budget.
+      const timeout = setTimeout(() => {
+        if (this.captures.get(targetId) === capture && capture.viewers.size) {
+          this.failCapture(capture, new DevicePreviewOperationError("Android 模拟器画面恢复超时"));
+        }
+      }, H264_KEYFRAME_RESPONSE_TIMEOUT_MS * MAX_H264_KEYFRAME_REQUEST_ATTEMPTS);
+      timeout.unref();
+      capture.switching.signal.addEventListener("abort", () => clearTimeout(timeout), {
+        once: true,
+      });
+    }
+    output.encoder.abort();
+    output.encoder = new AbortController();
   }
 
   async reconnect(previewId: string): Promise<void> {
@@ -592,7 +956,7 @@ export class DevicePreviewManager {
       if (viewer.paused && !resyncRequired) return;
       viewer.paused = true;
       if (viewer.format === "h264_annex_b" && (viewer.h264Queue.length > 0 || resyncRequired)) {
-        viewer.h264Queue = [];
+        this.clearH264Queue(viewer);
         viewer.needsKeyframe = true;
       }
       const capture = this.captures.get(viewer.targetId);
@@ -605,7 +969,8 @@ export class DevicePreviewManager {
     if (!viewer.paused && !resyncRequired) return;
     viewer.paused = false;
     if (viewer.format === "h264_annex_b" && resyncRequired) {
-      viewer.h264Queue = [];
+      this.noteCongestion(viewer);
+      this.clearH264Queue(viewer);
       viewer.needsKeyframe = true;
     }
     if (viewer.format === "h264_annex_b" && viewer.needsKeyframe) {
@@ -619,20 +984,68 @@ export class DevicePreviewManager {
     this.flushViewer(viewer);
   }
 
-  sendInput(leaseId: string, inputSequence: number, input: DevicePreviewInput): Promise<void> {
+  private reserveGrant(previewId: string, grantEpoch: number): boolean {
+    const record = this.previews.get(previewId);
+    if (!record || !Number.isSafeInteger(grantEpoch) || grantEpoch <= (record.grantEpoch ?? 0))
+      return false;
+    record.grantEpoch = grantEpoch;
+    for (const other of this.viewers.values()) {
+      if (other.targetId === record.summary.targetId) this.revokeInput(other.leaseId);
+    }
+    return true;
+  }
+
+  private enableInput(viewer: Viewer, grantEpoch: number) {
+    viewer.inputAbort = new AbortController();
+    this.leaseInputs.set(viewer.leaseId, {
+      grantEpoch,
+      highestSequence: -1,
+      results: new Map(),
+      pendingSequences: new Set(),
+      recent: [],
+    });
+  }
+
+  /** Seal every old queue synchronously. The grant ACK is also an all-UP barrier. */
+  async grantInput(grant: ControlMessage<"device_preview_input_grant">): Promise<boolean> {
+    // Relay has frozen the previous owner. Even if the claimant closed
+    // while this command was in flight, the old direct path must stay sealed.
+    if (!this.reserveGrant(grant.previewId, grant.grantEpoch)) return false;
+    const viewer = this.leaseViewers.get(grant.leaseId);
+    if (!viewer || viewer.streamId !== grant.streamId || viewer.previewId !== grant.previewId)
+      return false;
+    const barrier = (viewer.inputAbort = new AbortController());
+    await this.targetInputQueues.get(viewer.targetId)?.catch(() => undefined);
+    if (
+      viewer.stopped ||
+      viewer.inputAbort !== barrier ||
+      barrier.signal.aborted ||
+      this.previews.get(viewer.previewId)?.grantEpoch !== grant.grantEpoch
+    )
+      return false;
+    this.enableInput(viewer, grant.grantEpoch);
+    this.updateCaptureProfile(viewer.targetId, true);
+    return true;
+  }
+
+  sendInput(
+    leaseId: string,
+    grantEpoch: number,
+    inputSequence: number,
+    input: DevicePreviewInput,
+    channel?: Viewer["inputChannel"],
+  ): Promise<void> {
     this.assertRunning();
     validateInputSequence(inputSequence);
     const viewer = this.leaseViewers.get(leaseId);
-    if (!viewer || viewer.stopped) {
-      return Promise.reject(
-        new DevicePreviewOperationError(
-          "设备控制租约已失效",
-          ControlErrorCode.CONTROL_LEASE_INVALID,
-        ),
-      );
-    }
     const state = this.leaseInputs.get(leaseId);
-    if (!state) {
+    if (
+      !viewer ||
+      viewer.stopped ||
+      !state ||
+      grantEpoch !== state.grantEpoch ||
+      (channel && (channel !== viewer.inputChannel || input.kind === "text"))
+    ) {
       return Promise.reject(
         new DevicePreviewOperationError(
           "设备控制租约已失效",
@@ -642,19 +1055,51 @@ export class DevicePreviewManager {
     }
     const duplicate = state.results.get(inputSequence);
     if (duplicate) return duplicate;
-    if (inputSequence <= state.highestSequence) return Promise.resolve();
+    if (inputSequence <= state.highestSequence)
+      return Promise.reject(
+        new DevicePreviewOperationError(
+          "设备输入序号已过期",
+          ControlErrorCode.CONTROL_LEASE_INVALID,
+        ),
+      );
+    // Refused sequences must not acquire side effects on delayed WS replay.
+    state.highestSequence = inputSequence;
+    const now = this.now();
+    while (state.recent.length && now - state.recent[0]! >= 1000) state.recent.shift();
+    if (state.recent.length >= MAX_INPUTS_PER_SECOND) {
+      return Promise.reject(
+        new DevicePreviewOperationError("设备输入过于频繁", ControlErrorCode.RATE_LIMITED),
+      );
+    }
     if (state.pendingSequences.size >= MAX_OUTSTANDING_INPUTS_PER_LEASE) {
       return Promise.reject(
         new DevicePreviewOperationError("设备输入队列已满", ControlErrorCode.RATE_LIMITED),
       );
     }
-    state.highestSequence = inputSequence;
+    state.recent.push(now);
+    if (input.kind === "touch") state.lastTouchChannel = channel;
 
     const inputAbort = viewer.inputAbort;
     const previous = this.targetInputQueues.get(viewer.targetId) ?? Promise.resolve();
+    const isMove = input.kind === "touch" && input.phase === "move";
+    // Only merge the unsent tail of this lease's queue. Never cross a new
+    // gesture, a key, or a command from another viewer.
+    if (isMove && state.queuedMove?.execution === previous) {
+      state.queuedMove.update(input);
+      return this.trackInput(state, inputSequence, previous);
+    }
     const execution = previous
       .catch(() => undefined)
       .then(async () => {
+        const switching = this.captures.get(viewer.targetId)?.switching;
+        if (switching) {
+          const ready = AbortSignal.any([switching.signal, inputAbort.signal]);
+          if (!ready.aborted)
+            await new Promise<void>((resolve) =>
+              ready.addEventListener("abort", () => resolve(), { once: true }),
+            );
+        }
+        if (state.queuedMove?.execution === execution) state.queuedMove = undefined;
         if (
           viewer.stopped ||
           this.leaseViewers.get(leaseId) !== viewer ||
@@ -671,13 +1116,23 @@ export class DevicePreviewManager {
         if (!record.summary.interactive) {
           throw new DevicePreviewOperationError("当前设备仅支持查看画面");
         }
-        if (input.kind === "orientation" && this.activeTouches.has(viewer.targetId)) {
-          // Rotation changes the coordinate space. Clear Manager ownership before awaiting the
-          // native all-UP so either release or rotation failure leaves the gesture fail-closed.
+        if (
+          (input.kind === "orientation" ||
+            (record.summary.platform === "ios" && input.kind !== "touch")) &&
+          this.activeTouches.has(viewer.targetId)
+        ) {
+          // Release the native gesture before changing coordinates or sending
+          // an iOS home/paste action, even when the following action fails.
           this.activeTouches.delete(viewer.targetId);
           await this.backend.releaseInput(viewer.targetId);
+          inputAbort.signal.throwIfAborted();
         }
         if (input.kind === "touch") {
+          if (
+            this.activeTouches.has(viewer.targetId) &&
+            this.backend.isTouchActive?.(viewer.targetId) === false
+          )
+            this.activeTouches.delete(viewer.targetId);
           const activeTouch = this.activeTouches.get(viewer.targetId);
           if (input.phase === "down") {
             if (activeTouch) {
@@ -712,12 +1167,23 @@ export class DevicePreviewManager {
           this.activeTouches.delete(viewer.targetId);
         }
       });
+    if (isMove)
+      state.queuedMove = {
+        update: (latest) => {
+          input = latest;
+        },
+        execution,
+      };
     this.targetInputQueues.set(viewer.targetId, execution);
     void execution.then(
       () => this.cleanupInputQueue(viewer.targetId, execution),
       () => this.cleanupInputQueue(viewer.targetId, execution),
     );
 
+    return this.trackInput(state, inputSequence, execution);
+  }
+
+  private trackInput(state: LeaseInputState, inputSequence: number, execution: Promise<void>) {
     state.results.set(inputSequence, execution);
     state.pendingSequences.add(inputSequence);
     void execution.then(
@@ -732,19 +1198,49 @@ export class DevicePreviewManager {
     return execution;
   }
 
-  /** Abort only input owned by this lease; its viewer/capture remains available for takeover. */
-  revokeInput(leaseId: string): void {
+  /** A delayed revocation must also fence an in-flight grant, never its successor. */
+  revokeInput(leaseId: string, grant?: ControlMessage<"device_preview_input_revoke">): void {
     const viewer = this.leaseViewers.get(leaseId);
     if (!viewer || viewer.stopped) return;
+    if (
+      grant &&
+      (viewer.streamId !== grant.streamId ||
+        viewer.previewId !== grant.previewId ||
+        this.previews.get(viewer.previewId)?.grantEpoch !== grant.grantEpoch)
+    )
+      return;
+    const revoked = this.leaseInputs.delete(leaseId);
+    viewer.inputAbort.abort();
+    this.queueActiveTouchRelease(viewer);
+    if (revoked) this.updateCaptureProfile(viewer.targetId, true);
+  }
+
+  releaseInput(message: ControlMessage<"device_preview_input_release">): void {
+    const viewer = this.leaseViewers.get(message.leaseId);
+    const state = this.leaseInputs.get(message.leaseId);
+    if (
+      !viewer ||
+      !state ||
+      state.grantEpoch !== message.grantEpoch ||
+      message.inputSeq < state.highestSequence
+    )
+      return;
+    // Fence delayed direct events without losing the idempotent button receipts.
+    state.highestSequence = message.inputSeq;
+    state.queuedMove = undefined;
     viewer.inputAbort.abort();
     this.queueActiveTouchRelease(viewer);
     viewer.inputAbort = new AbortController();
-    const state = this.leaseInputs.get(leaseId);
-    this.leaseInputs.set(leaseId, {
-      highestSequence: state?.highestSequence ?? -1,
-      results: new Map(),
-      pendingSequences: new Set(),
-    });
+  }
+
+  setQuality(leaseId: string, quality: DevicePreviewQuality): void {
+    const viewer = this.leaseViewers.get(leaseId);
+    if (viewer) {
+      viewer.quality = quality;
+      this.updateCaptureProfile(viewer.targetId, true);
+    } else
+      for (const start of this.pendingStarts.values())
+        if (start.leaseId === leaseId) start.quality = quality;
   }
 
   close(previewId: string): void {
@@ -810,6 +1306,8 @@ export class DevicePreviewManager {
 
   disconnectTransport(): void {
     this.cancelAllPendingStarts();
+    for (const item of this.earlyChannels) this.dropEarly(item);
+    for (const record of this.previews.values()) record.grantEpoch = undefined;
     for (const viewer of [...this.viewers.values()]) this.removeViewer(viewer);
   }
 
@@ -825,19 +1323,15 @@ export class DevicePreviewManager {
   private async shutdownOnce(): Promise<void> {
     const pendingStarts = [...this.pendingStarts.values()];
     const captures = [...this.captures.values()];
-    this.cancelAllPendingStarts();
-    for (const viewer of [...this.viewers.values()]) this.removeViewer(viewer);
+    this.disconnectTransport();
     const inputQueues = [...this.targetInputQueues.values()];
     await Promise.allSettled(inputQueues);
     this.captures.clear();
     for (const capture of captures) {
-      capture.latestFrame = undefined;
-      capture.h264Configuration = undefined;
-      this.clearKeyframeRequest(capture);
-      capture.abort.abort();
+      this.stopCapture(capture);
     }
     await Promise.allSettled([
-      ...captures.map((capture) => capture.task),
+      ...this.captureTasks,
       ...pendingStarts.flatMap((start) => (start.promise ? [start.promise] : [])),
     ]);
     await Promise.allSettled([
@@ -847,102 +1341,150 @@ export class DevicePreviewManager {
     await this.backend.dispose();
   }
 
-  private addViewerToCapture(viewer: Viewer): void {
+  private addViewerToCapture(viewer: Viewer, platform: CaptureGroup["platform"]): void {
     let capture = this.captures.get(viewer.targetId);
     if (!capture) {
       const abort = new AbortController();
       capture = {
         targetId: viewer.targetId,
+        platform,
+        profile: this.profileFor(viewer),
         androidBootId: this.backend.getAndroidBootId?.(viewer.targetId),
         viewers: new Set(),
+        outputs: new Map(),
         abort,
-        task: Promise.resolve(),
         keyframeRequestInFlight: false,
         keyframeRequestGeneration: 0,
         lastKeyframeRequestAt: Number.NEGATIVE_INFINITY,
         keyframeRequestAttempts: 0,
       };
       this.captures.set(viewer.targetId, capture);
-      capture.viewers.add(viewer.streamId);
-      capture.task = this.runCapture(capture);
-      return;
     }
     capture.viewers.add(viewer.streamId);
+    const previous = capture.outputs.get(viewer.format);
+    if (!previous || previous.encoder.signal.aborted) {
+      // One capture/authority per target and at most one subscription per
+      // requested format, even across a quick JPEG fallback and reconnect.
+      const output = { encoder: new AbortController(), task: Promise.resolve() };
+      capture.outputs.set(viewer.format, output);
+      const task = this.runCapture(capture, viewer.format, output, previous?.task);
+      output.task = task;
+      this.captureTasks.add(task);
+      void task.finally(() => this.captureTasks.delete(task));
+      return;
+    }
     if (viewer.format === "jpeg" && capture.latestFrame) {
       this.offerJpegFrame(viewer, capture.latestFrame);
-    } else if (viewer.format === "h264_annex_b" && capture.h264Configuration) {
+    } else if (
+      viewer.format === "h264_annex_b" &&
+      capture.h264Configuration &&
+      !viewer.waitForDirect
+    ) {
       this.requestH264Keyframe(capture);
     }
   }
 
-  private async runCapture(capture: CaptureGroup): Promise<void> {
+  private async runCapture(
+    capture: CaptureGroup,
+    format: DevicePreviewStreamFormat,
+    output: { encoder: AbortController },
+    previous?: Promise<void>,
+  ): Promise<void> {
     try {
-      await this.backend.capture(capture.targetId, capture.abort.signal, (frame) => {
-        if (capture.abort.signal.aborted) return;
-        const bytes = frame.format === "h264_annex_b" ? frame.data : frame.jpeg;
-        if (bytes.length === 0 || bytes.length > DEVICE_PREVIEW_FRAME_MAX_BYTES) {
-          throw new DevicePreviewOperationError("设备画面超过传输大小限制");
+      if (previous) await previous;
+      while (!capture.abort.signal.aborted && !output.encoder.signal.aborted) {
+        const signal = AbortSignal.any([capture.abort.signal, output.encoder.signal]);
+        try {
+          await this.backend.capture(
+            capture.targetId,
+            signal,
+            (frame) => {
+              if (!signal.aborted && frame.format === format) this.onCaptureFrame(capture, frame);
+            },
+            { ...capture.profile, format },
+          );
+        } catch (error) {
+          if (!signal.aborted) throw error;
         }
-        if (frame.format === "h264_annex_b") {
-          if (frame.kind === "configuration") {
-            capture.h264Configuration = {
-              ...frame,
-              data: Buffer.from(frame.data),
-            };
-          }
-        } else {
-          capture.latestFrame = frame;
-          const retryAfter = capture.jpegCaptureRate?.retryAfter;
-          if (retryAfter !== undefined && this.now() >= retryAfter) {
-            this.updateJpegCaptureRate(capture.targetId);
-          }
-        }
-        for (const streamId of capture.viewers) {
-          const viewer = this.viewers.get(streamId);
-          if (!viewer) continue;
-          if (frame.format === "h264_annex_b") {
-            // Old preview workers persisted only the emulator port. Bind the boot instance
-            // once its live screen is actually received by a viewer of that preview.
-            const record = this.previews.get(viewer.previewId);
-            if (
-              frame.kind === "frame" &&
-              capture.androidBootId &&
-              record &&
-              !record.summary.androidBootId
-            ) {
-              record.summary = {
-                ...record.summary,
-                androidBootId: capture.androidBootId,
-                supportsShutdown: true,
-                updatedAt: this.now(),
-              };
-              this.emitState(record);
-            }
-            this.offerH264Packet(viewer, capture, frame);
-          } else {
-            this.offerJpegFrame(viewer, frame);
-          }
-        }
-        if (frame.format === "h264_annex_b" && frame.kind === "frame" && frame.keyframe) {
-          this.cancelSatisfiedKeyframeRequest(capture);
-        }
-      });
-      if (!capture.abort.signal.aborted) {
-        throw new DevicePreviewOperationError("设备画面采集已停止");
+        if (!signal.aborted) throw new DevicePreviewOperationError("设备画面采集已停止");
       }
     } catch (error) {
-      if (!capture.abort.signal.aborted) this.failCapture(capture, error);
+      if (!capture.abort.signal.aborted && !output.encoder.signal.aborted)
+        this.failCapture(capture, error, format);
     } finally {
-      capture.latestFrame = undefined;
-      capture.h264Configuration = undefined;
-      this.clearKeyframeRequest(capture);
-      if (this.captures.get(capture.targetId) === capture) {
-        this.captures.delete(capture.targetId);
-      }
+      if (capture.outputs.get(format) === output) capture.outputs.delete(format);
     }
   }
 
-  private failCapture(capture: CaptureGroup, error: unknown): void {
+  private stopCapture(capture: CaptureGroup): void {
+    clearTimeout(capture.tuning?.timer);
+    capture.switching?.abort();
+    capture.latestFrame = undefined;
+    capture.h264Configuration = undefined;
+    this.clearKeyframeRequest(capture);
+    capture.abort.abort();
+  }
+
+  private onCaptureFrame(
+    capture: CaptureGroup,
+    frame: DevicePreviewJpegFrame | DevicePreviewH264Packet,
+  ): void {
+    const bytes = frame.format === "h264_annex_b" ? frame.data : frame.jpeg;
+    if (bytes.length === 0 || bytes.length > DEVICE_PREVIEW_FRAME_MAX_BYTES) {
+      throw new DevicePreviewOperationError("设备画面超过传输大小限制");
+    }
+    if (frame.format === "h264_annex_b") {
+      if (frame.kind === "configuration") {
+        capture.h264Configuration = {
+          ...frame,
+          data: Buffer.from(frame.data),
+        };
+      }
+    } else {
+      capture.latestFrame = frame;
+    }
+    if (capture.retryAfter !== undefined && this.now() >= capture.retryAfter)
+      this.updateCaptureProfile(capture.targetId);
+    for (const streamId of capture.viewers) {
+      const viewer = this.viewers.get(streamId);
+      if (!viewer) continue;
+      if (frame.format === "h264_annex_b") {
+        // Old preview workers persisted only the emulator port. Bind the boot instance
+        // once its live screen is actually received by a viewer of that preview.
+        const record = this.previews.get(viewer.previewId);
+        if (
+          frame.kind === "frame" &&
+          capture.androidBootId &&
+          record &&
+          !record.summary.androidBootId
+        ) {
+          record.summary = {
+            ...record.summary,
+            androidBootId: capture.androidBootId,
+            supportsShutdown: true,
+            updatedAt: this.now(),
+          };
+          this.emitState(record);
+        }
+        this.offerH264Packet(viewer, capture, frame);
+      } else {
+        this.offerJpegFrame(viewer, frame);
+      }
+    }
+    if (frame.format === "h264_annex_b" && frame.kind === "frame" && frame.keyframe) {
+      if (capture.switching && capture.h264Configuration) {
+        capture.switching.abort();
+        capture.switching = undefined;
+      }
+      this.cancelSatisfiedKeyframeRequest(capture);
+    }
+  }
+
+  private failCapture(
+    capture: CaptureGroup,
+    error: unknown,
+    format?: DevicePreviewStreamFormat,
+  ): void {
     const message = publicError(error);
     serviceLogger.warn(
       { targetId: capture.targetId, error: message },
@@ -950,15 +1492,8 @@ export class DevicePreviewManager {
     );
     for (const streamId of [...capture.viewers]) {
       const viewer = this.viewers.get(streamId);
-      if (!viewer) continue;
-      this.streamTransport.sendComplete({
-        streamId: viewer.streamId,
-        leaseId: viewer.leaseId,
-        previewId: viewer.previewId,
-        success: false,
-        error: message,
-      });
-      this.removeViewer(viewer);
+      if (viewer && (!format || viewer.format === format))
+        this.failViewer(viewer, new Error(message));
     }
     this.probeTargetAvailability(capture.targetId);
   }
@@ -1032,10 +1567,7 @@ export class DevicePreviewManager {
             this.requestH264Keyframe(capture);
             return;
           }
-          this.failH264Recovery(
-            capture,
-            new DevicePreviewOperationError("Android 模拟器画面恢复超时"),
-          );
+          this.failH264Recovery(capture, new DevicePreviewOperationError("模拟器画面恢复超时"));
         }, H264_KEYFRAME_RESPONSE_TIMEOUT_MS);
         capture.keyframeResponseTimer.unref?.();
       },
@@ -1044,12 +1576,9 @@ export class DevicePreviewManager {
         capture.keyframeRequestInFlight = false;
         serviceLogger.warn(
           { targetId: capture.targetId, error: String(error) },
-          "Could not reset Android device preview video",
+          "Could not resynchronize H.264 device preview",
         );
-        this.failH264Recovery(
-          capture,
-          new DevicePreviewOperationError("无法恢复 Android 模拟器画面"),
-        );
+        this.failH264Recovery(capture, new DevicePreviewOperationError("无法恢复模拟器画面"));
       },
     );
   }
@@ -1077,6 +1606,7 @@ export class DevicePreviewManager {
       const viewer = this.viewers.get(streamId);
       if (
         viewer?.format === "h264_annex_b" &&
+        !viewer.waitForDirect &&
         (viewer.pendingDirect || (!viewer.paused && viewer.needsKeyframe))
       ) {
         return true;
@@ -1106,53 +1636,81 @@ export class DevicePreviewManager {
     this.flushViewer(viewer);
   }
 
+  private clearH264Queue(viewer: Viewer): void {
+    clearTimeout(viewer.sendTimer);
+    viewer.sendTimer = undefined;
+    viewer.h264Queue = [];
+  }
+
   private offerH264Packet(
     viewer: Viewer,
     capture: CaptureGroup,
     packet: DevicePreviewH264Packet,
   ): void {
     if (viewer.stopped || viewer.format !== "h264_annex_b") return;
-    if (packet.kind === "configuration") {
-      viewer.needsKeyframe = true;
-      viewer.h264Queue = [];
-      return;
-    }
-    if (viewer.pendingDirect && packet.keyframe && capture.h264Configuration) {
+    if (
+      viewer.pendingDirect &&
+      packet.kind === "frame" &&
+      packet.keyframe &&
+      capture.h264Configuration
+    ) {
+      this.resetRoute(viewer);
       viewer.direct = viewer.pendingDirect;
       viewer.pendingDirect = undefined;
       viewer.paused = false;
       viewer.needsKeyframe = true;
-      viewer.h264Queue = [];
     }
-    if (viewer.paused) {
+    if (packet.kind === "configuration" || viewer.paused) {
       viewer.needsKeyframe = true;
-      viewer.h264Queue = [];
+      this.clearH264Queue(viewer);
       return;
+    }
+
+    const queuedAt = this.now();
+    const queue = viewer.h264Queue;
+    // An arriving IDR can replace the entire unsent GOP. A delta can never
+    // replace another delta, even when only that one packet ran out of credit.
+    const expired = queue[0] && queuedAt - queue[0].queuedAt >= MAX_H264_QUEUE_AGE_MS;
+    const overBudget =
+      (viewer.sending || viewer.waitForDirect) &&
+      !packet.keyframe &&
+      queue.reduce((total, item) => total + item.packet.data.length, packet.data.length) >
+        MAX_H264_QUEUE_BYTES;
+    if (
+      !viewer.needsKeyframe &&
+      ((packet.keyframe && queue.length) ||
+        queue.length >= MAX_H264_QUEUE_PACKETS ||
+        expired ||
+        overBudget)
+    ) {
+      if (!packet.keyframe) {
+        if (viewer.waitForDirect) {
+          this.clearH264Queue(viewer);
+          viewer.needsKeyframe = true;
+        } else this.applyFlow(viewer, false, true);
+        return;
+      }
+      this.clearH264Queue(viewer);
+      viewer.needsKeyframe = true;
     }
     if (viewer.needsKeyframe) {
       if (!packet.keyframe || !capture.h264Configuration) return;
-      viewer.h264Queue.push(capture.h264Configuration, packet);
+      viewer.keyframeSequence = undefined;
+      // Permit one complete configuration/IDR pair even above the soft byte budget.
+      viewer.h264Queue.push({ packet: capture.h264Configuration, queuedAt });
       viewer.needsKeyframe = false;
-      this.flushViewer(viewer);
-      return;
     }
-    if (viewer.h264Queue.length >= MAX_H264_QUEUE_PACKETS) {
-      viewer.h264Queue = [];
-      viewer.needsKeyframe = true;
-      this.requestH264Keyframe(capture);
-      return;
-    }
-    viewer.h264Queue.push(packet);
+    viewer.h264Queue.push({ packet, queuedAt });
     this.flushViewer(viewer);
   }
 
   private flushViewer(viewer: Viewer): void {
-    if (viewer.stopped || viewer.paused || viewer.sending) return;
+    if (viewer.stopped || viewer.paused || viewer.waitForDirect) return;
     if (viewer.format === "h264_annex_b") {
       this.flushH264Viewer(viewer);
       return;
     }
-    if (!viewer.pendingFrame) return;
+    if (viewer.sending || !viewer.pendingFrame) return;
     const delay = viewer.nextJpegFrameAt - this.now();
     if (delay > 0) {
       if (!viewer.sendTimer) {
@@ -1165,56 +1723,101 @@ export class DevicePreviewManager {
       return;
     }
 
+    const direct = viewer.direct;
+    if (
+      direct?.canSendJpeg &&
+      !direct.canSendJpeg(viewer.pendingFrame.jpeg.length, () => {
+        if (viewer.direct === direct) this.flushViewer(viewer);
+      })
+    ) {
+      viewer.waitingForCreditAt ??= this.now();
+      return;
+    }
+    if (
+      viewer.waitingForCreditAt !== undefined &&
+      this.now() - viewer.waitingForCreditAt >= DIRECT_SLOW_CREDIT_MS
+    )
+      this.noteCongestion(viewer);
+    viewer.waitingForCreditAt = undefined;
     const frame = viewer.pendingFrame;
     viewer.pendingFrame = undefined;
-    viewer.sending = true;
-    const sequence = viewer.frameSequence;
-    viewer.frameSequence = (viewer.frameSequence + 1) >>> 0;
-    // Large JPEGs can fill the network buffers before downstream backpressure reaches the Proxy.
-    // Pace their transmission while the capture keeps replacing the pending frame.
-    const direct = viewer.direct;
-    const fps = direct ? viewer.directMaxFps : viewer.maxFps;
+    const fps = direct ? this.directFps(viewer) : viewer.maxFps;
     const byteBudget = Math.min(
       MAX_JPEG_BYTES_PER_SECOND,
       (DEFAULT_JPEG_BYTES_PER_SECOND * fps) / DEFAULT_MAX_FPS,
     );
-    const byteInterval =
-      !direct || direct.shouldPaceJpegs?.()
-        ? Math.min(MAX_JPEG_PACING_INTERVAL_MS, (frame.jpeg.byteLength * 1_000) / byteBudget)
-        : 0;
-    viewer.nextJpegFrameAt = this.now() + Math.max(1_000 / fps, byteInterval);
-    void Promise.resolve(
-      (direct ?? this.streamTransport).sendFrame(viewer.streamId, sequence, frame.jpeg),
-    ).then(
-      () => {
-        viewer.sending = false;
-        this.flushViewer(viewer);
-      },
-      (error: unknown) => {
-        viewer.sending = false;
-        this.handleSendFailure(viewer, direct, error);
-      },
-    );
+    const byteInterval = direct
+      ? 0
+      : Math.min(MAX_JPEG_PACING_INTERVAL_MS, (frame.jpeg.byteLength * 1_000) / byteBudget);
+    const now = this.now();
+    // Preserve the fractional slot across timer rounding (60 Hz = 16⅔ ms),
+    // but never try to catch up after waiting for credit or a late capture.
+    const base = direct && now - viewer.nextJpegFrameAt < 1 ? viewer.nextJpegFrameAt : now;
+    viewer.nextJpegFrameAt = base + Math.max(1_000 / fps, byteInterval);
+    void this.sendToViewer(viewer, frame);
   }
 
   private flushH264Viewer(viewer: Viewer): void {
-    const packet = viewer.h264Queue.shift();
-    if (!packet) return;
+    const oldest = viewer.h264Queue[0];
+    if (!oldest) return;
+    const remaining = MAX_H264_QUEUE_AGE_MS - (this.now() - oldest.queuedAt);
+    if (remaining <= 0) {
+      this.applyFlow(viewer, false, true);
+      return;
+    }
+    if (viewer.sending) {
+      if (!viewer.sendTimer) {
+        viewer.sendTimer = setTimeout(() => {
+          viewer.sendTimer = undefined;
+          this.flushViewer(viewer);
+        }, remaining);
+        viewer.sendTimer.unref();
+      }
+      return;
+    }
+    clearTimeout(viewer.sendTimer);
+    viewer.sendTimer = undefined;
+    viewer.h264Queue.shift();
+    void this.sendToViewer(viewer, oldest.packet);
+    // Even a single waiting IDR on a now-static screen must expire on time.
+    if (viewer.h264Queue.length) this.flushViewer(viewer);
+  }
+
+  private async sendToViewer(
+    viewer: Viewer,
+    frame: DevicePreviewJpegFrame | DevicePreviewH264Packet,
+  ): Promise<void> {
     const direct = viewer.direct;
     const transport = direct ?? this.streamTransport;
-    viewer.sending = true;
+    const sending = Symbol();
+    viewer.sending = sending;
     const sequence = viewer.frameSequence;
-    viewer.frameSequence = (viewer.frameSequence + 1) >>> 0;
-    void Promise.resolve(transport.sendH264Packet(viewer.streamId, sequence, packet)).then(
-      () => {
-        viewer.sending = false;
-        this.flushViewer(viewer);
-      },
-      (error: unknown) => {
-        viewer.sending = false;
-        this.handleSendFailure(viewer, direct, error);
-      },
-    );
+    viewer.frameSequence = (sequence + 1) >>> 0;
+    try {
+      if (frame.format === "jpeg") {
+        await transport.sendFrame(viewer.streamId, sequence, frame.jpeg);
+      } else {
+        if (frame.keyframe) viewer.keyframeSequence = sequence;
+        await transport.sendH264Packet(viewer.streamId, sequence, frame);
+      }
+    } catch (error) {
+      if (viewer.sending !== sending || viewer.stopped) return;
+      viewer.sending = undefined;
+      this.handleSendFailure(viewer, direct, error);
+      return;
+    }
+    if (viewer.sending !== sending || viewer.stopped) return;
+    viewer.sending = undefined;
+    // Require real successful media delivery, not just a timer on a stalled link.
+    if (
+      direct &&
+      viewer.congestion?.limited &&
+      this.now() - viewer.congestion.last >= DIRECT_RECOVERY_MS
+    ) {
+      viewer.congestion = undefined;
+      this.updateCaptureProfile(viewer.targetId);
+    }
+    this.flushViewer(viewer);
   }
 
   private handleSendFailure(
@@ -1245,16 +1848,17 @@ export class DevicePreviewManager {
   private removeViewer(viewer: Viewer): void {
     if (viewer.stopped) return;
     viewer.stopped = true;
+    clearTimeout(viewer.waitForDirect);
+    if (viewer.inputChannel) this.detachInput(viewer, viewer.inputChannel);
+    this.dropEarlyForLease(viewer.leaseId);
     viewer.direct?.close();
     viewer.pendingDirect?.close();
     viewer.direct = undefined;
     viewer.pendingDirect = undefined;
     viewer.inputAbort.abort();
     const touchRelease = this.queueActiveTouchRelease(viewer);
-    if (viewer.sendTimer) clearTimeout(viewer.sendTimer);
-    viewer.sendTimer = undefined;
     viewer.pendingFrame = undefined;
-    viewer.h264Queue = [];
+    this.resetRoute(viewer);
     this.viewers.delete(viewer.streamId);
     if (this.leaseViewers.get(viewer.leaseId) === viewer) {
       this.leaseViewers.delete(viewer.leaseId);
@@ -1268,17 +1872,22 @@ export class DevicePreviewManager {
     }
     capture.viewers.delete(viewer.streamId);
     if (capture.viewers.size > 0) {
-      this.updateJpegCaptureRate(viewer.targetId);
+      if (![...capture.viewers].some((id) => this.viewers.get(id)?.format === viewer.format)) {
+        capture.outputs.get(viewer.format)?.encoder.abort();
+        if (viewer.format === "jpeg") capture.latestFrame = undefined;
+        else {
+          capture.h264Configuration = undefined;
+          this.clearKeyframeRequest(capture);
+        }
+      }
+      this.updateCaptureProfile(viewer.targetId);
       this.cancelSatisfiedKeyframeRequest(capture);
       return;
     }
     const stopCapture = (): void => {
       if (this.captures.get(viewer.targetId) !== capture || capture.viewers.size > 0) return;
       this.captures.delete(viewer.targetId);
-      capture.latestFrame = undefined;
-      capture.h264Configuration = undefined;
-      this.clearKeyframeRequest(capture);
-      capture.abort.abort();
+      this.stopCapture(capture);
       this.releaseTargetIfIdle(viewer.targetId);
     };
     const pendingInput = touchRelease ?? this.targetInputQueues.get(viewer.targetId);
@@ -1306,7 +1915,9 @@ export class DevicePreviewManager {
   }
 
   private cleanupInputQueue(targetId: string, queue: Promise<void>): void {
-    if (this.targetInputQueues.get(targetId) === queue) this.targetInputQueues.delete(targetId);
+    if (this.targetInputQueues.get(targetId) !== queue) return;
+    this.targetInputQueues.delete(targetId);
+    this.updateCaptureProfile(targetId);
   }
 
   private queueActiveTouchRelease(viewer: Viewer): Promise<void> | undefined {
@@ -1346,6 +1957,7 @@ export class DevicePreviewManager {
     const start = this.pendingStarts.get(streamId);
     if (!start) return;
     start.cancelled = true;
+    this.dropEarlyForLease(start.leaseId);
     this.pendingStarts.delete(streamId);
   }
 

@@ -1,6 +1,6 @@
 // 起始字符放开（不强制路径前缀），让 PTY 输出里的裸文件名（shot.png）也能预览。
 import { isScpLikeRemotePath } from "./scp-like-remote";
-import { pathTokenFromMatch, trimPathToken } from "./path-token";
+import { pathTokens, trimPathToken } from "./path-token";
 
 // 负 lookbehind 防 URL 中段 / 路径中段被切。stem 校验排除 5.0 这类版本号噪音。
 // lookahead 不接受 `.<字母数字>` 紧跟其后, 防 archive.png.bak 被截到 archive.png
@@ -52,15 +52,12 @@ export function isMediaPreviewPath(value: string): boolean {
 
 export function findMediaPreviewPathMatches(text: string): MediaPreviewPathMatch[] {
   const matches: MediaPreviewPathMatch[] = [];
-  for (const pattern of [EXPLICIT_MEDIA_PATH_RE, MEDIA_PATH_RE]) {
-    for (const match of text.matchAll(pattern)) {
-      const { path, start, end } = pathTokenFromMatch(text, match);
-      // Explicit @ paths take precedence over suffixes recognized inside Windows/home paths.
-      if (matches.some((existing) => start < existing.end && end > existing.start)) continue;
-      const kind = getMediaPreviewKind(path);
-      if (!kind || !isPlausibleFileNameStem(path)) continue;
-      matches.push({ kind, path, start, end });
-    }
+  for (const { path, start, end } of pathTokens(text, EXPLICIT_MEDIA_PATH_RE, MEDIA_PATH_RE)) {
+    // Explicit @ paths take precedence over suffixes recognized inside Windows/home paths.
+    if (matches.some((existing) => start < existing.end && end > existing.start)) continue;
+    const kind = getMediaPreviewKind(path);
+    if (!kind || !isPlausibleFileNameStem(path)) continue;
+    matches.push({ kind, path, start, end });
   }
   return matches.sort((a, b) => a.start - b.start);
 }

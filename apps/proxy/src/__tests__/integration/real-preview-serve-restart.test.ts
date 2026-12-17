@@ -266,7 +266,7 @@ describe.skipIf(!ENABLED).sequential("real preview survival across Serve restart
       expect(response.headers.get(PREVIEW_GATEWAY_MARKER_HEADER)).toBe("1");
       return response.text();
     }
-    async function openPicture(previewId: string): Promise<string> {
+    async function openPicture(previewId: string) {
       let access: ControlMessage<"device_preview_stream_url_response"> | undefined;
       await waitUntil(async () => {
         access = await exchange(
@@ -311,7 +311,7 @@ describe.skipIf(!ENABLED).sequential("real preview survival across Serve restart
         expect(jpeg.length).toBeGreaterThan(4);
         expect([...jpeg.subarray(0, 2)]).toEqual([0xff, 0xd8]);
         expect([...jpeg.subarray(-2)]).toEqual([0xff, 0xd9]);
-        return access.leaseId;
+        return access;
       }
     }
 
@@ -462,19 +462,20 @@ describe.skipIf(!ENABLED).sequential("real preview survival across Serve restart
       expect(await readWorkerPid()).toBe(workerPid);
       expect(await publicPage(summary.publicUrl)).toBe(content);
       const newLease = await openPicture(device.previewId);
-      expect(newLease).not.toBe(oldLease);
+      expect(newLease.leaseId).not.toBe(oldLease.leaseId);
       expect(
         await exchange(
           {
             type: "device_preview_input",
             scope: scope!,
-            leaseId: newLease,
+            leaseId: newLease.leaseId,
+            grantEpoch: newLease.grantEpoch,
             inputSeq: 1,
             input: { kind: "button", button: "home" },
           },
           "device_preview_input_ack",
         ),
-      ).toMatchObject({ success: true, leaseId: newLease });
+      ).toMatchObject({ success: true, leaseId: newLease.leaseId });
     } catch (error) {
       failure = new Error(
         `Real preview restart failed during ${phase}; fixture logs: ${paths.logDir}`,

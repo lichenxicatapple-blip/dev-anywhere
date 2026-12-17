@@ -3,7 +3,7 @@
 import { isScpLikeRemotePath } from "./scp-like-remote";
 import { isRecognizedBareDomain } from "./bare-domain";
 import { getMediaPreviewKind } from "./media-preview-path";
-import { pathTokenFromMatch, trimPathToken } from "./path-token";
+import { pathTokens, trimPathToken } from "./path-token";
 
 // 负 lookbehind 防止匹配 URL (https://... 里的 //example...) 或路径中段 (a/b/c.txt 不该从 b 切)。
 // 路径主干用 greedy `*` 而非 lazy `*?`: 双扩展 (.tar.gz / .min.js / .d.ts) 在 lazy 下只会匹配
@@ -92,12 +92,9 @@ interface FileDownloadPathMatch {
 
 export function findFileDownloadPathMatches(text: string): FileDownloadPathMatch[] {
   const matches: FileDownloadPathMatch[] = [];
-  for (const pattern of [EXPLICIT_FILE_PATH_RE, FILE_PATH_RE]) {
-    for (const match of text.matchAll(pattern)) {
-      const token = pathTokenFromMatch(text, match);
-      if (!isFileDownloadPath(token.path, { allowBare: text[token.start] === "@" })) continue;
-      matches.push(token);
-    }
+  for (const token of pathTokens(text, EXPLICIT_FILE_PATH_RE, FILE_PATH_RE)) {
+    if (!isFileDownloadPath(token.path, { allowBare: text[token.start] === "@" })) continue;
+    matches.push(token);
   }
   return matches.sort((a, b) => a.start - b.start);
 }

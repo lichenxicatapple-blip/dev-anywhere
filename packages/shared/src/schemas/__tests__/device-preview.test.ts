@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DevicePreviewCapabilitySchema,
   DevicePreviewInputSchema,
+  DevicePreviewDirectInputSchema,
   DevicePreviewNameSchema,
   DevicePreviewStreamFlowSchema,
   DevicePreviewStreamFormatSchema,
@@ -34,6 +35,83 @@ const readyDevicePreview = {
 } as const;
 
 describe("device preview schemas", () => {
+  it("keeps v4 grants private and admits three quality levels for both formats", () => {
+    const lease = { scope: previewScope, leaseId: "lease" };
+    const stream = {
+      streamId: "stream",
+      leaseId: lease.leaseId,
+      previewId: readyDevicePreview.previewId,
+    };
+    const grant = { type: "device_preview_input_grant", ...stream, grantEpoch: 4 };
+    for (const control of [
+      grant,
+      { ...grant, type: "device_preview_input_grant_ack", success: true },
+      {
+        type: "device_preview_direct_started",
+        sequence: 0,
+        leaseId: lease.leaseId,
+        streamId: "stream",
+        peerId: "peer",
+      },
+    ]) {
+      const parsed = RelayControlSchema.parse(control);
+      expect(parsed).toEqual(control);
+      expect(RelayControlSchema.safeParse({ ...control, extra: true }).success).toBe(false);
+      expect(isClientToProxyRelayControlType(parsed.type)).toBe(false);
+      expect(isProxyToClientRelayControlType(parsed.type)).toBe(false);
+    }
+    for (const quality of ["auto", "smooth", "hd"]) {
+      expect(
+        RelayControlSchema.parse({ type: "device_preview_quality", ...lease, quality }),
+      ).toMatchObject({ quality });
+      for (const format of ["jpeg", "h264_annex_b"]) {
+        const start = {
+          type: "device_preview_stream_start",
+          ...stream,
+          format,
+          quality,
+          grantEpoch: 7,
+          controlMode: "view_only",
+        };
+        expect(RelayControlSchema.parse(start)).toEqual(start);
+        for (const bad of [
+          { quality: "ultra" },
+          { grantEpoch: 0 },
+          { grantEpoch: undefined },
+          { controlMode: undefined },
+        ])
+          expect(RelayControlSchema.safeParse({ ...start, ...bad }).success).toBe(false);
+        expect(
+          RelayControlSchema.parse({
+            type: "device_preview_stream_start_response",
+            ...stream,
+            format,
+            success: true,
+            preparingTool: true,
+          }),
+        ).toMatchObject({ format });
+      }
+    }
+  });
+
+  it("excludes text, client identities and grants from the direct input channel", () => {
+    const command = { grantEpoch: 4, inputSeq: 2, input: { kind: "button", button: "back" } };
+    expect(DevicePreviewDirectInputSchema.parse(command)).toEqual(command);
+    for (const change of [
+      { input: { kind: "text", text: "secret" } },
+      { leaseId: "another" },
+      { scope: previewScope },
+      { inputSeq: -1 },
+      { grantEpoch: undefined },
+      { controlMode: "controller" },
+      { input: { kind: "button", button: "shutdown" } },
+    ]) {
+      expect(DevicePreviewDirectInputSchema.safeParse({ ...command, ...change }).success).toBe(
+        false,
+      );
+    }
+  });
+
   it("models unsupported, unavailable, and ready tools as exclusive states", () => {
     const valid = [
       {
@@ -509,6 +587,8 @@ describe("device preview schemas", () => {
       },
       {
         type: "device_preview_stream_start",
+        controlMode: "controller",
+        grantEpoch: 1,
         streamId: "stream-1",
         leaseId: "lease-1",
         previewId: "preview-1",
@@ -526,6 +606,7 @@ describe("device preview schemas", () => {
       },
       {
         type: "device_preview_input",
+        grantEpoch: 1,
         scope: previewScope,
         leaseId: "lease-1",
         inputSeq: 4,
@@ -533,6 +614,7 @@ describe("device preview schemas", () => {
       },
       {
         type: "device_preview_input",
+        grantEpoch: 1,
         scope: previewScope,
         leaseId: "lease-1",
         inputSeq: 5,
@@ -545,6 +627,7 @@ describe("device preview schemas", () => {
       },
       {
         type: "device_preview_control_revoked_push",
+        grantEpoch: 1,
         scope: previewScope,
         leaseId: "lease-1",
         reason: "taken_over",
@@ -576,6 +659,7 @@ describe("device preview schemas", () => {
     expect(
       RelayControlSchema.safeParse({
         type: "device_preview_control_revoked_push",
+        grantEpoch: 1,
         leaseId: "lease-1",
         reason: "taken_over",
       }).success,
@@ -618,11 +702,16 @@ describe("device preview schemas", () => {
     });
     expect(DevicePreviewStreamFormatSchema.parse("h264_annex_b")).toBe("h264_annex_b");
     expect(DevicePreviewStreamFormatSchema.safeParse("h265_annex_b").success).toBe(false);
+    expect(
+      DevicePreviewStreamProfileSchema.safeParse({ format: "jpeg", maxFps: 30, directMaxFps: 60 })
+        .success,
+    ).toBe(true);
     expect(DevicePreviewStreamProfileSchema.safeParse({ maxFps: 15 }).success).toBe(false);
     for (const profile of [
       { format: "jpeg", maxWidth: 720 },
       { format: "jpeg", jpegQuality: 70 },
-      { format: "jpeg", directMaxFps: 31 },
+      { format: "jpeg", directMaxFps: 61 },
+      { format: "jpeg", maxFps: 61 },
       { format: "jpeg", directMaxFps: 0 },
       { format: "h264_annex_b", jpegQuality: 70 },
       { format: "h264_annex_b", maxFps: 30 },
@@ -660,6 +749,8 @@ describe("device preview schemas", () => {
     expect(
       RelayControlSchema.safeParse({
         type: "device_preview_stream_start",
+        controlMode: "controller",
+        grantEpoch: 1,
         streamId: "stream-1",
         leaseId: "lease-1",
         previewId: "preview-1",
@@ -669,6 +760,7 @@ describe("device preview schemas", () => {
     expect(
       RelayControlSchema.safeParse({
         type: "device_preview_input",
+        grantEpoch: 1,
         scope: previewScope,
         leaseId: "lease-1",
         inputSeq: 0x1_0000_0000,
@@ -870,6 +962,7 @@ describe("device preview schemas", () => {
     } as const;
     const inputIdentity = {
       type: "device_preview_input_ack",
+      grantEpoch: 1,
       scope: previewScope,
       leaseId: "lease-1",
       inputSeq: 1,
@@ -888,6 +981,7 @@ describe("device preview schemas", () => {
         leaseId: "lease-1",
         expiresAt: 1,
         controlMode: "controller",
+        grantEpoch: 1,
       },
       { ...urlIdentity, success: false, error: "failed", errorCode: "UNKNOWN" },
       {
@@ -919,7 +1013,7 @@ describe("device preview schemas", () => {
       },
       { ...inputIdentity, success: true },
       { ...inputIdentity, success: false, error: "failed", errorCode: "UNKNOWN" },
-      { ...claimIdentity, success: true, controlMode: "controller" },
+      { ...claimIdentity, success: true, controlMode: "controller", grantEpoch: 1 },
       { ...claimIdentity, success: false, error: "failed", errorCode: "UNKNOWN" },
     ] as const;
     for (const message of valid) {
@@ -1099,6 +1193,7 @@ describe("device preview schemas", () => {
     expect(
       RelayControlSchema.safeParse({
         type: "device_preview_input",
+        grantEpoch: 1,
         leaseId: "lease-1",
         inputSeq: 1,
         input: { kind: "button", button: "home" },

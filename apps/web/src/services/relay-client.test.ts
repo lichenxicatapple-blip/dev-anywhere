@@ -2293,6 +2293,7 @@ describe("RelayClient request handling", () => {
       leaseId: "lease-1",
       expiresAt: Date.now() + 20_000,
       controlMode: "controller",
+      grantEpoch: 1,
     });
     await expect(streamPromise).resolves.toMatchObject({ success: true, leaseId: "lease-1" });
 
@@ -2300,10 +2301,11 @@ describe("RelayClient request handling", () => {
       scope,
       "lease-1",
       { kind: "button", button: "home" },
-      { timeoutMs: 500, signal },
+      { grantEpoch: 1, timeoutMs: 500, signal },
     );
     expect(JSON.parse(ws.sent[1] ?? "{}")).toEqual({
       type: "device_preview_input",
+      grantEpoch: 1,
       scope,
       leaseId: "lease-1",
       inputSeq: 1,
@@ -2311,6 +2313,7 @@ describe("RelayClient request handling", () => {
     });
     ws.emit({
       type: "device_preview_input_ack",
+      grantEpoch: 1,
       scope,
       leaseId: "lease-1",
       inputSeq: 1,
@@ -2336,10 +2339,12 @@ describe("RelayClient request handling", () => {
       leaseId: "lease-1",
       success: true,
       controlMode: "controller",
+      grantEpoch: 1,
     });
     await expect(claimPromise).resolves.toMatchObject({
       success: true,
       controlMode: "controller",
+      grantEpoch: 1,
     });
   });
 
@@ -2362,7 +2367,7 @@ describe("RelayClient request handling", () => {
         oldScope,
         "lease-1",
         { kind: "button", button: "home" },
-        { signal },
+        { grantEpoch: 1, signal },
       ),
     ).rejects.toThrow("预览上下文已失效");
     await expect(relay.claimDevicePreviewControl(oldScope, "lease-1", { signal })).rejects.toThrow(

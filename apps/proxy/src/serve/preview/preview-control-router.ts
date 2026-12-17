@@ -75,6 +75,15 @@ export class PreviewControlRouter {
         return this.device.onStreamStart(message);
       case "device_preview_stream_stop":
         return this.device.onStreamStop(message);
+      case "device_preview_direct_attach":
+      case "device_preview_direct_detach":
+        return this.options.devicePreviewManager.setDirectRoute(message);
+      case "device_preview_quality":
+        return this.options.devicePreviewManager.setQuality(message.leaseId, message.quality);
+      case "device_preview_input_grant":
+        return this.device.onInputGrant(message);
+      case "device_preview_input_release":
+        return this.options.devicePreviewManager.releaseInput(message);
       case "device_preview_input_revoke":
         return this.device.onInputRevoke(message);
       case "device_preview_input":

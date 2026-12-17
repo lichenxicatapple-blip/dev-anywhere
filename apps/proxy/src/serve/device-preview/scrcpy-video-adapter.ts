@@ -1,3 +1,4 @@
+import { ANDROID_ENCODERS, type CaptureProfile } from "./capture-profile.js";
 import {
   execFile as nodeExecFile,
   spawn as nodeSpawn,
@@ -27,10 +28,10 @@ const SOCKET_ATTEMPT_TIMEOUT_MS = 250;
 const SOCKET_RETRY_DELAY_MS = 40;
 const CONTROL_WRITE_TIMEOUT_MS = 1_000;
 const DEFAULT_MAX_PACKET_BYTES = 2 * 1024 * 1024;
-const DEFAULT_FRAME_DURATION_MS = 33;
+type ScrcpyFrameRate = 30 | 60;
 const MIN_FRAME_DURATION_MS = 1;
 // scrcpy can be silent on a static display. Avoid turning that idle time into playback delay.
-const MAX_FRAME_DURATION_MS = DEFAULT_FRAME_DURATION_MS * 2;
+const MAX_FRAME_DURATION_MS = 66;
 const VIDEO_RESET_INTERVAL_MS = 500;
 const CONTROL_MESSAGE_SET_CLIPBOARD = 0x09;
 const CONTROL_MESSAGE_MAX_BYTES = 1 << 18;
@@ -294,8 +295,12 @@ function isAnnexB(data: Buffer): boolean {
   );
 }
 
-function boundedDuration(currentPts: bigint, previousPts: bigint | null): number {
-  if (previousPts === null || currentPts <= previousPts) return DEFAULT_FRAME_DURATION_MS;
+function boundedDuration(
+  currentPts: bigint,
+  previousPts: bigint | null,
+  fps: ScrcpyFrameRate,
+): number {
+  if (previousPts === null || currentPts <= previousPts) return Math.round(1000 / fps);
   const milliseconds = Number(currentPts - previousPts) / 1_000;
   if (!Number.isFinite(milliseconds)) return MAX_FRAME_DURATION_MS;
   return Math.min(MAX_FRAME_DURATION_MS, Math.max(MIN_FRAME_DURATION_MS, Math.round(milliseconds)));
@@ -309,6 +314,7 @@ class ScrcpyFrameParser {
 
   constructor(
     private readonly maxPacketBytes: number,
+    private readonly fps: ScrcpyFrameRate,
     private readonly onVideoSession: (size: ScrcpyVideoSize) => void,
   ) {}
 
@@ -386,7 +392,7 @@ class ScrcpyFrameParser {
       }
 
       const pts = ptsAndFlags & PACKET_PTS_MASK;
-      const durationMs = boundedDuration(pts, this.previousFramePts);
+      const durationMs = boundedDuration(pts, this.previousFramePts, this.fps);
       this.previousFramePts = pts;
       packets.push({
         kind: "frame",
@@ -609,6 +615,8 @@ export class ScrcpyVideoAdapter {
     signal: AbortSignal,
     onPacket: (packet: ScrcpyVideoPacket) => void | Promise<void>,
     transportId?: string,
+    fps: ScrcpyFrameRate = 30,
+    tier: CaptureProfile["tier"] = fps === 60 ? "auto" : "smooth",
   ): Promise<void> {
     if (!validSerial(serial)) {
       throw new ScrcpyVideoAdapterError("invalid-input", "Invalid Android device serial");
@@ -644,7 +652,7 @@ export class ScrcpyVideoAdapter {
       );
       forwardedPort = this.parseForwardedPort(outputText(forward.stdout));
 
-      child = this.spawnServer(target, installation.version, scidHex, remoteServerPath);
+      child = this.spawnServer(target, installation.version, scidHex, remoteServerPath, fps, tier);
       const serverErrors = this.collectServerErrors(child);
       const opened = await this.openVideoSocket(forwardedPort, child, signal, serverErrors);
       videoSocket = opened.socket;
@@ -664,6 +672,7 @@ export class ScrcpyVideoAdapter {
         signal,
         onPacket,
         serverErrors,
+        fps,
       );
     } catch (error) {
       primaryError = error;
@@ -768,6 +777,8 @@ export class ScrcpyVideoAdapter {
     version: string,
     scidHex: string,
     remoteServerPath: string,
+    fps: ScrcpyFrameRate,
+    tier: CaptureProfile["tier"],
   ): ChildProcess {
     try {
       return this.spawn(
@@ -787,9 +798,9 @@ export class ScrcpyVideoAdapter {
           "control=true",
           "clipboard_autosync=false",
           "cleanup=false",
-          "max_size=720",
-          "max_fps=30",
-          "video_bit_rate=4000000",
+          `max_size=${ANDROID_ENCODERS[tier].maxSize}`,
+          `max_fps=${fps}`,
+          `video_bit_rate=${ANDROID_ENCODERS[tier].bitRate}`,
           "video_codec_options=i-frame-interval=1",
           "send_device_meta=false",
           "send_dummy_byte=true",
@@ -1056,6 +1067,7 @@ export class ScrcpyVideoAdapter {
     signal: AbortSignal,
     onPacket: (packet: ScrcpyVideoPacket) => void | Promise<void>,
     serverErrors: () => string,
+    fps: ScrcpyFrameRate,
   ): Promise<void> {
     if (signal.aborted) return Promise.resolve();
     return new Promise((resolvePromise, reject) => {
@@ -1080,7 +1092,7 @@ export class ScrcpyVideoAdapter {
         if (error) reject(error);
         else resolvePromise();
       };
-      const parser = new ScrcpyFrameParser(this.maxPacketBytes, (size) =>
+      const parser = new ScrcpyFrameParser(this.maxPacketBytes, fps, (size) =>
         this.updateVideoSession(activeControl, serial, size),
       );
       const onAbort = () => finish();

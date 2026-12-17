@@ -4,26 +4,6 @@ import { DirectPreviewJpegWindow } from "#src/serve/device-preview/direct-previe
 const jpeg = Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]);
 afterEach(() => vi.useRealTimers());
 
-it("lets six images through and releases the producer only for an outstanding cumulative ACK", async () => {
-  const write = vi.fn(async () => undefined);
-  const window = new DirectPreviewJpegWindow(write, vi.fn());
-  for (let i = 42; i < 47; i++) await window.send(i, jpeg);
-  let advanced = false;
-  const sixth = window.send(47, jpeg).then(() => {
-    advanced = true;
-  });
-  await Promise.resolve();
-  expect(write).toHaveBeenCalledTimes(6);
-  window.acknowledge(40);
-  window.acknowledge(48);
-  await Promise.resolve();
-  expect(advanced).toBe(false);
-  window.acknowledge(47); // preceding frames were superseded by the painter
-  await sixth;
-  await window.send(48, jpeg);
-  window.close();
-});
-
 function jpegOfSize(bytes: number): Buffer {
   const picture = Buffer.alloc(bytes);
   picture.writeUInt16BE(0xffd8, 0);
@@ -31,72 +11,77 @@ function jpegOfSize(bytes: number): Buffer {
   return picture;
 }
 
-it("paces a lease after long or repeated credit waits and probes again after two seconds", async () => {
+it("holds four unpainted frames and wakes once for a real cumulative paint", async () => {
+  const write = vi.fn(async () => undefined);
+  const window = new DirectPreviewJpegWindow(write, vi.fn());
+  for (let i = 42; i < 46; i++) await window.send(i, jpeg);
+  const wake = vi.fn();
+  expect(window.canSend(jpeg.length, wake)).toBe(false);
+  window.acknowledge(40);
+  window.acknowledge(46);
+  window.noteProgress(20);
+  expect(wake).not.toHaveBeenCalled();
+  window.acknowledge(44);
+  window.acknowledge(44);
+  expect(wake).toHaveBeenCalledOnce();
+  expect(window.canSend(jpeg.length)).toBe(true);
+  await window.send(46, jpeg);
+  expect(write).toHaveBeenCalledTimes(5);
+  window.close();
+});
+
+it("adapts credit to measured flight time without applying Relay pacing at WAN RTT", async () => {
   vi.useFakeTimers();
   const window = new DirectPreviewJpegWindow(async () => {}, vi.fn());
-  const other = new DirectPreviewJpegWindow(async () => {}, vi.fn());
-  const large = jpegOfSize(64 * 1024);
-  const waitForPaint = async (seq: number, ms: number) => {
-    const sending = window.send(seq, large);
-    await Promise.resolve();
-    vi.advanceTimersByTime(ms);
-    window.acknowledge(seq);
-    await sending;
-  };
-
-  await waitForPaint(1, 16);
-  vi.advanceTimersByTime(500);
-  await waitForPaint(2, 16);
-  expect(window.shouldPaceJpegs()).toBe(false);
-  await waitForPaint(3, 16);
-  expect(window.shouldPaceJpegs()).toBe(true);
-  expect(other.shouldPaceJpegs()).toBe(false);
-  vi.advanceTimersByTime(1_999);
-  expect(window.shouldPaceJpegs()).toBe(true);
-  vi.advanceTimersByTime(1);
-  expect(window.shouldPaceJpegs()).toBe(false);
-  await waitForPaint(4, 32);
-  expect(window.shouldPaceJpegs()).toBe(true);
-  window.close();
-  other.close();
-});
-
-it("waits for enough byte credit for the full next image, including its frame header", async () => {
-  const write = vi.fn(async () => undefined);
-  const window = new DirectPreviewJpegWindow(write, vi.fn());
-  await window.send(1, jpegOfSize(20 * 1024));
-  await window.send(2, jpegOfSize(40 * 1024));
-  const waiting = window.send(3, jpegOfSize(24 * 1024));
-  expect(write).toHaveBeenCalledTimes(2);
+  const image = jpegOfSize(80 * 1024);
+  for (let seq = 1; seq <= 4; seq++) await window.send(seq, image);
+  vi.advanceTimersByTime(80);
   window.acknowledge(1);
-  await Promise.resolve();
-  // 40 + 24 KiB of JPEG data would fit exactly, but the headers do not.
-  expect(write).toHaveBeenCalledTimes(2);
+  vi.advanceTimersByTime(16);
   window.acknowledge(2);
-  await waiting;
-  expect(write).toHaveBeenCalledTimes(3);
+  await window.send(5, image);
+  await window.send(6, image);
+  expect(window.canSend(image.length)).toBe(false);
+  window.acknowledge(6);
+  await window.send(7, image);
+  expect(window.canSend(image.length)).toBe(true);
   window.close();
 });
 
-it("lets one large image exceed the byte window only while it owns the entire flight", async () => {
-  const write = vi.fn(async () => undefined);
-  const window = new DirectPreviewJpegWindow(write, vi.fn());
+it("does not get stuck at one frame after a small scene shrinks the estimate", async () => {
+  vi.useFakeTimers();
+  const window = new DirectPreviewJpegWindow(async () => {}, vi.fn());
   await window.send(1, jpeg);
-  let complete = false;
-  const large = window.send(2, jpegOfSize(96 * 1024)).then(() => {
-    complete = true;
-  });
-  expect(write).toHaveBeenCalledOnce();
+  await window.send(2, jpeg);
+  vi.advanceTimersByTime(60);
   window.acknowledge(1);
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(write).toHaveBeenCalledTimes(2);
-  expect(complete).toBe(false);
+  vi.advanceTimersByTime(60);
   window.acknowledge(2);
-  await large;
-  await window.send(3, jpeg);
-  expect(write).toHaveBeenCalledTimes(3);
+  const large = jpegOfSize(120 * 1024);
+  await window.send(3, large);
+  expect(window.canSend(large.length)).toBe(true);
+  await window.send(4, large);
+  expect(window.canSend(large.length)).toBe(false);
   window.close();
+});
+
+it("counts headers in the byte budget, lets a 2 MiB frame own the window and ignores closed generations", async () => {
+  const write = vi.fn(async () => undefined);
+  const window = new DirectPreviewJpegWindow(write, vi.fn());
+  const large = jpegOfSize(2 * 1024 * 1024);
+  await window.send(1, jpegOfSize(256 * 1024));
+  expect(window.canSend(256 * 1024)).toBe(false);
+  expect(window.canSend(large.length)).toBe(false);
+  window.acknowledge(1);
+  expect(window.canSend(large.length)).toBe(true);
+  await window.send(2, large);
+  const wake = vi.fn();
+  expect(window.canSend(1, wake)).toBe(false);
+  window.close();
+  window.acknowledge(2);
+  expect(wake).not.toHaveBeenCalled();
+  expect(window.canSend(1)).toBe(false);
+  expect(write).toHaveBeenCalledTimes(2);
 });
 
 it("accepts an ACK racing its IPC write callback", async () => {
@@ -113,26 +98,30 @@ it("accepts an ACK racing its IPC write callback", async () => {
   window.close();
 });
 
-it("recovers a stalled producer without requiring continued motion", async () => {
+it("extends the stall deadline only for real progress and never grants paint credit early", async () => {
   vi.useFakeTimers();
   const disconnect = vi.fn();
   const window = new DirectPreviewJpegWindow(async () => {}, disconnect);
-  for (let i = 1; i < 6; i++) await window.send(i, jpeg);
-  const held = window.send(6, jpeg);
-  await vi.advanceTimersByTimeAsync(2_999);
-  expect(disconnect).not.toHaveBeenCalled();
-  window.acknowledge(8);
-  await vi.advanceTimersByTimeAsync(1);
+  await window.send(1, jpegOfSize(1024 * 1024));
+  for (let i = 1; i <= 3; i++) {
+    vi.advanceTimersByTime(2500);
+    window.noteProgress(i * 1024);
+    expect(window.canSend(1)).toBe(false);
+    expect(disconnect).not.toHaveBeenCalled();
+  }
+  vi.advanceTimersByTime(2999);
+  window.noteProgress(3 * 1024);
+  window.noteProgress(2 * 1024 * 1024);
+  window.acknowledge(2);
+  vi.advanceTimersByTime(1);
   expect(disconnect).toHaveBeenCalledOnce();
-  await held;
-  expect(window.shouldPaceJpegs()).toBe(false);
   await expect(window.send(3, jpeg)).rejects.toThrow();
 });
 
 it("restores Relay for oversized photos before queuing bytes in IPC", async () => {
   const write = vi.fn(async () => undefined);
   const window = new DirectPreviewJpegWindow(write, vi.fn());
-  await expect(window.send(7, Buffer.alloc(256 * 1024 + 1))).rejects.toThrow();
+  await expect(window.send(7, jpegOfSize(2 * 1024 * 1024 + 1))).rejects.toThrow();
   expect(write).not.toHaveBeenCalled();
   window.close();
 });

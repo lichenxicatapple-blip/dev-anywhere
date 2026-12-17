@@ -1,6 +1,8 @@
 import type JMuxer from "jmuxer";
 import type { JMuxerBufferError, JMuxerOptions } from "jmuxer";
 
+const MAX_PENDING_AGE_MS = 200;
+const MAX_PENDING_PACKETS = 12;
 const DEFAULT_MAX_BUFFERED_PACKETS = 120;
 const DEFAULT_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 const FALLBACK_FRAME_DURATION_MS = 1000 / 30;
@@ -18,10 +20,12 @@ interface DevicePreviewH264Packet {
 interface DevicePreviewH264PlayerOptions {
   /** Called once playback has actually started, rather than merely when MSE opens. */
   onStart?: () => void;
+  /** Keep the last decoded picture visible while JMuxer replaces its MediaSource. */
+  cover?: { canvas: HTMLCanvasElement; show: (visible: boolean) => void };
   onError?: (error: Error) => void;
   /**
    * Called when the bounded player buffer can no longer preserve a complete GOP. The caller
-   * should abort the current stream and reconnect so the Proxy sends fresh configuration + IDR.
+   * requests fresh configuration + IDR on the media socket or reconnects over HTTP.
    */
   onResyncRequired?: (error: Error) => void;
   /** Primarily useful for deterministic tests; production callers should use the defaults. */
@@ -40,6 +44,7 @@ interface VideoElementState {
 }
 
 interface PendingFrame {
+  queuedAt: number;
   data: Uint8Array;
   durationMs: number;
   keyframe: boolean;
@@ -103,6 +108,7 @@ export class DevicePreviewH264Player {
   private started = false;
   private destroyed = false;
   private generation = 0;
+  private covered = false;
   private playbackDelayTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -162,6 +168,11 @@ export class DevicePreviewH264Player {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    if (this.covered) {
+      const cover = this.options.cover!;
+      cover.canvas.getContext("2d")?.clearRect(0, 0, cover.canvas.width, cover.canvas.height);
+      cover.show(false);
+    }
     this.generation += 1;
     this.clearBufferedGeneration();
     this.video.removeEventListener("playing", this.handlePlaying);
@@ -241,6 +252,7 @@ export class DevicePreviewH264Player {
     }
 
     const frame: PendingFrame = {
+      queuedAt: performance.now(),
       data: packet.data.slice(),
       durationMs:
         Number.isFinite(packet.durationMs) && packet.durationMs > 0
@@ -252,7 +264,11 @@ export class DevicePreviewH264Player {
     // already handed to JMuxer stay in the conservative playback budget until media time covers
     // them; JMuxer exposes no append acknowledgement that could safely release them sooner.
     if (frame.keyframe) this.clearPendingFrames();
-    if (this.wouldOverflow(frame.data.byteLength)) {
+    if (
+      this.pendingFrames.length >= MAX_PENDING_PACKETS ||
+      this.pendingFramesExpired() ||
+      this.wouldOverflow(frame.data.byteLength)
+    ) {
       this.requireResync();
       return;
     }
@@ -264,7 +280,24 @@ export class DevicePreviewH264Player {
     if (!this.applyFrame(frame)) this.removeBufferedPacket(frame.data.byteLength);
   }
 
+  private retainPicture(): void {
+    const cover = this.options.cover;
+    if (!cover || this.covered || !this.started || this.video.readyState < 2) return;
+    try {
+      const context = cover.canvas.getContext("2d", { alpha: false });
+      if (!context || !this.video.videoWidth || !this.video.videoHeight) return;
+      cover.canvas.width = this.video.videoWidth;
+      cover.canvas.height = this.video.videoHeight;
+      context.drawImage(this.video, 0, 0);
+      this.covered = true;
+      cover.show(true);
+    } catch {
+      // A browser can discard the decoded frame concurrently with a reset.
+    }
+  }
+
   private resetMuxer(): void {
+    this.retainPicture();
     const previousSources = this.generatedSources();
     const previousUrls = this.generatedObjectUrls();
     this.generation += 1;
@@ -368,9 +401,18 @@ export class DevicePreviewH264Player {
     }
   }
 
+  private pendingFramesExpired(): boolean {
+    const first = this.pendingFrames[0];
+    return !!first && performance.now() - first.queuedAt >= MAX_PENDING_AGE_MS;
+  }
+
   private flushPendingFrames(): void {
     if (this.destroyed || !this.muxerReady || !this.configurationApplied || !this.muxer) return;
     this.observePlaybackProgress();
+    if (this.pendingFramesExpired()) {
+      this.requireResync();
+      return;
+    }
     const frames = this.pendingFrames;
     this.pendingFrames = [];
     for (const frame of frames) {
@@ -440,6 +482,10 @@ export class DevicePreviewH264Player {
   }
 
   private markStarted(): void {
+    if (this.covered && this.configurationApplied && !this.awaitingKeyframe) {
+      this.covered = false;
+      this.options.cover?.show(false);
+    }
     if (this.started) return;
     this.started = true;
     this.options.onStart?.();
@@ -512,9 +558,7 @@ export class DevicePreviewH264Player {
     this.awaitingKeyframe = true;
     this.resetMuxer();
     if (shouldNotify && !this.destroyed) {
-      this.options.onResyncRequired?.(
-        new Error("H.264 playback buffer overflowed; reconnecting for a fresh keyframe"),
-      );
+      this.options.onResyncRequired?.(new Error("H.264 playback buffer overflowed"));
     }
   }
 

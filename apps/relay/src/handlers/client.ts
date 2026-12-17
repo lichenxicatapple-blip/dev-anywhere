@@ -65,7 +65,7 @@ interface ClientRegisterInfo {
 }
 
 const DEFAULT_CLIENT_ADMISSION_TIMEOUT_MS = 10_000;
-const DEVICE_PREVIEW_CAPABILITIES = { frameAck: true, directMaxFps: 30 } as const;
+const DEVICE_PREVIEW_CAPABILITIES = { frameAck: true, directMaxFps: 60 } as const;
 // 1013 (Try Again Later) deliberately remains outside the permanent protocol-rejection codes.
 // A client which merely failed to finish registration in time should use its ordinary backoff.
 const RETRYABLE_CLIENT_ADMISSION_TIMEOUT_CLOSE_CODE = 1013;
@@ -416,6 +416,7 @@ function rejectStaleDevicePreviewInput(
   ws.send(
     serializeControl({
       type: "device_preview_input_ack",
+      grantEpoch: message.grantEpoch,
       scope: message.scope,
       leaseId: message.leaseId,
       inputSeq: message.inputSeq,
@@ -812,7 +813,13 @@ export function handleClientConnection(
         return;
       }
 
-      if (msg.type === "device_preview_frame_ack") {
+      if (
+        msg.type === "device_preview_frame_ack" ||
+        msg.type === "device_preview_input_release" ||
+        msg.type === "device_preview_quality" ||
+        msg.type === "device_preview_direct_attach" ||
+        msg.type === "device_preview_direct_detach"
+      ) {
         if (registry.isCurrentClientBinding(clientWs.clientId, clientWs, msg.scope)) {
           devicePreviewBridge.handleClientControl(clientWs, msg);
         }

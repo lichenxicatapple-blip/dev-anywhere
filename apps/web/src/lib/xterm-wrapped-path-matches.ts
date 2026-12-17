@@ -24,13 +24,7 @@ export type XtermBufferPathMatch = {
   segments: XtermBufferPathSegment[];
 };
 
-type PathExtractor = (text: string) => string[];
-
-type PathSpan = {
-  path: string;
-  startIndex: number;
-  endIndex: number;
-};
+type PathExtractor = (text: string) => { path: string; start: number; end: number }[];
 
 type BufferTextPart = {
   lineNumber: number;
@@ -57,10 +51,10 @@ const INDENTED_PATH_PART =
 const PATH_ROOT = /^(?:[a-z]:[\\/]|[\\/]|(?:~|\.{1,2})[\\/])/i;
 
 export function findXtermPathMatches(line: string, extractPaths: PathExtractor): XtermPathMatch[] {
-  return findPathSpans(line, extractPaths).map((span) => ({
+  return extractPaths(line).map((span) => ({
     path: span.path,
-    startColumn: stringToTerminalColumn(line, span.startIndex),
-    endColumn: stringCellWidth(line.slice(0, span.endIndex)),
+    startColumn: stringToTerminalColumn(line, span.start),
+    endColumn: stringCellWidth(line.slice(0, span.end)),
   }));
 }
 
@@ -105,10 +99,10 @@ function findBufferPathMatches(
 ): XtermBufferPathMatch[] {
   const seen = new Set<string>();
   const logicalLine = parts.map((part) => part.text).join("");
-  return findPathSpans(logicalLine, extractPaths)
+  return extractPaths(logicalLine)
     .map((span) => {
-      const start = stringIndexToTerminalPosition(parts, span.startIndex);
-      const end = stringEndIndexToTerminalPosition(parts, span.endIndex);
+      const start = stringIndexToTerminalPosition(parts, span.start);
+      const end = stringEndIndexToTerminalPosition(parts, span.end);
       if (!start || !end) return null;
       return {
         path: span.path,
@@ -116,7 +110,7 @@ function findBufferPathMatches(
         startColumn: start.column,
         endLineNumber: end.lineNumber,
         endColumn: end.column,
-        segments: getPathSegmentsForSpan(parts, span.startIndex, span.endIndex),
+        segments: getPathSegmentsForSpan(parts, span.start, span.end),
       };
     })
     .filter((match): match is XtermBufferPathMatch => match !== null)
@@ -214,21 +208,6 @@ export function getXtermPathLinkRanges(match: XtermBufferPathMatch): ILink["rang
       end: { x: match.endColumn, y: match.endLineNumber },
     },
   ];
-}
-
-function findPathSpans(line: string, extractPaths: PathExtractor): PathSpan[] {
-  const paths = extractPaths(line);
-  const matches: PathSpan[] = [];
-  let searchFrom = 0;
-  for (const path of paths) {
-    const rawIndex = line.indexOf(path, searchFrom);
-    if (rawIndex < 0) continue;
-    const atIndex = rawIndex > 0 && line[rawIndex - 1] === "@" ? rawIndex - 1 : rawIndex;
-    const endIndex = rawIndex + path.length;
-    matches.push({ path, startIndex: atIndex, endIndex });
-    searchFrom = rawIndex + path.length;
-  }
-  return matches;
 }
 
 function getWrappedLineBlock(

@@ -18,6 +18,7 @@ interface DevicePreviewHttpFrame {
 }
 
 export interface DevicePreviewHttpH264Packet {
+  requestKeyframe?: () => boolean;
   sequence: number;
   kind: "configuration" | "frame";
   keyframe: boolean;
@@ -191,27 +192,11 @@ export async function consumeDevicePreviewStream(
   // The Relay client token authenticates every machine on a Relay. Never attach it to a URL
   // supplied by a compromised Proxy unless it is the exact same-origin, Relay-owned endpoint.
   const fetchImpl = options.fetch ?? globalThis.fetch;
-  const response = await fetchDevicePreviewStream(
-    url,
-    options.signal,
-    fetchImpl,
-    Boolean(options.onRelayFrameReceived),
-  );
-  const acknowledge =
-    response.headers.get("X-Device-Preview-Frame-Ack") === "1"
-      ? options.onRelayFrameReceived
-      : undefined;
-  if (response.headers.get("X-Device-Preview-Format") !== "jpeg") {
-    throw new Error("开发机返回了错误的模拟器画面格式");
-  }
-
   const parser = new DevicePreviewHttpFrameParser();
-  const direct =
-    response.headers.get("X-Device-Preview-Direct") === "1" ? options.direct : undefined;
-  const reader = response.body!.getReader();
+  const direct = options.direct;
+  assertTrustedDevicePreviewStreamUrl(url);
   const lifetime = new AbortController();
   const signal = AbortSignal.any([options.signal, lifetime.signal]);
-  let watching = false;
   let lastSequence = -1;
   let transport: DevicePreviewTransport = "relay";
   const accept = (frame: DevicePreviewHttpFrame, source: DevicePreviewTransport) => {
@@ -221,7 +206,36 @@ export async function consumeDevicePreviewStream(
     transport = source;
     return options.onFrame(frame);
   };
+  const watch = (direct: DirectDevicePreview) =>
+    watchDirectDevicePreview(direct, signal, (acknowledgePaint) => {
+      const directParser = new DevicePreviewHttpFrameParser();
+      return async (bytes) => {
+        const latestDirect = directParser.push(bytes).at(-1);
+        if (!latestDirect || latestDirect.sequence <= lastSequence) return false;
+        latestDirect.onPaint = () => acknowledgePaint(latestDirect.sequence);
+        await accept(latestDirect, "direct");
+        return true;
+      };
+    });
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
+    if (direct?.peerId) watch(direct);
+    const response = await fetchDevicePreviewStream(
+      url,
+      signal,
+      fetchImpl,
+      Boolean(options.onRelayFrameReceived),
+    );
+    const acknowledge =
+      response.headers.get("X-Device-Preview-Frame-Ack") === "1"
+        ? options.onRelayFrameReceived
+        : undefined;
+    if (response.headers.get("X-Device-Preview-Format") !== "jpeg") {
+      throw new Error("开发机返回了错误的模拟器画面格式");
+    }
+    if (direct && !direct.peerId && response.headers.get("X-Device-Preview-Direct") === "1")
+      watch(direct);
+    reader = response.body!.getReader();
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -230,32 +244,11 @@ export async function consumeDevicePreviewStream(
       if (!latest) continue;
       await accept(latest, "relay");
       if (!signal.aborted) acknowledge?.(latest.sequence);
-      if (direct && !watching) {
-        watching = true;
-        watchDirectDevicePreview(
-          direct,
-          signal,
-          (acknowledgePaint) => {
-            const directParser = new DevicePreviewHttpFrameParser();
-            return async (bytes) => {
-              const latestDirect = directParser.push(bytes).at(-1);
-              if (!latestDirect || latestDirect.sequence <= lastSequence) return false;
-              latestDirect.onPaint = () => acknowledgePaint(latestDirect.sequence);
-              await accept(latestDirect, "direct");
-              return true;
-            };
-          },
-          () => ({ sequence: lastSequence, transport }),
-          () => {
-            void reader.cancel().catch(() => {});
-          },
-        );
-      }
     }
     parser.finish();
   } finally {
     lifetime.abort();
-    reader.releaseLock();
+    reader?.releaseLock();
   }
 }
 
@@ -264,20 +257,11 @@ export async function consumeDevicePreviewH264Stream(
   options: ConsumeDevicePreviewH264StreamOptions,
 ): Promise<void> {
   const fetchImpl = options.fetch ?? globalThis.fetch;
-  const response = await fetchDevicePreviewStream(url, options.signal, fetchImpl);
-  if (response.headers.get("X-Device-Preview-Format") !== "h264_annex_b") {
-    throw new Error("开发机没有返回 H.264 模拟器画面");
-  }
-  const size = streamSize(response);
-  if (size) options.onSize?.(size);
-
   const parser = new DevicePreviewHttpH264PacketParser();
-  const direct =
-    response.headers.get("X-Device-Preview-Direct") === "1" ? options.direct : undefined;
-  const reader = response.body!.getReader();
+  const direct = options.direct;
+  assertTrustedDevicePreviewStreamUrl(url);
   const lifetime = new AbortController();
   const signal = AbortSignal.any([options.signal, lifetime.signal]);
-  let watching = false;
   let lastSequence = -1;
   let transport: DevicePreviewTransport = "relay";
   // Both routes carry the same viewer sequence. At each handoff discard late packets and
@@ -304,38 +288,44 @@ export async function consumeDevicePreviewH264Stream(
     await options.onPacket(packet);
     return packet.keyframe;
   };
+  const watch = (direct: DirectDevicePreview) =>
+    watchDirectDevicePreview(direct, signal, (acknowledgeKeyframe, requestKeyframe) => {
+      const directParser = new DevicePreviewHttpH264PacketParser();
+      return async (bytes) => {
+        let synced = false;
+        for (const packet of directParser.push(bytes)) {
+          packet.requestKeyframe = () => requestKeyframe(packet.sequence);
+          if (await accept(packet, "direct")) {
+            acknowledgeKeyframe(packet.sequence);
+            synced = true;
+          }
+        }
+        return synced;
+      };
+    });
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
+    if (direct?.peerId) watch(direct);
+    const response = await fetchDevicePreviewStream(url, signal, fetchImpl);
+    if (response.headers.get("X-Device-Preview-Format") !== "h264_annex_b") {
+      throw new Error("开发机没有返回 H.264 模拟器画面");
+    }
+    const size = streamSize(response);
+    // A hot direct IDR can beat the HTTP headers. Its decoded dimensions win.
+    if (size && lastSequence < 0) options.onSize?.(size);
+    if (direct && !direct.peerId && response.headers.get("X-Device-Preview-Direct") === "1")
+      watch(direct);
+    reader = response.body!.getReader();
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       for (const packet of parser.push(value)) {
         await accept(packet, "relay");
-        if (direct && !watching && packet.keyframe) {
-          watching = true;
-          watchDirectDevicePreview(
-            direct,
-            signal,
-            () => {
-              const directParser = new DevicePreviewHttpH264PacketParser();
-              return async (bytes) => {
-                let synced = false;
-                for (const packet of directParser.push(bytes)) {
-                  if (await accept(packet, "direct")) synced = true;
-                }
-                return synced;
-              };
-            },
-            () => ({ sequence: lastSequence, transport }),
-            () => {
-              void reader.cancel().catch(() => {});
-            },
-          );
-        }
       }
     }
     parser.finish();
   } finally {
     lifetime.abort();
-    reader.releaseLock();
+    reader?.releaseLock();
   }
 }

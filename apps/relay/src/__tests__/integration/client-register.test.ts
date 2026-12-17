@@ -193,7 +193,7 @@ describe("client_register protocol", () => {
     );
     expect(JSON.parse(await registered)).toEqual({
       type: "client_register_response",
-      devicePreviewCapabilities: { frameAck: true, directMaxFps: 30 },
+      devicePreviewCapabilities: { frameAck: true, directMaxFps: 60 },
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "new",
     });

@@ -355,7 +355,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     sessionManager,
     relayConnection,
     uploads,
-    (leaseId, clientId, scope) => previewRuntime.openDirectMedia(leaseId, clientId, scope),
+    (request) => previewRuntime.openDirectChannel(request),
   );
   const relayFileChannel = new RelayFileChannel(
     relayUrl,

@@ -86,7 +86,7 @@ class DelegationPeer {
   private connection?: PeerConnection;
   private channel?: DirectFileChannel;
   private timer?: NodeJS.Timeout;
-  private reportSetupTimeout?: () => void;
+  private ice?: ReturnType<FilePeerStun["select"]>;
   private closed = false;
   private interrupt?: () => void;
   private publication?: { index: number; confirm(): void };
@@ -119,7 +119,7 @@ class DelegationPeer {
   private arm(ms: number) {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      if (ms === SETUP_MS) this.reportSetupTimeout?.();
+      if (ms === SETUP_MS) this.ice?.finish("timeout");
       this.close();
     }, ms).unref();
   }
@@ -128,6 +128,7 @@ class DelegationPeer {
     const pc = this.connection;
     switch (message.type) {
       case "agent_delegate_peer_close":
+        this.ice?.finish("failed");
         return this.close(false);
       case "agent_delegate_peer_candidate":
         return this.remote.add(message.candidate);
@@ -140,6 +141,7 @@ class DelegationPeer {
           pc.setRemoteDescription(message.answer, "answer");
           activateIce(pc, this.remote, () => !this.closed);
         } catch {
+          this.ice?.finish("failed");
           this.close();
         }
     }
@@ -148,14 +150,14 @@ class DelegationPeer {
   private async connect(receiver?: DelegationFileReceiver) {
     const rtc = await loadFileRtc();
     if (this.closed) return;
-    const stun = this.stun.select();
-    this.reportSetupTimeout = () => stun.report(false);
+    const local = new RemoteIceCandidates();
+    const stun = this.stun.select(local, this.remote, "delegate");
+    this.ice = stun;
     const pc = new rtc.PeerConnection(this.identity.peerId, {
       iceServers: [stun.url],
       maxMessageSize: DIRECT_FILE_CHUNK_BYTES,
     });
     this.connection = pc;
-    const local = new RemoteIceCandidates();
     pc.onLocalDescription((sdp, type) => {
       if (this.closed || type !== (receiver ? "answer" : "offer")) return;
       this.signal(
@@ -171,18 +173,20 @@ class DelegationPeer {
     pc.onLocalCandidate((raw, sdpMid) => {
       if (this.closed) return;
       const candidate = raw.trim().replace(/^a=/u, "");
-      if (candidate.includes(" typ srflx")) stun.report(true);
       if (candidate) local.add({ candidate, sdpMid });
     });
     pc.onGatheringStateChange((state) => {
       if (this.closed || state !== "complete") return;
-      stun.report(false);
+      stun.gathered();
       local.add(null);
     });
     pc.onStateChange((state) => {
       if (this.closed) return;
-      if (state === "failed") stun.report(false);
-      if (state === "failed" || state === "closed" || state === "disconnected") this.close();
+      if (state === "connected") stun.finish("connected", pc);
+      if (state === "failed" || state === "closed" || state === "disconnected") {
+        stun.finish("failed");
+        this.close();
+      }
     });
     pc.onDataChannel((data) => {
       if (this.closed || !receiver) return data.close();
@@ -204,7 +208,10 @@ class DelegationPeer {
         pc.setRemoteDescription(offer, "offer");
         activateIce(pc, this.remote, () => !this.closed);
       })
-      .catch(() => this.close());
+      .catch(() => {
+        if (!this.closed) this.ice?.finish("failed");
+        this.close();
+      });
   }
 
   private attach(data: DataChannel) {
@@ -222,6 +229,7 @@ class DelegationPeer {
     const match = /^delegate:(0|[1-9]\d{0,9})$/u.exec(data.getLabel());
     if (!match || this.channel) throw new Error("无效的委派文件通道");
     clearTimeout(this.timer);
+    this.ice?.finish("connected", this.connection);
     const channel = this.attach(data);
     const index = Number(match[1]);
     let lastReport = -Infinity;
@@ -256,11 +264,13 @@ class DelegationPeer {
       const channel = this.attach(data);
       // A cold ICE budget must not hide a missing ready on connected SCTP.
       let waiting = true;
-      if (data.isOpen()) this.arm(READY_MS);
-      else
-        data.onOpen(() => {
-          if (!this.closed && waiting) this.arm(READY_MS);
-        });
+      const opened = () => {
+        if (this.closed || !waiting) return;
+        this.ice?.finish("connected", this.connection);
+        this.arm(READY_MS);
+      };
+      if (data.isOpen()) opened();
+      else data.onOpen(opened);
       const ready = expectFileControl(await channel.read(), "ready");
       waiting = false;
       const { size } = file.manifest;
@@ -294,6 +304,7 @@ class DelegationPeer {
       if (size) written(size);
       return true;
     } catch {
+      if (!this.closed) this.ice?.finish("failed");
       this.close();
       return false;
     } finally {

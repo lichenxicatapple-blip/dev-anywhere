@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
 import type { InboundMessage } from "@/services/relay-client";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
@@ -20,6 +21,8 @@ const {
   framePainterOnSize,
   sendDevicePreviewInput,
   sendDevicePreviewInputScoped,
+  releaseDevicePreviewInput,
+  setDevicePreviewQuality,
   claimDevicePreviewControl,
   claimDevicePreviewControlScoped,
   reconnectDevicePreview,
@@ -50,6 +53,7 @@ const {
       options?.signal?.throwIfAborted();
       if (!scopeIsCurrent(scope)) return null;
       return {
+        grantEpoch: 1,
         ...result,
         scope,
         signal: options?.signal ?? new AbortController().signal,
@@ -95,6 +99,8 @@ const {
     framePainterOnSize: vi.fn(),
     sendDevicePreviewInput,
     sendDevicePreviewInputScoped,
+    releaseDevicePreviewInput: vi.fn(),
+    setDevicePreviewQuality: vi.fn(),
     claimDevicePreviewControl,
     claimDevicePreviewControlScoped,
     reconnectDevicePreview: vi.fn(),
@@ -107,6 +113,8 @@ const {
 vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: {
     onMessage,
+    setDevicePreviewQuality,
+    releaseDevicePreviewInput,
   },
   wsManagerRef: null,
 }));
@@ -281,6 +289,8 @@ describe("DevicePreviewPage", () => {
     webCodecsDestroy.mockReset();
     framePainterOnSize.mockReset();
     sendDevicePreviewInput.mockReset();
+    releaseDevicePreviewInput.mockReset();
+    setDevicePreviewQuality.mockReset();
     sendDevicePreviewInputScoped.mockClear();
     sendDevicePreviewInput.mockResolvedValue({ success: true });
     claimDevicePreviewControl.mockReset();
@@ -297,10 +307,148 @@ describe("DevicePreviewPage", () => {
 
   afterEach(() => {
     cleanup();
+    localStorage.removeItem(STORAGE_KEYS.devicePreviewQuality);
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
-  it("requests Android streams as 30 FPS H.264 without JPEG fallback", async () => {
+  it("keeps iOS playback idle through tool preparation and falls back once if the first IDR cannot play", async () => {
+    vi.useFakeTimers();
+    webCodecsAvailable.mockReturnValue(true);
+    localStorage.setItem(STORAGE_KEYS.devicePreviewQuality, "hd");
+    for (const leaseId of ["native", "jpeg"])
+      requestDevicePreviewStream.mockResolvedValueOnce({
+        previewId: "device-one",
+        success: true,
+        leaseId,
+        controlMode: "controller",
+        url: `/api/device-preview-streams/${leaseId}`,
+      });
+    consumeDevicePreviewH264Stream.mockImplementation((_url, options) => streamUntilAbort(options));
+    consumeDevicePreviewStream.mockImplementation((_url, options) => {
+      options.onFrame({ sequence: 0, jpeg: Uint8Array.of(1) });
+      return streamUntilAbort(options);
+    });
+    const { baseElement } = renderPage();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(209_000);
+    });
+    expect(requestDevicePreviewStream).toHaveBeenCalledExactlyOnceWith("device-one", {
+      format: "h264_annex_b",
+      quality: "hd",
+    });
+    const native = consumeDevicePreviewH264Stream.mock.calls[0]![1];
+    expect(native.signal.aborted).toBe(false);
+    await act(async () => {
+      native.onPacket({
+        sequence: 1,
+        kind: "frame",
+        keyframe: true,
+        data: Uint8Array.of(1),
+        durationMs: 17,
+      });
+      await vi.advanceTimersByTimeAsync(14_999);
+    });
+    expect(native.signal.aborted).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(501);
+    });
+    expect(native.signal.aborted).toBe(true);
+    expect(webCodecsDestroy).toHaveBeenCalledOnce();
+    expect(requestDevicePreviewStream).toHaveBeenLastCalledWith("device-one", {
+      format: "jpeg",
+      quality: "hd",
+      maxFps: 30,
+      directMaxFps: 60,
+    });
+    expect(consumeDevicePreviewStream).toHaveBeenCalledOnce();
+    expect(slot(baseElement, "device-preview-page")).toHaveAttribute(
+      "data-stream-status",
+      "streaming",
+    );
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("uses MSE for an iOS browser without WebCodecs and falls back cleanly if its codec fails", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("MediaSource", { isTypeSupported: () => true });
+    requestDevicePreviewStream.mockImplementation(async (_id, { format }) => ({
+      previewId: "device-one",
+      success: true,
+      leaseId: format,
+      controlMode: "controller",
+      url: `/api/device-preview-streams/${format}`,
+    }));
+    consumeDevicePreviewH264Stream.mockImplementation((_url, options) => streamUntilAbort(options));
+    consumeDevicePreviewStream.mockImplementation((_url, options) => streamUntilAbort(options));
+    const { baseElement } = renderPage();
+    await act(async () => {});
+    expect(slot(baseElement, "device-preview-video")).not.toHaveAttribute("hidden");
+    expect(h264PlayerOptions).toHaveBeenCalledOnce();
+    await act(async () =>
+      h264PlayerOptions.mock.calls[0]![0].onError(new Error("unsupported codec")),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(h264PlayerDestroy).toHaveBeenCalledOnce();
+    expect(slot(baseElement, "device-preview-video")).toHaveAttribute("hidden");
+    expect(consumeDevicePreviewStream).toHaveBeenCalledOnce();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("sends live quality changes to the current lease without remounting its decoder", async () => {
+    webCodecsAvailable.mockReturnValue(true);
+    localStorage.setItem(STORAGE_KEYS.devicePreviewQuality, "bad");
+    const opening = deferred<unknown>();
+    requestDevicePreviewStream.mockReturnValueOnce(opening.promise);
+    consumeDevicePreviewH264Stream.mockImplementation((_url, options) => streamUntilAbort(options));
+    const page = renderPage();
+    const select = (label: string) => {
+      fireEvent.click(page.getByRole("combobox", { name: "清晰度" }));
+      fireEvent.click(page.getByRole("option", { name: label }));
+    };
+    expect(page.getByRole("combobox", { name: "清晰度" })).toHaveTextContent("自动");
+    select("流畅");
+    expect(setDevicePreviewQuality).not.toHaveBeenCalled();
+    await act(async () =>
+      opening.resolve({
+        previewId: "device-one",
+        success: true,
+        leaseId: "ios",
+        controlMode: "controller",
+        url: "/api/device-preview-streams/ios",
+      }),
+    );
+    expect(requestDevicePreviewStream).toHaveBeenCalledWith("device-one", {
+      format: "h264_annex_b",
+      quality: "auto",
+    });
+    expect(setDevicePreviewQuality).toHaveBeenCalledWith(previewScope, "ios", "smooth");
+    const player = webCodecsOptions.mock.calls[0]![0];
+    act(() => {
+      player.onSize({ width: 904, height: 1966 });
+      player.onStart();
+    });
+    select("高清");
+    expect(setDevicePreviewQuality).toHaveBeenLastCalledWith(previewScope, "ios", "hd");
+    expect(localStorage.getItem(STORAGE_KEYS.devicePreviewQuality)).toBe("hd");
+    expect(slot(page.baseElement, "device-preview-page")).toHaveAttribute(
+      "data-stream-status",
+      "streaming",
+    );
+    expect(slot(page.baseElement, "device-preview-surface").style.aspectRatio).toBe("904 / 1966");
+    act(() => player.onSize({ width: 2622, height: 1206 }));
+    expect(slot(page.baseElement, "device-preview-surface")).toHaveAttribute(
+      "data-orientation",
+      "landscape",
+    );
+    expect(requestDevicePreviewStream).toHaveBeenCalledOnce();
+    expect(webCodecsDestroy).not.toHaveBeenCalled();
+    expect(consumeDevicePreviewH264Stream.mock.calls[0]![1].signal.aborted).toBe(false);
+  });
+
+  it("requests Android streams as automatic H.264 without JPEG fallback", async () => {
     const preview = selectDevicePreviews(useDevicePreviewStore.getState())[0]!;
     useDevicePreviewStore
       .getState()
@@ -330,6 +478,7 @@ describe("DevicePreviewPage", () => {
     await waitFor(() =>
       expect(requestDevicePreviewStream).toHaveBeenCalledWith("device-one", {
         format: "h264_annex_b",
+        quality: "auto",
       }),
     );
     expect(consumeDevicePreviewStream).not.toHaveBeenCalled();
@@ -343,7 +492,7 @@ describe("DevicePreviewPage", () => {
     const surface = slot(baseElement, "device-preview-surface");
     const video = slot(baseElement, "device-preview-video");
     expect(surface).toHaveAttribute("data-orientation", "portrait");
-    expect(surface.style.aspectRatio).toBe("324 / 720");
+    await waitFor(() => expect(surface.style.aspectRatio).toBe("324 / 720"));
     expect(surface.parentElement).toBe(slot(baseElement, "device-preview-viewport"));
     expect(video.parentElement).toBe(surface);
     expect(slot(baseElement, "device-preview-control-dock")).toHaveAttribute(
@@ -438,7 +587,9 @@ describe("DevicePreviewPage", () => {
       await waitFor(() =>
         expect(requestDevicePreviewStream).toHaveBeenCalledWith("device-one", {
           format: "jpeg",
+          quality: "auto",
           maxFps: 30,
+          directMaxFps: 60,
         }),
       );
     } finally {
@@ -524,6 +675,7 @@ describe("DevicePreviewPage", () => {
     act(() => {
       messageHandler?.({
         type: "device_preview_control_revoked_push",
+        grantEpoch: 1,
         scope: previewScope,
         // Deliberately collide with the current lease: binding scope, not leaseId alone, must
         // distinguish a delayed revoke from the superseded binding.
@@ -565,6 +717,42 @@ describe("DevicePreviewPage", () => {
       ),
     );
     expect(h264PlayerDestroy).toHaveBeenCalled();
+  });
+
+  it("requests a direct keyframe after WebCodecs overload without reconnecting the lease", async () => {
+    webCodecsAvailable.mockReturnValue(true);
+    const preview = selectDevicePreviews(useDevicePreviewStore.getState())[0]!;
+    useDevicePreviewStore
+      .getState()
+      .applyPreviewState(previewScope, { ...preview, platform: "android" }, "device-epoch", 1);
+    requestDevicePreviewStream.mockResolvedValue({
+      previewId: "device-one",
+      success: true,
+      url: "/api/device-preview-streams/direct",
+      leaseId: "lease-direct",
+      controlMode: "controller",
+    });
+    const requestKeyframe = vi.fn(() => true);
+    consumeDevicePreviewH264Stream.mockImplementation((_url, options) => {
+      options.onPacket({
+        kind: "frame",
+        keyframe: false,
+        durationMs: 17,
+        sequence: 4,
+        data: Uint8Array.of(1),
+        requestKeyframe,
+      });
+      return streamUntilAbort(options);
+    });
+    renderPage();
+    await waitFor(() => expect(webCodecsOptions).toHaveBeenCalledOnce());
+    await act(async () => {
+      webCodecsOptions.mock.calls[0]![0].onResyncRequired(new Error("overload"));
+    });
+    expect(requestKeyframe).toHaveBeenCalledOnce();
+    expect(consumeDevicePreviewH264Stream.mock.calls[0]![1].signal.aborted).toBe(false);
+    expect(requestDevicePreviewStream).toHaveBeenCalledOnce();
+    expect(webCodecsDestroy).not.toHaveBeenCalled();
   });
 
   it("switches a failing WebCodecs decoder to MSE using a fresh stream", async () => {
@@ -726,6 +914,7 @@ describe("DevicePreviewPage", () => {
       act(() => {
         messageHandler?.({
           type: "device_preview_control_revoked_push",
+          grantEpoch: 1,
           scope: previewScope,
           leaseId: "lease-revoked",
           reason,
@@ -750,6 +939,7 @@ describe("DevicePreviewPage", () => {
       act(() => {
         messageHandler?.({
           type: "device_preview_control_revoked_push",
+          grantEpoch: 1,
           scope: previewScope,
           leaseId: "lease-revoked",
           reason,
@@ -785,6 +975,7 @@ describe("DevicePreviewPage", () => {
       .mockImplementationOnce(async () => {
         messageHandler?.({
           type: "device_preview_control_revoked_push",
+          grantEpoch: 1,
           scope: previewScope,
           leaseId: "lease-revoked-during-attach",
           reason: "stream_closed",
@@ -1746,23 +1937,15 @@ describe("DevicePreviewPage", () => {
     ]);
   });
 
-  it("fails the access closed and reconnects with a fresh lease when touch down fails", async () => {
+  it("fences a failed down and accepts the next gesture on the same live lease", async () => {
     vi.useFakeTimers();
-    requestDevicePreviewStream
-      .mockResolvedValueOnce({
-        previewId: "device-one",
-        success: true,
-        url: "/api/device-preview-streams/token-ios-down-failure",
-        leaseId: "lease-ios-down-failure",
-        controlMode: "controller",
-      })
-      .mockResolvedValueOnce({
-        previewId: "device-one",
-        success: true,
-        url: "/api/device-preview-streams/token-ios-after-failure",
-        leaseId: "lease-ios-after-failure",
-        controlMode: "controller",
-      });
+    requestDevicePreviewStream.mockResolvedValueOnce({
+      previewId: "device-one",
+      success: true,
+      url: "/api/device-preview-streams/token-ios-down-failure",
+      leaseId: "lease-ios-down-failure",
+      controlMode: "controller",
+    });
     consumeDevicePreviewStream.mockImplementation(
       async (
         _url: string,
@@ -1820,8 +2003,16 @@ describe("DevicePreviewPage", () => {
     expect(sendDevicePreviewInput.mock.calls).toEqual([
       ["lease-ios-down-failure", { kind: "touch", phase: "down", x: 0.1, y: 0.5 }],
     ]);
-    expect(toastError).toHaveBeenCalledOnce();
-    expect(slot(baseElement, "device-preview-page")).toHaveAttribute("data-stream-status", "error");
+    expect(toastError).not.toHaveBeenCalled();
+    expect(releaseDevicePreviewInput).toHaveBeenCalledExactlyOnceWith(
+      previewScope,
+      "lease-ios-down-failure",
+      1,
+    );
+    expect(slot(baseElement, "device-preview-page")).toHaveAttribute(
+      "data-stream-status",
+      "streaming",
+    );
     expect(requestDevicePreviewStream).toHaveBeenCalledTimes(1);
 
     dispatchPointer(inputSurface, "pointermove", {
@@ -1844,7 +2035,7 @@ describe("DevicePreviewPage", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(requestDevicePreviewStream).toHaveBeenCalledTimes(2);
+    expect(requestDevicePreviewStream).toHaveBeenCalledTimes(1);
     expect(slot(baseElement, "device-preview-page")).toHaveAttribute(
       "data-stream-status",
       "streaming",
@@ -1863,28 +2054,20 @@ describe("DevicePreviewPage", () => {
       clientY: 250,
     });
     expect(sendDevicePreviewInput.mock.calls.slice(-2)).toEqual([
-      ["lease-ios-after-failure", { kind: "touch", phase: "down", x: 0.1, y: 0.5 }],
-      ["lease-ios-after-failure", { kind: "touch", phase: "up", x: 0.4, y: 0.5 }],
+      ["lease-ios-down-failure", { kind: "touch", phase: "down", x: 0.1, y: 0.5 }],
+      ["lease-ios-down-failure", { kind: "touch", phase: "up", x: 0.4, y: 0.5 }],
     ]);
   });
 
-  it("fails the access closed when the final touch up is not acknowledged", async () => {
+  it("requests all-UP without interrupting media when the final touch up is not acknowledged", async () => {
     vi.useFakeTimers();
-    requestDevicePreviewStream
-      .mockResolvedValueOnce({
-        previewId: "device-one",
-        success: true,
-        url: "/api/device-preview-streams/token-ios-up-failure",
-        leaseId: "lease-ios-up-failure",
-        controlMode: "controller",
-      })
-      .mockResolvedValueOnce({
-        previewId: "device-one",
-        success: true,
-        url: "/api/device-preview-streams/token-ios-after-up-failure",
-        leaseId: "lease-ios-after-up-failure",
-        controlMode: "controller",
-      });
+    requestDevicePreviewStream.mockResolvedValueOnce({
+      previewId: "device-one",
+      success: true,
+      url: "/api/device-preview-streams/token-ios-up-failure",
+      leaseId: "lease-ios-up-failure",
+      controlMode: "controller",
+    });
     consumeDevicePreviewStream.mockImplementation(
       async (
         _url: string,
@@ -1951,8 +2134,16 @@ describe("DevicePreviewPage", () => {
       ["lease-ios-up-failure", { kind: "touch", phase: "down", x: 0.1, y: 0.5 }],
       ["lease-ios-up-failure", { kind: "touch", phase: "up", x: 0.4, y: 0.5 }],
     ]);
-    expect(toastError).toHaveBeenCalledOnce();
-    expect(slot(baseElement, "device-preview-page")).toHaveAttribute("data-stream-status", "error");
+    expect(toastError).not.toHaveBeenCalled();
+    expect(releaseDevicePreviewInput).toHaveBeenCalledExactlyOnceWith(
+      previewScope,
+      "lease-ios-up-failure",
+      1,
+    );
+    expect(slot(baseElement, "device-preview-page")).toHaveAttribute(
+      "data-stream-status",
+      "streaming",
+    );
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
@@ -1960,7 +2151,7 @@ describe("DevicePreviewPage", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(requestDevicePreviewStream).toHaveBeenCalledTimes(2);
+    expect(requestDevicePreviewStream).toHaveBeenCalledTimes(1);
     expect(slot(baseElement, "device-preview-page")).toHaveAttribute(
       "data-stream-status",
       "streaming",
@@ -2285,6 +2476,7 @@ describe("DevicePreviewPage", () => {
     );
     claimDevicePreviewControl.mockResolvedValue({
       success: true,
+      grantEpoch: 2,
       controlMode: "controller",
     });
 
@@ -2305,6 +2497,16 @@ describe("DevicePreviewPage", () => {
 
     fireEvent.click(slot(baseElement, "device-preview-claim-control"));
     await waitFor(() => expect(page).toHaveAttribute("data-control-mode", "controller"));
+    act(() => {
+      messageHandler?.({
+        type: "device_preview_control_revoked_push",
+        grantEpoch: 1,
+        scope: previewScope,
+        leaseId: "lease-viewer",
+        reason: "taken_over",
+      });
+    });
+    expect(page).toHaveAttribute("data-control-mode", "controller");
 
     const surface = slot<HTMLDivElement>(baseElement, "device-preview-surface");
     const inputSurface = slot<HTMLDivElement>(baseElement, "device-preview-input-surface");
@@ -2337,6 +2539,7 @@ describe("DevicePreviewPage", () => {
     act(() => {
       messageHandler?.({
         type: "device_preview_control_revoked_push",
+        grantEpoch: 2,
         scope: previewScope,
         leaseId: "lease-viewer",
         reason: "taken_over",

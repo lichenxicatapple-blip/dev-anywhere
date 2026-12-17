@@ -6,6 +6,7 @@ import type { DataChannel } from "node-datachannel";
 import {
   ControlErrorCode,
   DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
+  DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX,
   type DirectFileChannel,
   FilePeerRequestSchema,
   FilePeerTraffic,
@@ -18,13 +19,23 @@ import {
   type PreviewScope,
 } from "@dev-anywhere/shared";
 import { nativeFileChannel } from "./native-file-channel.js";
+import type { DirectPreviewChannel } from "../ipc/preview-worker-protocol.js";
+import { forwardDirectInput } from "./device-preview/direct-preview-input.js";
 import { forwardDirectPreview } from "./device-preview/direct-preview-media.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import { resolveRemoteFilePath } from "./remote-file-path.js";
 import { readRemoteFileMetadata } from "./remote-file-stream.js";
 import type { SessionManager } from "./session-manager.js";
 
-type Peer = { clientId: string; scope: PreviewScope; valid(): boolean; close(): void };
+export type PreviewSource = (request: DirectPreviewChannel) => Socket | undefined;
+
+type Peer = {
+  peerId: string;
+  clientId: string;
+  scope: PreviewScope;
+  valid(): boolean;
+  close(): void;
+};
 type Open = Extract<FilePeerRequest, { type: "open" }>;
 const MAX_TRANSFERS = 8;
 const GRANT_MS = 2_000;
@@ -35,15 +46,12 @@ const TRANSFER_IDLE_MS = 60_000;
 export class FilePeerControl {
   private load = 0;
   private media = 0;
+  private inputs = 0;
 
   constructor(
     private readonly sessions: Pick<SessionManager, "getSession">,
     private readonly uploads: FileUploadReceiver,
-    private readonly previewSource?: (
-      leaseId: string,
-      clientId: string,
-      scope: PreviewScope,
-    ) => Socket | undefined,
+    private readonly previewSource?: PreviewSource,
   ) {}
 
   attach(peer: Peer, control: DataChannel, lifetime: AbortSignal) {
@@ -174,21 +182,36 @@ export class FilePeerControl {
     const accept = (data: DataChannel) => {
       if (retiring || !peer.valid() || !control.isOpen()) return data.close();
       const label = data.getLabel();
-      if (label.startsWith(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX)) {
-        const leaseId = label.slice(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX.length);
+      const input = label.startsWith(DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX);
+      if (input || label.startsWith(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX)) {
+        const prefix = input
+          ? DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX
+          : DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX;
+        const leaseId = label.slice(prefix.length);
         const source = this.previewSource;
-        if (!source || !IdSchema.safeParse(leaseId).success || this.media >= MAX_TRANSFERS)
+        const count = input ? "inputs" : "media";
+        if (!source || !IdSchema.safeParse(leaseId).success || this[count] >= MAX_TRANSFERS)
           return data.close();
-        this.media++;
-        traffic.previews++;
+        this[count]++;
+        if (!input) traffic.previews++;
         active++;
-        forwardDirectPreview(
+        const forward = input ? forwardDirectInput : forwardDirectPreview;
+        forward(
           data,
-          () => (peer.valid() ? source(leaseId, peer.clientId, peer.scope) : undefined),
+          () =>
+            peer.valid()
+              ? source({
+                  type: input ? "serve_preview_input" : "serve_preview_media",
+                  leaseId,
+                  clientId: peer.clientId,
+                  peerId: peer.peerId,
+                  scope: peer.scope,
+                })
+              : undefined,
           lifetime,
           () => {
-            this.media--;
-            traffic.previews--;
+            this[count]--;
+            if (!input) traffic.previews--;
             drained();
           },
         );

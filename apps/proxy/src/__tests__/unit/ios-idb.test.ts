@@ -1,3 +1,4 @@
+import { IosH264Stream } from "../../serve/device-preview/ios-h264.js";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import {
   type sendUnaryData,
 } from "@grpc/grpc-js";
 import protobuf from "protobufjs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   findPasteMenuItem,
   IdbJpegDecoder,
@@ -47,6 +48,46 @@ describe("idb MJPEG framing", () => {
   });
 });
 
+describe("idb H.264 access units", () => {
+  const portrait = Buffer.from("0000000167640034ace804c0149e6a4000000168ce06", "hex");
+  const landscape = Buffer.from("00000167420029f4029026f5220000000168ce06", "hex");
+  const idr = Buffer.from("0000010611220000000165aa00000165bb", "hex");
+  const delta = Buffer.from("000000014180", "hex");
+
+  it("keeps the first SPS/PPS + multi-slice IDR and follows cropped, rotated SPS geometry", () => {
+    const size = vi.fn();
+    const stream = new IosH264Stream(size);
+    expect(stream.parse(delta, 60)).toEqual([]);
+    expect(stream.parse(Buffer.concat([portrait, idr]), 60)).toEqual([
+      {
+        format: "h264_annex_b",
+        kind: "configuration",
+        keyframe: false,
+        durationMs: 0,
+        data: portrait,
+      },
+      { format: "h264_annex_b", kind: "frame", keyframe: true, durationMs: 17, data: idr },
+    ]);
+    expect(size).toHaveBeenCalledWith(1206, 2622);
+    expect(stream.parse(delta, 60)[0]?.data).toBe(delta);
+    expect(stream.parse(Buffer.concat([landscape, idr]), 30)[1]?.durationMs).toBe(33);
+    expect(size).toHaveBeenLastCalledWith(1310, 602);
+  });
+
+  it("gates deltas until a new closed GOP after an oversized AU and rejects truncated SPS", () => {
+    const stream = new IosH264Stream(vi.fn());
+    stream.parse(Buffer.concat([portrait, idr]), 60);
+    expect(stream.parse(Buffer.alloc(2 * 1024 * 1024 + 1), 60)).toEqual([]);
+    expect(stream.parse(delta, 60)).toEqual([]);
+    expect(stream.parse(idr, 60)).toEqual([]);
+    expect(stream.parse(Buffer.concat([portrait, idr]), 60)).toHaveLength(2);
+    expect(() => stream.parse(Buffer.from([1, 2, 3]), 30)).toThrow("Annex B");
+    expect(() => stream.parse(Buffer.from("0000016700000168810000016580", "hex"), 30)).toThrow(
+      "Truncated",
+    );
+  });
+});
+
 describe("simulator paste menu", () => {
   const labels = {
     paste: new Set(["粘贴", "Coller"]),
@@ -76,7 +117,7 @@ describe("simulator paste menu", () => {
 
 const wire = protobuf.parse(`
   syntax="proto3";
-  message Video { message Start { uint32 fps=2;uint32 format=3; } Start start=1; }
+  message Video { message Start { uint32 fps=2;uint32 format=3;double compressionQuality=4;double scaleFactor=5;double keyFrameRate=7; } Start start=1; }
   message Envelope { message Payload { bytes data=2; } Payload payload=2; }
   message Event {message Point {double x=1;double y=2;} message Touch {Point point=1;}
     message Action {Touch touch=1;} message Press {Action action=1;int32 direction=2;} Press press=1;}
@@ -95,7 +136,7 @@ function rpc(name: string, responseStream: boolean) {
 }
 
 describe.skipIf(process.platform === "win32")("idb private companion transport", () => {
-  it("awaits HID dispatch, retains the drag across RPCs, and survives a rapid 15→30→15 retune", async () => {
+  it("streams one gesture until UP, releases abandoned contacts and starts at the requested frame rate", async () => {
     const dir = await mkdtemp(join(tmpdir(), "da-idb-test-"));
     const launcher = join(dir, "companion");
     const argsFile = join(dir, "args");
@@ -105,13 +146,29 @@ describe.skipIf(process.platform === "win32")("idb private companion transport",
       { mode: 0o700 },
     );
     const videoStarts: number[] = [];
+    const h264Starts: unknown[] = [];
+    const initialH264 = Buffer.from(
+      "0000000167640034ace804c0149e6a4000000168ce060000016580",
+      "hex",
+    );
+    const delta = Buffer.from("0000014180", "hex");
     const touches: unknown[] = [];
+    const streams: { deadline: number | Date; fail: () => void; cancelled: boolean }[] = [];
     let ack: (() => void) | undefined;
     const server = new Server();
     server.addService(
       { hid: rpc("hid", false), video: rpc("video_stream", true) },
       {
         hid(stream: ServerReadableStream<Buffer, Buffer>, callback: sendUnaryData<Buffer>) {
+          const call = {
+            deadline: stream.getDeadline(),
+            fail: () => callback(new Error("test stream failed")),
+            cancelled: false,
+          };
+          streams.push(call);
+          stream.on("cancelled", () => {
+            call.cancelled = true;
+          });
           stream.on("data", (b: Buffer) =>
             touches.push(
               wire
@@ -120,7 +177,9 @@ describe.skipIf(process.platform === "win32")("idb private companion transport",
             ),
           );
           stream.on("end", () => {
-            ack = () => callback(null, Buffer.alloc(0));
+            const complete = () => callback(null, Buffer.alloc(0));
+            if (call === streams[0]) ack = complete;
+            else if (!stream.cancelled) complete();
           });
         },
         video(stream: ServerDuplexStream<Buffer, Buffer>) {
@@ -129,6 +188,14 @@ describe.skipIf(process.platform === "win32")("idb private companion transport",
               start?: { fps: number; format: number };
             };
             if (!msg.start) return;
+            if (!msg.start.format) {
+              h264Starts.push({ ...msg.start });
+              for (const data of [initialH264, delta])
+                stream.write(
+                  Buffer.from(wire.lookupType("Envelope").encode({ payload: { data } }).finish()),
+                );
+              return;
+            }
             videoStarts.push(msg.start.fps);
             expect(msg.start.format).toBe(3);
             const payload = { data: Buffer.concat([header, frame, frame]) };
@@ -138,22 +205,30 @@ describe.skipIf(process.platform === "win32")("idb private companion transport",
         },
       },
     );
+    const startup = new AbortController();
     const opening = openIdbSession({
       command: launcher,
       udid,
       env: { ...process.env, IDB_TEST_ARGS: argsFile },
+      signal: startup.signal,
     });
     let session: Awaited<ReturnType<typeof openIdbSession>> | undefined;
     try {
-      await expect
-        .poll(async () =>
-          stat(argsFile).then(
-            () => true,
-            () => false,
-          ),
-        )
-        .toBe(true);
-      const args = (await readFile(argsFile, "utf8")).trim().split("\n");
+      // Wait for the complete arguments, not just creation of an empty file.
+      // The helper runs in a new process that competes with other Vitest workers.
+      const args = await Promise.race([
+        vi.waitFor(
+          async () => {
+            const lines = (await readFile(argsFile, "utf8")).trim().split("\n");
+            expect(lines).toHaveLength(6);
+            return lines;
+          },
+          { timeout: 5000 },
+        ),
+        opening.then((): never => {
+          throw new Error("Unexpected connection before server startup");
+        }),
+      ]);
       expect(args.slice(0, 3)).toEqual(["--udid", udid, "--grpc-domain-sock"]);
       expect(args.slice(4)).toEqual(["--idle-shutdown-time", "60"]);
       expect((await stat(join(args[3], ".."))).mode & 0o077).toBe(0);
@@ -163,21 +238,22 @@ describe.skipIf(process.platform === "win32")("idb private companion transport",
         ),
       );
       session = await opening;
-      for (const [phase, x, y] of [
-        ["down", 12, 13],
-        ["move", 30, 50],
-        ["up", 31, 56],
-      ] as const) {
-        ack = undefined;
-        let delivered = false;
-        const input = session.touch(phase, x, y).then(() => {
-          delivered = true;
-        });
-        await expect.poll(() => typeof ack).toBe("function");
-        expect(delivered).toBe(false);
-        (ack as unknown as () => void)();
-        await input;
-      }
+      await session.touch("down", 12, 13);
+      await session.touch("move", 30, 50);
+      await expect.poll(() => touches.length).toBe(2);
+      expect(streams).toHaveLength(1);
+      expect(streams[0].deadline).toBe(Infinity);
+      expect(session.touchActive).toBe(true);
+      expect(ack).toBeUndefined();
+      let delivered = false;
+      const input = session.touch("up", 31, 56).then(() => {
+        delivered = true;
+      });
+      await expect.poll(() => typeof ack).toBe("function");
+      expect(delivered).toBe(false);
+      ack!();
+      await input;
+      expect(streams).toHaveLength(1);
       expect(touches).toEqual(
         [
           [12, 13, 0],
@@ -187,20 +263,78 @@ describe.skipIf(process.platform === "win32")("idb private companion transport",
           press: { action: { touch: { point: { x, y } } }, direction },
         })),
       );
+      const lease = new AbortController();
+      await session.touch("down", 3, 7, lease.signal);
+      await expect.poll(() => touches.length).toBe(4);
+      lease.abort();
+      await Promise.all([session.releaseTouch(), session.releaseTouch()]);
+      expect(streams).toHaveLength(3);
+      expect(streams[1].cancelled).toBe(true);
+      expect(touches.at(-1)).toMatchObject({
+        press: { direction: 1, action: { touch: { point: { x: 3, y: 7 } } } },
+      });
+
+      await session.touch("down", 8, 9);
+      await expect.poll(() => touches.length).toBe(6);
+      streams[3].fail();
+      await expect.poll(() => touches.length).toBe(7);
+      await session.releaseTouch();
+      expect(touches.at(-1)).toMatchObject({ press: { direction: 1 } });
+      expect(session.touchActive).toBe(false);
+      await expect(session.touch("move", 2, 3)).rejects.toThrow("no longer active");
+      await session.touch("down", 3, 6);
+      await expect.poll(() => touches.length).toBe(8);
+      await session.touch("cancel", 3, 6);
+      expect(touches.at(-1)).toMatchObject({ press: { direction: 1 } });
+      session.configureVideo({ fps: 60, tier: "smooth" });
       const frames = session.frames()[Symbol.asyncIterator]();
       try {
         expect((await frames.next()).value).toEqual(jpeg);
-        session.setFrameRate(30);
-        session.setFrameRate(15);
+        session.configureVideo({ fps: 30, tier: "smooth" });
+        session.configureVideo({ fps: 15, tier: "smooth" });
         await delay(20);
         expect((await frames.next()).value).toEqual(jpeg);
-        expect(videoStarts).toEqual([15, 15]);
+        expect(videoStarts).toEqual([60, 15]);
       } finally {
         await frames.return?.();
       }
+      session.configureVideo({ fps: 60, tier: "auto" });
+      const h264 = session.frames(undefined, "h264_annex_b")[Symbol.asyncIterator]();
+      try {
+        expect((await h264.next()).value).toEqual(initialH264);
+        expect((await h264.next()).value).toEqual(delta);
+        session.requestKeyframe();
+        session.requestKeyframe();
+        expect((await h264.next()).value).toEqual(initialH264);
+        session.configureVideo({ fps: 60, tier: "hd" });
+        expect((await h264.next()).value).toEqual(initialH264);
+        session.configureVideo({ fps: 30, tier: "smooth" });
+        expect((await h264.next()).value).toEqual(initialH264);
+        const auto = {
+          fps: 60,
+          format: 0,
+          compressionQuality: 0.8,
+          scaleFactor: 0.75,
+          keyFrameRate: 1,
+        };
+        expect(h264Starts).toEqual([
+          auto,
+          auto,
+          { ...auto, compressionQuality: 0.85, scaleFactor: 1 },
+          { ...auto, fps: 30, compressionQuality: 0.45, scaleFactor: 0.5 },
+        ]);
+      } finally {
+        await h264.return?.();
+      }
+      await session.touch("down", 15, 12);
+      await expect.poll(() => touches.length).toBe(10);
+      await session.close();
+      expect(touches).toHaveLength(11);
+      expect(touches.at(-1)).toMatchObject({ press: { direction: 1 } });
     } finally {
+      startup.abort();
       server.forceShutdown();
-      await session?.close();
+      await (session ?? (await opening.catch(() => undefined)))?.close();
       await rm(dir, { recursive: true, force: true });
     }
   }, 20_000);

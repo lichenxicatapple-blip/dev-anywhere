@@ -1,3 +1,4 @@
+import { decodeLocalFileUri } from "./local-file-uri";
 import type { IBufferCell, Terminal } from "@xterm/xterm";
 import type { XtermBufferPathMatch } from "./xterm-wrapped-path-matches";
 
@@ -12,22 +13,6 @@ export function getXtermOscLinkId(cell: IBufferCell | undefined): number | undef
     | undefined;
   if (attributes?.hasExtendedAttrs?.() === 0) return undefined;
   return attributes?.extended?.urlId;
-}
-
-function decodeLocalFileUri(uri: string): string | null {
-  if (!/^file:\/\//i.test(uri)) return null;
-  try {
-    const url = new URL(uri);
-    if (url.protocol !== "file:" || url.hostname || url.search || url.hash) return null;
-    const path = decodeURIComponent(url.pathname);
-    if (Array.from(path).some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) {
-      return null;
-    }
-    if (path.startsWith("//") || !path.startsWith("/")) return null;
-    return /^\/[a-z]:\//i.test(path) ? path.slice(1) : path;
-  } catch {
-    return null;
-  }
 }
 
 export function findXtermOscFilePathMatches(

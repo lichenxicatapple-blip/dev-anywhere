@@ -14,6 +14,13 @@ describe("resolvePtySelectionPathAction", () => {
     expect(resolvePtySelectionPathAction(String.raw`C:\项目\...\说明.md`)).toBeNull();
   });
 
+  it.each([
+    ["file:///C:/Users/cat/report.md:10:4", "file-download", "C:/Users/cat/report.md"],
+    ["file://localhost/tmp/%E7%8C%AB%201.png#L10-L20", "media-preview", "/tmp/猫 1.png"],
+  ])("maps selected local URI %s to its target", (text, kind, path) => {
+    expect(resolvePtySelectionPathAction(text)).toEqual({ kind, path });
+  });
+
   it("resolves a selected image path as preview action", () => {
     expect(resolvePtySelectionPathAction("b.jpg")).toEqual({
       kind: "media-preview",
@@ -68,7 +75,13 @@ describe("resolvePtySelectionPathAction", () => {
     "https://x.com/report.md?user=cat",
     "ftp://cat@example.com/pub/report.md",
     "sftp://cat@server/report.md",
-    "file:///C:/Users/cat/report.md",
+    "file:/tmp/image.png",
+    "file:///tmp/x.png file:///tmp/y.png",
+    "file://remote/C:/Users/cat/report.md",
+    "file:////remote/cat/report.md",
+    "file:///tmp/bad%0A.png",
+    "file:///tmp/bad.png?next=/tmp/good.png",
+    "file:///tmp/bad.png#invalid",
   ])("does not offer a local file action for the selected URL %s", (url) => {
     expect(resolvePtySelectionPathAction(url)).toBeNull();
   });

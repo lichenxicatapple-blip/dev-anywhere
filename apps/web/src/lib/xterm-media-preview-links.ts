@@ -1,5 +1,8 @@
 import type { ILink, ILinkProvider, Terminal } from "@xterm/xterm";
-import { extractMediaPreviewPaths, getMediaPreviewKind } from "./media-preview-path";
+import {
+  findMediaPreviewPathMatches as matchPaths,
+  getMediaPreviewKind,
+} from "./media-preview-path";
 import { clearPathHoverSegments, createPathLinkHover } from "./xterm-path-link-hover";
 import {
   findXtermPathMatches,
@@ -10,7 +13,7 @@ import {
 } from "./xterm-wrapped-path-matches";
 
 export function findMediaPreviewPathMatches(line: string): XtermPathMatch[] {
-  return findXtermPathMatches(line, extractMediaPreviewPaths);
+  return findXtermPathMatches(line, matchPaths);
 }
 
 export function findMediaPreviewPathMatchesInWrappedBuffer(
@@ -20,7 +23,7 @@ export function findMediaPreviewPathMatchesInWrappedBuffer(
   return findXtermPathMatchesInWrappedBuffer(
     terminal,
     bufferLineNumber,
-    extractMediaPreviewPaths,
+    matchPaths,
     (path) => getMediaPreviewKind(path) !== null,
   );
 }

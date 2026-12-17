@@ -1,5 +1,4 @@
 import { connect, type Socket } from "node:net";
-import type { PreviewScope } from "@dev-anywhere/shared";
 import { setTimeout as sleep } from "node:timers/promises";
 import { spawnScript } from "../../common/env.js";
 import { tryConnectSocket } from "../../common/socket-connect.js";
@@ -12,6 +11,7 @@ import {
   readPreviewWorkerMessages,
   writePreviewWorkerMessage,
   type PreviewControlRequest,
+  type DirectPreviewChannel,
   type PreviewWorkerRelay,
 } from "../../ipc/preview-worker-protocol.js";
 
@@ -66,19 +66,13 @@ export class PreviewWorkerClient {
     }
   }
 
-  openDirectMedia(leaseId: string, clientId: string, scope: PreviewScope): Socket | undefined {
+  openDirectChannel(request: DirectPreviewChannel): Socket | undefined {
     const connectionId = this.relay.connectionId;
-    if (!this.socket?.writable || !connectionId || this.closed) return;
+    if (!this.socket?.writable || !connectionId || !this.relay.supportsDirectPreview || this.closed)
+      return;
     const source = connect(this.options.socketPath ?? PREVIEW_WORKER_SOCK);
-    source.once("connect", () => {
-      writePreviewWorkerMessage(source, {
-        type: "serve_preview_media",
-        connectionId,
-        leaseId,
-        clientId,
-        scope,
-      });
-    });
+    // Queue the identity first, including while the local socket is connecting.
+    writePreviewWorkerMessage(source, { ...request, connectionId });
     return source;
   }
 

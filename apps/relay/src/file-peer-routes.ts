@@ -98,6 +98,20 @@ export class FilePeerRoutes {
     route.client.send(serializeControl(msg));
   }
 
+  /** Only the authenticated, answered generation may start a new viewer.
+   * Existing channels may drain while their replacement negotiates. */
+  canAttachPreview(client: WebSocket, scope: PreviewScope, peerId: string): boolean {
+    const route = this.routes.get(scope.bindingId);
+    return (
+      !!route &&
+      route.client === client &&
+      route.scope.proxyId === scope.proxyId &&
+      route.peerId === peerId &&
+      route.answered &&
+      this.current(route)
+    );
+  }
+
   private current({ clientId, scope, client, proxy }: Route): boolean {
     return (
       client.readyState === WebSocket.OPEN &&

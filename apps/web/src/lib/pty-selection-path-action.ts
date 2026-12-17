@@ -1,3 +1,4 @@
+import { decodeLocalFileUri, FILE_URI_RE } from "./local-file-uri";
 import { isScpLikeRemotePath } from "./scp-like-remote";
 import { isRecognizedBareDomain } from "./bare-domain";
 import { findUrlTextRanges } from "./url-text";
@@ -24,6 +25,10 @@ function getSingleSelectedPath(text: string): string | null {
   if (!trimmed || trimmed.includes("\n")) return null;
   const path = normalizeSelectionToken(trimmed);
   if (!path) return null;
+  if (FILE_URI_RE.test(path)) {
+    const local = !trimmed.includes("?") && decodeLocalFileUri(path);
+    return local && !local.split("/").includes("...") ? local : null;
+  }
   if (
     !trimmed.startsWith("@") &&
     findUrlTextRanges(path).some((range) => range.start === 0 && range.end === path.length)

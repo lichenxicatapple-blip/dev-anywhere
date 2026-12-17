@@ -27,6 +27,7 @@ import {
 } from "./ipc/worker-connection.js";
 import {
   PREVIEW_WORKER_PROTOCOL_VERSION,
+  type PreviewMediaFeedback,
   readPreviewWorkerMessages,
   writePreviewWorkerMessage,
   isPreviewControlRequest,
@@ -121,7 +122,8 @@ async function main(): Promise<void> {
   const server = createServer((socket) => {
     sockets.add(socket);
     let configured = false;
-    let acknowledgeMedia: ((sequence: number) => void) | undefined;
+    let input: ReturnType<PreviewRuntime["attachDirectInput"]>;
+    let acknowledgeMedia: ((message: PreviewMediaFeedback) => void) | undefined;
     const commands = runtime.bindConnection(
       () => current === socket && socket.writable && !socket.destroyed && !stopping,
       (raw) => sendToSocket(socket, raw),
@@ -130,10 +132,12 @@ async function main(): Promise<void> {
       read: readPreviewWorkerMessages,
       isHello: (message) =>
         message.type === "serve_preview_media" ||
+        message.type === "serve_preview_input" ||
         message.type === "serve_preview_hello" ||
         message.type === "preview_worker_hello",
       acceptHello: (message) => {
-        if (message.type === "serve_preview_media") return !!current && !stopping;
+        if (message.type === "serve_preview_media" || message.type === "serve_preview_input")
+          return !!current && !stopping;
         if (message.type !== "serve_preview_hello") return false;
         if (
           message.profile !== PROFILE_NAME ||
@@ -148,6 +152,10 @@ async function main(): Promise<void> {
         return true;
       },
       onAccepted: (message) => {
+        if (message.type === "serve_preview_input") {
+          input = runtime.attachDirectInput(socket, message);
+          return;
+        }
         if (message.type === "serve_preview_media") {
           acknowledgeMedia = runtime.attachDirectMedia(socket, message);
           return;
@@ -168,8 +176,14 @@ async function main(): Promise<void> {
         });
       },
       onMessage: (message) => {
-        if (acknowledgeMedia && message.type === "serve_preview_media_ack") {
-          acknowledgeMedia(message.sequence);
+        if (input && message.type === "serve_preview_input_event") return input(message);
+        if (
+          acknowledgeMedia &&
+          (message.type === "serve_preview_media_ack" ||
+            message.type === "serve_preview_media_progress" ||
+            message.type === "serve_preview_media_resync")
+        ) {
+          acknowledgeMedia(message);
           return;
         }
         if (!acceptCurrentWorkerSocketMessage(current, socket) || stopping) return;

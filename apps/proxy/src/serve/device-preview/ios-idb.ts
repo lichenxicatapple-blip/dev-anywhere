@@ -4,10 +4,11 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { Client, credentials, type ClientDuplexStream, type ServiceError } from "@grpc/grpc-js";
+import { Client, credentials, type ClientWritableStream, type ServiceError } from "@grpc/grpc-js";
 import protobuf from "protobufjs";
 import type { IosSimulatorOrientation } from "./ios-adapter.js";
-import type { DevicePreviewTouchPhase } from "@dev-anywhere/shared";
+import type { DevicePreviewStreamFormat, DevicePreviewTouchPhase } from "@dev-anywhere/shared";
+import { IOS_ENCODERS, sameProfile, type CaptureProfile } from "./capture-profile.js";
 
 const run = promisify(execFile);
 const SERVICE = "/idb.CompanionService/";
@@ -24,7 +25,7 @@ const schema = protobuf.parse(`
   syntax = "proto3";
   message Empty {}
   message Point { double x = 1; double y = 2; }
-  message Screen { uint64 widthPoints = 4; uint64 heightPoints = 5; }
+  message Screen { uint64 width = 1; uint64 height = 2; uint64 widthPoints = 4; uint64 heightPoints = 5; }
   message Target { string udid = 1; Screen screenDimensions = 3; }
   message Describe { Target targetDescription = 1; }
   message Orientation { int32 orientation = 1; }
@@ -36,7 +37,7 @@ const schema = protobuf.parse(`
   message Event { Press press = 1; }
   message AXRequest { uint32 format = 3; uint32 matchKey = 5; repeated string keys = 7; uint32 backend = 8; string match = 11; }
   message AXResponse { string json = 1; }
-  message VideoStart { uint64 fps = 2; int32 format = 3; double compressionQuality = 4; double scaleFactor = 5; }
+  message VideoStart { uint64 fps = 2; int32 format = 3; double compressionQuality = 4; double scaleFactor = 5; double avgBitrate = 6; double keyFrameRate = 7; }
   message VideoRequest { VideoStart start = 1; Empty stop = 2; }
   message Payload { bytes data = 2; }
   message VideoResponse { Payload payload = 2; }
@@ -66,8 +67,10 @@ export interface IdbSession {
   describe(
     fallbackOrientation?: IosSimulatorOrientation,
   ): Promise<{ portraitPointSize: Size; orientation: IosSimulatorOrientation }>;
-  frames(signal?: AbortSignal): AsyncIterable<Buffer>;
-  setFrameRate(fps: number): void;
+  frames(signal?: AbortSignal, format?: DevicePreviewStreamFormat): AsyncIterable<Buffer>;
+  configureVideo(profile: CaptureProfile): void;
+  requestKeyframe(): void;
+  readonly touchActive?: boolean;
   touch(
     phase: DevicePreviewTouchPhase | "cancel",
     x: number,
@@ -203,13 +206,111 @@ export function findPasteMenuItem(
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
+// DevicePreviewManager serializes inputs per target. Keep the native finger on
+// one RPC until UP. Bound a stalled write or final flush, never the hold time.
+class HidGesture {
+  private readonly stream: ClientWritableStream<Message>;
+  private pending?: (error?: Error) => void;
+  private ending = false;
+  private closed = false;
+  private readonly abort = () => this.fail(new Error("idb touch cancelled"));
+
+  constructor(
+    client: Client,
+    public point: Point,
+    private readonly signal: AbortSignal | undefined,
+    private readonly release: () => void,
+  ) {
+    this.stream = client.makeClientStreamRequest(
+      SERVICE + "hid",
+      encode("Event"),
+      decode("Empty"),
+      (error) => {
+        if (error || !this.ending) {
+          this.fail(error ?? new Error("idb touch stream ended before UP"));
+          return;
+        }
+        this.closed = true;
+        signal?.removeEventListener("abort", this.abort);
+        this.pending?.();
+      },
+    );
+    this.stream.on("error", (error) => this.fail(error));
+    signal?.addEventListener("abort", this.abort, { once: true });
+  }
+
+  cancel(error = new Error("idb touch released")) {
+    if (this.closed) return;
+    this.closed = true;
+    this.signal?.removeEventListener("abort", this.abort);
+    this.pending?.(error);
+    this.stream.cancel();
+  }
+
+  private fail(error: Error) {
+    if (this.closed) return;
+    this.cancel(error);
+    // gRPC can report an error between two moves with no writer awaiting it.
+    this.release();
+  }
+
+  write(point: Point, up: boolean): Promise<void> {
+    if (this.closed || this.pending) return Promise.reject(new Error("idb touch is not writable"));
+    this.point = point;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.fail(new Error("idb touch stalled")), INPUT_TIMEOUT_MS);
+      let written = false;
+      let drained = false;
+      const ready = () => {
+        if (!written || !drained || this.closed) return;
+        if (up) {
+          // Only the final gRPC status confirms that the gesture has flushed.
+          this.ending = true;
+          try {
+            this.stream.end();
+          } catch (error) {
+            this.fail(error instanceof Error ? error : new Error(String(error)));
+          }
+        } else {
+          this.pending?.();
+        }
+      };
+      const drain = () => {
+        drained = true;
+        ready();
+      };
+      this.pending = (error) => {
+        this.pending = undefined;
+        this.stream.removeListener("drain", drain);
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      try {
+        const accepted = this.stream.write(
+          press({ touch: { point } }, up),
+          (error?: Error | null) => {
+            if (error) return this.fail(error);
+            written = true;
+            ready();
+          },
+        );
+        if (accepted) drain();
+        else if (!this.closed) this.stream.once("drain", drain);
+      } catch (error) {
+        this.fail(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+}
+
 class Companion implements IdbSession {
-  private fps = 15;
-  private videoGeneration = 0;
+  private profile: CaptureProfile = { fps: 15, tier: "smooth" };
+  private screen?: Size;
+  private readonly subscriptions = new Map<DevicePreviewStreamFormat, { stop: () => void }>();
   private pasteLabels?: Promise<PasteLabels>;
-  private lastTouch?: Point;
-  private activeVideo?: ClientDuplexStream<Message, VideoResponse>;
-  private consumingVideo = false;
+  private gesture?: HidGesture;
+  private releasing?: Promise<void>;
   private closing?: Promise<void>;
 
   constructor(
@@ -247,7 +348,7 @@ class Companion implements IdbSession {
       this.unary<{
         targetDescription?: {
           udid: string;
-          screenDimensions?: { widthPoints: number; heightPoints: number };
+          screenDimensions?: Size & { widthPoints: number; heightPoints: number };
         };
       }>("describe", "Empty", "Describe"),
       this.unary<{ orientation: number }>("get_orientation", "Empty", "Orientation"),
@@ -263,6 +364,7 @@ class Companion implements IdbSession {
     ) {
       throw new Error("idb returned unexpected simulator identity or geometry");
     }
+    if (size.width > 0 && size.height > 0) this.screen = size;
     const orientation = orientations[rotation.orientation - 1] ?? fallbackOrientation;
     return {
       portraitPointSize: {
@@ -273,40 +375,64 @@ class Companion implements IdbSession {
     };
   }
 
-  setFrameRate(fps: number): void {
-    if (!Number.isInteger(fps) || fps < 1 || fps > 60)
+  configureVideo(profile: CaptureProfile): void {
+    if (!Number.isInteger(profile.fps) || profile.fps < 1 || profile.fps > 60)
       throw new Error("Invalid idb preview frame rate");
-    if (this.fps === fps) return;
-    this.fps = fps;
-    this.videoGeneration++;
-    this.stopVideo();
+    if (sameProfile(profile, this.profile)) return;
+    this.profile = profile;
+    for (const subscription of this.subscriptions.values()) subscription.stop();
   }
 
-  private stopVideo() {
-    const video = this.activeVideo;
-    if (video && !video.writableEnded && !video.destroyed) video.end({ stop: {} });
+  requestKeyframe(): void {
+    // idb has no per-frame force-IDR RPC. A new subscription starts with SPS/PPS + IDR.
+    this.subscriptions.get("h264_annex_b")?.stop();
   }
 
-  async *frames(signal?: AbortSignal): AsyncIterable<Buffer> {
+  private videoOptions(format: DevicePreviewStreamFormat) {
+    const { fps, tier } = this.profile;
+    const preset = IOS_ENCODERS[tier];
+    const screen = this.screen;
+    const scaleFactor = screen
+      ? Math.min(preset.scaleFactor, 3072 / Math.max(screen.width, screen.height))
+      : preset.scaleFactor;
+    const common = { fps, scaleFactor, compressionQuality: preset.compressionQuality };
+    if (format === "jpeg") return { ...common, format: 3 };
+    // idb allows a 1.5x one-second burst. Bound its pixel-based rate on
+    // Retina phones/tablets so even a whole burst fits a 2 MiB record.
+    const rate =
+      screen &&
+      (screen.width * screen.height * scaleFactor ** 2 * 4 * preset.compressionQuality) / 0.75;
+    const limit = tier === "smooth" && fps <= 30 ? 2_200_000 : 10_000_000;
+    return {
+      ...common,
+      format: 0,
+      keyFrameRate: 1,
+      ...(rate && rate > limit ? { avgBitrate: limit } : {}),
+    };
+  }
+
+  async *frames(
+    signal?: AbortSignal,
+    format: DevicePreviewStreamFormat = "jpeg",
+  ): AsyncIterable<Buffer> {
     signal?.throwIfAborted();
-    if (this.consumingVideo) throw new Error("An idb video stream is already open");
-    this.consumingVideo = true;
+    if (this.subscriptions.has(format)) throw new Error("An idb video stream is already open");
+    const subscription = { stop: () => {} };
+    this.subscriptions.set(format, subscription);
     try {
       while (!signal?.aborted && !this.closing) {
-        const fps = this.fps;
-        const generation = this.videoGeneration;
         const stream = this.client.makeBidiStreamRequest(
           SERVICE + "video_stream",
           encode("VideoRequest"),
           decode<VideoResponse>("VideoResponse"),
         );
-        const decoder = new IdbJpegDecoder();
+        const decoder = format === "jpeg" ? new IdbJpegDecoder() : undefined;
         const wake = new EventEmitter();
-        // idb seeds each new video subscription with a raw framebuffer. The
-        // compositor supplies display-oriented JPEGs from the next frame on.
         let bootstrapFrame = true;
         let latest: Buffer | undefined;
         let done = false;
+        let restarting = false;
+        let stopTimeout: NodeJS.Timeout | undefined;
         let failure: Error | undefined;
         const finish = (error?: Error) => {
           done = true;
@@ -318,18 +444,27 @@ class Companion implements IdbSession {
           finish(new Error("idb did not deliver a preview frame"));
           cancel();
         }, START_TIMEOUT_MS);
+        const deliver = (data: Buffer) => {
+          latest = data;
+          clearTimeout(timer);
+          wake.emit("next");
+        };
         stream.on("data", (message: VideoResponse) => {
+          const data = message.payload?.data;
+          if (!data?.length || restarting) return;
           try {
-            if (message.payload?.data)
-              decoder.push(message.payload.data, (frame) => {
-                if (bootstrapFrame) {
-                  bootstrapFrame = false;
-                  return;
-                }
-                latest = frame;
-                clearTimeout(timer);
-                wake.emit("next");
+            if (decoder) {
+              decoder.push(data, (jpeg) => {
+                // Only Minicap seeds the stream with an unrotated framebuffer.
+                if (!bootstrapFrame) deliver(jpeg);
+                bootstrapFrame = false;
               });
+            } else {
+              // Every AU matters, including the very first configuration/IDR.
+              // Let gRPC apply backpressure while this one is being consumed.
+              stream.pause();
+              deliver(data);
+            }
           } catch (error) {
             finish(error as Error);
             cancel();
@@ -337,36 +472,41 @@ class Companion implements IdbSession {
         });
         stream.on("error", finish);
         stream.on("end", () => finish());
-        this.activeVideo = stream;
+        subscription.stop = () => {
+          if (restarting || done) return;
+          restarting = true;
+          latest = undefined;
+          stream.resume();
+          if (!stream.writableEnded && !stream.destroyed) stream.end({ stop: {} });
+          stopTimeout = setTimeout(cancel, 1000).unref();
+        };
         signal?.addEventListener("abort", cancel, { once: true });
-        stream.write({ start: { fps, format: 3, scaleFactor: 0.5, compressionQuality: 0.8 } });
         try {
+          stream.write({ start: this.videoOptions(format) });
           while (!done && !signal?.aborted && !this.closing) {
             if (!latest) await once(wake, "next");
             if (latest && !signal?.aborted && !this.closing) {
               const frame = latest;
               latest = undefined;
               yield frame;
+              if (!decoder) stream.resume();
             }
           }
           if (signal?.aborted || this.closing) return;
-          if (failure) throw failure;
-          if (generation === this.videoGeneration)
-            throw new Error("idb video stream ended unexpectedly");
+          if (!restarting) throw failure ?? new Error("idb video stream ended unexpectedly");
         } finally {
           clearTimeout(timer);
+          clearTimeout(stopTimeout);
           signal?.removeEventListener("abort", cancel);
-          this.activeVideo = undefined;
           cancel();
         }
       }
     } finally {
-      this.consumingVideo = false;
+      this.subscriptions.delete(format);
     }
   }
 
-  // One RPC per UI phase. The companion shares its native HID connection across
-  // RPCs. Completion confirms dispatch and flush; a local gRPC write does not.
+  // Finite button sequences and emergency UP run independently of the gesture RPC.
   private hid(events: Message[]): Promise<void> {
     return new Promise((resolve, reject) => {
       const stream = this.client.makeClientStreamRequest(
@@ -385,25 +525,47 @@ class Companion implements IdbSession {
     });
   }
 
+  get touchActive(): boolean {
+    return !!this.gesture;
+  }
+
   async touch(
     phase: DevicePreviewTouchPhase | "cancel",
     x: number,
     y: number,
     signal?: AbortSignal,
   ) {
+    if (phase === "cancel") return this.releaseTouch();
     if (![x, y].every((n) => Number.isFinite(n) && n >= 0))
       throw new Error("Invalid idb touch coordinates");
-    if (phase === "down" && this.lastTouch) await this.releaseTouch();
+    if (phase === "down") await this.releaseTouch();
     signal?.throwIfAborted();
-    if (phase !== "down" && !this.lastTouch) return;
-    const up = phase === "up" || phase === "cancel";
-    this.lastTouch = { x, y };
-    await this.hid([press({ touch: { point: this.lastTouch } }, up)]);
-    if (up) this.lastTouch = undefined;
+    if (this.closing) throw new Error("idb session closing");
+    const point = { x, y };
+    if (phase === "down") {
+      this.gesture = new HidGesture(this.client, point, signal, () => {
+        void this.releaseTouch().catch(() => {});
+      });
+    }
+    const gesture = this.gesture;
+    if (!gesture) throw new Error("idb touch stream is no longer active");
+    await gesture.write(point, phase === "up");
+    if (phase === "up" && this.gesture === gesture) this.gesture = undefined;
   }
 
   async releaseTouch() {
-    if (this.lastTouch) await this.touch("cancel", this.lastTouch.x, this.lastTouch.y);
+    const gesture = this.gesture;
+    if (!gesture) return this.releasing;
+    this.gesture = undefined;
+    gesture.cancel();
+    // Revoke/close may race the transport error. Join a single independent UP
+    // and keep subsequent input behind it, even when the lease signal aborted.
+    this.releasing = this.hid([press({ touch: { point: gesture.point } }, true)]);
+    try {
+      await this.releasing;
+    } finally {
+      this.releasing = undefined;
+    }
   }
 
   async home(signal?: AbortSignal) {
@@ -531,7 +693,7 @@ class Companion implements IdbSession {
   }
 
   private async closeOnce() {
-    this.stopVideo();
+    for (const subscription of this.subscriptions.values()) subscription.stop();
     try {
       await this.releaseTouch();
     } catch {

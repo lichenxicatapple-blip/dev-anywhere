@@ -253,6 +253,8 @@ describe("RelayRouter preview runtime boundary", () => {
     device_preview_shutdown_request: { ...mutation, type: "device_preview_shutdown_request" },
     device_preview_stream_start: {
       type: "device_preview_stream_start",
+      controlMode: "controller",
+      grantEpoch: 1,
       previewId: "preview-1",
       leaseId: "lease-1",
       streamId: "stream-1",
@@ -263,13 +265,49 @@ describe("RelayRouter preview runtime boundary", () => {
       streamId: "stream-1",
       reason: "client_closed",
     },
+    device_preview_input_grant: {
+      type: "device_preview_input_grant",
+      grantEpoch: 2,
+      streamId: "stream-1",
+      previewId: "preview-1",
+      leaseId: "lease-1",
+    },
+    device_preview_direct_attach: {
+      type: "device_preview_direct_attach",
+      leaseId: "lease-1",
+      peerId: "peer",
+      scope,
+    },
+    device_preview_direct_detach: {
+      type: "device_preview_direct_detach",
+      leaseId: "lease-1",
+      peerId: "peer",
+      scope,
+    },
+    device_preview_quality: {
+      type: "device_preview_quality",
+      leaseId: "lease-1",
+      quality: "hd",
+      scope,
+    },
+    device_preview_input_release: {
+      type: "device_preview_input_release",
+      leaseId: "lease-1",
+      inputSeq: 5,
+      grantEpoch: 1,
+      scope,
+    },
     device_preview_input_revoke: {
       type: "device_preview_input_revoke",
+      grantEpoch: 1,
+      streamId: "stream-1",
+      previewId: "preview-1",
       leaseId: "lease-1",
       reason: "control_taken_over",
     },
     device_preview_input: {
       type: "device_preview_input",
+      grantEpoch: 1,
       scope,
       leaseId: "lease-1",
       inputSeq: 7,
@@ -554,11 +592,17 @@ describe("RelayRouter input routing", () => {
 
     router.handle({
       type: "device_preview_input_revoke",
+      grantEpoch: 1,
+      streamId: "stream-1",
+      previewId: "preview-1",
       leaseId: "device-lease-1",
       reason: "control_taken_over",
     });
 
-    expect(revokeInput).toHaveBeenCalledWith("device-lease-1");
+    expect(revokeInput).toHaveBeenCalledWith(
+      "device-lease-1",
+      expect.objectContaining({ grantEpoch: 1 }),
+    );
   });
 
   it("routes scoped device preview capability requests through the manager", async () => {

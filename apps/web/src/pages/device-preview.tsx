@@ -16,8 +16,16 @@ import {
   useState,
 } from "react";
 import { useNavigate, useParams } from "react-router";
-import type { DevicePreviewInput } from "@dev-anywhere/shared";
+import type { DevicePreviewInput, DevicePreviewQuality } from "@dev-anywhere/shared";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { readStorageValue, STORAGE_KEYS, writeStorageValue } from "@/lib/storage-keys";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { toast } from "@/components/toast";
@@ -50,6 +58,20 @@ import {
 type StreamStatus = "waiting" | "connecting" | "streaming" | "error";
 type FailActiveStream = (leaseId: string, error: unknown, reportError?: boolean) => void;
 
+const QUALITY_LABELS = { auto: "自动", smooth: "流畅", hd: "高清" } as const;
+
+function readQuality(): DevicePreviewQuality {
+  const value = readStorageValue("local", STORAGE_KEYS.devicePreviewQuality);
+  return value === "smooth" || value === "hd" ? value : "auto";
+}
+
+function supportsH264MediaSource(): boolean {
+  const media =
+    globalThis.MediaSource ??
+    (globalThis as { ManagedMediaSource?: typeof MediaSource }).ManagedMediaSource;
+  return media?.isTypeSupported?.('video/mp4; codecs="avc1.640028"') === true;
+}
+
 const H264_PLAYBACK_START_TIMEOUT_MS = 15_000;
 const STREAM_STABLE_BACKOFF_RESET_MS = 10_000;
 const DEFAULT_DEVICE_FRAME_SIZE = {
@@ -73,15 +95,18 @@ export function DevicePreviewPage() {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const painterRef = useRef<LatestDevicePreviewFramePainter | null>(null);
   const touchControllerRef = useRef<SingleTouchController | null>(null);
-  const failActiveStreamRef = useRef<FailActiveStream>(() => {});
   const textRequestRef = useRef<symbol | null>(null);
+  const currentGrant = useRef(0);
   const claimRequestRef = useRef<symbol | null>(null);
   const [streamGeneration, setStreamGeneration] = useState(0);
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("waiting");
   const [streamTransport, setStreamTransport] = useState<DevicePreviewTransport>("relay");
   const [streamError, setStreamError] = useState<string | null>(null);
   const [access, setAccess] = useState<ActiveDevicePreviewStreamAccess | null>(null);
-  const [androidUsesCanvas, setAndroidUsesCanvas] = useState(false);
+  const [usesVideo, setUsesVideo] = useState(false);
+  const [covered, setCovered] = useState(false);
+  const [quality, setQuality] = useState(readQuality);
+  const qualityRef = useRef(quality);
   const [frameSize, setFrameSize] = useState<{ width: number; height: number } | null>(null);
   const [text, setText] = useState("");
   const [textEntryOpen, setTextEntryOpen] = useState(false);
@@ -117,7 +142,6 @@ export function DevicePreviewPage() {
 
   useEffect(() => {
     disposeTouchController();
-    failActiveStreamRef.current = () => {};
     textRequestRef.current = null;
     claimRequestRef.current = null;
     setAccess(null);
@@ -147,6 +171,8 @@ export function DevicePreviewPage() {
     let activeAbort: AbortController | null = null;
     let activePlayer: DevicePreviewH264Player | DevicePreviewWebCodecsPlayer | null = null;
     let useWebCodecs = DevicePreviewWebCodecsPlayer.isAvailable();
+    let iosH264 = previewPlatform === "ios" && (useWebCodecs || supportsH264MediaSource());
+    let awaitingIosPlayback = false;
     let activeLeaseId: string | null = null;
     let retryAttempt = 0;
     let failureHandled = false;
@@ -204,6 +230,8 @@ export function DevicePreviewPage() {
         return;
       }
       failureHandled = false;
+      awaitingIosPlayback = false;
+      setCovered(false);
       painterRef.current?.reset();
       setFrameSize(null);
       setStreamTransport("relay");
@@ -213,19 +241,18 @@ export function DevicePreviewPage() {
       const abort = new AbortController();
       activeAbort = abort;
       try {
+        const h264 = previewPlatform === "android" || iosH264;
+        const requestedQuality = qualityRef.current;
         const nextAccess = await previewController.requestDevicePreviewStream(
           scope,
           previewId,
-          previewPlatform === "android"
-            ? { format: "h264_annex_b" }
+          h264
+            ? { format: "h264_annex_b", quality: requestedQuality }
             : {
                 format: "jpeg",
-                // The Proxy paces actual JPEG bytes. A browser-wide downlink estimate can
-                // keep a healthy Relay preview at a low frame rate for its whole lease.
+                quality: requestedQuality,
                 maxFps: 30,
-                ...(relay.devicePreviewCapabilities?.directMaxFps && {
-                  directMaxFps: relay.devicePreviewCapabilities.directMaxFps,
-                }),
+                directMaxFps: Math.min(60, relay.devicePreviewCapabilities?.directMaxFps ?? 60),
               },
           { signal: abort.signal },
         );
@@ -242,23 +269,35 @@ export function DevicePreviewPage() {
         }
         const activeAccess: ActiveDevicePreviewStreamAccess = nextAccess;
         activeLeaseId = activeAccess.leaseId;
+        currentGrant.current = activeAccess.grantEpoch;
         setAccess(activeAccess);
+        if (qualityRef.current !== requestedQuality)
+          relay.setDevicePreviewQuality(scope, activeAccess.leaseId, qualityRef.current);
         const direct = relay.fileDirect && {
           leaseId: activeAccess.leaseId,
           route: relay.fileDirect,
+          peerId: activeAccess.directPeerId,
+          onRoute: (peerId: string, active: boolean) =>
+            relay.setDevicePreviewDirect(scope, activeAccess.leaseId, peerId, active),
+          onInputChannel: (channel: RTCDataChannel) =>
+            relay.attachDevicePreviewInput(scope, activeAccess.leaseId, channel),
           onTransport: (transport: DevicePreviewTransport) => {
             if (!activeAccess.signal.aborted) setStreamTransport(transport);
           },
         };
-        if (previewPlatform === "android") {
+        if (h264) {
+          awaitingIosPlayback = iosH264;
           const canvas = canvasRef.current;
           const video = videoRef.current;
-          if (!video) throw new Error("无法初始化 Android 模拟器播放器");
+          if (!video) throw new Error("无法初始化模拟器播放器");
           let rejectPlayback!: (error: Error) => void;
           const playbackFailure = new Promise<never>((_resolve, reject) => {
             rejectPlayback = reject;
           });
+          let playing = false;
+          let playbackStartTimer: ReturnType<typeof setTimeout> | undefined;
           const onStart = (): void => {
+            playing = true;
             clearTimeout(playbackStartTimer);
             if (
               disposed ||
@@ -267,6 +306,7 @@ export function DevicePreviewPage() {
             ) {
               return;
             }
+            awaitingIosPlayback = false;
             markStreamStarted(activeAccess);
           };
           const onSize = (size: { width: number; height: number }): void => {
@@ -278,9 +318,15 @@ export function DevicePreviewPage() {
               setFrameSize(size);
             }
           };
-          const failWebCodecs = (error: Error): void => {
-            useWebCodecs = false;
+          const failPlayback = (error: Error): void => {
+            if (disposed || activeAccess.signal.aborted) return;
+            if (previewPlatform === "ios") awaitingIosPlayback = true;
+            if (canvasPlayer) useWebCodecs = false;
             rejectPlayback(error);
+          };
+          let requestKeyframe: (() => boolean) | undefined;
+          const onResyncRequired = (error: Error) => {
+            if (!requestKeyframe?.()) rejectPlayback(error);
           };
           let canvasPlayer: DevicePreviewWebCodecsPlayer | undefined;
           if (useWebCodecs && canvas) {
@@ -288,24 +334,23 @@ export function DevicePreviewPage() {
               canvasPlayer = new DevicePreviewWebCodecsPlayer(canvas, {
                 onStart,
                 onSize,
-                onError: failWebCodecs,
+                onError: failPlayback,
+                onResyncRequired,
               });
             } catch {
               useWebCodecs = false;
             }
           }
-          setAndroidUsesCanvas(Boolean(canvasPlayer));
-          const playbackStartTimer = setTimeout(() => {
-            const error = new Error("Android 模拟器画面启动超时");
-            if (canvasPlayer) failWebCodecs(error);
-            else rejectPlayback(error);
-          }, H264_PLAYBACK_START_TIMEOUT_MS);
+          if (!canvasPlayer && iosH264 && !supportsH264MediaSource())
+            throw new Error("无法启动 H.264 播放器");
+          setUsesVideo(!canvasPlayer);
           const player =
             canvasPlayer ??
             new DevicePreviewH264Player(video, {
               onStart,
-              onError: rejectPlayback,
-              onResyncRequired: rejectPlayback,
+              onError: failPlayback,
+              onResyncRequired,
+              cover: canvas ? { canvas, show: setCovered } : undefined,
             });
           activePlayer = player;
           try {
@@ -320,6 +365,12 @@ export function DevicePreviewPage() {
                     !activeAccess.signal.aborted &&
                     previewController.isActive(relay, scope)
                   ) {
+                    // Tool installation and capture startup are timed by Relay.
+                    if (!playing)
+                      playbackStartTimer ??= setTimeout(() => {
+                        failPlayback(new Error("模拟器画面启动超时"));
+                      }, H264_PLAYBACK_START_TIMEOUT_MS);
+                    requestKeyframe = packet.requestKeyframe;
                     player.feed(packet);
                   }
                 },
@@ -338,6 +389,7 @@ export function DevicePreviewPage() {
           }
           return;
         }
+        setUsesVideo(false);
         let receivedFirstFrame = false;
         await consumeDevicePreviewStream(activeAccess.url, {
           direct,
@@ -383,6 +435,8 @@ export function DevicePreviewPage() {
         return;
       }
       failureHandled = true;
+      const fallback = iosH264 && awaitingIosPlayback;
+      if (fallback) iosH264 = false;
       const message = error instanceof Error ? error.message : "模拟器画面已断开";
       disposeTouchController();
       stop();
@@ -391,9 +445,9 @@ export function DevicePreviewPage() {
       setAccess(null);
       setSendingText(false);
       setClaimingControl(false);
-      setStreamStatus("error");
-      setStreamError(message);
-      if (reportError) toast.error(message);
+      setStreamStatus(fallback ? "connecting" : "error");
+      setStreamError(fallback ? null : message);
+      if (reportError && !fallback) toast.error(message);
       schedule();
     };
 
@@ -401,13 +455,13 @@ export function DevicePreviewPage() {
       if (leaseId !== activeLeaseId) return;
       failStream(error, reportError);
     };
-    failActiveStreamRef.current = failActiveStream;
 
     const unsubscribeControlRevoked = relay.onMessage((message) => {
       if (
         message.type !== "device_preview_control_revoked_push" ||
         !samePreviewScope(message.scope, scope) ||
         message.leaseId !== activeLeaseId ||
+        message.grantEpoch < currentGrant.current ||
         !previewController.isActive(relay, scope)
       ) {
         return;
@@ -419,7 +473,9 @@ export function DevicePreviewPage() {
         setSendingText(false);
         disposeTouchController();
         setAccess((current) =>
-          current?.leaseId === message.leaseId ? { ...current, controlMode: "view_only" } : current,
+          current?.leaseId === message.leaseId && current.grantEpoch === message.grantEpoch
+            ? { ...current, controlMode: "view_only" }
+            : current,
         );
         toast.info("控制权已由其他页面接管");
         return;
@@ -454,7 +510,6 @@ export function DevicePreviewPage() {
     void connect();
     return () => {
       disposed = true;
-      if (failActiveStreamRef.current === failActiveStream) failActiveStreamRef.current = () => {};
       unsubscribeControlRevoked();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       disposeTouchController();
@@ -468,10 +523,6 @@ export function DevicePreviewPage() {
     previewState,
     streamGeneration,
   ]);
-
-  useEffect(() => {
-    touchControllerRef.current?.cancel();
-  }, [frameSize?.height, frameSize?.width]);
 
   const currentAccess =
     preview?.state === "ready" &&
@@ -497,10 +548,16 @@ export function DevicePreviewPage() {
         if (!result) throw new Error("模拟器控制连接已失效");
         if (!result.success) throw new Error(result.error);
       },
-      onFailure: (error) => {
-        if (touchControllerRef.current === controller) {
-          failActiveStreamRef.current(activeAccess.leaseId, error);
-        }
+      onFailure: () => {
+        if (touchControllerRef.current !== controller || activeAccess.signal.aborted) return;
+        // Fence the failed gesture on the trusted route. Media and the control
+        // lease stay live, the next pointer-down gets a fresh local controller.
+        relay.releaseDevicePreviewInput(
+          activeAccess.scope,
+          activeAccess.leaseId,
+          activeAccess.grantEpoch,
+        );
+        setAccess((current) => (current === activeAccess ? { ...current } : current));
       },
     });
     touchControllerRef.current = controller;
@@ -510,11 +567,24 @@ export function DevicePreviewPage() {
     };
   }, [canControl, currentAccess, disposeTouchController]);
 
+  function selectQuality(value: string) {
+    if (value !== "auto" && value !== "smooth" && value !== "hd") return;
+    qualityRef.current = value;
+    setQuality(value);
+    writeStorageValue("local", STORAGE_KEYS.devicePreviewQuality, value);
+    if (currentAccess && !currentAccess.signal.aborted)
+      relayClientRef?.setDevicePreviewQuality(currentAccess.scope, currentAccess.leaseId, value);
+  }
+
   const visibleFrameSize =
     frameSize ?? DEFAULT_DEVICE_FRAME_SIZE[preview?.platform === "android" ? "android" : "ios"];
   const frameAspectRatio = visibleFrameSize.width / visibleFrameSize.height;
   const frameOrientation =
     visibleFrameSize.width > visibleFrameSize.height ? "landscape" : "portrait";
+  useEffect(() => {
+    // Scaling the same picture does not change normalized touch coordinates.
+    touchControllerRef.current?.cancel();
+  }, [frameOrientation]);
   const landscapeFrameWidthLimit =
     frameOrientation === "landscape" ? `, ${visibleFrameSize.width}px` : "";
 
@@ -610,9 +680,10 @@ export function DevicePreviewPage() {
         toast.error(result.error);
         return;
       }
+      currentGrant.current = result.grantEpoch;
       setAccess((current) =>
         current?.leaseId === activeAccess.leaseId
-          ? { ...current, controlMode: "controller" }
+          ? { ...current, controlMode: "controller", grantEpoch: result.grantEpoch }
           : current,
       );
     } catch (error) {
@@ -726,6 +797,18 @@ export function DevicePreviewPage() {
             {preview.model} · {preview.platform === "ios" ? "iOS" : "Android"} {preview.osVersion}
           </p>
         </div>
+        <Select value={quality} onValueChange={selectQuality}>
+          <SelectTrigger size="sm" aria-label="清晰度" className="shrink-0 gap-1 px-2 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent position="popper" align="end" className="min-w-20">
+            {Object.entries(QUALITY_LABELS).map(([value, label]) => (
+              <SelectItem key={value} value={value} className="text-xs">
+                {label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         {preview.interactive &&
         streamStatus === "streaming" &&
         currentAccess?.controlMode === "view_only" ? (
@@ -771,35 +854,33 @@ export function DevicePreviewPage() {
               data-orientation={frameOrientation}
               data-control-enabled={canControl ? "true" : "false"}
             >
-              {preview.platform === "android" && (
-                <video
-                  ref={videoRef}
-                  className="pointer-events-none h-full w-full object-contain"
-                  data-slot="device-preview-video"
-                  hidden={androidUsesCanvas}
-                  muted
-                  autoPlay
-                  playsInline
-                  disableRemotePlayback
-                  onLoadedMetadata={(event) => {
-                    const video = event.currentTarget;
-                    if (video.videoWidth > 0 && video.videoHeight > 0) {
-                      setFrameSize({ width: video.videoWidth, height: video.videoHeight });
-                    }
-                  }}
-                  onResize={(event) => {
-                    const video = event.currentTarget;
-                    if (video.videoWidth > 0 && video.videoHeight > 0) {
-                      setFrameSize({ width: video.videoWidth, height: video.videoHeight });
-                    }
-                  }}
-                />
-              )}
+              <video
+                ref={videoRef}
+                className="pointer-events-none h-full w-full object-contain"
+                data-slot="device-preview-video"
+                hidden={!usesVideo}
+                muted
+                autoPlay
+                playsInline
+                disableRemotePlayback
+                onLoadedMetadata={(event) => {
+                  const video = event.currentTarget;
+                  if (usesVideo && video.videoWidth > 0 && video.videoHeight > 0) {
+                    setFrameSize({ width: video.videoWidth, height: video.videoHeight });
+                  }
+                }}
+                onResize={(event) => {
+                  const video = event.currentTarget;
+                  if (usesVideo && video.videoWidth > 0 && video.videoHeight > 0) {
+                    setFrameSize({ width: video.videoWidth, height: video.videoHeight });
+                  }
+                }}
+              />
               <canvas
                 ref={canvasRef}
-                className="pointer-events-none h-full w-full object-contain"
+                className="pointer-events-none absolute inset-0 h-full w-full object-contain"
                 data-slot="device-preview-canvas"
-                hidden={preview.platform === "android" && !androidUsesCanvas}
+                hidden={usesVideo && !covered}
               />
               <div
                 className={cn(

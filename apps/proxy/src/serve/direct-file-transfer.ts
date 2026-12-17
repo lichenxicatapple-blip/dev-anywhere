@@ -1,4 +1,3 @@
-import type { Socket } from "node:net";
 import type { PeerConnection } from "node-datachannel";
 import {
   DIRECT_FILE_CHANNEL,
@@ -12,7 +11,7 @@ import {
   type PreviewScope,
 } from "@dev-anywhere/shared";
 import { loadFileRtc, activateIce } from "./native-file-channel.js";
-import { FilePeerControl } from "./file-peer-control.js";
+import { FilePeerControl, type PreviewSource } from "./file-peer-control.js";
 import { FilePeerStun } from "./file-peer-stun.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import type { RelayConnection } from "./relay-connection.js";
@@ -22,9 +21,11 @@ type Start = ControlMessage<"remote_file_peer_start">;
 type Binding = { clientId: string; scope: PreviewScope };
 type Pending = Binding & { candidates: RemoteIceCandidates };
 type FilePeer = Pending & {
+  peerId: string;
   connection: PeerConnection;
   renew(): void;
   retire(): void;
+  fail(): void;
   close(): void;
   valid(): boolean;
 };
@@ -49,7 +50,7 @@ export class DirectFileTransfers {
     sessions: Pick<SessionManager, "getSession">,
     private readonly relay: Pick<RelayConnection, "sendRawNow" | "getProxyId">,
     uploads: FileUploadReceiver,
-    previewSource?: (leaseId: string, clientId: string, scope: PreviewScope) => Socket | undefined,
+    previewSource?: PreviewSource,
   ) {
     this.files = new FilePeerControl(sessions, uploads, previewSource);
   }
@@ -79,10 +80,13 @@ export class DirectFileTransfers {
     }
     const pending = { clientId, scope, candidates: new RemoteIceCandidates() };
     this.pending.set(peerId, pending);
+    let attempt: ReturnType<FilePeerStun["select"]> | undefined;
     try {
       const rtc = await loadFileRtc();
       if (this.pending.get(peerId) !== pending) return;
-      const stun = this.stun.select();
+      const local = new RemoteIceCandidates();
+      const stun = this.stun.select(local, pending.candidates, "file");
+      attempt = stun;
       const connection = new rtc.PeerConnection(peerId, {
         iceServers: [stun.url],
         maxMessageSize: DIRECT_FILE_CHUNK_BYTES,
@@ -90,6 +94,7 @@ export class DirectFileTransfers {
       const lifetime = new AbortController();
       let expires = performance.now() + FILE_PEER_LEASE_MS;
       const peer: FilePeer = {
+        peerId,
         ...pending,
         connection,
         valid: () => {
@@ -97,6 +102,11 @@ export class DirectFileTransfers {
           return this.peers.get(peerId) === peer;
         },
         retire: () => files.retire(),
+        fail: () => {
+          if (!peer.valid()) return;
+          stun.finish("failed");
+          peer.close();
+        },
         renew: () => {
           if (!peer.valid()) return;
           expires = performance.now() + FILE_PEER_LEASE_MS;
@@ -112,18 +122,19 @@ export class DirectFileTransfers {
           connection.close();
         },
       };
-      const health = setTimeout(() => stun.report(false), FILE_PEER_SETUP_MS).unref();
-      const setup = setTimeout(peer.close, FILE_PEER_SETUP_MS).unref();
+      const health = setTimeout(stun.gathered, FILE_PEER_SETUP_MS).unref();
+      const setup = setTimeout(() => {
+        stun.finish("timeout");
+        peer.close();
+      }, FILE_PEER_SETUP_MS).unref();
       const lease = setTimeout(peer.close, FILE_PEER_LEASE_MS).unref();
       this.peers.set(peerId, peer);
       connection.onStateChange((state) => {
-        if (state === "failed" && peer.valid()) stun.report(false);
-        if (state === "failed" || state === "closed") peer.close();
+        if (state === "failed" || state === "closed") peer.fail();
       });
       connection.onLocalDescription((sdp, type) => {
         if (type === "offer" && peer.valid() && !offer(sdp)) peer.close();
       });
-      const local = new RemoteIceCandidates();
       local.activate((candidate) => {
         if (peer.valid())
           this.relay.sendRawNow(
@@ -138,13 +149,12 @@ export class DirectFileTransfers {
         if (!peer.valid()) return;
         // Native emits SDP attribute lines. Browsers expect the candidate without "a=".
         const candidate = raw.trim().replace(/^a=/u, "");
-        if (candidate.includes(" typ srflx")) stun.report(true);
         if (candidate) local.add({ candidate, sdpMid });
       });
       connection.onGatheringStateChange((state) => {
         if (state !== "complete" || !peer.valid()) return;
         clearTimeout(health);
-        stun.report(false);
+        stun.gathered();
         local.add(null);
       });
       // Proxy nominates the route. Host candidates can connect before STUN answers.
@@ -156,16 +166,18 @@ export class DirectFileTransfers {
         clearTimeout(setup);
         try {
           control.sendMessage(DIRECT_FILE_PEER_READY);
+          stun.finish("connected", connection);
         } catch {
-          peer.close();
+          peer.fail();
         }
       };
-      control.onClosed(peer.close);
-      control.onError(peer.close);
+      control.onClosed(peer.fail);
+      control.onError(peer.fail);
       if (control.isOpen()) opened();
       else control.onOpen(opened);
     } catch {
       if (this.pending.get(peerId) !== pending) return;
+      attempt?.finish("failed");
       this.peers.get(peerId)?.close();
       offer();
     } finally {
@@ -185,7 +197,7 @@ export class DirectFileTransfers {
       peer.connection.setRemoteDescription(msg.answer, "answer");
       activateIce(peer.connection, peer.candidates, peer.valid);
     } catch {
-      peer.close();
+      peer.fail();
     }
   }
 

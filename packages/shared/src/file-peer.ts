@@ -3,7 +3,11 @@ import { ControlErrorCode } from "./constants/control-errors.js";
 import { RemoteFileDirectRangeSchema } from "./remote-file-range.js";
 import { IdSchema } from "./schemas/id.js";
 
-export const FILE_PEER_STUN = "stun:stun.cloudflare.com:3478";
+export const FILE_PEER_STUN_SERVERS = [
+  "stun:stun.chat.bilibili.com:3478",
+  "stun:stun.douyucdn.cn:18000",
+  "stun:stun.cloudflare.com:3478",
+] as const;
 export const FILE_PEER_LEASE_MS = 30_000;
 export const FILE_PEER_SETUP_MS = 7_000;
 export const MAX_ICE_CANDIDATES = 64;
@@ -23,6 +27,7 @@ export type FileIceCandidate = z.infer<typeof FileIceCandidateSchema>;
 
 /** One queue per negotiation, including the interval before the offer has arrived. */
 export class RemoteIceCandidates {
+  readonly counts = { host: 0, srflx: 0, prflx: 0 };
   private readonly seen = new Set<string>();
   private readonly pending: FileIceCandidate[] = [];
   private ended = false;
@@ -33,6 +38,8 @@ export class RemoteIceCandidates {
     if (value) {
       if (this.seen.has(value.candidate) || this.seen.size >= MAX_ICE_CANDIDATES) return;
       this.seen.add(value.candidate);
+      const type = /\btyp\s+(host|srflx|prflx)\b/i.exec(value.candidate)?.[1]?.toLowerCase();
+      if (type === "host" || type === "srflx" || type === "prflx") this.counts[type]++;
     } else {
       this.ended = true;
     }

@@ -28,7 +28,7 @@ describe("PTY initial URL selection", () => {
     "sftp://cat@server:2222/home/cat/report.tar.gz",
     "ssh://cat@server:22",
     "git+ssh://cat@server/project.git",
-    "file:///C:/Users/cat/report.txt",
+    "file://remote/C:/Users/cat/report.txt",
     "wss://localhost:3101/client?user=cat",
   ])("selects all of %s when pressing its host or parameters", async (url) => {
     const text = `open (${url}), then continue`;
@@ -42,6 +42,26 @@ describe("PTY initial URL selection", () => {
       });
       expect(selected?.text).toBe(url);
       expect(selected?.pathAction).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ["file:///C:/Users/cat/report.txt", "C:/Users/cat/report.txt", "file-download"],
+    [
+      "file:///Users/cat/.codex/generated_images/exec-%E7%8C%AB%201.png#L10",
+      "/Users/cat/.codex/generated_images/exec-猫 1.png",
+      "media-preview",
+    ],
+    ["file://localhost/tmp/report%20A.txt:10:4", "/tmp/report A.txt", "file-download"],
+  ])("selects the full wrapped URI and resolves %s", async (uri, path, kind) => {
+    const term = await writeTerminal(`see (${uri})!`, 20);
+    for (const offset of [0, 18, uri.length - 1]) {
+      expect(
+        resolveTerminalInitialRangeAtBufferPoint({
+          terminal: term,
+          point: { row: Math.floor((offset + 5) / 20), column: (offset + 5) % 20 },
+        }),
+      ).toMatchObject({ text: uri, pathAction: { kind, path } });
     }
   });
 

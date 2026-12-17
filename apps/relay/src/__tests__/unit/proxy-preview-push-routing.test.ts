@@ -236,6 +236,7 @@ interface TestControlLease {
   streamId?: string;
   controller: boolean;
   lastInputSeq: number;
+  grantEpoch: number;
   rateWindowStartedAt: number;
   inputCount: number;
   outstandingInputSeqs: Set<number>;
@@ -243,7 +244,7 @@ interface TestControlLease {
 
 interface DevicePreviewLeaseInternals {
   leases: Map<string, TestControlLease>;
-  streams: Map<string, { lease: TestControlLease }>;
+  streams: Map<string, { lease: TestControlLease; state?: "streaming" }>;
   controllerByPreview: Map<string, string>;
   releaseLease(
     lease: TestControlLease,
@@ -277,13 +278,14 @@ function installTestLease(
     streamId: options.streamId,
     controller: options.controller,
     lastInputSeq: -1,
+    grantEpoch: 1,
     rateWindowStartedAt: 0,
     inputCount: 0,
     outstandingInputSeqs: new Set(),
   };
   const internals = bridge as unknown as DevicePreviewLeaseInternals;
   internals.leases.set(lease.leaseId, lease);
-  internals.streams.set(options.streamId, { lease });
+  internals.streams.set(options.streamId, { lease, state: "streaming" });
   if (lease.controller) {
     internals.controllerByPreview.set(
       JSON.stringify([lease.proxyId, lease.previewId]),
@@ -869,6 +871,7 @@ describe("Proxy preview push routing", () => {
       previewId: "device-preview",
       controller: true,
       lastInputSeq: -1,
+      grantEpoch: 1,
       rateWindowStartedAt: 0,
       inputCount: 0,
       outstandingInputSeqs: new Set(),
@@ -919,6 +922,7 @@ describe("Proxy preview push routing", () => {
     expect(
       bridge.handleClientControl(asWebSocket(client), {
         type: "device_preview_input",
+        grantEpoch: 1,
         scope: { proxyId: "proxy-a", bindingId: bindingA1 },
         leaseId: lease.leaseId,
         inputSeq: 1,
@@ -937,6 +941,91 @@ describe("Proxy preview push routing", () => {
     expect(proxyA.sent).toEqual([]);
     clearTestLeases(bridge);
     bridge.dispose();
+  });
+
+  it("serializes competing claims and fences a timed-out grant, delayed ACKs and stale reclaims", () => {
+    vi.useFakeTimers();
+    const registry = new RelayRegistry();
+    const bridge = new DevicePreviewBridge({ registry, logger });
+    const proxy = new FakeSocket();
+    const proxyId = "proxy-a";
+    registry.registerProxy(proxyId, asWebSocket(proxy), "0.9.0");
+    bridge.registerProxyConnection(proxyId, asWebSocket(proxy));
+    const viewer = (id: string, controller = false) => {
+      const client = new FakeSocket();
+      client.clientId = id;
+      const bindingId = registry.bindClientById(id, proxyId, asWebSocket(client))!;
+      const lease = installTestLease(bridge, registry, client, proxy, {
+        clientId: id,
+        proxyId,
+        bindingId,
+        leaseId: `lease-${id}`,
+        streamId: `stream-${id}`,
+        controller,
+      });
+      const claim = (requestId: string) =>
+        bridge.handleClientControl(asWebSocket(client), {
+          type: "device_preview_control_claim_request",
+          requestId,
+          scope: { proxyId, bindingId },
+          leaseId: lease.leaseId,
+        });
+      return { lease, claim, messages: () => client.sent.map((raw) => JSON.parse(raw)) };
+    };
+    try {
+      const a = viewer("a", true);
+      const b = viewer("b");
+      const c = viewer("c");
+      const sent = () => proxy.sent.map((raw) => JSON.parse(raw));
+      const acknowledge = (index: number, delta = 0) => {
+        const grant = sent()[index];
+        const message = {
+          ...grant,
+          type: "device_preview_input_grant_ack",
+          grantEpoch: grant.grantEpoch + delta,
+          success: true,
+        };
+        bridge.handleProxyControl(proxyId, asWebSocket(proxy), message, JSON.stringify(message));
+      };
+      b.claim("request-b");
+      b.claim("duplicate-b");
+      c.claim("request-c");
+      expect(a.lease.controller).toBe(false);
+      expect(b.messages()).toMatchObject([{ requestId: "duplicate-b", success: false }]);
+      expect(sent()).toMatchObject([{ type: "device_preview_input_grant", leaseId: "lease-b" }]);
+      acknowledge(0, 1);
+      expect(b.lease.controller).toBe(false);
+      vi.advanceTimersByTime(3000);
+      expect(sent().slice(1)).toMatchObject([
+        {
+          type: "device_preview_input_revoke",
+          leaseId: "lease-b",
+          grantEpoch: sent()[0].grantEpoch,
+        },
+        { type: "device_preview_input_grant", leaseId: "lease-c" },
+      ]);
+      expect(b.messages().at(-1)).toMatchObject({ requestId: "request-b", success: false });
+      expect(sent()[2].grantEpoch).toBeGreaterThan(sent()[0].grantEpoch);
+      acknowledge(0);
+      expect(b.lease.controller).toBe(false);
+      expect(c.lease.controller).toBe(false);
+      acknowledge(2);
+      expect(c.lease.controller).toBe(true);
+      expect(c.messages()).toMatchObject([
+        { requestId: "request-c", success: true, grantEpoch: sent()[2].grantEpoch },
+      ]);
+      b.claim("retry-b");
+      expect(c.lease.controller).toBe(false);
+      acknowledge(0);
+      expect(b.lease.controller).toBe(false);
+      acknowledge(3);
+      expect(b.lease.controller).toBe(true);
+      expect(b.lease.grantEpoch).toBeGreaterThan(c.lease.grantEpoch);
+    } finally {
+      clearTestLeases(bridge);
+      bridge.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("drops a delayed Device input after another lease takes control", () => {
@@ -975,6 +1064,7 @@ describe("Proxy preview push routing", () => {
 
     bridge.handleClientControl(asWebSocket(clientA), {
       type: "device_preview_input",
+      grantEpoch: 1,
       scope: { proxyId: "proxy-a", bindingId: bindingA },
       leaseId: leaseA.leaseId,
       inputSeq: 1,
@@ -990,18 +1080,22 @@ describe("Proxy preview push routing", () => {
     });
     expect(proxy.sent.map((raw) => JSON.parse(raw))).toEqual([
       {
-        type: "device_preview_input_revoke",
-        leaseId: leaseA.leaseId,
-        reason: "control_taken_over",
+        type: "device_preview_input_grant",
+        leaseId: leaseB.leaseId,
+        streamId: "stream-b",
+        previewId: "device-preview",
+        grantEpoch: expect.any(Number),
       },
     ]);
 
     flushInputs();
     expect(proxy.sent.map((raw) => JSON.parse(raw))).toEqual([
       {
-        type: "device_preview_input_revoke",
-        leaseId: leaseA.leaseId,
-        reason: "control_taken_over",
+        type: "device_preview_input_grant",
+        leaseId: leaseB.leaseId,
+        streamId: "stream-b",
+        previewId: "device-preview",
+        grantEpoch: expect.any(Number),
       },
     ]);
     clearTestLeases(bridge);
@@ -1045,7 +1139,7 @@ describe("Proxy preview push routing", () => {
     expect(client.sent.map((raw) => JSON.parse(raw))).toEqual([
       {
         type: "client_register_response",
-        devicePreviewCapabilities: { frameAck: true, directMaxFps: 30 },
+        devicePreviewCapabilities: { frameAck: true, directMaxFps: 60 },
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "new",
       },

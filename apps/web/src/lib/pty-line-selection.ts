@@ -1,3 +1,4 @@
+import { FILE_URI_RE } from "./local-file-uri";
 import type { IBufferLine, Terminal } from "@xterm/xterm";
 import {
   getRenderedPtyHistoryProjectionRange,
@@ -493,9 +494,14 @@ export function resolveTerminalInitialRangeAtBufferPoint({
   let semanticRange = findUrlTextRanges(logicalText).find(
     (range) => range.start < targetSpan.textEnd && range.end > targetSpan.textStart,
   );
-  if (!semanticRange) {
+  if (
+    !semanticRange ||
+    FILE_URI_RE.test(logicalText.slice(semanticRange.start, semanticRange.end))
+  ) {
     const pathSelection = resolveTerminalPathLinkAtBufferPoint({ terminal, point });
     if (pathSelection) return pathSelection;
+  }
+  if (!semanticRange) {
     semanticRange = findSemanticTextRanges(logicalText).find(
       (range) => range.start < targetSpan.textEnd && range.end > targetSpan.textStart,
     );

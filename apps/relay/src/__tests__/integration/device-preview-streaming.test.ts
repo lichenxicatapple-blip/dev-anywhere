@@ -147,11 +147,13 @@ describe("Device Preview Relay data plane", () => {
       format: "jpeg",
       maxFps: 15,
     },
+    directPeerId?: string,
   ): Promise<
     JsonMessage & {
       url: string;
       leaseId: string;
       controlMode: "controller" | "view_only";
+      grantEpoch: number;
     }
   > {
     const responsePromise = waitForMessageType(client, "device_preview_stream_url_response");
@@ -162,6 +164,7 @@ describe("Device Preview Relay data plane", () => {
         scope: previewScope(client),
         previewId,
         profile,
+        directPeerId,
       }),
     );
     const response = JSON.parse(await responsePromise);
@@ -180,7 +183,7 @@ describe("Device Preview Relay data plane", () => {
     proxy: WebSocket,
     access: { url: string; leaseId: string },
     signal?: AbortSignal,
-    frameAck = false,
+    { frameAck = false, maxFps = 15 } = {},
   ): Promise<{ response: Response; start: JsonMessage & { streamId: string } }> {
     const startPromise = waitForMessageType(proxy, "device_preview_stream_start");
     const responsePromise = fetch(`http://127.0.0.1:${port}${access.url}`, {
@@ -195,7 +198,7 @@ describe("Device Preview Relay data plane", () => {
       leaseId: access.leaseId,
       previewId: "ios-preview",
       format: "jpeg",
-      maxFps: 15,
+      maxFps,
     });
     proxy.send(
       JSON.stringify({
@@ -274,18 +277,134 @@ describe("Device Preview Relay data plane", () => {
     });
   });
 
+  it("binds a hot peer, routes a viewer-only quality switch and resumes one zero-byte HTTP anchor", async () => {
+    const { proxy, streamTransport } = await setupProxy("device-proxy", true);
+    const client = await setupClient("hot");
+    const other = await setupClient("observer");
+    const scope = previewScope(client);
+    const peerId = crypto.randomUUID();
+    const signal = { scope, peerId };
+    const offered = waitForMessageType(proxy, "remote_file_peer_start");
+    client.send(JSON.stringify({ ...signal, type: "remote_file_peer_start" }));
+    expect(JSON.parse(await offered)).toMatchObject({ ...signal, clientId: "hot" });
+    const reply = waitForMessageType(client, "remote_file_peer_offer");
+    proxy.send(
+      JSON.stringify({
+        ...signal,
+        clientId: "hot",
+        type: "remote_file_peer_offer",
+        offer: "offer",
+      }),
+    );
+    await reply;
+    const answered = waitForMessageType(proxy, "remote_file_peer_answer");
+    client.send(JSON.stringify({ ...signal, type: "remote_file_peer_answer", answer: "answer" }));
+    await answered;
+    const access = await requestStreamUrl(
+      client,
+      "hot-session",
+      "ios-preview",
+      { format: "jpeg", maxFps: 15, directMaxFps: 60, quality: "hd" },
+      peerId,
+    );
+    expect(access.directPeerId).toBe(peerId);
+    const abort = new AbortController();
+    const { response, start } = await startHttpStream(proxy, access, abort.signal);
+    expect(start).toMatchObject({
+      controlMode: "controller",
+      grantEpoch: access.grantEpoch,
+      directPeerId: peerId,
+      quality: "hd",
+    });
+    const accessB = await requestStreamUrl(
+      other,
+      "other-session",
+      "ios-preview",
+      undefined,
+      peerId,
+    );
+    expect(accessB).not.toHaveProperty("directPeerId");
+    const streamB = await startHttpStream(proxy, accessB, abort.signal);
+    expect(streamB.start).toMatchObject({ controlMode: "view_only", quality: "auto" });
+    expect(streamB.start).not.toHaveProperty("directPeerId");
+    const quality = waitForMessageType(proxy, "device_preview_quality");
+    const change = {
+      type: "device_preview_quality",
+      scope: previewScope(other),
+      leaseId: accessB.leaseId,
+      quality: "smooth",
+    };
+    other.send(JSON.stringify(change));
+    expect(JSON.parse(await quality)).toEqual(change);
+    const started = {
+      type: "device_preview_direct_started",
+      sequence: 0,
+      streamId: start.streamId,
+      leaseId: access.leaseId,
+      peerId,
+    };
+    proxy.send(JSON.stringify(started));
+    proxy.send(JSON.stringify(started));
+    let read = false;
+    const reader = response.body!.getReader();
+    const first = reader.read().then((result) => {
+      read = true;
+      return result;
+    });
+    try {
+      const blocked = collectMessages(proxy, 1, 80);
+      const detach = {
+        type: "device_preview_direct_detach",
+        scope,
+        leaseId: access.leaseId,
+        peerId,
+      };
+      other.send(JSON.stringify({ ...detach, scope: previewScope(other) }));
+      client.send(JSON.stringify({ ...detach, peerId: crypto.randomUUID() }));
+      client.send(
+        JSON.stringify({
+          type: "device_preview_input_grant",
+          leaseId: accessB.leaseId,
+          previewId: "ios-preview",
+          streamId: streamB.start.streamId,
+          grantEpoch: 999,
+        }),
+      );
+      expect(await blocked).toEqual([]);
+      expect(read).toBe(false);
+      const resume = waitForMessageType(proxy, "device_preview_direct_detach");
+      client.send(JSON.stringify(detach));
+      expect(JSON.parse(await resume)).toEqual(detach);
+      streamTransport.send(
+        encodeDevicePreviewFrame(start.streamId, 12, Uint8Array.of(0xff, 0xd8, 0xff, 0xd9)),
+        { binary: true },
+      );
+      const frame = await first;
+      expect(frame.done).toBe(false);
+      expect(new DataView(frame.value!.buffer, frame.value!.byteOffset).getUint32(4, true)).toBe(
+        12,
+      );
+    } finally {
+      await reader.cancel();
+      abort.abort();
+    }
+  });
+
   it("waits for the bound viewer and releases only the latest pending JPEG", async () => {
     const { proxy, streamTransport } = await setupProxy("device-proxy", true);
     const owner = await setupClient("viewer");
     const other = await setupClient("other-viewer");
     const access = await requestStreamUrl(owner, "stream-ack", "ios-preview", {
       format: "jpeg",
-      maxFps: 15,
-      directMaxFps: 30,
+      maxFps: 30,
+      directMaxFps: 60,
     });
     const controller = new AbortController();
-    const { response, start } = await startHttpStream(proxy, access, controller.signal, true);
-    expect(start).toMatchObject({ maxFps: 15, directMaxFps: 30 });
+    const { response, start } = await startHttpStream(proxy, access, controller.signal, {
+      frameAck: true,
+      maxFps: 30,
+    });
+    expect(start).toMatchObject({ maxFps: 30, directMaxFps: 60 });
     expect(response.headers.get("x-device-preview-frame-ack")).toBe("1");
     const reader = response.body!.getReader();
     const jpeg = Uint8Array.of(0xff, 0xd8, 0x20, 0xff, 0xd9);
@@ -696,6 +815,7 @@ describe("Device Preview Relay data plane", () => {
     client.send(
       JSON.stringify({
         type: "device_preview_input",
+        grantEpoch: access.grantEpoch,
         scope: staleScope,
         leaseId: access.leaseId,
         inputSeq: 1,
@@ -819,6 +939,9 @@ describe("Device Preview Relay data plane", () => {
     client.send(
       JSON.stringify({
         type: "device_preview_stream_start",
+        controlMode: "controller",
+        grantEpoch: 1,
+        format: "jpeg",
         streamId: "forged-stream",
         leaseId: "forged-lease",
         previewId: "forged-preview",
@@ -851,6 +974,7 @@ describe("Device Preview Relay data plane", () => {
         leaseId: "forged-lease",
         expiresAt: Date.now() + 20_000,
         controlMode: "controller",
+        grantEpoch: 1,
       }),
     );
     proxy.send(
@@ -861,11 +985,13 @@ describe("Device Preview Relay data plane", () => {
         leaseId: "forged-lease",
         success: true,
         controlMode: "controller",
+        grantEpoch: 1,
       }),
     );
     proxy.send(
       JSON.stringify({
         type: "device_preview_control_revoked_push",
+        grantEpoch: 1,
         scope: { proxyId: "device-proxy", bindingId: "forged-binding" },
         leaseId: "forged-lease",
         reason: "taken_over",
@@ -1024,6 +1150,7 @@ describe("Device Preview Relay data plane", () => {
     clientA.send(
       JSON.stringify({
         type: "device_preview_input",
+        grantEpoch: accessA.grantEpoch,
         scope: previewScope(clientA),
         leaseId: accessA.leaseId,
         inputSeq: 1,
@@ -1041,6 +1168,7 @@ describe("Device Preview Relay data plane", () => {
     clientB.send(
       JSON.stringify({
         type: "device_preview_input",
+        grantEpoch: accessA.grantEpoch,
         scope: previewScope(clientB),
         leaseId: accessA.leaseId,
         inputSeq: 2,
@@ -1061,7 +1189,7 @@ describe("Device Preview Relay data plane", () => {
     const revokedPromise = waitForMessageType(clientA, "device_preview_control_revoked_push");
     const revokedInputAckPromise = waitForMessageType(clientA, "device_preview_input_ack");
     const claimedPromise = waitForMessageType(clientB, "device_preview_control_claim_response");
-    const inputRevokePromise = waitForMessageType(proxy, "device_preview_input_revoke");
+    const grantBPromise = waitForMessageType(proxy, "device_preview_input_grant");
     clientB.send(
       JSON.stringify({
         type: "device_preview_control_claim_request",
@@ -1081,20 +1209,37 @@ describe("Device Preview Relay data plane", () => {
       success: false,
       errorCode: "CONTROL_LEASE_INVALID",
     });
-    expect(JSON.parse(await inputRevokePromise)).toEqual({
-      type: "device_preview_input_revoke",
-      leaseId: accessA.leaseId,
-      reason: "control_taken_over",
+    const grantB = JSON.parse(await grantBPromise);
+    expect(grantB).toMatchObject({
+      type: "device_preview_input_grant",
+      streamId: streamB.start.streamId,
+      leaseId: accessB.leaseId,
+      previewId: "ios-preview",
     });
+    expect(grantB.grantEpoch).toBeGreaterThan(accessB.grantEpoch);
+    const premature = collectMessages(clientB, 1, 80);
+    proxy.send(
+      JSON.stringify({
+        ...grantB,
+        type: "device_preview_input_grant_ack",
+        grantEpoch: accessA.grantEpoch,
+        success: true,
+      }),
+    );
+    expect(await premature).toEqual([]);
+    proxy.send(
+      JSON.stringify({ ...grantB, type: "device_preview_input_grant_ack", success: true }),
+    );
     expect(JSON.parse(await claimedPromise)).toMatchObject({
       requestId: "claim-b",
       success: true,
+      grantEpoch: grantB.grantEpoch,
       controlMode: "controller",
     });
 
     const revokedBPromise = waitForMessageType(clientB, "device_preview_control_revoked_push");
     const reclaimedPromise = waitForMessageType(clientA, "device_preview_control_claim_response");
-    const inputRevokeBPromise = waitForMessageType(proxy, "device_preview_input_revoke");
+    const grantAPromise = waitForMessageType(proxy, "device_preview_input_grant");
     clientA.send(
       JSON.stringify({
         type: "device_preview_control_claim_request",
@@ -1103,7 +1248,12 @@ describe("Device Preview Relay data plane", () => {
         leaseId: accessA.leaseId,
       }),
     );
-    expect(JSON.parse(await inputRevokeBPromise)).toMatchObject({ leaseId: accessB.leaseId });
+    const grantA = JSON.parse(await grantAPromise);
+    expect(grantA).toMatchObject({ leaseId: accessA.leaseId, streamId: streamA.start.streamId });
+    expect(grantA.grantEpoch).toBeGreaterThan(grantB.grantEpoch);
+    proxy.send(
+      JSON.stringify({ ...grantA, type: "device_preview_input_grant_ack", success: true }),
+    );
     expect(JSON.parse(await revokedBPromise)).toMatchObject({
       scope: previewScope(clientB),
       leaseId: accessB.leaseId,
@@ -1112,6 +1262,7 @@ describe("Device Preview Relay data plane", () => {
     expect(JSON.parse(await reclaimedPromise)).toMatchObject({
       requestId: "claim-a-again",
       success: true,
+      grantEpoch: grantA.grantEpoch,
       controlMode: "controller",
     });
 
@@ -1120,6 +1271,7 @@ describe("Device Preview Relay data plane", () => {
     clientA.send(
       JSON.stringify({
         type: "device_preview_input",
+        grantEpoch: accessA.grantEpoch,
         scope: previewScope(clientA),
         leaseId: accessA.leaseId,
         inputSeq: 1,
@@ -1137,6 +1289,7 @@ describe("Device Preview Relay data plane", () => {
     clientA.send(
       JSON.stringify({
         type: "device_preview_input",
+        grantEpoch: grantA.grantEpoch,
         scope: previewScope(clientA),
         leaseId: accessA.leaseId,
         inputSeq: 2,
@@ -1152,9 +1305,10 @@ describe("Device Preview Relay data plane", () => {
     proxy.send(
       JSON.stringify({
         type: "device_preview_input_ack",
+        grantEpoch: accessA.grantEpoch,
         scope: untrustedProxyScope,
         leaseId: accessA.leaseId,
-        inputSeq: 1,
+        inputSeq: 2,
         success: true,
         metadata: { generation: 2 },
       }),
@@ -1165,6 +1319,7 @@ describe("Device Preview Relay data plane", () => {
     proxy.send(
       JSON.stringify({
         type: "device_preview_input_ack",
+        grantEpoch: grantA.grantEpoch,
         scope: untrustedProxyScope,
         leaseId: accessA.leaseId,
         inputSeq: 2,
@@ -1175,6 +1330,7 @@ describe("Device Preview Relay data plane", () => {
     );
     expect(JSON.parse(await currentInputAckPromise)).toEqual({
       type: "device_preview_input_ack",
+      grantEpoch: grantA.grantEpoch,
       leaseId: accessA.leaseId,
       inputSeq: 2,
       success: true,
@@ -1201,6 +1357,7 @@ describe("Device Preview Relay data plane", () => {
       client.send(
         JSON.stringify({
           type: "device_preview_input",
+          grantEpoch: access.grantEpoch,
           scope: previewScope(client),
           leaseId: access.leaseId,
           inputSeq,

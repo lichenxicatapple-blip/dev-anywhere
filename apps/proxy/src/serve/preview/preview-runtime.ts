@@ -1,20 +1,27 @@
 import type { Socket } from "node:net";
 import {
+  ControlErrorCode,
+  type ControlMessage,
   encodeDevicePreviewH264HttpPacket,
   serializeControl,
   type DevicePreviewSummary,
 } from "@dev-anywhere/shared";
+import { writePreviewWorkerMessage } from "../../ipc/preview-worker-protocol.js";
 import type {
   PreviewWorkerRelay,
+  PreviewMediaFeedback,
   PreviewWorkerMessage,
   PreviewControlRequest,
 } from "../../ipc/preview-worker-protocol.js";
 import { PreviewManager } from "./preview-manager.js";
 import { DirectPreviewJpegWindow } from "../device-preview/direct-preview-jpeg-window.js";
-import { DevicePreviewManager } from "../device-preview/device-preview-manager.js";
+import {
+  DevicePreviewManager,
+  DevicePreviewOperationError,
+} from "../device-preview/device-preview-manager.js";
 import { DefaultDevicePreviewBackend } from "../device-preview/default-device-preview-backend.js";
 import { DevicePreviewStreamConnection } from "../device-preview/device-preview-stream-connection.js";
-import type { DevicePreviewBackend } from "../device-preview/types.js";
+import type { DevicePreviewBackend, DirectPreviewTransport } from "../device-preview/types.js";
 import { PreviewControlRouter } from "./preview-control-router.js";
 
 type WebOptions = ConstructorParameters<typeof PreviewManager>[0];
@@ -74,6 +81,16 @@ export class PreviewRuntime {
           this.stream
             ? this.stream.sendH264Packet(id, seq, packet)
             : Promise.reject(new Error("设备画面连接不可用")),
+        directStarted: (streamId, leaseId, peerId, sequence) =>
+          send(
+            serializeControl({
+              type: "device_preview_direct_started",
+              streamId,
+              leaseId,
+              peerId,
+              sequence,
+            }),
+          ),
         sendComplete: (payload) =>
           send(serializeControl({ type: "device_preview_stream_complete", ...payload })),
       },
@@ -112,8 +129,12 @@ export class PreviewRuntime {
   attachDirectMedia(
     socket: Socket,
     request: Extract<PreviewWorkerMessage, { type: "serve_preview_media" }>,
-  ): ((sequence: number) => void) | undefined {
-    if (!this.relay?.supportsDirectPreview || request.connectionId !== this.relay.connectionId) {
+  ): ((message: PreviewMediaFeedback) => void) | undefined {
+    if (
+      !this.relay?.supportsDirectPreview ||
+      request.connectionId !== this.relay.connectionId ||
+      request.scope.proxyId !== this.relay.proxyId
+    ) {
       socket.destroy();
       return;
     }
@@ -121,36 +142,126 @@ export class PreviewRuntime {
       new Promise<void>((resolve, reject) => {
         socket.write(record, (error) => (error ? reject(error) : resolve()));
       });
+    const keyframes: number[] = [];
+    let firstKeyframeTimer: NodeJS.Timeout | undefined;
+    let acknowledged = false;
+    let sentVideoBytes = 0;
+    let receivedVideoBytes = 0;
+    let firstKeyframeEnd = 0;
+    socket.once("close", () => clearTimeout(firstKeyframeTimer));
     const jpegWindow = new DirectPreviewJpegWindow(write, () => socket.destroy());
+    const transport: DirectPreviewTransport = {
+      canSendJpeg: (length, onCredit) => jpegWindow.canSend(length, onCredit),
+      sendFrame: (_id, seq, jpeg) => jpegWindow.send(seq, jpeg),
+      sendH264Packet: (_id, seq, packet) => {
+        const bytes = encodeDevicePreviewH264HttpPacket({
+          packetSequence: seq,
+          configuration: packet.kind === "configuration",
+          keyframe: packet.keyframe,
+          durationMs: packet.durationMs,
+          annexB: packet.data,
+        });
+        sentVideoBytes += bytes.byteLength;
+        if (packet.keyframe && !acknowledged) {
+          keyframes.push(seq);
+          if (keyframes.length > 16) keyframes.shift();
+          if (!firstKeyframeTimer) {
+            firstKeyframeEnd = sentVideoBytes;
+            firstKeyframeTimer = setTimeout(() => socket.destroy(), 3000).unref();
+          }
+        }
+        return write(bytes);
+      },
+      close: () => {
+        jpegWindow.close();
+        socket.destroy();
+      },
+    };
     const detach = this.device.attachDirectTransport(
       request.leaseId,
       request.clientId,
       request.scope,
-      {
-        shouldPaceJpegs: () => jpegWindow.shouldPaceJpegs(),
-        sendFrame: (_id, seq, jpeg) => jpegWindow.send(seq, jpeg),
-        sendH264Packet: (_id, seq, packet) =>
-          write(
-            encodeDevicePreviewH264HttpPacket({
-              packetSequence: seq,
-              configuration: packet.kind === "configuration",
-              keyframe: packet.keyframe,
-              durationMs: packet.durationMs,
-              annexB: packet.data,
-            }),
-          ),
-        close: () => {
-          jpegWindow.close();
-          socket.destroy();
-        },
-      },
+      transport,
+      request.peerId,
     );
     if (!detach) {
       socket.destroy();
       return;
     }
     socket.once("close", detach);
-    return (sequence) => jpegWindow.acknowledge(sequence);
+    return (message) => {
+      if (message.type === "serve_preview_media_ack") {
+        if (jpegWindow.acknowledge(message.sequence) || keyframes.includes(message.sequence)) {
+          if (acknowledged) return;
+          acknowledged = true;
+          clearTimeout(firstKeyframeTimer);
+          this.device.confirmDirect(request.leaseId, transport, message.sequence);
+        }
+      } else if (message.type === "serve_preview_media_progress") {
+        jpegWindow.noteProgress(message.receivedBytes);
+        if (message.receivedBytes > receivedVideoBytes && message.receivedBytes <= sentVideoBytes) {
+          // Partial receipt can extend a large IDR. Later P-frame bytes
+          // cannot stand in for an accepted first keyframe.
+          if (!acknowledged && receivedVideoBytes < firstKeyframeEnd) firstKeyframeTimer?.refresh();
+          receivedVideoBytes = message.receivedBytes;
+        }
+      } else this.device.requestDirectKeyframe(request.leaseId, transport, message.sequence);
+    };
+  }
+
+  attachDirectInput(
+    socket: Socket,
+    request: Extract<PreviewWorkerMessage, { type: "serve_preview_input" }>,
+  ):
+    | ((message: Extract<PreviewWorkerMessage, { type: "serve_preview_input_event" }>) => void)
+    | undefined {
+    if (
+      !this.relay?.supportsDirectPreview ||
+      request.connectionId !== this.relay.connectionId ||
+      request.scope.proxyId !== this.relay.proxyId
+    ) {
+      socket.destroy();
+      return;
+    }
+    const channel = { close: () => socket.destroy() };
+    const { leaseId, clientId, scope, peerId } = request;
+    const detach = this.device.attachInputChannel(leaseId, clientId, scope, peerId, channel);
+    if (!detach) {
+      socket.destroy();
+      return;
+    }
+    socket.once("close", detach);
+    const reply = (ack: ControlMessage<"device_preview_input_ack">) => {
+      if (socket.destroyed) return;
+      if (!socket.writable || socket.writableNeedDrain) return channel.close();
+      writePreviewWorkerMessage(socket, { type: "preview_worker_input_ack", ack });
+    };
+    return ({ event: { grantEpoch, inputSeq, input } }) => {
+      if (socket.destroyed) return;
+      const base = {
+        type: "device_preview_input_ack" as const,
+        leaseId,
+        scope,
+        grantEpoch,
+        inputSeq,
+      };
+      void this.device.sendInput(leaseId, grantEpoch, inputSeq, input, channel).then(
+        () => reply({ ...base, success: true }),
+        (error: unknown) =>
+          reply({
+            ...base,
+            success: false,
+            errorCode:
+              error instanceof DevicePreviewOperationError
+                ? error.errorCode
+                : ControlErrorCode.UNKNOWN,
+            error:
+              error instanceof Error && error.message
+                ? error.message.slice(0, 1024)
+                : "模拟器操作失败",
+          }),
+      );
+    };
   }
 
   configure(relay: PreviewWorkerRelay): void {

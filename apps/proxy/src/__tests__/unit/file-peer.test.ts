@@ -8,7 +8,7 @@ import {
   DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
   FILE_PEER_LEASE_MS,
   FILE_PEER_SETUP_MS,
-  FILE_PEER_STUN,
+  FILE_PEER_STUN_SERVERS,
   type RelayControlMessage,
 } from "@dev-anywhere/shared";
 import { DirectFileTransfers } from "#src/serve/direct-file-transfer.js";
@@ -36,6 +36,7 @@ class Channel extends EventEmitter {
   maxMessageSize = () => 65_536;
   setBufferedAmountLowThreshold = vi.fn();
   onBufferedAmountLow = vi.fn();
+  onOpen = vi.fn();
   onClosed = vi.fn();
   onError = vi.fn();
   onMessage(fn: () => void) {
@@ -141,7 +142,7 @@ describe("Proxy file peer authority", () => {
     transfers.candidate(ice);
     await loading;
     const peer = native[0]!;
-    expect(peer.config.iceServers).toEqual([FILE_PEER_STUN]);
+    expect(peer.config.iceServers).toEqual([FILE_PEER_STUN_SERVERS[0]]);
     peer.emit("description", "offer-without-candidates", "offer");
     expect(sent).toEqual([
       { ...msg, type: "remote_file_peer_offer", offer: "offer-without-candidates" },
@@ -166,6 +167,22 @@ describe("Proxy file peer authority", () => {
     expect(peer.addRemoteCandidate).toHaveBeenCalledExactlyOnceWith(candidate.candidate, "0");
   });
 
+  it("tries an alternate egress on the next WebRTC generation after an ICE timeout with srflx", async () => {
+    const open = vi.spyOn(Channel.prototype, "isOpen").mockReturnValueOnce(false);
+    try {
+      await transfers.start(start());
+      const first = native[0]!;
+      first.emit("candidate", "a=candidate:2 1 UDP 1 192.0.2.1 3333 typ srflx", "0");
+      first.emit("gathering", "complete");
+      vi.advanceTimersByTime(FILE_PEER_SETUP_MS + 1);
+      expect(first.close).toHaveBeenCalledOnce();
+      await transfers.start(start());
+      expect(native[1]?.config.iceServers).toEqual([FILE_PEER_STUN_SERVERS[2]]);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it("rotates an unresponsive STUN only for the next generation, then retries after cooldown", async () => {
     const msg = start();
     await transfers.start(msg);
@@ -174,11 +191,11 @@ describe("Proxy file peer authority", () => {
     expect(peer.close).not.toHaveBeenCalled();
     await transfers.start({ ...start(), scope: { ...scope, bindingId: "second" } });
     expect(native[1]?.config.iceServers).toHaveLength(1);
-    expect(native[1]?.config.iceServers[0]).not.toBe(FILE_PEER_STUN);
+    expect(native[1]?.config.iceServers[0]).toBe(FILE_PEER_STUN_SERVERS[1]);
     expect(peer.close).not.toHaveBeenCalled();
     vi.advanceTimersByTime(15_001);
     await transfers.start({ ...start(), scope: { ...scope, bindingId: "third" } });
-    expect(native[2]?.config.iceServers).toEqual([FILE_PEER_STUN]);
+    expect(native[2]?.config.iceServers).toEqual([FILE_PEER_STUN_SERVERS[0]]);
     expect(settings).toEqual([{ minRetransmitTimeout: 450 }]);
   });
 

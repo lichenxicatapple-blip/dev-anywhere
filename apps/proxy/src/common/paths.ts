@@ -215,15 +215,20 @@ export const PREVIEW_RUN_DIR = PROFILE_PATHS.previewRunDir;
 // the 0.14.1 macOS owner can itself be keeping a 0.14.0 Web tunnel alive.
 export const PREVIOUS_PREVIEW_WORKERS = [
   {
+    endpoint: localIpcEndpointPath(`${RUN_DIR}/preview3.sock`),
+    lockPath: `${RUN_DIR}/preview3.lock`,
+    checkpoint: `${STATE_DIR}/device-preview-handoff-3.json`,
+  },
+  {
     endpoint: localIpcEndpointPath(`${RUN_DIR}/preview2.sock`),
     lockPath: `${RUN_DIR}/preview2.lock`,
     checkpoint: `${STATE_DIR}/device-preview-handoff.json`,
   },
   { endpoint: PROFILE_PATHS.previewWorkerSock, lockPath: PROFILE_PATHS.previewWorkerLock },
 ];
-export const PREVIEW_WORKER_SOCK = localIpcEndpointPath(`${RUN_DIR}/preview3.sock`);
-export const PREVIEW_WORKER_LOCK = `${RUN_DIR}/preview3.lock`;
-export const DEVICE_PREVIEW_HANDOFF_PATH = `${STATE_DIR}/device-preview-handoff-3.json`;
+export const PREVIEW_WORKER_SOCK = localIpcEndpointPath(`${RUN_DIR}/preview4.sock`);
+export const PREVIEW_WORKER_LOCK = `${RUN_DIR}/preview4.lock`;
+export const DEVICE_PREVIEW_HANDOFF_PATH = `${STATE_DIR}/device-preview-handoff-4.json`;
 
 // 会话数据
 export const DATA_DIR = PROFILE_PATHS.dataDir;

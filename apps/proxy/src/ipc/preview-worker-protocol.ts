@@ -2,6 +2,8 @@ import type { Socket } from "node:net";
 import { z } from "zod";
 import {
   IdSchema,
+  DevicePreviewDirectInputSchema,
+  DevicePreviewInputAckSchema,
   PreviewScopeSchema,
   RelayControlSchema,
   type RelayControlMessage,
@@ -9,7 +11,7 @@ import {
 import { LineBuffer } from "./line-buffer.js";
 
 // Independent of the npm version: compatible Serve upgrades reconnect to the same runtime.
-export const PREVIEW_WORKER_PROTOCOL_VERSION = 1;
+export const PREVIEW_WORKER_PROTOCOL_VERSION = 2;
 
 const requestTypes = [
   "preview_capability_request",
@@ -30,6 +32,11 @@ const requestTypes = [
   "device_preview_stream_start",
   "device_preview_stream_stop",
   "device_preview_input_revoke",
+  "device_preview_input_grant",
+  "device_preview_input_release",
+  "device_preview_direct_attach",
+  "device_preview_direct_detach",
+  "device_preview_quality",
   "device_preview_input",
 ] as const;
 export type PreviewControlRequest = Extract<
@@ -52,18 +59,39 @@ export const PreviewWorkerRelaySchema = z.object({
 });
 export type PreviewWorkerRelay = z.infer<typeof PreviewWorkerRelaySchema>;
 
+const directIdentity = {
+  connectionId: IdSchema,
+  leaseId: IdSchema,
+  clientId: IdSchema,
+  scope: PreviewScopeSchema,
+  peerId: IdSchema,
+};
 export const PreviewWorkerMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("serve_preview_media_ack"),
     sequence: z.number().int().min(0).max(0xffffffff),
   }),
   z.object({
-    type: z.literal("serve_preview_media"),
-    connectionId: IdSchema,
-    leaseId: IdSchema,
-    clientId: IdSchema,
-    scope: PreviewScopeSchema,
+    type: z.literal("serve_preview_media_progress"),
+    receivedBytes: z.number().int().positive().safe(),
   }),
+  z.object({
+    type: z.literal("serve_preview_media_resync"),
+    sequence: z.number().int().min(0).max(0xffffffff),
+  }),
+  z
+    .object({
+      type: z.literal("serve_preview_media"),
+      ...directIdentity,
+    })
+    .strict(),
+  z.object({ type: z.literal("serve_preview_input"), ...directIdentity }).strict(),
+  z
+    .object({ type: z.literal("serve_preview_input_event"), event: DevicePreviewDirectInputSchema })
+    .strict(),
+  z
+    .object({ type: z.literal("preview_worker_input_ack"), ack: DevicePreviewInputAckSchema })
+    .strict(),
   z.object({
     type: z.literal("serve_preview_hello"),
     protocolVersion: z.number().int(),
@@ -91,6 +119,16 @@ export const PreviewWorkerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("preview_worker_error"), error: z.string() }),
 ]);
 export type PreviewWorkerMessage = z.infer<typeof PreviewWorkerMessageSchema>;
+export type DirectPreviewChannel = Omit<
+  Extract<PreviewWorkerMessage, { type: "serve_preview_input" | "serve_preview_media" }>,
+  "connectionId"
+>;
+export type PreviewMediaFeedback = Extract<
+  PreviewWorkerMessage,
+  {
+    type: "serve_preview_media_ack" | "serve_preview_media_progress" | "serve_preview_media_resync";
+  }
+>;
 
 export function writePreviewWorkerMessage(socket: Socket, message: PreviewWorkerMessage): void {
   socket.write(`${JSON.stringify(message)}\n`);

@@ -7,6 +7,8 @@ import type {
   DevicePreviewTarget,
 } from "@dev-anywhere/shared";
 
+import type { CaptureProfile } from "./capture-profile.js";
+
 type WithoutType<T> = T extends unknown ? Omit<T, "type"> : never;
 type DevicePreviewStreamCompletePayload = WithoutType<
   ControlMessage<"device_preview_stream_complete">
@@ -29,6 +31,11 @@ export type DevicePreviewFrame = DevicePreviewJpegFrame | DevicePreviewH264Packe
 
 /** Domain adapter boundary; Relay transport concerns stay outside device integrations. */
 export interface DevicePreviewBackend {
+  /** The adapter decides which encoder it can actually start for this target. */
+  streamFormat?(
+    target: DevicePreviewTarget,
+    requested: DevicePreviewStreamFormat,
+  ): DevicePreviewStreamFormat;
   inspectCapabilities(refreshPath?: boolean): Promise<DevicePreviewCapability>;
   discoverTargets(refresh?: boolean): Promise<DevicePreviewTarget[]>;
   isPreparingTargetTool?(targetId: string): boolean;
@@ -36,10 +43,13 @@ export interface DevicePreviewBackend {
     targetId: string,
     signal: AbortSignal,
     onFrame: (frame: DevicePreviewFrame) => void | Promise<void>,
+    options: CaptureProfile & { format: DevicePreviewStreamFormat },
   ): Promise<void>;
-  setJpegCaptureFrameRate?(targetId: string, fps: number): Promise<void>;
+  setIosCaptureProfile?(targetId: string, profile: CaptureProfile): Promise<void>;
   requestKeyframe(targetId: string): Promise<void>;
   sendInput(targetId: string, input: DevicePreviewInput, signal: AbortSignal): Promise<void>;
+  /** A native contact can end asynchronously, e.g. on a failed HID stream. */
+  isTouchActive?(targetId: string): boolean | undefined;
   /** Best-effort release for an active or partially completed touch gesture. */
   releaseInput(targetId: string): void | Promise<void>;
   /** Release helper/input resources for an idle target without stopping the simulator itself. */
@@ -50,6 +60,7 @@ export interface DevicePreviewBackend {
 }
 
 export interface DevicePreviewStreamTransport {
+  directStarted?(streamId: string, leaseId: string, peerId: string, sequence: number): void;
   sendFrame(streamId: string, frameSequence: number, jpeg: Buffer): void | Promise<void>;
   sendH264Packet(
     streamId: string,
@@ -96,6 +107,6 @@ export type DirectPreviewTransport = Pick<
   DevicePreviewStreamTransport,
   "sendFrame" | "sendH264Packet"
 > & {
-  shouldPaceJpegs?(): boolean;
+  canSendJpeg?(length: number, onCredit: () => void): boolean;
   close(): void;
 };

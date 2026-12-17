@@ -2,7 +2,12 @@ import { execFile as nodeExecFile } from "node:child_process";
 import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { DevicePreviewToolStatus, DevicePreviewTouchPhase } from "@dev-anywhere/shared";
+import type { CaptureProfile } from "./capture-profile.js";
+import type {
+  DevicePreviewStreamFormat,
+  DevicePreviewToolStatus,
+  DevicePreviewTouchPhase,
+} from "@dev-anywhere/shared";
 import {
   IDB_COMPANION_VERSION,
   ensureIdbCompanion,
@@ -104,7 +109,8 @@ interface Capture {
   ready: Promise<IdbSession>;
   close(): Promise<void>;
   session?: IdbSession;
-  highFrameRate: boolean;
+  profile: CaptureProfile;
+  outputs: Set<DevicePreviewStreamFormat>;
   rotation?: Promise<void>;
   frameSizeChanged?: () => void;
   lastFrame?: Buffer;
@@ -455,8 +461,16 @@ export class IosSimulatorAdapter {
     const display = capture?.metadata;
     if (!capture || !display) return;
     const portrait = display.portraitPointSize;
-    display.framePointSize =
-      width > height ? { width: portrait.height, height: portrait.width } : portrait;
+    const prior = display.framePointSize;
+    const landscape = width > height;
+    const wasLandscape = prior && prior.width > prior.height;
+    if (prior && wasLandscape !== landscape && capture.session?.touchActive) {
+      // The host can also rotate Simulator without sending us an orientation command.
+      void capture.session.releaseTouch().catch(() => {});
+    }
+    display.framePointSize = landscape
+      ? { width: portrait.height, height: portrait.width }
+      : portrait;
     capture.frameSizeChanged?.();
   }
 
@@ -486,14 +500,9 @@ export class IosSimulatorAdapter {
     await delay(ROTATION_SETTLE_MS, undefined, { signal: capture.signal });
   }
 
-  async *streamMjpeg(options: { udid: string; signal?: AbortSignal }): AsyncGenerator<Buffer> {
-    const udid = normalizeUdid(options.udid);
-    if (this.disposed || !this.devices.get(udid)?.booted) throw new Error("iOS 模拟器没有运行");
-    options.signal?.throwIfAborted();
-    const previous = this.captures.get(udid);
-    if (previous && !previous.signal.aborted) throw new Error("该 iOS 模拟器画面已在采集中");
+  private openCapture(udid: string, profile: CaptureProfile, previous?: Capture): Capture {
     const stop = new AbortController();
-    const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
+    const signal = stop.signal;
     // Finish releasing the previous native finger and video subscription before attaching again.
     const connection = (async () => {
       await previous?.close();
@@ -504,7 +513,8 @@ export class IosSimulatorAdapter {
     const capture: Capture = {
       stop,
       signal,
-      highFrameRate: false,
+      profile,
+      outputs: new Set(),
       close: () =>
         (closing ??= connection.then(
           (session) => session.close(),
@@ -519,33 +529,67 @@ export class IosSimulatorAdapter {
           orientation: validateOrientation(metadata.orientation),
         };
         this.displays.set(udid, capture.metadata);
+        // A second viewer can change the target while the companion starts.
+        session.configureVideo(capture.profile);
         capture.session = session;
         return session;
       }),
     };
     this.captures.set(udid, capture);
-    const aborted = addAbortListener(signal, () => {
+    addAbortListener(signal, () => {
       void capture.close().catch(() => undefined);
     });
+    return capture;
+  }
+
+  async *streamVideo(options: {
+    udid: string;
+    signal?: AbortSignal;
+    profile?: CaptureProfile;
+    format?: DevicePreviewStreamFormat;
+  }): AsyncGenerator<Buffer> {
+    const udid = normalizeUdid(options.udid);
+    if (this.disposed || !this.devices.get(udid)?.booted) throw new Error("iOS 模拟器没有运行");
+    options.signal?.throwIfAborted();
+    const format = options.format ?? "jpeg";
+    const previous = this.captures.get(udid);
+    // A JPEG-only browser can coexist with an H.264 viewer. Share the companion,
+    // HID stream and orientation metadata, but never mix frame dependencies.
+    const capture =
+      previous && !previous.signal.aborted
+        ? previous
+        : this.openCapture(udid, options.profile ?? { fps: 15, tier: "smooth" }, previous);
+    if (capture.outputs.has(format)) throw new Error("该 iOS 模拟器画面已在采集中");
+    capture.outputs.add(format);
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, capture.signal])
+      : capture.signal;
+    const release = () => {
+      if (capture.outputs.delete(format) && !capture.outputs.size) capture.stop.abort();
+    };
+    const aborted = options.signal && addAbortListener(options.signal, release);
     try {
-      const session = await capture.ready;
+      const session = await untilAborted(capture.ready, signal);
       let lastDelivery = 0;
-      for await (const frame of session.frames(signal)) {
+      for await (const frame of session.frames(signal, format)) {
         signal.throwIfAborted();
-        const now = performance.now();
-        // A static framebuffer need not be re-encoded 30 times per second on the direct channel.
-        if (capture.lastFrame?.equals(frame) && now - lastDelivery < 1000) continue;
-        capture.lastFrame = capture.highFrameRate ? frame : undefined;
-        lastDelivery = now;
+        if (format === "jpeg") {
+          const now = performance.now();
+          if (capture.lastFrame?.equals(frame) && now - lastDelivery < 1000) continue;
+          capture.lastFrame = capture.profile.fps > 15 ? frame : undefined;
+          lastDelivery = now;
+        }
         yield frame;
       }
     } finally {
-      aborted[Symbol.dispose]();
-      stop.abort();
-      try {
-        await capture.close();
-      } finally {
-        if (this.captures.get(udid) === capture) this.captures.delete(udid);
+      aborted?.[Symbol.dispose]();
+      if (!options.signal?.aborted) release();
+      if (capture.signal.aborted) {
+        try {
+          await capture.close();
+        } finally {
+          if (this.captures.get(udid) === capture) this.captures.delete(udid);
+        }
       }
     }
   }
@@ -568,13 +612,15 @@ export class IosSimulatorAdapter {
     return capture;
   }
 
-  async setCaptureFrameRate(udid: string, fps: number): Promise<void> {
+  async setCaptureProfile(udid: string, profile: CaptureProfile): Promise<void> {
     const capture = this.activeCapture(udid);
-    const session = await capture.ready;
-    capture.signal.throwIfAborted();
-    session.setFrameRate(fps);
-    capture.highFrameRate = fps > 15;
+    capture.session?.configureVideo(profile);
+    capture.profile = profile;
     capture.lastFrame = undefined;
+  }
+
+  requestKeyframe(udid: string): void {
+    this.activeCapture(udid).session?.requestKeyframe();
   }
 
   async sendInput(
@@ -636,6 +682,10 @@ export class IosSimulatorAdapter {
       }
     }
     signal?.throwIfAborted();
+  }
+
+  isTouchActive(udid: string): boolean | undefined {
+    return this.captures.get(normalizeUdid(udid))?.session?.touchActive;
   }
 
   async releaseTouch(udid: string): Promise<void> {

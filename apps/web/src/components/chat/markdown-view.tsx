@@ -10,6 +10,7 @@ import "highlight.js/styles/github-dark.css";
 import { Children, memo, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { Download, ExternalLink, Film, Image as ImageIcon, Music } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { decodeLocalFileUri, FILE_URI_RE, stripLocalSourceLocation } from "@/lib/local-file-uri";
 import { isFileDownloadPath } from "@/lib/file-download-path";
 import { getMediaPreviewKind, isMediaPreviewPath } from "@/lib/media-preview-path";
 import { findInlinePathLinks, type InlinePathLinkKind } from "@/lib/inline-path-links";
@@ -36,8 +37,6 @@ const KATEX_OPTIONS = {
 } as const;
 const INLINE_PATH_SCHEME = "dev-anywhere-path:";
 const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
-const FILE_URI_RE = /^file:\/\//i;
-const LINE_FRAGMENT_RE = /#L?\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
 
 type MarkdownAstNode = {
   type: string;
@@ -77,7 +76,11 @@ function decodeInlinePathHref(href: string): { kind: InlinePathLinkKind; path: s
   if (separator === -1) return null;
   const kind = rest.slice(0, separator);
   if (kind !== "file" && kind !== "image" && kind !== "video" && kind !== "audio") return null;
-  return { kind, path: decodeURIComponent(rest.slice(separator + 1)) };
+  try {
+    return { kind, path: decodeURIComponent(rest.slice(separator + 1)) };
+  } catch {
+    return null;
+  }
 }
 
 function safeDecodeHrefPath(href: string): string {
@@ -85,33 +88,6 @@ function safeDecodeHrefPath(href: string): string {
     return decodeURIComponent(href);
   } catch {
     return href;
-  }
-}
-
-function stripLocalSourceLocation(path: string): string {
-  return path.replace(LINE_FRAGMENT_RE, "").replace(/:\d+(?::\d+)?$/, "");
-}
-
-function decodeLocalFileUri(uri: string): string | null {
-  if (!FILE_URI_RE.test(uri)) return null;
-  try {
-    const url = new URL(uri);
-    if (
-      url.protocol !== "file:" ||
-      (url.hostname && url.hostname.toLowerCase() !== "localhost") ||
-      url.search ||
-      (url.hash && url.hash.match(LINE_FRAGMENT_RE)?.index !== 0)
-    )
-      return null;
-    const path = decodeURIComponent(url.pathname);
-    if (!path.startsWith("/") || /^\/[\\/]/.test(path)) return null;
-    for (const char of path) {
-      const code = char.charCodeAt(0);
-      if (code < 32 || code === 127) return null;
-    }
-    return WINDOWS_DRIVE_PATH_RE.test(path.slice(1)) ? path.slice(1) : path;
-  } catch {
-    return null;
   }
 }
 
@@ -126,9 +102,10 @@ function decodeLocalPathHref(href: string): { kind: InlinePathLinkKind; path: st
     return null;
   // Codex file links may append :line or :line:column for editor navigation.
   // Remote-file APIs need the underlying filesystem path, without that source location.
-  const decoded = FILE_URI_RE.test(href) ? decodeLocalFileUri(href) : safeDecodeHrefPath(href);
-  if (!decoded) return null;
-  const path = stripLocalSourceLocation(decoded);
+  const path = FILE_URI_RE.test(href)
+    ? decodeLocalFileUri(href)
+    : stripLocalSourceLocation(safeDecodeHrefPath(href));
+  if (!path || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(path)) return null;
   const mediaKind = getMediaPreviewKind(path);
   if (mediaKind && isMediaPreviewPath(path)) return { kind: mediaKind, path };
   if (isFileDownloadPath(path, { allowBare: true })) return { kind: "file", path };
@@ -136,6 +113,11 @@ function decodeLocalPathHref(href: string): { kind: InlinePathLinkKind; path: st
 }
 
 function markdownUrlTransform(value: string, key: string, node: unknown): string {
+  if (key === "src" && !/^(?:https?:)?\/\//i.test(value)) {
+    // Local Markdown images are explicit user actions, never automatic requests.
+    const local = decodeLocalPathHref(value);
+    return local ? encodeInlinePathHref(local.kind, local.path) : "";
+  }
   if (value.startsWith(INLINE_PATH_SCHEME)) return value;
   // A Windows drive is a local path, not an external URL protocol. Convert it
   // to a file action before the Markdown URL sanitizer rejects the colon.
@@ -164,26 +146,19 @@ type InlineAutoLinkMatch =
       end: number;
     };
 
-function linkifyTextNode(value: string): MarkdownAstNode[] {
-  const files: InlineAutoLinkMatch[] = [];
-  for (const match of value.matchAll(/(?<![\w:/.-])file:\/\/[^\s\x60"'<>，。；：！？、]+/giu)) {
-    const text = match[0].replace(/[)\].,;!]+$/u, "");
-    const local = decodeLocalPathHref(text);
-    if (local)
-      files.push({
-        type: "path",
-        ...local,
-        text,
-        start: match.index,
-        end: match.index + text.length,
-      });
+function inlinePathMatches(value: string, uriOnly = false): InlineAutoLinkMatch[] {
+  const paths: InlineAutoLinkMatch[] = [];
+  for (const match of findInlinePathLinks(value)) {
+    const raw = value.slice(match.start, match.end);
+    const uri = FILE_URI_RE.test(raw);
+    if (!uriOnly || uri) paths.push({ type: "path", ...match, text: uri ? raw : match.path });
   }
+  return paths;
+}
+
+function linkifyTextNode(value: string): MarkdownAstNode[] {
   const matches: InlineAutoLinkMatch[] = [
-    ...files,
-    ...findInlinePathLinks(value).map((match) => ({
-      type: "path" as const,
-      ...match,
-    })),
+    ...inlinePathMatches(value),
     ...findInlineWebLinks(value).map((match) => ({
       type: "web" as const,
       ...match,
@@ -192,14 +167,6 @@ function linkifyTextNode(value: string): MarkdownAstNode[] {
   if (matches.length === 0) return [{ type: "text", value }];
 
   return linkifyMatches(value, matches);
-}
-
-function linkifyInlineCodePathNode(value: string): MarkdownAstNode[] | null {
-  const matches: InlineAutoLinkMatch[] = findInlinePathLinks(value).map((match) => ({
-    type: "path" as const,
-    ...match,
-  }));
-  return matches.length > 0 ? linkifyMatches(value, matches) : null;
 }
 
 function getSingleTextChildValue(node: MarkdownAstNode): string | null {
@@ -288,10 +255,10 @@ function linkifyInlinePathNodes(node: MarkdownAstNode, insideTableCell = false):
       nextChildren.push(...linkifyTextNode(child.value));
       continue;
     }
-    if (child.type === "inlineCode" && insideTableCell && typeof child.value === "string") {
-      const linked = linkifyInlineCodePathNode(child.value);
-      if (linked) {
-        nextChildren.push(...linked);
+    if (child.type === "inlineCode" && typeof child.value === "string") {
+      const matches = inlinePathMatches(child.value, !insideTableCell);
+      if (matches.length) {
+        nextChildren.push(...linkifyMatches(child.value, matches));
         continue;
       }
     }
@@ -522,6 +489,18 @@ export const MarkdownView = memo(function MarkdownView({
               {children}
             </InlinePathAction>
           ),
+          img: ({ src, alt, title }) => {
+            if (!src || typeof src !== "string") return <span>{alt}</span>;
+            const local = decodeInlinePathHref(src);
+            if (local) {
+              return (
+                <InlinePathAction href={src} tone={tone}>
+                  {alt || local.path}
+                </InlinePathAction>
+              );
+            }
+            return <img src={src} alt={alt} title={title} />;
+          },
           code: ({ className, children, ...rest }) => {
             const codeText = reactNodeText(children);
             const isBlock =

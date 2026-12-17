@@ -117,17 +117,22 @@ export const DevicePreviewSummarySchema = z.discriminatedUnion("state", [
 export type DevicePreviewSummary = z.infer<typeof DevicePreviewSummarySchema>;
 export const DevicePreviewListSchema = z.array(DevicePreviewSummarySchema).max(1_024);
 
+export const DevicePreviewQualitySchema = z.enum(["auto", "smooth", "hd"]);
+export type DevicePreviewQuality = z.infer<typeof DevicePreviewQualitySchema>;
+
 export const DevicePreviewJpegStreamProfileSchema = z
   .object({
     format: z.literal("jpeg"),
-    maxFps: z.number().int().min(1).max(30).optional(),
-    directMaxFps: z.number().int().min(1).max(30).optional(),
+    quality: DevicePreviewQualitySchema.optional(),
+    maxFps: z.number().int().min(1).max(60).optional(),
+    directMaxFps: z.number().int().min(1).max(60).optional(),
   })
   .strict();
 
 export const DevicePreviewH264StreamProfileSchema = z
   .object({
     format: z.literal("h264_annex_b"),
+    quality: DevicePreviewQualitySchema.optional(),
   })
   .strict();
 
@@ -193,6 +198,16 @@ export const DevicePreviewInputSchema = z.discriminatedUnion("kind", [
     .strict(),
 ]);
 export type DevicePreviewInput = z.infer<typeof DevicePreviewInputSchema>;
+
+// The native peer supplies the lease, scope and identity. A channel message
+// cannot address another viewer, grant control, or send clipboard text.
+export const DevicePreviewDirectInputSchema = z
+  .object({
+    grantEpoch: z.number().int().positive().safe(),
+    inputSeq: z.number().int().min(0).max(0xffffffff),
+    input: DevicePreviewInputSchema.refine((input) => input.kind !== "text"),
+  })
+  .strict();
 
 // `/proxy-stream` is a dedicated, authenticated image data channel. Its small JSON handshake and
 // flow-control messages deliberately stay outside RelayControlSchema: they must never be accepted

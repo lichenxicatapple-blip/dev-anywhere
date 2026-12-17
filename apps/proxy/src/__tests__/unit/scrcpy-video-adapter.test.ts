@@ -220,9 +220,15 @@ describe("ScrcpyVideoAdapter resolution", () => {
 });
 
 describe("ScrcpyVideoAdapter streaming", () => {
-  it.each([undefined, "17"])(
-    "streams and cleans up using the original adb selector (transport %s)",
-    async (transportId) => {
+  it.each([
+    [undefined, 30, "smooth", 720, 2200000],
+    ["17", 60, "auto", 1080, 6000000],
+    ["17", 60, "smooth", 720, 2200000],
+    ["17", 30, "hd", 1440, 8000000],
+    ["17", 60, "hd", 1440, 8000000],
+  ] as const)(
+    "streams and cleans up using the original adb selector (transport %s, %i fps, %s)",
+    async (transportId, fps, tier, maxSize, bitRate) => {
       const selector = transportId ? ["-t", transportId] : ["-s", SERIAL];
       const server = await portableServer();
       const calls: Array<{ command: string; args: readonly string[] }> = [];
@@ -263,6 +269,8 @@ describe("ScrcpyVideoAdapter streaming", () => {
           if (received.length === 4) abort.abort();
         },
         transportId,
+        fps,
+        tier,
       );
       await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(1));
       videoSocket.write(Buffer.from([0]));
@@ -280,7 +288,7 @@ describe("ScrcpyVideoAdapter streaming", () => {
         {
           kind: "frame",
           keyframe: true,
-          durationMs: 33,
+          durationMs: fps === 60 ? 17 : 33,
           data: keyframe,
         },
         {
@@ -312,9 +320,9 @@ describe("ScrcpyVideoAdapter streaming", () => {
           "audio=false",
           "control=true",
           "clipboard_autosync=false",
-          "max_size=720",
-          "max_fps=30",
-          "video_bit_rate=4000000",
+          `max_size=${maxSize}`,
+          `max_fps=${fps}`,
+          `video_bit_rate=${bitRate}`,
           "video_codec_options=i-frame-interval=1",
           "send_device_meta=false",
           "send_dummy_byte=true",

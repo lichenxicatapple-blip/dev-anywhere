@@ -45,6 +45,7 @@ import {
   DevicePreviewCapabilitySchema,
   DevicePreviewH264StreamProfileSchema,
   DevicePreviewInputSchema,
+  DevicePreviewQualitySchema,
   DevicePreviewJpegStreamProfileSchema,
   DevicePreviewNameSchema,
   DevicePreviewStreamFormatSchema,
@@ -60,7 +61,7 @@ import { PreviewScopeSchema } from "./preview-scope.js";
 // 不与任何组件的 npm 版本绑定。
 // 注册、响应和状态推送允许新增非必需的描述字段：接收方校验已知字段并剥离未知字段。
 // 改变必填字段、状态或执行语义仍属于协议变更，不能依赖未知字段被忽略。
-export const RELAY_CONTROL_PROTOCOL_VERSION = 3 as const;
+export const RELAY_CONTROL_PROTOCOL_VERSION = 4 as const;
 
 // 控制消息中复用的子类型
 export const ProxyInfoSchema = z.object({
@@ -358,7 +359,7 @@ const ClientRegisterResponseShape = {
   type: z.literal("client_register_response"),
   protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
   devicePreviewCapabilities: z
-    .object({ frameAck: z.boolean(), directMaxFps: z.number().int().min(1).max(30).optional() })
+    .object({ frameAck: z.boolean(), directMaxFps: z.number().int().min(1).max(60).optional() })
     .optional(),
 };
 
@@ -606,6 +607,11 @@ function devicePreviewMutationResponse<T extends string>(type: T) {
   ]);
 }
 
+const grantEpoch = z.number().int().positive().safe();
+const previewLease = { scope: PreviewScopeSchema, leaseId: IdSchema };
+const directPreviewRoute = { ...previewLease, peerId: IdSchema };
+const previewGrant = { streamId: IdSchema, leaseId: IdSchema, previewId: IdSchema, grantEpoch };
+
 const DevicePreviewStreamUrlResponseSchema = z.discriminatedUnion("success", [
   z.object({
     type: z.literal("device_preview_stream_url_response"),
@@ -617,7 +623,9 @@ const DevicePreviewStreamUrlResponseSchema = z.discriminatedUnion("success", [
     url: z.string().min(1).max(4_096),
     leaseId: IdSchema,
     expiresAt: z.number().int().nonnegative(),
+    directPeerId: IdSchema.optional(),
     controlMode: z.enum(["controller", "view_only"]),
+    grantEpoch,
   }),
   z.object({
     type: z.literal("device_preview_stream_url_response"),
@@ -628,7 +636,9 @@ const DevicePreviewStreamUrlResponseSchema = z.discriminatedUnion("success", [
     url: z.never().optional(),
     leaseId: z.never().optional(),
     expiresAt: z.never().optional(),
+    directPeerId: z.never().optional(),
     controlMode: z.never().optional(),
+    grantEpoch: z.never().optional(),
     ...RequiredRequestErrorShape,
   }),
 ]);
@@ -650,7 +660,6 @@ const DevicePreviewStreamStartSuccessSchema = z
     width: z.number().int().positive().max(16_384).optional(),
     height: z.number().int().positive().max(16_384).optional(),
   })
-
   .superRefine((response, context) => {
     if ((response.width === undefined) === (response.height === undefined)) return;
     context.addIssue({
@@ -685,6 +694,9 @@ const DevicePreviewStreamStartBaseShape = {
   clientId: IdSchema.optional(),
   scope: PreviewScopeSchema.optional(),
   type: z.literal("device_preview_stream_start"),
+  controlMode: z.enum(["controller", "view_only"]),
+  grantEpoch,
+  directPeerId: IdSchema.optional(),
   streamId: IdSchema,
   leaseId: IdSchema,
   previewId: IdSchema,
@@ -705,9 +717,10 @@ const DevicePreviewStreamStartSchema = z.discriminatedUnion("format", [
     .strict(),
 ]);
 
-const DevicePreviewInputAckSchema = z.discriminatedUnion("success", [
+export const DevicePreviewInputAckSchema = z.discriminatedUnion("success", [
   z.object({
     type: z.literal("device_preview_input_ack"),
+    grantEpoch,
     scope: PreviewScopeSchema,
     leaseId: IdSchema,
     inputSeq: z.number().int().min(0).max(0xffffffff),
@@ -716,6 +729,7 @@ const DevicePreviewInputAckSchema = z.discriminatedUnion("success", [
   }),
   z.object({
     type: z.literal("device_preview_input_ack"),
+    grantEpoch,
     scope: PreviewScopeSchema,
     leaseId: IdSchema,
     inputSeq: z.number().int().min(0).max(0xffffffff),
@@ -733,6 +747,7 @@ const DevicePreviewControlClaimResponseSchema = z.discriminatedUnion("success", 
     success: z.literal(true),
     ...NoRequestErrorShape,
     controlMode: z.literal("controller"),
+    grantEpoch,
   }),
   z.object({
     type: z.literal("device_preview_control_claim_response"),
@@ -741,6 +756,7 @@ const DevicePreviewControlClaimResponseSchema = z.discriminatedUnion("success", 
     leaseId: IdSchema,
     success: z.literal(false),
     controlMode: z.never().optional(),
+    grantEpoch: z.never().optional(),
     ...RequiredRequestErrorShape,
   }),
 ]);
@@ -1388,6 +1404,7 @@ const relayControlDefinitions = [
     scope: PreviewScopeSchema,
     previewId: IdSchema,
     profile: DevicePreviewStreamProfileSchema,
+    directPeerId: IdSchema.optional(),
   }),
   controlSchema("device_preview_stream_url_response", DevicePreviewStreamUrlResponseSchema),
   controlSchema("device_preview_stream_start", DevicePreviewStreamStartSchema),
@@ -1403,11 +1420,28 @@ const relayControlDefinitions = [
       scope: PreviewScopeSchema,
       leaseId: IdSchema,
       inputSeq: z.number().int().min(0).max(0xffffffff),
+      grantEpoch,
       input: DevicePreviewInputSchema,
     },
     "client_to_proxy",
   ),
   controlSchema("device_preview_input_ack", DevicePreviewInputAckSchema, "proxy_to_client"),
+  strictControl("device_preview_quality", { ...previewLease, quality: DevicePreviewQualitySchema }),
+  strictControl("device_preview_direct_attach", directPreviewRoute),
+  strictControl("device_preview_direct_detach", directPreviewRoute),
+  strictControl("device_preview_direct_started", {
+    streamId: IdSchema,
+    leaseId: IdSchema,
+    peerId: IdSchema,
+    sequence: z.number().int().min(0).max(0xffffffff),
+  }),
+  strictControl("device_preview_input_grant", previewGrant),
+  strictControl("device_preview_input_grant_ack", { ...previewGrant, success: z.boolean() }),
+  strictControl("device_preview_input_release", {
+    ...previewLease,
+    grantEpoch,
+    inputSeq: z.number().int().min(0).max(0xffffffff),
+  }),
   strictControl("device_preview_frame_ack", {
     scope: PreviewScopeSchema,
     leaseId: IdSchema,
@@ -1416,7 +1450,7 @@ const relayControlDefinitions = [
   // Relay-internal ordering barrier. It is deliberately absent from both public direction sets:
   // browsers cannot abort another viewer's queued input, and Proxy never sends it to browsers.
   strictControl("device_preview_input_revoke", {
-    leaseId: IdSchema,
+    ...previewGrant,
     reason: z.literal("control_taken_over"),
   }),
   strictControl("device_preview_control_claim_request", {
@@ -1426,6 +1460,7 @@ const relayControlDefinitions = [
   }),
   controlSchema("device_preview_control_claim_response", DevicePreviewControlClaimResponseSchema),
   control("device_preview_control_revoked_push", {
+    grantEpoch,
     scope: PreviewScopeSchema,
     leaseId: IdSchema,
     reason: z.enum(["taken_over", "stream_closed", "proxy_offline", "lease_expired"]),

@@ -386,6 +386,47 @@ describe("MarkdownView XSS 防护", () => {
     expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/试听 1.m4a");
   });
 
+  it("links file URIs inside and outside tables without taking over ordinary inline code", () => {
+    const text = [
+      "`file:///tmp/a%20b.png#L10` `package.json` `data/x.py:172`",
+      "",
+      "| result |",
+      "| --- |",
+      "| `file:///C:/Users/cat/report.md:10:4` |",
+    ].join("\n");
+    const { container } = render(<MarkdownView text={text} tone="on-primary" />);
+    const links = within(container).getAllByRole("button");
+    expect(links).toHaveLength(2);
+    fireEvent.click(links[0]);
+    expect(actions.openMediaPreview).toHaveBeenLastCalledWith("/tmp/a b.png");
+    fireEvent.click(links[1]);
+    expect(actions.download).toHaveBeenLastCalledWith("C:/Users/cat/report.md");
+    const codes = container.querySelectorAll(
+      '[data-slot="markdown-inline-code"][data-wrap="break-all"][data-tone="on-primary"]',
+    );
+    expect(Array.from(codes, (c) => c.textContent)).toEqual(["package.json", "data/x.py:172"]);
+  });
+
+  it("renders local Markdown images as previews and keeps HTTPS images native", () => {
+    const paths = ["file:///tmp/猫%20A.png", "/Users/cat/image.png", "C:/Users/cat/image.png"];
+    const text =
+      paths.map((p) => `![打开](${p})`).join(" ") +
+      " ![拒绝](file://remote/secret.png) ![web](https://example.org/demo.png)";
+    actions.openMediaPreview.mockClear();
+    const { container } = render(<MarkdownView text={text} />);
+    expect(actions.openMediaPreview).not.toHaveBeenCalled();
+    expect(container.querySelectorAll("img")).toHaveLength(1);
+    expect(container.querySelector("img")?.src).toBe("https://example.org/demo.png");
+    const links = within(container).getAllByRole("button");
+    expect(links).toHaveLength(3);
+    links.forEach((link) => fireEvent.click(link));
+    expect(actions.openMediaPreview.mock.calls).toEqual([
+      ["/tmp/猫 A.png"],
+      [paths[1]],
+      [paths[2]],
+    ]);
+  });
+
   it("keeps bare URI labels and routes decoded paths to the matching action", () => {
     const text =
       "查看 file:///Users/test/图片%20A.png，下载 file://localhost/path/a.ts#L10-L20 或 FILE:///C:/clips/demo%20video.mp4";

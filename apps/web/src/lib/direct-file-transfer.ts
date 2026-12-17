@@ -1,6 +1,7 @@
 import { createClientUuid } from "./client-operation-id";
 import {
   DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
+  DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX,
   FILE_PEER_SETUP_MS,
   DirectFileChannel,
   DirectFileConnectionError,
@@ -56,6 +57,11 @@ export class DirectFileRoute {
   private bindingId?: string;
   private negotiation?: { id: string; ice: RemoteIceCandidates; probe: AbortController };
   private retry?: ReturnType<typeof setTimeout>;
+
+  get previewPeerId(): string | undefined {
+    const peer = this.peer;
+    return peer && this.ready && !this.failedPreviewPeers.has(peer) ? peer.peerId : undefined;
+  }
 
   get ready(): boolean {
     return (
@@ -237,7 +243,13 @@ export class DirectFileRoute {
   watchDevicePreview(
     leaseId: string,
     signal: AbortSignal,
-    onChannel: (channel: RTCDataChannel, markUnreachable: () => void) => void,
+    onChannel: (
+      channel: RTCDataChannel,
+      markUnreachable: () => void,
+      noteActivity: () => void,
+      peerId: string,
+      openInput: () => RTCDataChannel | undefined,
+    ) => void,
   ): void {
     if (signal.aborted) return;
     let watching = false;
@@ -251,6 +263,7 @@ export class DirectFileRoute {
       } catch {
         return;
       }
+      let input: RTCDataChannel | undefined;
       watching = true;
       peer.traffic.previews++;
       peer.active++;
@@ -259,6 +272,7 @@ export class DirectFileRoute {
         signal.removeEventListener("abort", close);
         peer.lifetime.signal.removeEventListener("abort", close);
         channel.removeEventListener("close", close);
+        input?.close();
         channel.close();
         watching = false;
         peer.traffic.previews--;
@@ -268,7 +282,29 @@ export class DirectFileRoute {
       channel.addEventListener("close", close, { once: true });
       signal.addEventListener("abort", close, { once: true });
       peer.lifetime.signal.addEventListener("abort", close, { once: true });
-      onChannel(channel, () => this.failedPreviewPeers.add(peer));
+      onChannel(
+        channel,
+        () => this.failedPreviewPeers.add(peer),
+        () => {
+          // Healthy preview traffic also covers the idle control probe. An
+          // explicit file-open failure still requires its own control recheck.
+          if (!peer.suspect && channel.readyState === "open" && !signal.aborted)
+            peer.lastAlive = performance.now();
+        },
+        peer.peerId,
+        () => {
+          if (signal.aborted || peer.lifetime.signal.aborted || channel.readyState !== "open")
+            return;
+          try {
+            input ??= peer.pc.createDataChannel(DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX + leaseId, {
+              ordered: true,
+            });
+            return input;
+          } catch {
+            return;
+          }
+        },
+      );
     };
     this.peerEvents.addEventListener("ready", open, { signal });
     open();

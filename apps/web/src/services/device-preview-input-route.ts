@@ -1,0 +1,168 @@
+import {
+  DevicePreviewInputAckSchema,
+  type ControlMessage,
+  type PreviewScope,
+} from "@dev-anywhere/shared";
+import { samePreviewScope } from "./preview-scope";
+
+type Ack = ControlMessage<"device_preview_input_ack">;
+type Event = Pick<ControlMessage<"device_preview_input">, "grantEpoch" | "inputSeq" | "input">;
+type Request = {
+  event: Event;
+  signal: AbortSignal;
+  relay: () => Promise<Ack>;
+  resolve: (ack: Ack) => void;
+  reject: (error: unknown) => void;
+  cleanup: () => void;
+};
+
+const MAX_PENDING = 32;
+const DIRECT_ACK_MS = 850;
+
+/** A route switch is a barrier, not a per-point wait. On ambiguous delivery
+ * only the original epoch/sequence may cross to the reliable WS route. */
+export class DevicePreviewInputRoute {
+  private channel?: RTCDataChannel;
+  private readonly pending = new Map<number, Request>();
+  private readonly waiting: Request[] = [];
+  private relaying = 0;
+  private closed = false;
+  private lastSeq?: number;
+  private authorized?: number;
+
+  authorize(grantEpoch: number) {
+    if (this.authorized === grantEpoch) return;
+    this.cancel();
+    this.lastSeq = undefined;
+    this.authorized = grantEpoch;
+  }
+
+  revoke(grantEpoch: number) {
+    if (this.authorized !== grantEpoch) return;
+    this.cancel();
+    this.authorized = undefined;
+  }
+
+  constructor(
+    private readonly scope: PreviewScope,
+    private readonly leaseId: string,
+  ) {}
+
+  attach(channel: RTCDataChannel) {
+    if (this.closed) return channel.close();
+    this.fallback();
+    this.channel = channel;
+    const stop = () => {
+      if (this.channel === channel) this.fallback();
+    };
+    channel.addEventListener("close", stop, { once: true });
+    channel.addEventListener("error", stop, { once: true });
+    channel.addEventListener("message", ({ data }) => {
+      if (this.channel !== channel) return;
+      try {
+        if (typeof data !== "string" || data.length > 8192) return stop();
+        const ack = DevicePreviewInputAckSchema.parse(JSON.parse(data));
+        const request = this.pending.get(ack.inputSeq);
+        if (
+          !request ||
+          ack.leaseId !== this.leaseId ||
+          !samePreviewScope(this.scope, ack.scope) ||
+          request.event.grantEpoch !== ack.grantEpoch
+        )
+          return;
+        request.cleanup();
+        request.resolve(ack);
+        this.flush();
+      } catch {
+        stop();
+      }
+    });
+  }
+
+  send(event: Event, signal: AbortSignal, relay: () => Promise<Ack>): Promise<Ack> {
+    if (this.closed || signal.aborted)
+      return Promise.reject(signal.reason ?? new Error("控制连接已关闭"));
+    if (this.pending.size + this.waiting.length + this.relaying >= MAX_PENDING)
+      return Promise.reject(new Error("设备输入队列已满"));
+    if (event.grantEpoch !== this.authorized) return Promise.reject(new Error("设备控制权已失效"));
+    this.lastSeq = event.inputSeq;
+    return new Promise<Ack>((resolve, reject) => {
+      const request: Request = { event, signal, relay, resolve, reject, cleanup: () => {} };
+      const channel = this.channel;
+      if (
+        event.input.kind === "text" ||
+        !channel ||
+        channel.readyState !== "open" ||
+        this.relaying ||
+        this.waiting.length
+      ) {
+        if (this.pending.size) this.waiting.push(request);
+        else this.overRelay(request);
+        return;
+      }
+      const timeout = setTimeout(() => this.fallback(), DIRECT_ACK_MS);
+      const abort = () => {
+        request.cleanup();
+        reject(signal.reason);
+        this.flush();
+      };
+      request.cleanup = () => {
+        this.pending.delete(event.inputSeq);
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", abort);
+      };
+      this.pending.set(event.inputSeq, request);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        channel.send(JSON.stringify(event));
+      } catch {
+        this.fallback();
+      }
+    });
+  }
+
+  private overRelay(request: Request) {
+    if (request.signal.aborted) return request.reject(request.signal.reason);
+    this.relaying++;
+    try {
+      void request
+        .relay()
+        .then(request.resolve, request.reject)
+        .finally(() => this.relaying--);
+    } catch (error) {
+      this.relaying--;
+      request.reject(error);
+    }
+  }
+
+  private flush() {
+    if (this.pending.size) return;
+    for (const request of this.waiting.splice(0)) this.overRelay(request);
+  }
+
+  private fallback() {
+    const previous = this.channel;
+    this.channel = undefined;
+    previous?.close();
+    for (const request of this.pending.values()) {
+      request.cleanup();
+      this.overRelay(request);
+    }
+    this.flush();
+  }
+
+  cancel(grantEpoch?: number): number | undefined {
+    if (grantEpoch !== undefined && this.authorized !== grantEpoch) return;
+    for (const request of [...this.pending.values(), ...this.waiting.splice(0)]) {
+      request.cleanup();
+      request.reject(new Error("设备触控已结束"));
+    }
+    return this.lastSeq;
+  }
+
+  close() {
+    this.closed = true;
+    this.cancel();
+    this.fallback();
+  }
+}

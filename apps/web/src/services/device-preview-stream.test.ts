@@ -317,21 +317,136 @@ function mediaFixture(format: "jpeg" | "h264_annex_b", advertisesDirect = true) 
     (
       _lease: string,
       _signal: AbortSignal,
-      onChannel: (channel: RTCDataChannel, markUnreachable: () => void) => void,
+      onChannel: (
+        channel: RTCDataChannel,
+        markUnreachable: () => void,
+        noteActivity: () => void,
+        peerId: string,
+        openInput: () => RTCDataChannel | undefined,
+      ) => void,
     ) => {
-      onChannel(channel as unknown as RTCDataChannel, vi.fn());
+      onChannel(channel as unknown as RTCDataChannel, vi.fn(), vi.fn(), "peer", () => undefined);
     },
   );
   const onTransport = vi.fn();
   const options = {
     signal: new AbortController().signal,
-    direct: { leaseId: "test-lease", route: { watchDevicePreview }, onTransport },
+    direct: {
+      leaseId: "test-lease",
+      route: { watchDevicePreview },
+      onTransport,
+      onRoute: vi.fn(() => true),
+    },
     fetch,
   };
   return { channel, options, http, watchDevicePreview, onTransport };
 }
 
 describe("simulator media route handoff", () => {
+  it("opens the hot channel while response headers are pending, then resumes the same untouched body", async () => {
+    const { options, watchDevicePreview, channel, http } = mediaFixture("jpeg");
+    const onFrame = vi.fn();
+    let resolve!: (value: Response) => void;
+    const headers = new Promise<Response>((r) => {
+      resolve = r;
+    });
+    const pending = consumeDevicePreviewStream("/api/device-preview-streams/token", {
+      ...options,
+      onFrame,
+      direct: { ...options.direct, peerId: "peer" },
+      fetch: () => headers,
+    });
+    expect(watchDevicePreview).toHaveBeenCalledOnce();
+    channel.receive(encodeDevicePreviewHttpFrame(0, Uint8Array.of(0xff, 0xd8, 0xff, 0xd9)));
+    await vi.waitFor(() => expect(onFrame).toHaveBeenCalledOnce());
+    onFrame.mock.calls[0]![0].onPaint();
+    expect(channel.send).toHaveBeenCalledWith("ack:0");
+    resolve(await options.fetch());
+    channel.close();
+    expect(options.direct.onRoute).toHaveBeenCalledExactlyOnceWith("peer", false);
+    http.enqueue(encodeDevicePreviewHttpFrame(1, Uint8Array.of(0xff, 0xd8, 0xff, 0xd9)));
+    http.close();
+    await pending;
+    expect(onFrame.mock.calls.map(([frame]) => frame.sequence)).toEqual([0, 1]);
+    expect(watchDevicePreview).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the media route live when only the input channel cannot attach", async () => {
+    const { options, watchDevicePreview, channel, http } = mediaFixture("jpeg");
+    const input = new TestPreviewChannel();
+    watchDevicePreview.mockImplementationOnce((_lease, _signal, bind) =>
+      bind(
+        channel as unknown as RTCDataChannel,
+        vi.fn(),
+        vi.fn(),
+        "peer",
+        () => input as unknown as RTCDataChannel,
+      ),
+    );
+    const onFrame = vi.fn();
+    const session = consumeDevicePreviewStream("/api/device-preview-streams/token", {
+      ...options,
+      onFrame,
+      direct: {
+        ...options.direct,
+        peerId: "peer",
+        onInputChannel: () => {
+          throw new Error("input rejected");
+        },
+      },
+    });
+    const jpeg = Uint8Array.of(0xff, 0xd8, 0xff, 0xd9);
+    channel.receive(encodeDevicePreviewHttpFrame(0, jpeg));
+    await vi.waitFor(() => expect(input.readyState).toBe("closed"));
+    channel.receive(encodeDevicePreviewHttpFrame(1, jpeg));
+    await vi.waitFor(() => expect(onFrame).toHaveBeenCalledTimes(2));
+    expect(channel.readyState).toBe("open");
+    expect(options.direct.onRoute).not.toHaveBeenCalled();
+    http.close();
+    await session;
+  });
+
+  it("confirms a hot H.264 start only after the parameter set and an accepted IDR", async () => {
+    const { options, channel, http } = mediaFixture("h264_annex_b");
+    const onPacket = vi.fn();
+    const onSize = vi.fn();
+    const response = await options.fetch();
+    response.headers.set("X-Device-Width", "402");
+    response.headers.set("X-Device-Height", "874");
+    let resolve!: (value: Response) => void;
+    options.fetch.mockReturnValue(
+      new Promise<Response>((r) => {
+        resolve = r;
+      }),
+    );
+    const session = consumeDevicePreviewH264Stream("/api/device-preview-streams/token", {
+      ...options,
+      direct: { ...options.direct, peerId: "peer" },
+      onPacket,
+      onSize,
+    });
+    const packet = (sequence: number, configuration: boolean, keyframe: boolean) =>
+      encodeDevicePreviewH264HttpPacket({
+        packetSequence: sequence,
+        configuration,
+        keyframe,
+        durationMs: 16,
+        annexB: Uint8Array.of(0, 0, 1, configuration ? 0x67 : keyframe ? 0x65 : 0x41),
+      });
+    channel.receive(packet(0, false, true));
+    channel.receive(packet(1, true, false));
+    channel.receive(packet(2, false, false));
+    await Promise.resolve();
+    expect(channel.send).not.toHaveBeenCalledWith("ack:0");
+    channel.receive(packet(3, false, true));
+    await vi.waitFor(() => expect(channel.send).toHaveBeenCalledWith("ack:3"));
+    expect(onPacket.mock.calls.map(([frame]) => frame.sequence)).toEqual([1, 3]);
+    resolve(response);
+    http.close();
+    await session;
+    expect(onSize).not.toHaveBeenCalled();
+  });
+
   it("starts with HTTP JPEG, accepts the freshest direct frame and resumes the same HTTP lease", async () => {
     const { channel, options, http, watchDevicePreview, onTransport } = mediaFixture("jpeg");
     const onFrame = vi.fn();
@@ -390,8 +505,9 @@ describe("simulator media route handoff", () => {
     });
     http.enqueue(packet(0, "config"));
     await vi.waitFor(() => expect(onPacket).toHaveBeenCalledTimes(1));
-    expect(watchDevicePreview).not.toHaveBeenCalled();
+    expect(watchDevicePreview).toHaveBeenCalledTimes(1);
     http.enqueue(packet(1, "key"));
+    await vi.waitFor(() => expect(onPacket).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(watchDevicePreview).toHaveBeenCalledTimes(1));
     channel.receive(packet(3, "delta"));
     channel.receive(packet(4, "config"));
@@ -401,6 +517,9 @@ describe("simulator media route handoff", () => {
     http.enqueue(packet(2, "delta"));
     channel.receive(packet(7, "delta"));
     await vi.waitFor(() => expect(onPacket.mock.calls.at(-1)?.[0].sequence).toBe(7));
+    const resync = onPacket.mock.calls.at(-1)![0].requestKeyframe;
+    expect(resync()).toBe(true);
+    expect(channel.send).toHaveBeenCalledWith("resync:7");
     channel.close();
     http.enqueue(packet(8, "delta"));
     http.enqueue(packet(9, "config"));
@@ -408,6 +527,7 @@ describe("simulator media route handoff", () => {
     http.close();
     await session;
     expect(onPacket.mock.calls.map(([frame]) => frame.sequence)).toEqual([0, 1, 4, 6, 7, 9, 10]);
+    expect(resync()).toBe(false);
     expect(onTransport.mock.calls.flat()).toEqual(["direct", "relay"]);
   });
 
@@ -447,19 +567,55 @@ describe("simulator media route handoff", () => {
 });
 
 describe("static direct simulator streams", () => {
-  it("keeps a responsive static peer alive and reacquires HTTP when both SCTP and Relay recovery stall", async () => {
+  it("probes transport liveness without spending the capture budget during tool installation", async () => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    try {
+      const { channel, options } = mediaFixture("jpeg");
+      watchDirectDevicePreview(options.direct, lifetime.signal, () => async () => true);
+      for (let i = 0; i < 100; i++) {
+        await vi.advanceTimersByTimeAsync(2000);
+        channel.receive("pong");
+      }
+      expect(channel.readyState).toBe("open");
+      channel.receive(Uint8Array.of(1));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(options.direct.onRoute).not.toHaveBeenCalledWith("peer", false);
+    } finally {
+      lifetime.abort();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a slow first record alive and uses flowing media as liveness without pinging", async () => {
     vi.useFakeTimers();
     const lifetime = new AbortController();
     try {
       const { options, channel } = mediaFixture("jpeg");
-      const restart = vi.fn();
-      watchDirectDevicePreview(
-        options.direct,
-        lifetime.signal,
-        () => async () => true,
-        () => ({ sequence: 9, transport: "direct" }),
-        restart,
-      );
+      let synced = false;
+      watchDirectDevicePreview(options.direct, lifetime.signal, () => async () => synced);
+      for (let i = 0; i < 12; i++) {
+        synced = i >= 5;
+        channel.receive(new Uint8Array(16 * 1024));
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      expect(channel.readyState).toBe("open");
+      expect(channel.send).toHaveBeenCalledWith("rx:196608");
+      expect(channel.send).not.toHaveBeenCalledWith("ping");
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(channel.send).toHaveBeenCalledWith("ping");
+    } finally {
+      lifetime.abort();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a responsive static peer alive and detaches a one-way blackhole through trusted WS", async () => {
+    vi.useFakeTimers();
+    const lifetime = new AbortController();
+    try {
+      const { options, channel } = mediaFixture("jpeg");
+      watchDirectDevicePreview(options.direct, lifetime.signal, () => async () => true);
       channel.receive(Uint8Array.of(1));
       await vi.advanceTimersByTimeAsync(2_000);
       expect(channel.send).toHaveBeenCalledWith("ping");
@@ -469,29 +625,22 @@ describe("static direct simulator streams", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       expect(channel.readyState).toBe("closed");
       await vi.advanceTimersByTimeAsync(3_000);
-      expect(restart).toHaveBeenCalledOnce();
+      expect(options.direct.onRoute).toHaveBeenLastCalledWith("peer", false);
     } finally {
       lifetime.abort();
       vi.useRealTimers();
     }
   });
 
-  it("reacquires the Relay lease if an advertised channel swallows its first frame and the HTTP handoff", async () => {
+  it("detaches a silent peer without cancelling the existing lease", async () => {
     vi.useFakeTimers();
     const lifetime = new AbortController();
     try {
       const { channel, options } = mediaFixture("jpeg");
-      const restart = vi.fn();
-      watchDirectDevicePreview(
-        options.direct,
-        lifetime.signal,
-        () => async () => false,
-        () => ({ sequence: 1, transport: "relay" }),
-        restart,
-      );
+      watchDirectDevicePreview(options.direct, lifetime.signal, () => async () => false);
       await vi.advanceTimersByTimeAsync(6_000);
       expect(channel.readyState).toBe("closed");
-      expect(restart).toHaveBeenCalledOnce();
+      expect(options.direct.onRoute).toHaveBeenLastCalledWith("peer", false);
     } finally {
       lifetime.abort();
       vi.useRealTimers();
@@ -503,18 +652,11 @@ describe("static direct simulator streams", () => {
     const lifetime = new AbortController();
     try {
       const { channel, options } = mediaFixture("jpeg");
-      const restart = vi.fn();
-      watchDirectDevicePreview(
-        options.direct,
-        lifetime.signal,
-        () => async () => false,
-        () => ({ sequence: 1, transport: "relay" }),
-        restart,
-      );
+      watchDirectDevicePreview(options.direct, lifetime.signal, () => async () => false);
       channel.close();
       await vi.advanceTimersByTimeAsync(10_000);
       expect(channel.readyState).toBe("closed");
-      expect(restart).not.toHaveBeenCalled();
+      expect(options.direct.onRoute).toHaveBeenLastCalledWith("peer", false);
     } finally {
       lifetime.abort();
       vi.useRealTimers();

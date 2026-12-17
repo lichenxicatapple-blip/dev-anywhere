@@ -18,7 +18,7 @@ interface ActiveTouch {
 export interface SingleTouchControllerOptions {
   /** Sends one input through the stream access this controller was created for. */
   readonly send: (input: TouchInput) => Promise<void>;
-  /** Invalidates that stream access. Called at most once for this controller. */
+  /** Ends the failed gesture. Called at most once for this controller. */
   readonly onFailure: (error: unknown) => void;
   readonly now?: () => number;
   readonly moveFlushMs?: number;
@@ -31,9 +31,9 @@ const DEFAULT_MAX_IN_FLIGHT_MOVES = 16;
 /**
  * Owns the single-pointer lifecycle for exactly one device-preview stream access.
  *
- * DOM capture and coordinate mapping intentionally stay outside this class. A failed input makes
- * the entire access ambiguous, so it is failed closed instead of trying to continue a partially
- * acknowledged native touch sequence.
+ * DOM capture and coordinate mapping stay outside this class. A failed input ends
+ * the current gesture. The owner can release native input and install a fresh
+ * controller while the same media stream keeps playing.
  */
 export class SingleTouchController {
   private readonly send: (input: TouchInput) => Promise<void>;

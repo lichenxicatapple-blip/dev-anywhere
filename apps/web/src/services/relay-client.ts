@@ -1,3 +1,4 @@
+import { DevicePreviewInputRoute } from "./device-preview-input-route";
 import { createClientUuid } from "@/lib/client-operation-id";
 // Relay 协议客户端，处理注册、代理选择、消息发送和控制消息路由
 import type { WebSocketManager } from "@/services/websocket";
@@ -14,6 +15,7 @@ import type {
   ControlErrorCodeType,
   DevicePreviewCapability,
   DevicePreviewInput,
+  DevicePreviewQuality,
   DevicePreviewStreamProfile,
   DevicePreviewSummary,
   DevicePreviewTarget,
@@ -261,6 +263,8 @@ type DevicePreviewStreamAccess = { previewId: string } & (
       leaseId: string;
       expiresAt: number;
       controlMode: "controller" | "view_only";
+      grantEpoch: number;
+      directPeerId?: string;
     }
   | ({ success: false } & PreviewRequestFailure)
 );
@@ -269,7 +273,7 @@ type DevicePreviewInputResult = { leaseId: string; inputSeq: number } & (
   | ({ success: false } & PreviewRequestFailure)
 );
 type DevicePreviewControlClaimResult =
-  | { success: true; controlMode: "controller" }
+  | { success: true; controlMode: "controller"; grantEpoch: number }
   | ({ success: false } & PreviewRequestFailure);
 
 const MAX_INBOUND_DIAGNOSTIC_LENGTH = 200;
@@ -342,6 +346,7 @@ export class RelayClient {
   private messageHandlers = new Set<(msg: InboundMessage) => void>();
   private pendingMessages: InboundMessage[] = [];
   private devicePreviewInputSequence = 0;
+  private readonly inputRoutes = new Map<string, DevicePreviewInputRoute>();
   private registered = false;
   devicePreviewCapabilities: Extract<
     RelayControlMessage,
@@ -387,6 +392,13 @@ export class RelayClient {
       } else if (!this.registered) {
         this.ws.failPermanently(RelayProtocolRejectReason.PROTOCOL_MISMATCH);
         return;
+      }
+      if (
+        parsed.type === "device_preview_control_revoked_push" &&
+        this.previewScope &&
+        samePreviewScope(this.previewScope, parsed.scope)
+      ) {
+        this.inputRoutes.get(parsed.leaseId)?.revoke(parsed.grantEpoch);
       }
       if (parsed.type === "remote_file_peer_candidate") {
         if (
@@ -1355,6 +1367,7 @@ export class RelayClient {
     options: DevicePreviewDataPlaneRequestOptions,
   ): Promise<DevicePreviewStreamAccess> {
     const requestId = nextRequestId("device-preview-stream");
+    const directPeerId = this.fileDirect.previewPeerId;
     return this.waitForMessage(
       (msg): msg is Extract<RelayControlMessage, { type: "device_preview_stream_url_response" }> =>
         msg.type === "device_preview_stream_url_response" &&
@@ -1367,14 +1380,32 @@ export class RelayClient {
           requestId,
           previewId,
           profile,
+          directPeerId,
         }),
       "打开模拟器画面超时",
       options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       requestId,
       options.signal,
-    ).then((resp) =>
-      resp.success
+    ).then((resp) => {
+      if (resp.success) {
+        options.signal.throwIfAborted();
+        const inputs = new DevicePreviewInputRoute(scope, resp.leaseId);
+        if (resp.controlMode === "controller") inputs.authorize(resp.grantEpoch);
+        this.inputRoutes.set(resp.leaseId, inputs);
+        options.signal.addEventListener(
+          "abort",
+          () => {
+            inputs.close();
+            if (this.inputRoutes.get(resp.leaseId) === inputs)
+              this.inputRoutes.delete(resp.leaseId);
+          },
+          { once: true },
+        );
+      }
+      return resp.success
         ? {
+            directPeerId: resp.directPeerId,
+            grantEpoch: resp.grantEpoch,
             previewId: resp.previewId,
             success: true as const,
             url: resp.url,
@@ -1387,36 +1418,88 @@ export class RelayClient {
             success: false as const,
             error: resp.error,
             errorCode: resp.errorCode,
-          },
-    );
+          };
+    });
+  }
+
+  setDevicePreviewQuality(
+    scope: PreviewScope,
+    leaseId: string,
+    quality: DevicePreviewQuality,
+  ): boolean {
+    return this.sendPreviewRequest(scope, { type: "device_preview_quality", leaseId, quality });
+  }
+
+  setDevicePreviewDirect(
+    scope: PreviewScope,
+    leaseId: string,
+    peerId: string,
+    active: boolean,
+  ): boolean {
+    if (!this.previewScope || !samePreviewScope(scope, this.previewScope)) return false;
+    return this.sendPreviewRequest(scope, {
+      type: active ? "device_preview_direct_attach" : "device_preview_direct_detach",
+      leaseId,
+      peerId,
+    });
+  }
+
+  attachDevicePreviewInput(scope: PreviewScope, leaseId: string, channel: RTCDataChannel): void {
+    const inputs = this.inputRoutes.get(leaseId);
+    if (!inputs || !this.previewScope || !samePreviewScope(scope, this.previewScope))
+      return channel.close();
+    inputs.attach(channel);
+  }
+
+  releaseDevicePreviewInput(scope: PreviewScope, leaseId: string, grantEpoch: number) {
+    if (!this.previewScope || !samePreviewScope(scope, this.previewScope)) return;
+    const inputSeq = this.inputRoutes.get(leaseId)?.cancel(grantEpoch);
+    if (inputSeq !== undefined)
+      this.sendPreviewRequest(scope, {
+        type: "device_preview_input_release",
+        leaseId,
+        grantEpoch,
+        inputSeq,
+      });
   }
 
   sendDevicePreviewInput(
     scope: PreviewScope,
     leaseId: string,
     input: DevicePreviewInput,
-    options: DevicePreviewDataPlaneRequestOptions,
+    options: DevicePreviewDataPlaneRequestOptions & { grantEpoch: number },
   ): Promise<DevicePreviewInputResult> {
     this.devicePreviewInputSequence = (this.devicePreviewInputSequence + 1) >>> 0;
     const inputSeq = this.devicePreviewInputSequence;
-    return this.waitForMessage(
-      (msg): msg is Extract<RelayControlMessage, { type: "device_preview_input_ack" }> =>
-        msg.type === "device_preview_input_ack" &&
-        msg.leaseId === leaseId &&
-        msg.inputSeq === inputSeq &&
-        samePreviewScope(msg.scope, scope),
-      () =>
-        this.sendPreviewRequest(scope, {
-          type: "device_preview_input",
-          leaseId,
-          inputSeq,
-          input,
-        }),
-      "模拟器操作超时",
-      options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-      undefined,
-      options.signal,
-    ).then((resp) =>
+    const { grantEpoch } = options;
+    if (!this.previewScope || !samePreviewScope(scope, this.previewScope))
+      return Promise.reject(new Error("预览上下文已失效，请重新选择开发机"));
+    const viaRelay = () =>
+      this.waitForMessage(
+        (msg): msg is Extract<RelayControlMessage, { type: "device_preview_input_ack" }> =>
+          msg.type === "device_preview_input_ack" &&
+          msg.leaseId === leaseId &&
+          msg.inputSeq === inputSeq &&
+          msg.grantEpoch === grantEpoch &&
+          samePreviewScope(msg.scope, scope),
+        () =>
+          this.sendPreviewRequest(scope, {
+            type: "device_preview_input",
+            leaseId,
+            inputSeq,
+            grantEpoch,
+            input,
+          }),
+        "模拟器操作超时",
+        options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+        undefined,
+        options.signal,
+      );
+    const inputs = this.inputRoutes.get(leaseId);
+    const ack = inputs
+      ? inputs.send({ inputSeq, grantEpoch, input }, options.signal, viaRelay)
+      : viaRelay();
+    return ack.then((resp) =>
       resp.success
         ? {
             leaseId: resp.leaseId,
@@ -1457,15 +1540,12 @@ export class RelayClient {
       options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       requestId,
       options.signal,
-    ).then((resp) =>
-      resp.success
-        ? { success: true as const, controlMode: resp.controlMode }
-        : {
-            success: false as const,
-            error: resp.error,
-            errorCode: resp.errorCode,
-          },
-    );
+    ).then((resp) => {
+      if (!resp.success)
+        return { success: false as const, error: resp.error, errorCode: resp.errorCode };
+      this.inputRoutes.get(leaseId)?.authorize(resp.grantEpoch);
+      return { success: true as const, controlMode: resp.controlMode, grantEpoch: resp.grantEpoch };
+    });
   }
 
   updateAgentCliPath(
@@ -1978,6 +2058,8 @@ export class RelayClient {
   }
 
   resetFileRoutes(): void {
+    for (const route of this.inputRoutes.values()) route.close();
+    this.inputRoutes.clear();
     this.fileDirect.reset();
   }
 

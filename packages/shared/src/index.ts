@@ -137,6 +137,8 @@ export {
   DevicePreviewCapabilitySchema,
   DevicePreviewH264StreamProfileSchema,
   DevicePreviewInputSchema,
+  DevicePreviewDirectInputSchema,
+  DevicePreviewQualitySchema,
   DevicePreviewJpegStreamProfileSchema,
   DevicePreviewNameSchema,
   DevicePreviewOrientationSchema,
@@ -163,6 +165,7 @@ export {
 export type {
   DevicePreviewCapability,
   DevicePreviewInput,
+  DevicePreviewQuality,
   DevicePreviewOrientation,
   DevicePreviewPlatform,
   DevicePreviewStreamFlow,
@@ -232,6 +235,7 @@ export {
   SessionControlsStateSchema,
   HistorySessionSchema,
   SessionHistoryMessageSchema,
+  DevicePreviewInputAckSchema,
   RelayControlSchema,
   isDelegationPeerMessage,
   type DelegationPeerMessage,
@@ -328,6 +332,7 @@ export type { DecodedBinaryFrame, DecodedFileStreamFrame } from "./binary-frame.
 export {
   DEVICE_PREVIEW_FRAME_MAX_BYTES,
   DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
+  DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX,
   DEVICE_PREVIEW_DIRECT_CHUNK_BYTES,
   DEVICE_PREVIEW_DIRECT_PING,
   DEVICE_PREVIEW_DIRECT_PONG,
@@ -360,7 +365,7 @@ export { voicePilotMessageId, isVoicePilotMessage } from "./voice-pilot-message.
 // FSM helper (createFSM / defineFSM)
 export { createFSM, defineFSM } from "./state-machine.js";
 export {
-  FILE_PEER_STUN,
+  FILE_PEER_STUN_SERVERS,
   FILE_PEER_LEASE_MS,
   FILE_PEER_SETUP_MS,
   MAX_ICE_CANDIDATES,

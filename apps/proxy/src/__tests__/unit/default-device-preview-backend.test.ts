@@ -10,6 +10,8 @@ import type {
   DevicePreviewStreamTransport,
 } from "#src/serve/device-preview/types.js";
 
+const androidProfile = { format: "h264_annex_b", tier: "smooth", fps: 30 } as const;
+const jpegProfile = { format: "jpeg", tier: "smooth", fps: 30 } as const;
 const IOS_UDID = "8A9E7E48-71B5-48C1-BD3F-E29CDBDC7A21";
 
 const ANDROID_BOOT_ID = "ab123456-1234-4321-8765-123456789abc";
@@ -78,8 +80,9 @@ function iosAdapterFake() {
     ]),
     updateFrameSize: vi.fn(),
     shutdownDevice: vi.fn(async () => undefined),
-    streamMjpeg: vi.fn(),
-    setCaptureFrameRate: vi.fn(async () => undefined),
+    streamVideo: vi.fn(),
+    requestKeyframe: vi.fn(),
+    setCaptureProfile: vi.fn(async () => undefined),
     sendInput: vi.fn(async () => undefined),
     releaseTouch: vi.fn(async () => undefined),
     closeTarget: vi.fn(),
@@ -325,6 +328,8 @@ describe("DefaultDevicePreviewBackend", () => {
     await manager.discoverTargets();
     const preview = await manager.create("android:emulator-5554");
     await manager.startStream({
+      controlMode: "controller",
+      grantEpoch: 1,
       streamId: "stream-1",
       leaseId: "lease-1",
       previewId: preview.previewId,
@@ -381,13 +386,20 @@ describe("DefaultDevicePreviewBackend", () => {
     await backend.discoverTargets();
     const onFrame = vi.fn();
 
-    await backend.capture("android:emulator-5554", new AbortController().signal, onFrame);
+    await backend.capture(
+      "android:emulator-5554",
+      new AbortController().signal,
+      onFrame,
+      androidProfile,
+    );
 
     expect(scrcpy.stream).toHaveBeenCalledWith(
       "emulator-5554",
       expect.any(AbortSignal),
       expect.any(Function),
       "1",
+      30,
+      "smooth",
     );
     expect(onFrame).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -422,7 +434,7 @@ describe("DefaultDevicePreviewBackend", () => {
 
     await expect(backend.requestKeyframe("android:emulator-5554")).rejects.toThrow("尚未开始采集");
     const abort = new AbortController();
-    const capture = backend.capture("android:emulator-5554", abort.signal, vi.fn());
+    const capture = backend.capture("android:emulator-5554", abort.signal, vi.fn(), androidProfile);
     await started;
 
     await backend.requestKeyframe("android:emulator-5554");
@@ -471,12 +483,22 @@ describe("DefaultDevicePreviewBackend", () => {
     await backend.discoverTargets();
 
     const firstAbort = new AbortController();
-    const firstCapture = backend.capture("android:emulator-5554", firstAbort.signal, vi.fn());
+    const firstCapture = backend.capture(
+      "android:emulator-5554",
+      firstAbort.signal,
+      vi.fn(),
+      androidProfile,
+    );
     await firstStarted;
     firstAbort.abort();
 
     const secondAbort = new AbortController();
-    const secondCapture = backend.capture("android:emulator-5554", secondAbort.signal, vi.fn());
+    const secondCapture = backend.capture(
+      "android:emulator-5554",
+      secondAbort.signal,
+      vi.fn(),
+      androidProfile,
+    );
     await secondStarted;
     expect(scrcpy.stream).toHaveBeenCalledTimes(2);
     await backend.requestKeyframe("android:emulator-5554");
@@ -517,15 +539,47 @@ describe("DefaultDevicePreviewBackend", () => {
     });
   });
 
-  it("uses the high FPS JPEG encoding only after a successful capture rate change", async () => {
+  it("routes native iOS H.264 without JPEG conversion and updates HID geometry before sending each IDR", async () => {
     const ios = iosAdapterFake();
-    const jpeg = await sharp(
-      Buffer.from(
-        '<svg width="256" height="96"><rect width="256" height="96" fill="#172e47"/>' +
-          '<rect x="103" width="3" height="96" fill="#09bfda"/>' +
-          '<text x="3" y="40" font-size="17" fill="#ff8460">Aa 0123456789</text></svg>',
-      ),
-    )
+    const id = `ios:${IOS_UDID}`;
+    const backend = new DefaultDevicePreviewBackend({
+      platform: "darwin",
+      createAndroidAdapter: () => androidAdapterFake(),
+      createScrcpyVideoAdapter: () => scrcpyVideoAdapterFake(),
+      createIosAdapter: () => ios,
+    });
+    const profile = { format: "h264_annex_b", tier: "auto", fps: 60 } as const;
+    vi.mocked(ios.streamVideo).mockImplementation(async function* (request) {
+      expect(request).toMatchObject({ format: "h264_annex_b", profile: { fps: 60, tier: "auto" } });
+      yield Buffer.from("0000000167640034ace804c0149e6a4000000168ce060000016580", "hex");
+      await backend.requestKeyframe(id);
+      yield Buffer.from("00000167420029f4029026f52200000168ce060000016581", "hex");
+    });
+    await backend.discoverTargets();
+    const packets = vi.fn();
+    await backend.capture(id, new AbortController().signal, packets, profile);
+    expect(ios.requestKeyframe).toHaveBeenCalledExactlyOnceWith(IOS_UDID);
+    expect(vi.mocked(ios.updateFrameSize).mock.calls).toEqual([
+      [IOS_UDID, 1206, 2622],
+      [IOS_UDID, 1310, 602],
+    ]);
+    expect(packets.mock.calls.map(([packet]) => packet.kind)).toEqual([
+      "configuration",
+      "frame",
+      "configuration",
+      "frame",
+    ]);
+    expect(vi.mocked(ios.updateFrameSize).mock.invocationCallOrder[1]).toBeLessThan(
+      packets.mock.invocationCallOrder[2]!,
+    );
+    await backend.dispose();
+  });
+
+  it("passes native JPEGs through and compresses only oversize frames before publication", async () => {
+    const ios = iosAdapterFake();
+    const jpeg = await sharp({
+      create: { width: 900, height: 1800, channels: 3, background: "#4477aa" },
+    })
       .jpeg()
       .toBuffer();
     const backend = new DefaultDevicePreviewBackend({
@@ -535,30 +589,28 @@ describe("DefaultDevicePreviewBackend", () => {
       createIosAdapter: () => ios,
     });
     const id = `ios:${IOS_UDID}`;
-    vi.mocked(ios.setCaptureFrameRate).mockRejectedValueOnce(new Error("unavailable"));
-    vi.mocked(ios.streamMjpeg).mockImplementation(async function* () {
+    const hd = { tier: "hd", fps: 60 } as const;
+    vi.mocked(ios.setCaptureProfile).mockRejectedValueOnce(new Error("unavailable"));
+    vi.mocked(ios.streamVideo).mockImplementation(async function* () {
       yield jpeg;
-      await expect(backend.setJpegCaptureFrameRate(id, 30)).rejects.toThrow("unavailable");
-      yield jpeg;
-      await backend.setJpegCaptureFrameRate(id, 30);
-      yield jpeg;
-      await backend.setJpegCaptureFrameRate(id, 15);
-      yield jpeg;
+      await expect(backend.setIosCaptureProfile(id, hd)).rejects.toThrow("unavailable");
+      await backend.setIosCaptureProfile(id, hd);
+      yield Buffer.concat([jpeg, Buffer.alloc(2 * 1024 * 1024)]);
     });
     await backend.discoverTargets();
     const outputs: Buffer[] = [];
-    await backend.capture(id, new AbortController().signal, (frame) => {
-      if (frame.format !== "h264_annex_b") outputs.push(frame.jpeg);
-    });
-    const standard = await sharp(jpeg).jpeg({ quality: 70 }).toBuffer();
-    expect(outputs).toHaveLength(4);
-    expect(outputs[0]).toEqual(standard);
-    expect(outputs[1]).toEqual(standard);
-    expect(outputs[2]).not.toEqual(standard);
-    expect(outputs[3]).toEqual(standard);
-    const highFps = outputs[2]!;
-    expect(await sharp(highFps).metadata()).toMatchObject({ width: 256, height: 96 });
-    expect(await sharp(highFps).raw().toBuffer()).toEqual(await sharp(standard).raw().toBuffer());
+    await backend.capture(
+      id,
+      new AbortController().signal,
+      (frame) => {
+        if (frame.format === "jpeg") outputs.push(frame.jpeg);
+      },
+      jpegProfile,
+    );
+    expect(outputs).toHaveLength(2);
+    expect(outputs[0]).toBe(jpeg);
+    expect(outputs[1]!.length).toBeLessThanOrEqual(2 * 1024 * 1024);
+    expect(await sharp(outputs[1]!).metadata()).toMatchObject({ width: 900, height: 1800 });
     await backend.dispose();
   });
 
@@ -569,7 +621,7 @@ describe("DefaultDevicePreviewBackend", () => {
     })
       .jpeg()
       .toBuffer();
-    vi.mocked(ios.streamMjpeg).mockImplementation(async function* () {
+    vi.mocked(ios.streamVideo).mockImplementation(async function* () {
       yield landscapeJpeg;
     });
     const backend = new DefaultDevicePreviewBackend({
@@ -581,9 +633,14 @@ describe("DefaultDevicePreviewBackend", () => {
     await backend.discoverTargets();
     let received: DevicePreviewJpegFrame | undefined;
 
-    await backend.capture(`ios:${IOS_UDID}`, new AbortController().signal, (frame) => {
-      if (frame.format !== "h264_annex_b") received = frame;
-    });
+    await backend.capture(
+      `ios:${IOS_UDID}`,
+      new AbortController().signal,
+      (frame) => {
+        if (frame.format !== "h264_annex_b") received = frame;
+      },
+      jpegProfile,
+    );
 
     expect(ios.updateFrameSize).toHaveBeenCalledWith(IOS_UDID, 80, 40);
     expect(received).toMatchObject({ format: "jpeg" });
@@ -802,7 +859,7 @@ describe("DefaultDevicePreviewBackend", () => {
     const streamStarted = new Promise<void>((resolve) => {
       markStreamStarted = resolve;
     });
-    vi.mocked(oldIos.streamMjpeg).mockImplementation(async function* ({ signal }) {
+    vi.mocked(oldIos.streamVideo).mockImplementation(async function* ({ signal }) {
       markStreamStarted();
       await new Promise<void>((resolve) => {
         if (signal?.aborted) resolve();
@@ -823,10 +880,10 @@ describe("DefaultDevicePreviewBackend", () => {
     });
     await backend.discoverTargets();
     const abort = new AbortController();
-    const capture = backend.capture(`ios:${IOS_UDID}`, abort.signal, vi.fn());
+    const capture = backend.capture(`ios:${IOS_UDID}`, abort.signal, vi.fn(), jpegProfile);
     await streamStarted;
     await expect(
-      backend.capture(`ios:${IOS_UDID}`, new AbortController().signal, vi.fn()),
+      backend.capture(`ios:${IOS_UDID}`, new AbortController().signal, vi.fn(), jpegProfile),
     ).rejects.toThrow("已在采集中");
 
     await backend.inspectCapabilities(true);

@@ -2,7 +2,7 @@ import {
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_PEER_READY,
   DirectFileConnectionError,
-  FILE_PEER_STUN,
+  FILE_PEER_STUN_SERVERS,
   FilePeerResponseSchema,
   FilePeerTraffic,
   RemoteIceCandidates,
@@ -37,6 +37,7 @@ export class WarmPeer {
     binding: AbortSignal,
     readonly retire: () => void,
     recheck: () => void,
+    readonly peerId: string,
   ) {
     const { signal } = this.lifetime;
     binding.addEventListener("abort", this.close, { once: true, signal });
@@ -185,7 +186,9 @@ export async function connectFilePeer(
     const offer = await signaling.requestOffer(peerId, signal);
     signal.throwIfAborted();
     if (!offer) return;
-    const connection = new RTCPeerConnection({ iceServers: [{ urls: FILE_PEER_STUN }] });
+    const connection = new RTCPeerConnection({
+      iceServers: [{ urls: [...FILE_PEER_STUN_SERVERS] }],
+    });
     pc = connection;
     const ready = waitForControl(connection, signal);
     const local = new RemoteIceCandidates();
@@ -222,6 +225,7 @@ export async function connectFilePeer(
       binding,
       () => retire(peer),
       () => recheck(peer),
+      peerId,
     );
     established = true;
     return peer;

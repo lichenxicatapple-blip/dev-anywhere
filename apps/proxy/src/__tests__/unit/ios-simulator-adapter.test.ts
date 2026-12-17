@@ -49,7 +49,8 @@ function fakeSession() {
       yield Buffer.from("first frame");
       yield Buffer.from("second frame");
     }),
-    setFrameRate: vi.fn<IdbSession["setFrameRate"]>(),
+    configureVideo: vi.fn<IdbSession["configureVideo"]>(),
+    requestKeyframe: vi.fn(),
     touch: vi.fn<IdbSession["touch"]>(),
     releaseTouch: vi.fn<IdbSession["releaseTouch"]>(),
     home: vi.fn<IdbSession["home"]>(),
@@ -123,7 +124,7 @@ describe("iOS simulator discovery and control", () => {
       ["simctl", "list", "devices", "available", "--json"],
       ["simctl", "io", UDID, "enumerate"],
     ]);
-    await expect(adapter.streamMjpeg({ udid: SHUTDOWN }).next()).rejects.toThrow("没有运行");
+    await expect(adapter.streamVideo({ udid: SHUTDOWN }).next()).rejects.toThrow("没有运行");
     expect(ensure).not.toHaveBeenCalled();
     expect(open).not.toHaveBeenCalled();
   });
@@ -158,7 +159,7 @@ describe("iOS simulator discovery and control", () => {
     const [target] = await adapter.discoverDevices();
     expect(target).toMatchObject({ udid: UDID, interactive: true });
     expect(target).not.toHaveProperty("logicalPointSize");
-    const frames = adapter.streamMjpeg({ udid: UDID });
+    const frames = adapter.streamVideo({ udid: UDID });
     await frames.next();
     expect((await adapter.discoverDevices())[0]?.logicalPointSize).toEqual({
       width: 402,
@@ -171,7 +172,7 @@ describe("iOS simulator discovery and control", () => {
     const { adapter, ensure, open, session } = fixture();
     await adapter.discoverDevices();
     const lease = new AbortController().signal;
-    const frames = adapter.streamMjpeg({ udid: UDID.toLowerCase() });
+    const frames = adapter.streamVideo({ udid: UDID.toLowerCase() });
     await expect(frames.next()).resolves.toMatchObject({ value: Buffer.from("first frame") });
     expect(session.describe).toHaveBeenCalledWith("landscape-right");
     expect(ensure).toHaveBeenCalledExactlyOnceWith({ PATH: "/tools" });
@@ -183,7 +184,7 @@ describe("iOS simulator discovery and control", () => {
         signal: expect.any(AbortSignal),
       }),
     );
-    await expect(adapter.streamMjpeg({ udid: UDID }).next()).rejects.toThrow("已在采集");
+    await expect(adapter.streamVideo({ udid: UDID }).next()).rejects.toThrow("已在采集");
     await adapter.sendInput(
       UDID,
       { type: "touch", phase: "down", x: 0.25, y: 0.5 },
@@ -229,14 +230,54 @@ describe("iOS simulator discovery and control", () => {
     expect(session.touch).toHaveBeenLastCalledWith("up", 437, 201, lease);
     await adapter.sendInput(UDID, { type: "text", text: "你好\n👋" }, { signal: lease });
     await adapter.sendInput(UDID, { type: "home" }, { signal: lease });
-    await adapter.setCaptureFrameRate(UDID, 30);
+    await adapter.setCaptureProfile(UDID, { fps: 30, tier: "smooth" });
     expect(session.paste).toHaveBeenCalledWith("你好\n👋", lease);
     expect(session.home).toHaveBeenCalledWith(lease);
-    expect(session.setFrameRate).toHaveBeenCalledWith(30);
+    expect(session.configureVideo).toHaveBeenCalledWith({ fps: 30, tier: "smooth" });
     await frames.return(undefined);
     expect(session.close).toHaveBeenCalledOnce();
     await expect(adapter.sendInput(UDID, { type: "home" })).rejects.toThrow("尚未连接");
     expect(open).toHaveBeenCalledOnce();
+  });
+
+  it("shares the HID connection across codecs without discarding duplicate H.264 packets", async () => {
+    const { adapter, open, session } = fixture();
+    await adapter.discoverDevices();
+    session.frames.mockImplementation(async function* (_signal, format) {
+      yield Buffer.from(format!);
+      yield Buffer.from(format!);
+    });
+    const profile = { fps: 60, tier: "auto" } as const;
+    const h264 = adapter.streamVideo({ udid: UDID, profile, format: "h264_annex_b" });
+    const jpeg = adapter.streamVideo({ udid: UDID, profile, format: "jpeg" });
+    expect((await h264.next()).value?.toString()).toBe("h264_annex_b");
+    expect((await jpeg.next()).value?.toString()).toBe("jpeg");
+    expect((await h264.next()).value?.toString()).toBe("h264_annex_b");
+    expect(open).toHaveBeenCalledOnce();
+    expect(session.configureVideo).toHaveBeenCalledExactlyOnceWith(profile);
+    adapter.requestKeyframe(UDID);
+    expect(session.requestKeyframe).toHaveBeenCalledOnce();
+    await jpeg.return(undefined);
+    expect(session.close).not.toHaveBeenCalled();
+    await adapter.setCaptureProfile(UDID, { fps: 60, tier: "hd" });
+    await adapter.sendInput(UDID, { type: "home" });
+    expect(session.home).toHaveBeenCalledOnce();
+    await h264.return(undefined);
+    expect(session.close).toHaveBeenCalledOnce();
+  });
+
+  it("merges a higher rate requested during startup before opening the first subscription", async () => {
+    const { adapter, session } = fixture();
+    await adapter.discoverDevices();
+    const frames = adapter.streamVideo({ udid: UDID, profile: { fps: 30, tier: "smooth" } });
+    const first = frames.next();
+    await adapter.setCaptureProfile(UDID, { fps: 60, tier: "smooth" });
+    await first;
+    expect(session.configureVideo.mock.calls).toEqual([[{ fps: 60, tier: "smooth" }]]);
+    expect(session.configureVideo.mock.invocationCallOrder[0]).toBeLessThan(
+      session.frames.mock.invocationCallOrder[0],
+    );
+    await frames.return(undefined);
   });
 
   it("skips duplicate JPEGs at high FPS but refreshes unchanged pixels for a new orientation", async () => {
@@ -247,9 +288,9 @@ describe("iOS simulator discovery and control", () => {
         yield Buffer.from(frame);
       }
     });
-    const frames = adapter.streamMjpeg({ udid: UDID });
+    const frames = adapter.streamVideo({ udid: UDID });
     expect((await frames.next()).value?.toString()).toBe("initial");
-    await adapter.setCaptureFrameRate(UDID, 30);
+    await adapter.setCaptureProfile(UDID, { fps: 30, tier: "smooth" });
     expect((await frames.next()).value?.toString()).toBe("static");
     expect((await frames.next()).value?.toString()).toBe("changed");
     await adapter.sendInput(UDID, { type: "orientation", orientation: "landscape-left" });
@@ -257,10 +298,25 @@ describe("iOS simulator discovery and control", () => {
     await frames.return(undefined);
   });
 
+  it("releases a native contact if the host rotates an active display", async () => {
+    const { adapter, session } = fixture();
+    await adapter.discoverDevices();
+    const frames = adapter.streamVideo({ udid: UDID });
+    await frames.next();
+    Object.assign(session, { touchActive: true });
+    session.releaseTouch.mockResolvedValue(undefined);
+    adapter.updateFrameSize(UDID, 402, 874);
+    adapter.updateFrameSize(UDID, 402, 874);
+    expect(session.releaseTouch).not.toHaveBeenCalled();
+    adapter.updateFrameSize(UDID, 874, 402);
+    expect(session.releaseTouch).toHaveBeenCalledOnce();
+    await frames.return(undefined);
+  });
+
   it("holds the first tap through the visible rotation, including a handover during the transition", async () => {
     const { adapter, session } = fixture();
     await adapter.discoverDevices();
-    const frames = adapter.streamMjpeg({ udid: UDID });
+    const frames = adapter.streamVideo({ udid: UDID });
     await frames.next();
     adapter.updateFrameSize(UDID, 402, 874);
     const lease = new AbortController();
@@ -284,7 +340,7 @@ describe("iOS simulator discovery and control", () => {
   it("rejects invalid coordinates and input from a revoked controller", async () => {
     const { adapter, session } = fixture();
     await adapter.discoverDevices();
-    const frames = adapter.streamMjpeg({ udid: UDID });
+    const frames = adapter.streamVideo({ udid: UDID });
     await frames.next();
     await expect(
       adapter.sendInput(UDID, { type: "touch", phase: "down", x: NaN, y: 1 }),
@@ -309,11 +365,11 @@ describe("iOS simulator discovery and control", () => {
       }),
     );
     const abort = new AbortController();
-    const firstFrame = adapter.streamMjpeg({ udid: UDID, signal: abort.signal }).next();
+    const firstFrame = adapter.streamVideo({ udid: UDID, signal: abort.signal }).next();
     await vi.waitFor(() => expect(ensure).toHaveBeenCalledOnce());
     abort.abort();
     await expect(firstFrame).rejects.toThrow();
-    const retry = adapter.streamMjpeg({ udid: UDID });
+    const retry = adapter.streamVideo({ udid: UDID });
     await retry.next();
     resolveInstall("/cache/idb_companion");
     await retry.return(undefined);
@@ -324,7 +380,7 @@ describe("iOS simulator discovery and control", () => {
   it("closes an aborted capture while its reader is paused, then preserves the next session", async () => {
     const { adapter, open, session } = fixture();
     await adapter.discoverDevices();
-    const first = adapter.streamMjpeg({ udid: UDID });
+    const first = adapter.streamVideo({ udid: UDID });
     await first.next();
     const replacement = fakeSession();
     open.mockResolvedValueOnce(replacement);
@@ -336,7 +392,7 @@ describe("iOS simulator discovery and control", () => {
         }),
     );
     adapter.closeTarget(UDID);
-    const second = adapter.streamMjpeg({ udid: UDID });
+    const second = adapter.streamVideo({ udid: UDID });
     const firstReplacementFrame = second.next();
     await vi.waitFor(() => expect(session.close).toHaveBeenCalledOnce());
     expect(open).toHaveBeenCalledOnce();
@@ -359,7 +415,7 @@ describe("iOS simulator discovery and control", () => {
         installed = resolve;
       }),
     );
-    const frames = adapter.streamMjpeg({ udid: UDID });
+    const frames = adapter.streamVideo({ udid: UDID });
     const starting = frames.next();
     const lease = new AbortController();
     const input = adapter.sendInput(UDID, { type: "home" }, { signal: lease.signal });
@@ -376,13 +432,13 @@ describe("iOS simulator discovery and control", () => {
     const { adapter, session, ensure } = fixture();
     await adapter.discoverDevices();
     ensure.mockRejectedValueOnce(new Error("could not download idb"));
-    await expect(adapter.streamMjpeg({ udid: UDID }).next()).rejects.toThrow(
+    await expect(adapter.streamVideo({ udid: UDID }).next()).rejects.toThrow(
       "could not download idb",
     );
     session.describe.mockRejectedValueOnce(new Error("lost simulator"));
-    await expect(adapter.streamMjpeg({ udid: UDID }).next()).rejects.toThrow("lost simulator");
+    await expect(adapter.streamVideo({ udid: UDID }).next()).rejects.toThrow("lost simulator");
     expect(session.close).toHaveBeenCalledOnce();
-    const retry = adapter.streamMjpeg({ udid: UDID });
+    const retry = adapter.streamVideo({ udid: UDID });
     await retry.next();
     await retry.return(undefined);
     expect(session.close).toHaveBeenCalledTimes(2);

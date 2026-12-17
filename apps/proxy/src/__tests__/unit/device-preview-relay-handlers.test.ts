@@ -222,6 +222,8 @@ describe("RelayDevicePreviewHandlers", () => {
     const { handlers, manager, sent } = harness();
     await handlers.onStreamStart({
       type: "device_preview_stream_start",
+      controlMode: "controller",
+      grantEpoch: 1,
       streamId: "stream-1",
       leaseId: "lease-1",
       previewId: "preview-1",
@@ -230,13 +232,14 @@ describe("RelayDevicePreviewHandlers", () => {
     });
     await handlers.onInput({
       type: "device_preview_input",
+      grantEpoch: 1,
       scope: previewScope,
       leaseId: "lease-1",
       inputSeq: 9,
       input: { kind: "button", button: "home" },
     });
 
-    expect(manager.sendInput).toHaveBeenCalledWith("lease-1", 9, {
+    expect(manager.sendInput).toHaveBeenCalledWith("lease-1", 1, 9, {
       kind: "button",
       button: "home",
     });
@@ -249,6 +252,7 @@ describe("RelayDevicePreviewHandlers", () => {
       },
       {
         type: "device_preview_input_ack",
+        grantEpoch: 1,
         leaseId: "lease-1",
         inputSeq: 9,
         success: true,
@@ -261,11 +265,17 @@ describe("RelayDevicePreviewHandlers", () => {
 
     handlers.onInputRevoke({
       type: "device_preview_input_revoke",
+      grantEpoch: 1,
+      streamId: "stream-1",
+      previewId: "preview-1",
       leaseId: "lease-1",
       reason: "control_taken_over",
     });
 
-    expect(manager.revokeInput).toHaveBeenCalledWith("lease-1");
+    expect(manager.revokeInput).toHaveBeenCalledWith(
+      "lease-1",
+      expect.objectContaining({ grantEpoch: 1 }),
+    );
     expect(manager.stopStream).not.toHaveBeenCalled();
   });
 
@@ -287,6 +297,8 @@ describe("RelayDevicePreviewHandlers", () => {
 
     await handlers.onStreamStart({
       type: "device_preview_stream_start",
+      controlMode: "controller",
+      grantEpoch: 1,
       streamId: "stream-1",
       leaseId: "lease-1",
       previewId: "preview-1",
@@ -294,6 +306,7 @@ describe("RelayDevicePreviewHandlers", () => {
     });
     await handlers.onInput({
       type: "device_preview_input",
+      grantEpoch: 1,
       scope: previewScope,
       leaseId: "lease-1",
       inputSeq: 1,
@@ -309,6 +322,7 @@ describe("RelayDevicePreviewHandlers", () => {
       },
       {
         type: "device_preview_input_ack",
+        grantEpoch: 1,
         success: false,
         error: "lease expired",
         errorCode: "CONTROL_LEASE_INVALID",

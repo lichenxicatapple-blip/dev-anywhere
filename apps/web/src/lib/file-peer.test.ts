@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
+  DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX,
   DIRECT_FILE_CHANNEL,
   DIRECT_FILE_PEER_READY,
-  FILE_PEER_STUN,
+  FILE_PEER_STUN_SERVERS,
   type FilePeerRequest,
   type FileIceCandidate,
 } from "@dev-anywhere/shared";
@@ -119,7 +121,7 @@ describe("WarmPeer", () => {
     );
     await vi.advanceTimersByTimeAsync(0);
     const first = connections[0]!;
-    expect(first.config.iceServers).toEqual([{ urls: FILE_PEER_STUN }]);
+    expect(first.config.iceServers).toEqual([{ urls: FILE_PEER_STUN_SERVERS }]);
     expect(signaling.sendAnswer).toHaveBeenCalledWith(generation, "no-inline-candidates");
     expect(first.addIceCandidate).toHaveBeenCalledAfter(first.setRemoteDescription);
     expect(first.addIceCandidate).toHaveBeenCalledExactlyOnceWith(candidate);
@@ -166,6 +168,31 @@ describe("WarmPeer", () => {
     expect(next.close).toHaveBeenCalledOnce();
   });
 
+  it("opens one independent ordered input channel on the authenticated media peer", async () => {
+    route.start(signaling);
+    await vi.advanceTimersByTimeAsync(0);
+    const peer = connections[0]!;
+    const create = vi.spyOn(peer, "createDataChannel");
+    const viewer = new AbortController();
+    expect(route.previewPeerId).toBe(generation);
+    route.watchDevicePreview("hot", viewer.signal, (media, _fail, _note, peerId, openInput) => {
+      expect(peerId).toBe(generation);
+      expect(media.label).toBe(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX + "hot");
+      expect(create).toHaveBeenCalledTimes(1);
+      const input = openInput();
+      expect(input).not.toBe(media);
+      expect(openInput()).toBe(input);
+      expect(create).toHaveBeenLastCalledWith(DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX + "hot", {
+        ordered: true,
+      });
+      expect(create).toHaveBeenCalledTimes(2);
+    });
+    viewer.abort();
+    expect(peer.channels[0]?.close).toHaveBeenCalledOnce();
+    expect(peer.channels[1]?.close).toHaveBeenCalledOnce();
+    expect(peer.close).not.toHaveBeenCalled();
+  });
+
   it("limits grant plus first ready to 850ms, rechecks a single miss and drains an existing preview on replacement", async () => {
     route.start(signaling);
     await vi.advanceTimersByTimeAsync(0);
@@ -201,6 +228,22 @@ describe("WarmPeer", () => {
     viewer.abort();
     expect(peer.close).toHaveBeenCalledOnce();
     expect(connections[1]!.close).not.toHaveBeenCalled();
+  });
+
+  it("uses live preview feedback for idle control checks and probes again when traffic stops", async () => {
+    vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    route.start(signaling);
+    await vi.advanceTimersByTimeAsync(0);
+    const viewer = new AbortController();
+    const observe = vi.fn();
+    route.watchDevicePreview("lease", viewer.signal, observe);
+    await vi.advanceTimersByTimeAsync(9_500);
+    observe.mock.calls[0]![2]();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(requests).toHaveLength(0);
+    viewer.abort();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requests.map((m) => m.type)).toEqual(["ping"]);
   });
 
   it("checks foreground, visibility and network liveness and replaces an unresponsive control", async () => {

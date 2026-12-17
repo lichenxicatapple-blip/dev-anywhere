@@ -41,9 +41,9 @@ const directFps = process.env.PREVIEW_DIRECT_FPS ? Number(process.env.PREVIEW_DI
 const measureSourceFrames = process.env.PREVIEW_SOURCE_FRAMES === "1";
 if (
   directFps !== null &&
-  (route !== "direct" || !Number.isInteger(directFps) || directFps < 1 || directFps > 30)
+  (route !== "direct" || !Number.isInteger(directFps) || directFps < 1 || directFps > 60)
 ) {
-  throw new Error("PREVIEW_DIRECT_FPS requires direct mode and an integer from 1 to 30");
+  throw new Error("PREVIEW_DIRECT_FPS requires direct mode and an integer from 1 to 60");
 }
 let udp;
 const browser = await chromium.launch({ channel: "chrome" });
@@ -75,7 +75,7 @@ try {
   const cdp = await page.context().newCDPSession(page);
   const mediaResponses = new Set();
   let httpMediaRequests = 0;
-  const inputAcks = { ok: 0, failed: 0 };
+  const relayInputAcks = { ok: 0, failed: 0 };
   const requestedJpegMaxFps = [];
   page.on("websocket", (socket) => {
     socket.on("framesent", ({ payload }) => {
@@ -94,7 +94,7 @@ try {
       if (typeof payload !== "string" || !payload.includes('"device_preview_input_ack"')) return;
       const message = JSON.parse(payload);
       if (message.type === "device_preview_input_ack")
-        inputAcks[message.success ? "ok" : "failed"]++;
+        relayInputAcks[message.success ? "ok" : "failed"]++;
     });
   });
   let mediaBytes = 0;
@@ -124,6 +124,7 @@ try {
       const state = (window.previewBench = {
         draws: [],
         mediaChannels: [],
+        directInputAcks: { ok: 0, failed: 0 },
         rtcBytes: 0,
         changes: [],
         sampleMarker: false,
@@ -155,7 +156,15 @@ try {
         const create = RTCPeerConnection.prototype.createDataChannel;
         RTCPeerConnection.prototype.createDataChannel = function (label, init) {
           const channel = create.call(this, label, init);
-          if (label.startsWith("device-preview-v1:")) {
+          if (label.startsWith("device-preview-input-v1:")) {
+            channel.addEventListener("message", ({ data }) => {
+              if (typeof data !== "string") return;
+              const ack = JSON.parse(data);
+              if (ack.type === "device_preview_input_ack")
+                state.directInputAcks[ack.success ? "ok" : "failed"]++;
+            });
+          }
+          if (label.startsWith("device-preview-v2:")) {
             state.mediaChannels.push(channel);
             channel.addEventListener("message", ({ data }) => {
               if (data instanceof ArrayBuffer) {
@@ -457,6 +466,7 @@ try {
       lossAt,
     );
   }
+  const directInputAcks = await page.evaluate(() => window.previewBench.directInputAcks);
   console.log(
     JSON.stringify({
       route,
@@ -475,7 +485,12 @@ try {
       relayBytes,
       directBytes,
       tapMs,
-      inputAcks,
+      inputAcks: {
+        ok: relayInputAcks.ok + directInputAcks.ok,
+        failed: relayInputAcks.failed + directInputAcks.failed,
+      },
+      directInputAcks,
+      relayInputAcks,
       tapMedianMs: percentile(tapMs.filter(Number.isFinite), 0.5),
       recoveryMs,
       httpMediaRequests,

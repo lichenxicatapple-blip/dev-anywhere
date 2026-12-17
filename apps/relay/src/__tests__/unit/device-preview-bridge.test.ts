@@ -717,104 +717,147 @@ describe("DevicePreviewBridge backpressure", () => {
     }
   });
 
-  it.each([
-    { setup: false, deadline: 50 },
-    { setup: true, deadline: 210_000 },
-  ])("bounds the first JPEG frame (setup=$setup)", async ({ setup, deadline }) => {
-    vi.useFakeTimers();
-    try {
-      const bridge = new DevicePreviewBridge({
-        registry: new RelayRegistry(),
-        logger,
-        firstFrameTimeoutMs: 50,
-      });
-      const proxyWs = {
-        readyState: WebSocket.OPEN,
-        send: vi.fn(),
-      } as unknown as WebSocket;
-      const response = new EventEmitter() as EventEmitter & {
-        status: ReturnType<typeof vi.fn>;
-        setHeader: ReturnType<typeof vi.fn>;
-        flushHeaders: ReturnType<typeof vi.fn>;
-        destroy: ReturnType<typeof vi.fn>;
-      };
-      response.status = vi.fn();
-      response.setHeader = vi.fn();
-      response.flushHeaders = vi.fn();
-      response.destroy = vi.fn();
-      const lease = {
-        leaseId: "lease-no-first-frame",
-        clientId: "client-1",
-        clientWs: { readyState: WebSocket.CLOSED } as unknown as WebSocket,
-        proxyId: "p1",
-        bindingId: "binding-1",
-        proxyWs,
-        previewId: "preview-1",
-        controller: false,
-        streamId: "stream-no-first-frame",
-        lastInputSeq: -1,
-        rateWindowStartedAt: 0,
-        inputCount: 0,
-        outstandingInputSeqs: new Set<number>(),
-      };
-      const stream: TestStream = {
-        streamId: "stream-no-first-frame",
-        lease,
-        transport: {
-          ws: { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket,
+  it.each(
+    [
+      { setup: false, deadline: 50, ack: "none" },
+      { setup: true, deadline: 210_000, ack: "none" },
+      { setup: false, deadline: 50, ack: "before" },
+      { setup: true, deadline: 210_000, ack: "after" },
+    ].flatMap((params) =>
+      (["jpeg", "h264_annex_b"] as const).map((format) => ({ ...params, format })),
+    ),
+  )(
+    "bounds the first $format frame (setup=$setup, direct ACK=$ack)",
+    async ({ setup, deadline, ack, format }) => {
+      vi.useFakeTimers();
+      try {
+        const registry = new RelayRegistry();
+        const bridge = new DevicePreviewBridge({
+          registry,
+          logger,
+          firstFrameTimeoutMs: 50,
+        });
+        const proxyWs = {
+          readyState: WebSocket.OPEN,
+          send: vi.fn(),
+        } as unknown as WebSocket;
+        const response = new EventEmitter() as EventEmitter & {
+          status: ReturnType<typeof vi.fn>;
+          setHeader: ReturnType<typeof vi.fn>;
+          flushHeaders: ReturnType<typeof vi.fn>;
+          destroy: ReturnType<typeof vi.fn>;
+        };
+        response.status = vi.fn();
+        response.setHeader = vi.fn();
+        response.flushHeaders = vi.fn();
+        response.destroy = vi.fn();
+        const clientWs = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket;
+        registry.registerProxy("p1", proxyWs, "0.18.5");
+        bridge.registerProxyConnection("p1", proxyWs);
+        const bindingId = registry.bindClientById("client-1", "p1", clientWs)!;
+        const lease = {
+          leaseId: "lease-no-first-frame",
+          clientId: "client-1",
+          clientWs,
+          directPeerId: "hot",
+          grantEpoch: 1,
           proxyId: "p1",
-          connectionId: "connection-1",
-        },
-        res: response as unknown as Response,
-        state: "starting",
-        startTimer: setTimeout(() => undefined, 60_000),
-        firstFrameTimer: null,
-        headersSent: false,
-        finished: false,
-        paused: false,
-        requestedFormat: "jpeg",
-        h264SyncState: "awaiting_configuration",
-        h264DroppedWhilePaused: false,
-        lastFrameSequence: null,
-      };
-      const internals = bridge as unknown as DevicePreviewBridgeInternals;
-      internals.streams.set(stream.streamId, stream);
-      internals.leases.set(lease.leaseId, lease);
+          bindingId,
+          proxyWs,
+          previewId: "preview-1",
+          controller: false,
+          streamId: "stream-no-first-frame",
+          lastInputSeq: -1,
+          rateWindowStartedAt: 0,
+          inputCount: 0,
+          outstandingInputSeqs: new Set<number>(),
+        };
+        const stream: TestStream = {
+          streamId: "stream-no-first-frame",
+          lease,
+          transport: {
+            ws: { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket,
+            proxyId: "p1",
+            connectionId: "connection-1",
+          },
+          res: response as unknown as Response,
+          state: "starting",
+          startTimer: setTimeout(() => undefined, 60_000),
+          firstFrameTimer: null,
+          headersSent: false,
+          finished: false,
+          paused: false,
+          requestedFormat: format,
+          h264SyncState: "awaiting_configuration",
+          h264DroppedWhilePaused: false,
+          lastFrameSequence: null,
+        };
+        const internals = bridge as unknown as DevicePreviewBridgeInternals;
+        internals.streams.set(stream.streamId, stream);
+        internals.leases.set(lease.leaseId, lease);
 
-      internals.handleStreamStartResponse("p1", {
-        type: "device_preview_stream_start_response",
-        streamId: stream.streamId,
-        leaseId: lease.leaseId,
-        previewId: lease.previewId,
-        success: true,
-        format: "jpeg",
-        ...(setup ? { preparingTool: true as const } : {}),
-      });
-      expect(stream.firstFrameTimer).not.toBeNull();
+        const confirm = (peerId = "hot") =>
+          bridge.handleProxyControl(
+            "p1",
+            proxyWs,
+            {
+              type: "device_preview_direct_started",
+              sequence: 0,
+              streamId: stream.streamId,
+              leaseId: lease.leaseId,
+              peerId,
+            },
+            "",
+          );
+        confirm("wrong");
+        if (ack === "before") confirm();
+        internals.handleStreamStartResponse("p1", {
+          type: "device_preview_stream_start_response",
+          streamId: stream.streamId,
+          leaseId: lease.leaseId,
+          previewId: lease.previewId,
+          success: true,
+          format,
+          ...(setup ? { preparingTool: true as const } : {}),
+        });
+        if (ack !== "before") expect(stream.firstFrameTimer).not.toBeNull();
+        if (ack !== "none") {
+          confirm();
+          confirm();
+          expect(stream.firstFrameTimer).toBeNull();
+          await vi.advanceTimersByTimeAsync(deadline + 1);
+          expect(internals.streams.get(stream.streamId)).toBe(stream);
+          expect(response.destroy).not.toHaveBeenCalled();
+          internals.streams.clear();
+          internals.leases.clear();
+          bridge.dispose();
+          return;
+        }
 
-      await vi.advanceTimersByTimeAsync(deadline - 1);
-      expect(internals.streams.get(stream.streamId)).toBe(stream);
-      await vi.advanceTimersByTimeAsync(1);
+        await vi.advanceTimersByTimeAsync(deadline - 1);
+        expect(internals.streams.get(stream.streamId)).toBe(stream);
+        await vi.advanceTimersByTimeAsync(1);
 
-      expect(internals.streams.has(stream.streamId)).toBe(false);
-      expect(internals.leases.has(lease.leaseId)).toBe(false);
-      expect(response.destroy).toHaveBeenCalledWith(new Error("等待设备画面首帧超时"));
-      expect(
-        vi
-          .mocked(proxyWs.send)
-          .mock.calls.map(([raw]) => JSON.parse(String(raw)))
-          .some(
-            (message) =>
-              message.type === "device_preview_stream_stop" &&
-              message.streamId === stream.streamId &&
-              message.reason === "stream_error",
-          ),
-      ).toBe(true);
-      bridge.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        expect(internals.streams.has(stream.streamId)).toBe(false);
+        expect(internals.leases.has(lease.leaseId)).toBe(false);
+        expect(response.destroy).toHaveBeenCalledWith(new Error("等待设备画面首帧超时"));
+        expect(
+          vi
+            .mocked(proxyWs.send)
+            .mock.calls.map(([raw]) => JSON.parse(String(raw)))
+            .some(
+              (message) =>
+                message.type === "device_preview_stream_stop" &&
+                message.streamId === stream.streamId &&
+                message.reason === "stream_error",
+            ),
+        ).toBe(true);
+        bridge.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("accepts a backpressured JPEG as the first frame and clears its startup deadline", async () => {
     vi.useFakeTimers();

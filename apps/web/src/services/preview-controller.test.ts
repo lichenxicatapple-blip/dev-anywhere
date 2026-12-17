@@ -133,6 +133,7 @@ function createFakeRelay(initialScope: PreviewScope) {
         leaseId: "lease-1",
         expiresAt: 1_000,
         controlMode: "controller",
+        grantEpoch: 1,
       }),
     ),
     sendDevicePreviewInput: vi.fn<PreviewControllerRelay["sendDevicePreviewInput"]>(
@@ -143,7 +144,7 @@ function createFakeRelay(initialScope: PreviewScope) {
       }),
     ),
     claimDevicePreviewControl: vi.fn<PreviewControllerRelay["claimDevicePreviewControl"]>(
-      async () => ({ success: true, controlMode: "controller" }),
+      async () => ({ success: true, controlMode: "controller", grantEpoch: 1 }),
     ),
     createDevicePreview: vi.fn<PreviewControllerRelay["createDevicePreview"]>(
       async (_scope, _targetId, options) => ({
@@ -2041,7 +2042,7 @@ describe("PreviewController scoped capability, target, and inspection wrappers",
       inputSeq: number;
       success: true;
     }>();
-    const claimResult = deferred<{ success: true; controlMode: "controller" }>();
+    const claimResult = deferred<{ success: true; controlMode: "controller"; grantEpoch: 1 }>();
     fake.api.sendDevicePreviewInput.mockReturnValue(inputResult.promise);
     fake.api.claimDevicePreviewControl.mockReturnValue(claimResult.promise);
 
@@ -2057,7 +2058,7 @@ describe("PreviewController scoped capability, target, and inspection wrappers",
     expect(claimSignal?.aborted).toBe(true);
 
     inputResult.resolve({ leaseId: "lease-1", inputSeq: 2, success: true });
-    claimResult.resolve({ success: true, controlMode: "controller" });
+    claimResult.resolve({ success: true, controlMode: "controller", grantEpoch: 1 });
     await expect(input).rejects.toMatchObject({ name: "AbortError" });
     await expect(claim).rejects.toMatchObject({ name: "AbortError" });
   });

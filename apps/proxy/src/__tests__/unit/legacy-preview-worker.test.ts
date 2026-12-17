@@ -5,11 +5,18 @@ import { join } from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import type { DevicePreviewSummary, PreviewSummary } from "@dev-anywhere/shared";
 import {
+  PREVIEW_WORKER_PROTOCOL_VERSION,
   readPreviewWorkerMessages,
   writePreviewWorkerMessage,
 } from "#src/ipc/preview-worker-protocol.js";
 import { tryAcquireFileLock } from "#src/common/file-lock.js";
-import { localIpcEndpointPath } from "#src/common/paths.js";
+import {
+  PREVIOUS_PREVIEW_WORKERS,
+  PREVIEW_WORKER_SOCK,
+  PREVIEW_WORKER_LOCK,
+  DEVICE_PREVIEW_HANDOFF_PATH,
+  localIpcEndpointPath,
+} from "#src/common/paths.js";
 import {
   DevicePreviewHandoffStore,
   LegacyPreviewWorker,
@@ -40,6 +47,20 @@ const web: PreviewSummary = {
 const scope = { proxyId: "p", bindingId: "b" };
 
 describe("legacy preview worker handoff", () => {
+  it("reserves hello v2 and an independent checkpoint for preview4, probing preview3 first", () => {
+    expect(PREVIEW_WORKER_PROTOCOL_VERSION).toBe(2);
+    expect(PREVIEW_WORKER_LOCK).toMatch(/preview4\.lock$/u);
+    expect(DEVICE_PREVIEW_HANDOFF_PATH).toMatch(/device-preview-handoff-4\.json$/u);
+    expect(PREVIOUS_PREVIEW_WORKERS[0]).toMatchObject({
+      lockPath: expect.stringMatching(/preview3\.lock$/u),
+      checkpoint: expect.stringMatching(/device-preview-handoff-3\.json$/u),
+    });
+    expect(
+      new Set([PREVIEW_WORKER_SOCK, ...PREVIOUS_PREVIEW_WORKERS.map((worker) => worker.endpoint)])
+        .size,
+    ).toBe(4);
+  });
+
   it("recovers a retired generation's checkpoint once and keeps newer device metadata", async () => {
     const root = await mkdtemp(join(tmpdir(), "da-checkpoint-"));
     try {
@@ -68,9 +89,9 @@ describe("legacy preview worker handoff", () => {
 
   it("checkpoints device identities before releasing them, keeps the Web owner, then retires it when drained", async () => {
     const root = await mkdtemp(join(tmpdir(), "da-handoff-"));
-    const endpoint = localIpcEndpointPath(join(root, "old.sock"));
-    const lockPath = join(root, "old.lock");
-    const storePath = join(root, "identities.json");
+    const endpoint = localIpcEndpointPath(join(root, "preview3.sock"));
+    const lockPath = join(root, "preview3.lock");
+    const storePath = join(root, "device-preview-handoff-4.json");
     const lock = tryAcquireFileLock(lockPath)!;
     const devices = [device];
     const sites = [web];
@@ -86,6 +107,7 @@ describe("legacy preview worker handoff", () => {
         socket,
         (envelope) => {
           if (envelope.type === "serve_preview_hello") {
+            expect(envelope.protocolVersion).toBe(1);
             writePreviewWorkerMessage(socket, {
               type: "preview_worker_hello",
               protocolVersion: 1,

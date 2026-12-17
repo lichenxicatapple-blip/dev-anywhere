@@ -1,12 +1,15 @@
 import type { DevicePreviewHttpH264Packet } from "./device-preview-stream";
 
 const MAX_DECODE_QUEUE = 6;
+const MAX_PENDING_BYTES = 2 * 1024 * 1024;
+const MAX_PENDING_AGE_MS = 150;
 const DEFAULT_FRAME_DURATION_MS = 1000 / 30;
 
 interface PlayerOptions {
   onSize: (size: { width: number; height: number }) => void;
   onStart: () => void;
   onError: (error: Error) => void;
+  onResyncRequired?: (error: Error) => void;
 }
 
 function annexBCodec(data: Uint8Array): string | null {
@@ -35,6 +38,7 @@ export class DevicePreviewWebCodecsPlayer {
   private parameterSets: Uint8Array | null = null;
   private decoder: VideoDecoder | null = null;
   private nextTimestamp = 0;
+  private readonly queued: { bytes: number; at: number }[] = [];
   private started = false;
   private destroyed = false;
   private readonly context: CanvasRenderingContext2D;
@@ -44,7 +48,7 @@ export class DevicePreviewWebCodecsPlayer {
     private readonly options: PlayerOptions,
   ) {
     const context = canvas.getContext("2d", { alpha: false });
-    if (!context) throw new Error("Could not initialize the Android preview canvas");
+    if (!context) throw new Error("Could not initialize the preview canvas");
     this.context = context;
   }
 
@@ -52,16 +56,38 @@ export class DevicePreviewWebCodecsPlayer {
     if (this.destroyed) return;
     try {
       if (packet.kind === "configuration") {
+        // idb repeats the SPS/PPS on periodic IDRs. Keep the live decoder
+        // (and its last painted picture) until the parameters actually change.
+        if (
+          this.parameterSets?.length === packet.data.length &&
+          packet.data.every((byte, index) => byte === this.parameterSets![index])
+        )
+          return;
         this.resetDecoder();
         this.codec = annexBCodec(packet.data);
-        if (!this.codec) throw new Error("Android preview is missing H.264 sequence parameters");
+        if (!this.codec) throw new Error("Preview is missing H.264 sequence parameters");
         this.parameterSets = packet.data;
         return;
       }
       if (!this.codec || !this.parameterSets) return;
-      if (this.decoder && this.decoder.decodeQueueSize >= MAX_DECODE_QUEUE) {
+      const pending = this.decoder?.decodeQueueSize ?? 0;
+      // WebCodecs dequeues in decode order. Keep only metadata for compressed
+      // packets the decoder hasn't consumed yet, never their backing buffers.
+      if (this.queued.length > pending) this.queued.splice(0, this.queued.length - pending);
+      const oldest = this.queued[0];
+      if (
+        pending >= MAX_DECODE_QUEUE ||
+        (oldest &&
+          (performance.now() - oldest.at >= MAX_PENDING_AGE_MS ||
+            this.queued.reduce((sum, item) => sum + item.bytes, packet.data.byteLength) >
+              MAX_PENDING_BYTES))
+      ) {
         // Delta frames depend on earlier packets. Skip to the next IDR after discarding the queue.
         this.resetDecoder();
+        if (!packet.keyframe) {
+          this.options.onResyncRequired?.(new Error("H.264 decode queue overflowed"));
+          return;
+        }
       }
       if (!this.decoder && !packet.keyframe) return;
       const decoder = this.decoder ?? this.createDecoder(this.codec);
@@ -81,6 +107,7 @@ export class DevicePreviewWebCodecsPlayer {
           data,
         }),
       );
+      this.queued.push({ bytes: data.byteLength, at: performance.now() });
       this.nextTimestamp += duration;
     } catch (error) {
       this.fail(error);
@@ -137,6 +164,7 @@ export class DevicePreviewWebCodecsPlayer {
   private resetDecoder(): void {
     const decoder = this.decoder;
     this.decoder = null;
+    this.queued.length = 0;
     if (decoder && decoder.state !== "closed") decoder.close();
   }
 

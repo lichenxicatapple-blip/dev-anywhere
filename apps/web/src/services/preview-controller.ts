@@ -590,7 +590,7 @@ export class PreviewController {
   }
 
   async sendDevicePreviewInput(
-    access: Pick<ActiveDevicePreviewStreamAccess, "scope" | "leaseId" | "signal">,
+    access: Pick<ActiveDevicePreviewStreamAccess, "scope" | "leaseId" | "signal" | "grantEpoch">,
     input: DevicePreviewInput,
     options: PreviewQueryRequestOptions = {},
   ): Promise<Awaited<ReturnType<PreviewControllerRelay["sendDevicePreviewInput"]>> | null> {
@@ -601,6 +601,7 @@ export class PreviewController {
     const signal = this.querySignal(active, accessSignal);
     signal.throwIfAborted();
     const result = await active.relay.sendDevicePreviewInput(active.scope, access.leaseId, input, {
+      grantEpoch: access.grantEpoch,
       timeoutMs: options.timeoutMs,
       signal,
     });

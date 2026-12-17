@@ -287,18 +287,26 @@ export class RelayDevicePreviewHandlers {
   }
 
   onInputRevoke(msg: ControlMessage<"device_preview_input_revoke">): void {
-    this.options.manager.revokeInput(msg.leaseId);
+    this.options.manager.revokeInput(msg.leaseId, msg);
+  }
+
+  async onInputGrant(msg: ControlMessage<"device_preview_input_grant">): Promise<void> {
+    const success = await this.options.manager.grantInput(msg);
+    this.options.relaySend(
+      serializeControl({ ...msg, type: "device_preview_input_grant_ack", success }),
+    );
   }
 
   async onInput(msg: ControlMessage<"device_preview_input">): Promise<void> {
     try {
-      await this.options.manager.sendInput(msg.leaseId, msg.inputSeq, msg.input);
+      await this.options.manager.sendInput(msg.leaseId, msg.grantEpoch, msg.inputSeq, msg.input);
       this.options.relaySend(
         serializeControl({
           type: "device_preview_input_ack",
           scope: msg.scope,
           leaseId: msg.leaseId,
           inputSeq: msg.inputSeq,
+          grantEpoch: msg.grantEpoch,
           success: true,
         }),
       );
@@ -309,6 +317,7 @@ export class RelayDevicePreviewHandlers {
           scope: msg.scope,
           leaseId: msg.leaseId,
           inputSeq: msg.inputSeq,
+          grantEpoch: msg.grantEpoch,
           success: false,
           ...requestError(error),
         }),

@@ -88,12 +88,21 @@ interface ControlLease {
   proxyWs: WebSocket;
   previewId: string;
   controller: boolean;
+  grantEpoch: number;
+  directPeerId?: string;
   streamId?: string;
   token?: string;
   lastInputSeq: number;
   rateWindowStartedAt: number;
   inputCount: number;
   outstandingInputSeqs: Set<number>;
+}
+
+interface ControlClaim {
+  lease: ControlLease;
+  request: ControlMessage<"device_preview_control_claim_request">;
+  grant?: ControlMessage<"device_preview_input_grant">;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 interface StreamToken {
@@ -127,6 +136,7 @@ interface ActiveStream {
   res: Response;
   state: "starting" | "streaming";
   startTimer: ReturnType<typeof setTimeout>;
+  directStarted?: boolean;
   firstFrameTimer: ReturnType<typeof setTimeout> | null;
   headersSent: boolean;
   finished: boolean;
@@ -199,6 +209,8 @@ export class DevicePreviewBridge {
   private readonly transports = new Map<string, StreamTransport>();
   private readonly tokens = new Map<string, StreamToken>();
   private readonly leases = new Map<string, ControlLease>();
+  private nextGrantEpoch = 0;
+  private readonly claims = new Map<string, ControlClaim[]>();
   private readonly controllerByPreview = new Map<string, string>();
   private readonly streams = new Map<string, ActiveStream>();
   private readonly tokenTtlMs: number;
@@ -402,6 +414,12 @@ export class DevicePreviewBridge {
       case "device_preview_stream_url_request":
         this.issueStreamUrl(socket, message);
         return true;
+      case "device_preview_quality":
+      case "device_preview_direct_attach":
+      case "device_preview_direct_detach":
+      case "device_preview_input_release":
+        this.forwardLeaseCommand(socket, message);
+        return true;
       case "device_preview_frame_ack":
         this.acknowledgeJpeg(socket, message);
         return true;
@@ -428,6 +446,30 @@ export class DevicePreviewBridge {
       return true;
     }
     switch (message.type) {
+      case "device_preview_input_grant_ack":
+        this.finishClaim(proxyId, message);
+        return true;
+      case "device_preview_direct_started": {
+        const stream = this.streams.get(message.streamId);
+        if (
+          stream &&
+          stream.lease.proxyId === proxyId &&
+          stream.lease.leaseId === message.leaseId &&
+          stream.lease.directPeerId === message.peerId &&
+          this.clientLeaseStillValid(stream.lease) &&
+          !stream.directStarted
+        ) {
+          stream.directStarted = true;
+          this.clearFirstFrameTimer(stream);
+          // The media WS and main WS are independent. A later fallback GOP
+          // can beat this ACK to Relay and must not lose its configuration.
+          if (stream.lastFrameSequence === null || stream.lastFrameSequence < message.sequence) {
+            stream.lastFrameSequence = message.sequence;
+            this.resetStandby(stream);
+          }
+        }
+        return true;
+      }
       case "device_preview_stream_start_response":
         this.handleStreamStartResponse(proxyId, message);
         return true;
@@ -546,8 +588,12 @@ export class DevicePreviewBridge {
       leaseId: lease.leaseId,
       previewId: lease.previewId,
       format: profile.format,
+      quality: profile.quality ?? "auto",
+      grantEpoch: lease.grantEpoch,
+      controlMode: lease.controller ? "controller" : "view_only",
       ...(transport.supportsDirectPreview && {
         clientId: lease.clientId,
+        directPeerId: lease.directPeerId,
         scope: { proxyId: lease.proxyId, bindingId: lease.bindingId },
       }),
       ...(profile.format === "jpeg" && profile.maxFps !== undefined
@@ -596,6 +642,8 @@ export class DevicePreviewBridge {
     if (this.disposed) return;
     this.disposed = true;
     this.routes.dispose();
+    for (const queue of this.claims.values()) for (const claim of queue) clearTimeout(claim.timer);
+    this.claims.clear();
     for (const stream of [...this.streams.values()]) {
       this.finishStream(stream, "relay_shutdown", true, "Relay 正在停止");
     }
@@ -938,7 +986,7 @@ export class DevicePreviewBridge {
       return;
     }
     const key = previewKey(proxyId, message.previewId);
-    const controller = !this.controllerByPreview.has(key);
+    const controller = !this.controllerByPreview.has(key) && !this.claims.has(key);
     const lease: ControlLease = {
       leaseId,
       clientId: clientWs.clientId,
@@ -948,6 +996,17 @@ export class DevicePreviewBridge {
       proxyWs,
       previewId: message.previewId,
       controller,
+      grantEpoch: ++this.nextGrantEpoch,
+      directPeerId:
+        transport.supportsDirectPreview &&
+        message.directPeerId &&
+        this.options.registry.filePeers.canAttachPreview(
+          clientWs,
+          message.scope,
+          message.directPeerId,
+        )
+          ? message.directPeerId
+          : undefined,
       lastInputSeq: -1,
       rateWindowStartedAt: this.now(),
       inputCount: 0,
@@ -982,6 +1041,8 @@ export class DevicePreviewBridge {
         leaseId,
         expiresAt,
         controlMode: controller ? "controller" : "view_only",
+        grantEpoch: lease.grantEpoch,
+        directPeerId: lease.directPeerId,
       }),
       "device_preview_stream_url_response",
       () => this.leases.get(lease.leaseId) === lease && this.clientLeaseStillValid(lease),
@@ -1006,6 +1067,7 @@ export class DevicePreviewBridge {
           scope: message.scope,
           leaseId: message.leaseId,
           inputSeq: message.inputSeq,
+          grantEpoch: message.grantEpoch,
           success: false,
           error,
           errorCode,
@@ -1023,6 +1085,7 @@ export class DevicePreviewBridge {
         lease.clientWs === clientWs &&
         this.leases.get(lease.leaseId) === lease &&
         lease.controller &&
+        message.grantEpoch === lease.grantEpoch &&
         streamId !== undefined &&
         this.streams.get(streamId)?.lease === lease &&
         lease.outstandingInputSeqs.has(message.inputSeq) &&
@@ -1033,6 +1096,9 @@ export class DevicePreviewBridge {
       !lease ||
       lease.clientWs !== clientWs ||
       !lease.controller ||
+      lease.grantEpoch !== message.grantEpoch ||
+      lease.proxyId !== message.scope.proxyId ||
+      lease.bindingId !== message.scope.bindingId ||
       !lease.streamId ||
       this.streams.get(lease.streamId)?.lease !== lease ||
       !this.clientLeaseStillValid(lease)
@@ -1063,111 +1129,230 @@ export class DevicePreviewBridge {
     this.sendProxy(lease.proxyWs, serializeControl(message), message.type, inputStillAuthorized);
   }
 
-  private claimControl(
-    clientWs: ClientSocket,
-    message: ControlMessage<"device_preview_control_claim_request">,
+  /** Both a hot and a late direct attachment share the single-use HTTP lease. */
+  private forwardLeaseCommand(
+    client: ClientSocket,
+    message: ControlMessage<
+      | "device_preview_direct_attach"
+      | "device_preview_direct_detach"
+      | "device_preview_quality"
+      | "device_preview_input_release"
+    >,
   ): void {
-    const requestBindingStillCurrent = (): boolean =>
-      this.options.registry.isCurrentClientBinding(clientWs.clientId, clientWs, message.scope);
     const lease = this.leases.get(message.leaseId);
     if (
       !lease ||
-      lease.clientWs !== clientWs ||
-      !lease.streamId ||
-      !this.streams.has(lease.streamId) ||
+      lease.clientWs !== client ||
+      lease.proxyId !== message.scope.proxyId ||
+      lease.bindingId !== message.scope.bindingId ||
       !this.clientLeaseStillValid(lease)
-    ) {
-      this.sendClient(
-        clientWs,
-        serializeControl({
-          type: "device_preview_control_claim_response",
-          requestId: message.requestId,
-          scope: message.scope,
-          leaseId: message.leaseId,
-          success: false,
-          error: "设备画面已失效",
-          errorCode: ControlErrorCode.CONTROL_LEASE_INVALID,
-        }),
-        "device_preview_control_claim_response",
-        requestBindingStillCurrent,
-      );
+    )
       return;
-    }
-
-    const key = previewKey(lease.proxyId, lease.previewId);
-    const oldControllerId = this.controllerByPreview.get(key);
-    if (oldControllerId && oldControllerId !== lease.leaseId) {
-      const old = this.leases.get(oldControllerId);
-      if (old) {
-        const revokeSent = this.sendProxyInternal(
-          old.proxyWs,
-          serializeControl({
-            type: "device_preview_input_revoke",
-            leaseId: old.leaseId,
-            reason: "control_taken_over",
-          }),
-        );
-        if (!revokeSent) {
-          this.sendClient(
-            clientWs,
-            serializeControl({
-              type: "device_preview_control_claim_response",
-              requestId: message.requestId,
-              scope: message.scope,
-              leaseId: message.leaseId,
-              success: false,
-              error: "开发机连接已断开",
-              errorCode: ControlErrorCode.PROXY_OFFLINE,
-            }),
-            "device_preview_control_claim_response",
-            requestBindingStillCurrent,
-          );
-          return;
-        }
-        old.controller = false;
-        old.rateWindowStartedAt = this.now();
-        old.inputCount = 0;
-        for (const inputSeq of old.outstandingInputSeqs) {
-          this.sendClient(
-            old.clientWs,
-            serializeControl({
-              type: "device_preview_input_ack",
-              scope: { proxyId: old.proxyId, bindingId: old.bindingId },
-              leaseId: old.leaseId,
-              inputSeq,
-              success: false,
-              error: "设备控制权已被其他客户端接管",
-              errorCode: ControlErrorCode.CONTROL_LEASE_INVALID,
-            }),
-            "device_preview_input_ack",
-            () =>
-              this.leases.get(old.leaseId) === old &&
-              !old.controller &&
-              this.clientBindingStillMatches(old),
-          );
-        }
-        old.outstandingInputSeqs.clear();
-        this.sendControlRevoked(old, "taken_over");
+    const stream = lease.streamId ? this.streams.get(lease.streamId) : undefined;
+    if (message.type === "device_preview_input_release") {
+      if (!stream || !lease.controller || message.grantEpoch !== lease.grantEpoch) return;
+      lease.lastInputSeq = Math.max(lease.lastInputSeq, message.inputSeq);
+    } else if (message.type === "device_preview_quality") {
+      if (!stream) {
+        const token = lease.token && this.tokens.get(lease.token);
+        if (token) token.profile = { ...token.profile, quality: message.quality };
+        return;
       }
+    } else {
+      if (!this.transports.get(lease.proxyId)?.supportsDirectPreview) return;
+      if (message.type === "device_preview_direct_detach") {
+        if (lease.directPeerId !== message.peerId) return;
+        lease.directPeerId = undefined;
+      } else {
+        if (
+          lease.directPeerId === message.peerId ||
+          !this.options.registry.filePeers.canAttachPreview(client, message.scope, message.peerId)
+        )
+          return;
+        lease.directPeerId = message.peerId;
+      }
+      // A channel can close while the HTTP request is still in transit.
+      if (!stream) return;
+      stream.directStarted = false;
     }
-    lease.controller = true;
-    this.controllerByPreview.set(key, lease.leaseId);
+    this.sendProxyInternal(lease.proxyWs, serializeControl(message));
+  }
+
+  private resetStandby(stream: ActiveStream): void {
+    stream.bufferedStartingFrame = undefined;
+    stream.bufferedStartingH264 = undefined;
+    stream.h264SyncState = "awaiting_configuration";
+    stream.h264DroppedWhilePaused = false;
+    if (stream.jpegFeedback) {
+      clearTimeout(stream.jpegFeedback.timer);
+      stream.jpegFeedback = { inFlight: [] };
+    }
+    // An old HTTP drain must not expire a live direct stream. If it is
+    // needed again res.write will re-establish real downstream pressure.
+    if (stream.paused) {
+      clearTimeout(stream.drainTimer);
+      if (stream.drainListener) stream.res.removeListener("drain", stream.drainListener);
+      stream.drainListener = undefined;
+      stream.drainTimer = undefined;
+      stream.paused = false;
+      this.sendFlow(stream, false, false);
+    }
+  }
+
+  private claimControl(
+    client: ClientSocket,
+    message: ControlMessage<"device_preview_control_claim_request">,
+  ): void {
+    const lease = this.leases.get(message.leaseId);
+    if (
+      !lease ||
+      lease.clientWs !== client ||
+      !lease.streamId ||
+      this.streams.get(lease.streamId)?.state !== "streaming" ||
+      lease.bindingId !== message.scope.bindingId ||
+      lease.proxyId !== message.scope.proxyId ||
+      !this.clientLeaseStillValid(lease)
+    )
+      return this.rejectClaim(client, message);
+    const key = previewKey(lease.proxyId, lease.previewId);
+    const queue = this.claims.get(key) ?? [];
+    // At most one pending claim per live lease. No overlapping grant RPCs.
+    if (queue.some((claim) => claim.lease === lease)) return this.rejectClaim(client, message);
+    queue.push({ lease, request: message });
+    this.claims.set(key, queue);
+    if (queue.length === 1) this.startClaim(key);
+  }
+
+  private rejectClaim(
+    client: ClientSocket,
+    request: ControlMessage<"device_preview_control_claim_request">,
+  ) {
     this.sendClient(
-      clientWs,
+      client,
       serializeControl({
+        ...request,
         type: "device_preview_control_claim_response",
-        requestId: message.requestId,
-        scope: message.scope,
-        leaseId: lease.leaseId,
-        success: true,
-        controlMode: "controller",
+        success: false,
+        error: "无法取得设备控制权",
+        errorCode: ControlErrorCode.CONTROL_LEASE_INVALID,
       }),
       "device_preview_control_claim_response",
-      () =>
-        this.leases.get(lease.leaseId) === lease &&
-        lease.controller &&
-        this.clientLeaseStillValid(lease),
+      () => this.options.registry.isCurrentClientBinding(client.clientId, client, request.scope),
     );
+  }
+
+  private startClaim(key: string): void {
+    const claim = this.claims.get(key)?.[0];
+    if (!claim || claim.grant) return;
+    const { lease } = claim;
+    if (!lease.streamId || !this.clientLeaseStillValid(lease))
+      return this.settleClaim(key, claim, false);
+    if (lease.controller) return this.settleClaim(key, claim, true);
+    const grant: ControlMessage<"device_preview_input_grant"> = {
+      type: "device_preview_input_grant",
+      streamId: lease.streamId,
+      leaseId: lease.leaseId,
+      grantEpoch: ++this.nextGrantEpoch,
+      previewId: lease.previewId,
+    };
+    claim.grant = grant;
+    const oldId = this.controllerByPreview.get(key);
+    const old = oldId && this.leases.get(oldId);
+    // Fence public input before issuing the worker's atomic switch. Roll
+    // back only a synchronous refusal, never an ambiguous grant timeout.
+    if (old) old.controller = false;
+    if (!this.sendProxyInternal(lease.proxyWs, serializeControl(grant))) {
+      if (old) old.controller = true;
+      return this.settleClaim(key, claim, false);
+    }
+    this.controllerByPreview.delete(key);
+    if (old) {
+      for (const inputSeq of old.outstandingInputSeqs) {
+        this.sendClient(
+          old.clientWs,
+          serializeControl({
+            type: "device_preview_input_ack",
+            scope: { proxyId: old.proxyId, bindingId: old.bindingId },
+            leaseId: old.leaseId,
+            grantEpoch: old.grantEpoch,
+            inputSeq,
+            success: false,
+            error: "设备控制权已被其他客户端接管",
+            errorCode: ControlErrorCode.CONTROL_LEASE_INVALID,
+          }),
+          "device_preview_input_ack",
+          () => this.clientBindingStillMatches(old),
+        );
+      }
+      old.outstandingInputSeqs.clear();
+      this.sendControlRevoked(old, "taken_over");
+    }
+    claim.timer = setTimeout(() => {
+      if (this.claims.get(key)?.[0] !== claim) return;
+      this.sendProxyInternal(
+        lease.proxyWs,
+        serializeControl({
+          ...grant,
+          type: "device_preview_input_revoke",
+          reason: "control_taken_over",
+        }),
+      );
+      this.settleClaim(key, claim, false);
+    }, 3000);
+    claim.timer.unref?.();
+  }
+
+  private finishClaim(
+    proxyId: string,
+    ack: ControlMessage<"device_preview_input_grant_ack">,
+  ): void {
+    const key = previewKey(proxyId, ack.previewId);
+    const claim = this.claims.get(key)?.[0];
+    if (
+      !claim?.grant ||
+      claim.grant.grantEpoch !== ack.grantEpoch ||
+      claim.grant.streamId !== ack.streamId ||
+      claim.grant.leaseId !== ack.leaseId
+    )
+      return;
+    this.settleClaim(key, claim, ack.success && this.clientLeaseStillValid(claim.lease));
+  }
+
+  private settleClaim(key: string, claim: ControlClaim, success: boolean) {
+    const queue = this.claims.get(key);
+    if (!queue || queue[0] !== claim) return;
+    const { lease, request, grant } = claim;
+    clearTimeout(claim.timer);
+    queue.shift();
+    if (!queue.length) this.claims.delete(key);
+    if (success) {
+      if (grant) {
+        lease.controller = true;
+        lease.grantEpoch = grant.grantEpoch;
+        lease.lastInputSeq = -1;
+        lease.inputCount = 0;
+        lease.rateWindowStartedAt = this.now();
+        this.controllerByPreview.set(key, lease.leaseId);
+      }
+      const epoch = lease.grantEpoch;
+      this.sendClient(
+        lease.clientWs,
+        serializeControl({
+          ...request,
+          type: "device_preview_control_claim_response",
+          success: true,
+          grantEpoch: epoch,
+          controlMode: "controller",
+        }),
+        "device_preview_control_claim_response",
+        () =>
+          lease.controller &&
+          lease.grantEpoch === epoch &&
+          this.leases.get(lease.leaseId) === lease &&
+          this.clientLeaseStillValid(lease),
+      );
+    } else this.rejectClaim(lease.clientWs, request);
+    if (queue.length) this.startClaim(key);
   }
 
   private handleStreamStartResponse(
@@ -1220,7 +1405,7 @@ export class DevicePreviewBridge {
       // nothing after its first renderable image. This deadline proves startup only. Ongoing
       // liveness comes from the Proxy stream WebSocket heartbeat and explicit capture completion,
       // not from visual changes on the device.
-      this.armFirstFrameTimer(stream, format === "jpeg" && message.preparingTool === true);
+      if (!stream.directStarted) this.armFirstFrameTimer(stream, message.preparingTool === true);
       const bufferedFrame = stream.bufferedStartingFrame;
       stream.bufferedStartingFrame = undefined;
       const bufferedH264 = stream.bufferedStartingH264;
@@ -1264,6 +1449,8 @@ export class DevicePreviewBridge {
     if (
       !lease ||
       lease.proxyId !== proxyId ||
+      message.grantEpoch !== lease.grantEpoch ||
+      !lease.controller ||
       !lease.outstandingInputSeqs.delete(message.inputSeq) ||
       lease.clientWs.readyState !== WebSocket.OPEN
     ) {
@@ -1277,6 +1464,7 @@ export class DevicePreviewBridge {
       return (
         this.leases.get(lease.leaseId) === lease &&
         lease.controller &&
+        message.grantEpoch === lease.grantEpoch &&
         this.clientLeaseStillValid(lease)
       );
     });
@@ -1651,6 +1839,16 @@ export class DevicePreviewBridge {
       lease.token = undefined;
     }
     const key = previewKey(lease.proxyId, lease.previewId);
+    const queue = this.claims.get(key);
+    if (queue) {
+      const index = queue.findIndex((claim) => claim.lease === lease);
+      if (index >= 0) {
+        const [removed] = queue.splice(index, 1);
+        clearTimeout(removed?.timer);
+        if (!queue.length) this.claims.delete(key);
+        else if (!index) queueMicrotask(() => this.startClaim(key));
+      }
+    }
     if (this.controllerByPreview.get(key) === lease.leaseId) {
       this.controllerByPreview.delete(key);
       if (notify) this.sendControlRevoked(lease, reason);
@@ -1722,6 +1920,7 @@ export class DevicePreviewBridge {
       lease.clientWs,
       serializeControl({
         type: "device_preview_control_revoked_push",
+        grantEpoch: lease.grantEpoch,
         scope: { proxyId: lease.proxyId, bindingId: lease.bindingId },
         leaseId: lease.leaseId,
         reason,

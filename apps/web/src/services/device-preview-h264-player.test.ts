@@ -160,7 +160,19 @@ describe("DevicePreviewH264Player", () => {
 
   it("resets only when an already-applied SPS/PPS configuration changes", async () => {
     const { video, play } = createVideo();
-    const player = new DevicePreviewH264Player(video);
+    const canvas = document.createElement("canvas");
+    const drawImage = vi.fn();
+    vi.spyOn(canvas, "getContext").mockReturnValue({
+      drawImage,
+      clearRect: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    Object.defineProperties(video, {
+      videoWidth: { value: 720 },
+      videoHeight: { value: 1440 },
+      readyState: { value: 4 },
+    });
+    const show = vi.fn();
+    const player = new DevicePreviewH264Player(video, { cover: { canvas, show } });
     const muxer = await latestMuxer();
     const firstConfiguration = Uint8Array.from([0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2]);
     const nextConfiguration = Uint8Array.from([0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 8]);
@@ -175,6 +187,7 @@ describe("DevicePreviewH264Player", () => {
       data: firstConfiguration,
     });
     player.feed({ kind: "frame", keyframe: true, durationMs: 33, data: keyframe });
+    await Promise.resolve();
     muxer.feed.mockClear();
 
     player.feed({
@@ -194,6 +207,11 @@ describe("DevicePreviewH264Player", () => {
     });
     player.feed({ kind: "frame", keyframe: false, durationMs: 33, data: deltaFrame });
     expect(muxer.reset).toHaveBeenCalledOnce();
+    expect(drawImage).toHaveBeenCalledWith(video, 0, 0);
+    expect(show).toHaveBeenCalledExactlyOnceWith(true);
+    expect(drawImage.mock.invocationCallOrder[0]).toBeLessThan(
+      muxer.reset.mock.invocationCallOrder[0]!,
+    );
     expect(muxer.feed).not.toHaveBeenCalled();
 
     signalReady(muxer, true);
@@ -209,6 +227,8 @@ describe("DevicePreviewH264Player", () => {
       isLastVideoFrameComplete: true,
     });
     expect(play).toHaveBeenCalledTimes(2);
+    await Promise.resolve();
+    expect(show).toHaveBeenLastCalledWith(false);
 
     player.destroy();
   });
@@ -249,6 +269,35 @@ describe("DevicePreviewH264Player", () => {
     player.destroy();
   });
 
+  it("requests a fresh GOP instead of feeding expired frames when MSE opens late", async () => {
+    const { video } = createVideo();
+    const onResyncRequired = vi.fn();
+    const player = new DevicePreviewH264Player(video, { onResyncRequired });
+    const muxer = await latestMuxer();
+    vi.useFakeTimers();
+    try {
+      player.feed({
+        kind: "configuration",
+        keyframe: false,
+        durationMs: 0,
+        data: Uint8Array.of(0, 0, 0, 1, 0x67),
+      });
+      player.feed({
+        kind: "frame",
+        keyframe: true,
+        durationMs: 17,
+        data: Uint8Array.of(0, 0, 0, 1, 0x65),
+      });
+      vi.advanceTimersByTime(201);
+      signalReady(muxer);
+      expect(onResyncRequired).toHaveBeenCalledOnce();
+      expect(muxer.feed).toHaveBeenCalledTimes(1);
+    } finally {
+      player.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it("requests one resync and resets the decoder when the bounded buffer overflows", async () => {
     const { video } = createVideo();
     const onResyncRequired = vi.fn();
@@ -281,7 +330,7 @@ describe("DevicePreviewH264Player", () => {
     expect(muxer.reset).toHaveBeenCalledOnce();
     expect(onResyncRequired).toHaveBeenCalledOnce();
     expect(onResyncRequired).toHaveBeenCalledWith(
-      expect.objectContaining({ message: expect.stringContaining("reconnecting") }),
+      expect.objectContaining({ message: expect.stringContaining("buffer overflowed") }),
     );
 
     player.feed({
