@@ -12,10 +12,15 @@ export function copyOriginalImageToClipboard(
   signal: AbortSignal,
   decodedOriginal?: HTMLImageElement,
 ): Promise<CopyImageResult> {
-  return writePng(async () => {
-    const blob = await load();
+  let loadedOriginal: Promise<Blob> | null = null;
+  let passedRawPng = false;
+  const getOriginal = () => {
+    loadedOriginal ??= load();
+    return loadedOriginal;
+  };
+  const reencodeOriginal = async (): Promise<Blob> => {
+    const blob = await getOriginal();
     signal.throwIfAborted();
-    if (blob.type === "image/png") return blob;
     if (decodedOriginal) {
       // This also preserves the local HEIC decoder fallback on browsers
       // that cannot decode the original container in a detached Image.
@@ -38,10 +43,28 @@ export function copyOriginalImageToClipboard(
       signal.removeEventListener("abort", abort);
       URL.revokeObjectURL(url);
     }
-  });
+  };
+  return writePng(
+    async () => {
+      const blob = await getOriginal();
+      signal.throwIfAborted();
+      if (blob.type === "image/png") {
+        passedRawPng = true;
+        return blob;
+      }
+      return reencodeOriginal();
+    },
+    // Android Chrome's clipboard sanitizer rejects valid non-RGBA raw PNGs
+    // (e.g. grayscale+alpha colorType=4) with DataError; re-encoding the
+    // original pixels via canvas produces a browser-native RGBA PNG.
+    () => (!passedRawPng || signal.aborted ? null : reencodeOriginal()),
+  );
 }
 
-async function writePng(encode: () => Promise<Blob>): Promise<CopyImageResult> {
+async function writePng(
+  encode: () => Promise<Blob>,
+  fallbackOnDataError?: () => Promise<Blob> | null,
+): Promise<CopyImageResult> {
   if (window.isSecureContext === false) return "insecure";
 
   const write = navigator.clipboard?.write?.bind(navigator.clipboard);
@@ -55,9 +78,30 @@ async function writePng(encode: () => Promise<Blob>): Promise<CopyImageResult> {
 
     await write([new ClipboardItem({ "image/png": png })]);
     return "copied";
-  } catch {
+  } catch (error) {
+    if (fallbackOnDataError && isClipboardDataError(error)) {
+      const fallback = fallbackOnDataError();
+      if (fallback) {
+        void fallback.catch(() => {});
+        try {
+          await write([new ClipboardItem({ "image/png": fallback })]);
+          return "copied";
+        } catch {
+          return "failed";
+        }
+      }
+    }
     return "failed";
   }
+}
+
+function isClipboardDataError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "DataError"
+  );
 }
 
 function convertLoadedImageToPng(image: HTMLImageElement): Promise<Blob> {

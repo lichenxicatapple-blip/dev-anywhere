@@ -304,6 +304,34 @@ describe("image snapshot display", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("retries with canvas-reencoded PNG when Clipboard.write rejects raw PNG with DataError", async () => {
+    fetch.mockResolvedValueOnce(response(false));
+    const reencoded = new Blob(["rgba-png"], { type: "image/png" });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => cb(reencoded));
+    const write = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Failed to decode image/png", "DataError"))
+      .mockImplementationOnce(async (items: { data: Record<string, Promise<Blob>> }[]) => {
+        await items[0]!.data["image/png"];
+      });
+    vi.stubGlobal(
+      "ClipboardItem",
+      class {
+        constructor(readonly data: Record<string, Promise<Blob>>) {}
+      },
+    );
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { write } }));
+    open();
+    paint(await screen.findByRole("img"));
+    fireEvent.click(screen.getByRole("button", { name: "复制图片" }));
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    const retryPng = await write.mock.calls[1]![0][0]!.data["image/png"]!;
+    expect(retryPng).toBe(reencoded);
+  });
+
   it("retains an explicit download alone after close and revokes its independent URL", async () => {
     let resolve!: (value: Response) => void;
     fetch.mockResolvedValueOnce(response(true)).mockReturnValueOnce(
