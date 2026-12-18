@@ -6,9 +6,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 source "$ROOT/scripts/lib/stage-timing.sh"
+source "$ROOT/scripts/lib/smoke-common.sh"
+smoke_isolate_network
 
 ARTIFACT_DIR="${RELEASE_DEEP_ARTIFACT_DIR:-$ROOT/artifacts/release-deep}"
-TIMING_REPORT="$ARTIFACT_DIR/timing.tsv"
 # Release validation favors deterministic native IME/visualViewport behavior over
 # emulator sharding. Developers can still opt into a larger pool explicitly.
 RELEASE_MOBILE_EMULATORS="${RELEASE_MOBILE_EMULATORS:-1}"
@@ -21,6 +22,7 @@ RELEASE_MOBILE_GPU_MODE="${RELEASE_MOBILE_GPU_MODE:-$DEFAULT_MOBILE_GPU_MODE}"
 RELEASE_MOBILE_BASE_PORT="${DEV_ANYWHERE_MOBILE_BASE_PORT:-5570}"
 RELEASE_MOBILE_SERIAL="emulator-${RELEASE_MOBILE_BASE_PORT}"
 RELEASE_DEEP_SCOPE="${RELEASE_DEEP_SCOPE:-all}"
+TIMING_REPORT="$ARTIFACT_DIR/timing-$RELEASE_DEEP_SCOPE.tsv"
 ISOLATED_PROFILE_DIR=""
 ISOLATED_PROFILE=""
 ISOLATED_RELAY_PORT=""
@@ -44,38 +46,21 @@ cleanup_mobile_emulators() {
     return 0
   fi
   DEV_ANYWHERE_MOBILE_BASE_PORT="$RELEASE_MOBILE_BASE_PORT" \
-    bash scripts/test/mobile-emulators.sh stop "$RELEASE_MOBILE_EMULATORS" >/dev/null 2>&1 || true
+    bash scripts/test/mobile-emulators.sh stop "$RELEASE_MOBILE_EMULATORS" || return 1
   MOBILE_STARTED=0
 }
 
-allocate_isolated_ports() {
-  node <<'NODE'
-const net = require("node:net");
-const servers = [];
-const ports = [];
-
-function allocate() {
-  if (servers.length === 3) {
-    process.stdout.write(`${ports.join(" ")}\n`);
-    let pending = servers.length;
-    for (const server of servers) server.close(() => --pending === 0 && process.exit(0));
-    return;
-  }
-
-  const server = net.createServer();
-  server.once("error", (error) => {
-    process.stderr.write(`failed to allocate isolated release port: ${error.message}\n`);
-    process.exit(1);
-  });
-  server.listen(0, "127.0.0.1", () => {
-    servers.push(server);
-    ports.push(server.address().port);
-    allocate();
-  });
+mobile_identity() {
+  local build chrome
+  build="$(adb -s "$RELEASE_MOBILE_SERIAL" shell getprop ro.build.fingerprint | tr -d '\r')" || return 1
+  chrome="$(adb -s "$RELEASE_MOBILE_SERIAL" shell dumpsys package com.android.chrome |
+    awk '/versionCode=/ && !code {code=$1} /versionName=/ && !name {name=$1} END {if (!name || !code) exit 1; print name, code}' | tr -d '\r')" || return 1
+  [[ -n "$build" && -n "$chrome" ]] || return 1
+  printf '%s %s\n' "$build" "$chrome"
 }
 
-allocate();
-NODE
+allocate_isolated_ports() {
+  smoke_allocate_ports 3
 }
 
 setup_isolated_runtime() {
@@ -272,16 +257,41 @@ if [[ "$RELEASE_DEEP_SCOPE" != "mobile" ]]; then
   cleanup_isolated_runtime
 fi
 if [[ "$RELEASE_DEEP_SCOPE" == "all" || "$RELEASE_DEEP_SCOPE" == "mobile" ]]; then
+  # Never borrow (and later shut down) a running device from another invocation.
+  devices="$(adb devices)"
+  for index in $(seq 1 "$RELEASE_MOBILE_EMULATORS"); do
+    serial="emulator-$((RELEASE_MOBILE_BASE_PORT + (index - 1) * 2))"
+    if awk -v serial="$serial" '$1 == serial {found=1} END {exit !found}' <<<"$devices"; then
+      echo "ERROR: release emulator $serial already in use" >&2
+      exit 1
+    fi
+  done
   MOBILE_STARTED=1
   run_timed_stage "mobile-emulator-start" env \
     DEV_ANYWHERE_MOBILE_BASE_PORT="$RELEASE_MOBILE_BASE_PORT" \
     DEV_ANYWHERE_MOBILE_GPU_MODE="$RELEASE_MOBILE_GPU_MODE" \
     bash scripts/test/mobile-emulators.sh start "$RELEASE_MOBILE_EMULATORS"
-  run_timed_stage "android-e2e" env \
-    ANDROID_SERIAL="$RELEASE_MOBILE_SERIAL" \
-    TEST_MOBILE_REQUIRE_EMULATOR=1 \
-    TEST_MOBILE_RESET_FAIL_FAST=1 \
-    pnpm test:mobile
+  # A wiped AVD still needs a brief boot on resume: the installed browser can
+  # differ even if the SDK path and image revision on the host did not change.
+  if [[ -n "${RELEASE_DEVICE_REPORT:-}" ]]; then
+    device="$(mobile_identity)"
+  fi
+  if [[ -n "${device:-}" && "$device" == "${RELEASE_EXPECTED_DEVICE:-}" && -n "${RELEASE_DEVICE_REPORT:-}" ]]; then
+    echo "[release] Reusing Android Chrome gate for $device"
+  else
+    run_timed_stage "android-e2e" env \
+      ANDROID_SERIAL="$RELEASE_MOBILE_SERIAL" \
+      TEST_MOBILE_REQUIRE_EMULATOR=1 \
+      TEST_MOBILE_RESET_FAIL_FAST=1 \
+      pnpm test:mobile
+  fi
+  if [[ -n "${RELEASE_DEVICE_REPORT:-}" ]]; then
+    if [[ "$(mobile_identity)" != "$device" ]]; then
+      echo "ERROR: Android image or Chrome changed during the gate" >&2
+      exit 1
+    fi
+    printf '%s\n' "$device" >"$RELEASE_DEVICE_REPORT"
+  fi
 fi
 
 print_stage_timing_summary

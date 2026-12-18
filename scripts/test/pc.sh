@@ -44,12 +44,13 @@ fi
 
 mkdir -p "$ARTIFACT_DIR"
 smoke_use_stable_node
-trap smoke_cleanup EXIT
+smoke_isolate_network
+trap smoke_on_exit EXIT
 smoke_start_vite_if_needed "$ROOT" "$ARTIFACT_DIR" "$BASE_URL"
 
 cd "$ROOT/apps/web"
 if ((${#PLAYWRIGHT_FLAKY_ARGS[@]})); then
-  WEB_BASE_URL="$BASE_URL" exec ./node_modules/.bin/playwright test --project="$PROJECT" "${PLAYWRIGHT_FLAKY_ARGS[@]}" "$@"
+  WEB_BASE_URL="$BASE_URL" ./node_modules/.bin/playwright test --project="$PROJECT" "${PLAYWRIGHT_FLAKY_ARGS[@]}" "$@"
 else
-  WEB_BASE_URL="$BASE_URL" exec ./node_modules/.bin/playwright test --project="$PROJECT" "$@"
+  WEB_BASE_URL="$BASE_URL" ./node_modules/.bin/playwright test --project="$PROJECT" "$@"
 fi

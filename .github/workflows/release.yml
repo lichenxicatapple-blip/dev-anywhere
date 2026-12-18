@@ -18,6 +18,11 @@ on:
         default: true
         type: boolean
 
+# Serialize retries and recovery dispatches of the same package version.
+concurrency:
+  group: release-${{ inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
@@ -47,12 +52,15 @@ jobs:
 
   publish-images:
     name: Publish Docker image
+    concurrency:
+      group: relay-image-publish
+      cancel-in-progress: false
     needs: resolve-release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve-release.outputs.tag }}
+          ref: refs/tags/${{ needs.resolve-release.outputs.tag }}
 
       - name: Prepare release Docker build inputs
         run: |
@@ -114,6 +122,19 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
+      # Use the workflow revision for recovery of tags predating the helpers.
+      # Classify inside the image lock so an older build cannot finish last.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/release
+          path: release-tools
+          persist-credentials: false
+      - name: Classify image tag
+        id: image
+        env:
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+        run: node release-tools/scripts/release/github-release.mjs classify
+
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -121,12 +142,13 @@ jobs:
           images: |
             name=ghcr.io/${{ github.repository_owner }}/dev-anywhere-relay
             name=${{ secrets.ACR_REGISTRY }}/${{ secrets.ACR_NAMESPACE }}/dev-anywhere-relay,enable=${{ steps.acr.outputs.enabled == 'true' }}
+          flavor: latest=false
           tags: |
             type=raw,value=${{ needs.resolve-release.outputs.tag }}
             type=semver,pattern={{version}},value=${{ needs.resolve-release.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.resolve-release.outputs.tag }}
-            type=semver,pattern={{major}},value=${{ needs.resolve-release.outputs.tag }}
-            type=raw,value=latest
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.resolve-release.outputs.tag }},enable=${{ steps.image.outputs.historical == 'false' }}
+            type=semver,pattern={{major}},value=${{ needs.resolve-release.outputs.tag }},enable=${{ steps.image.outputs.historical == 'false' }}
+            type=raw,value=latest,enable=${{ steps.image.outputs.historical == 'false' }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -145,37 +167,34 @@ jobs:
   publish-npm:
     name: Publish npm packages
     needs: resolve-release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
         with:
-          ref: ${{ needs.resolve-release.outputs.tag }}
+          ref: refs/tags/${{ needs.resolve-release.outputs.tag }}
 
       - uses: pnpm/action-setup@v4
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
         with:
           version: 9
 
       - uses: actions/setup-node@v4
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
         with:
           node-version: "22.22.2"
           cache: pnpm
           registry-url: "https://registry.npmjs.org"
 
-      - if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
-        run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile
 
-      - if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
-        run: pnpm build
+      - run: pnpm build
 
       - name: Verify package versions
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
-        env:
-          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
         run: |
           node <<'NODE'
           const expected = process.env.RELEASE_VERSION;
@@ -195,71 +214,100 @@ jobs:
           NODE
 
       - name: Verify npm auth
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           npm whoami
           npm owner ls @dev-anywhere/proxy
           npm owner ls @dev-anywhere/relay
 
-      - name: Publish @dev-anywhere/relay
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
-        run: |
-          VERSION="${{ needs.resolve-release.outputs.version }}"
-          if npm view "@dev-anywhere/relay@$VERSION" version >/dev/null 2>&1; then
-            echo "@dev-anywhere/relay@$VERSION is already published"
-          else
-            pnpm --filter @dev-anywhere/relay publish --no-git-checks --access public
-          fi
+      - name: Use release tooling from the workflow revision
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/release
+          path: release-tools
+          persist-credentials: false
 
-      - name: Publish @dev-anywhere/proxy
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_npm }}
-        run: |
-          VERSION="${{ needs.resolve-release.outputs.version }}"
-          if npm view "@dev-anywhere/proxy@$VERSION" version >/dev/null 2>&1; then
-            echo "@dev-anywhere/proxy@$VERSION is already published"
-          else
-            pnpm --filter @dev-anywhere/proxy publish --no-git-checks --access public
-          fi
+      - id: npm_tag
+        run: node release-tools/scripts/release/github-release.mjs classify
 
-      - name: Verify npm packages are published
-        run: |
-          VERSION="${{ needs.resolve-release.outputs.version }}"
-          for pkg in @dev-anywhere/proxy @dev-anywhere/relay; do
-            for attempt in $(seq 1 36); do
-              published="$(npm view "$pkg@$VERSION" version 2>/dev/null || true)"
-              if [ "$published" = "$VERSION" ]; then
-                echo "$pkg@$VERSION is available on npm"
-                break
-              fi
-              if [ "$attempt" = "36" ]; then
-                echo "ERROR: $pkg@$VERSION is not available on npm" >&2
-                exit 1
-              fi
-              sleep 5
-            done
-          done
+      - name: Submit @dev-anywhere/relay
+        id: relay
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          HISTORICAL: ${{ steps.npm_tag.outputs.historical }}
+        run: node release-tools/scripts/release/npm-registry.mjs publish relay
+
+      - name: Record relay submission
+        if: steps.relay.outputs.receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.relay.outputs.receipt }}
+          path: ${{ runner.temp }}/${{ steps.relay.outputs.receipt }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Submit @dev-anywhere/proxy
+        id: proxy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          HISTORICAL: ${{ steps.npm_tag.outputs.historical }}
+        run: node release-tools/scripts/release/npm-registry.mjs publish proxy
+
+      - name: Record proxy submission
+        if: steps.proxy.outputs.receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.proxy.outputs.receipt }}
+          path: ${{ runner.temp }}/${{ steps.proxy.outputs.receipt }}
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-npm:
+    name: Verify npm availability
+    needs: [resolve-release, publish-npm]
+    # An image-only dispatch must also verify the existing public packages.
+    if: >-
+      ${{ !cancelled() && needs.resolve-release.result == 'success' &&
+          (needs.publish-npm.result == 'success' ||
+           (needs.publish-npm.result == 'skipped' && github.event_name == 'workflow_dispatch' && !inputs.publish_npm)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/release
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.2"
+      - name: Verify both public packages and their distribution metadata
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: node scripts/release/npm-registry.mjs verify
 
   ensure-github-release:
     name: Ensure GitHub Release
-    needs:
-      - resolve-release
-      - publish-images
-      - publish-npm
+    needs: [resolve-release, publish-images, verify-npm]
+    if: >-
+      ${{ !cancelled() && needs.resolve-release.result == 'success' &&
+          needs.publish-images.result == 'success' && needs.verify-npm.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.2"
       - name: Create missing GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
-        run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "GitHub Release $RELEASE_TAG already exists"
-          else
-            gh release create "$RELEASE_TAG" \
-              --verify-tag \
-              --title "$RELEASE_TAG" \
-              --generate-notes
-          fi
+        run: node scripts/release/github-release.mjs ensure

@@ -155,7 +155,14 @@ export const test = base.extend<Record<never, never>, MobileWorkerFixtures>({
   emuBrowser: [
     async ({}, use) => {
       const browser = await chromium.connectOverCDP(CDP_ENDPOINT);
-      await use(browser);
+      const disconnected = () =>
+        console.error("[mobile] CDP disconnected", new Date().toISOString());
+      browser.on("disconnected", disconnected);
+      try {
+        await use(browser);
+      } finally {
+        browser.off("disconnected", disconnected);
+      }
       // The Android Chrome instance is owned by scripts/test/mobile.sh. Closing the
       // CDP-connected Browser from Playwright can hang or tear down the device-side
       // DevTools socket after a timed-out test, which makes retries connect to a

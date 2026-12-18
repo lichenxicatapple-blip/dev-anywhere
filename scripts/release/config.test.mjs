@@ -77,6 +77,20 @@ assert.match(ciWorkflow, /browser-smoke:(?:.|\n)*?runs-on: ubuntu-22\.04/);
 assert.match(ciWorkflow, /name: Upload browser diagnostics/);
 assert.match(ciWorkflow, /uses: actions\/upload-artifact@v4/);
 assert.match(ciWorkflow, /apps\/web\/test-results/);
+assert.match(ciWorkflow, /suite: \[layout, pc\]/);
+assert.match(ciWorkflow, /browser-smoke-\$\{\{ matrix.suite \}\}/);
+assert.equal(ciWorkflow.match(/runs-on: macos-latest/g)?.length, 1);
+assert.match(ciWorkflow, /os: \[ubuntu-latest, windows-latest\]/);
+const mac = ciWorkflow.split("  macos-native:")[1].split("\n  verify:")[0];
+assert.match(mac, /name: Native macOS acceptance/);
+assert.match(mac, /timeout-minutes: 30/);
+assert.doesNotMatch(mac, /continue-on-error/);
+assert.equal(mac.match(/pnpm build/g)?.length, 1);
+assert.match(mac, /Native system service \(macos-latest\)/);
+for (const mode of ["daemon", "system"]) {
+  assert.ok(mac.includes(`name: Native automatic update (macos-latest, ${mode})`));
+  assert.ok(mac.includes(`scripts/verify-auto-update.ts --${mode}`));
+}
 
 const smokeCommon = fs.readFileSync("scripts/lib/smoke-common.sh", "utf8");
 assert.match(smokeCommon, /pnpm --dir "\$root\/packages\/shared" run build/);
@@ -92,5 +106,20 @@ assert.match(publishWorkflow, /sbom: false/);
 assert.match(publishWorkflow, /type=raw,value=\$\{\{ needs\.resolve-release\.outputs\.tag \}\}/);
 assert.match(publishWorkflow, /Ensure GitHub Release/);
 assert.doesNotMatch(publishWorkflow, /\[skip tests\]/);
+assert.match(publishWorkflow, /flavor: latest=false/);
+assert.equal(
+  publishWorkflow.match(/enable=\$\{\{ steps\.image\.outputs\.historical == 'false' \}\}/g)?.length,
+  3,
+);
+assert.doesNotMatch(publishWorkflow, /npm view|gh release view/);
+const verification = publishWorkflow
+  .split("\n  verify-npm:")[1]
+  .split("\n  ensure-github-release:")[0];
+assert.match(verification, /publish-npm.result == 'skipped'/);
+assert.match(verification, /npm-registry.mjs verify/);
+assert.doesNotMatch(verification, /NPM_TOKEN|NODE_AUTH_TOKEN|pnpm |publish (proxy|relay)/);
+assert.match(publishWorkflow, /needs: \[resolve-release, publish-images, verify-npm\]/);
+assert.match(publishWorkflow, /needs.verify-npm.result == 'success'/);
+assert.equal(publishWorkflow.match(/npm-registry.mjs publish (relay|proxy)/g)?.length, 2);
 
 console.log(`release config test passed (${rootPackage.version})`);

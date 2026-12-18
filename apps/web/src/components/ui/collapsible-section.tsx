@@ -22,6 +22,13 @@ function clearTransitionStyles(el: HTMLDivElement): void {
   el.style.overflow = "";
 }
 
+function lockCollapsedStyles(el: HTMLDivElement): void {
+  el.style.transition = "none";
+  el.style.height = "0px";
+  el.style.opacity = "0";
+  el.style.overflow = "hidden";
+}
+
 interface CollapsibleSectionProps {
   open: boolean;
   children: ReactNode;
@@ -50,8 +57,12 @@ export function CollapsibleSection({ open, children, className }: CollapsibleSec
     }
 
     if (prefersReducedMotion()) {
-      clearTransitionStyles(el);
-      if (!open) setMounted(false);
+      if (open) {
+        clearTransitionStyles(el);
+      } else {
+        lockCollapsedStyles(el);
+        setMounted(false);
+      }
       return;
     }
 
@@ -141,7 +152,7 @@ export function CollapsibleSection({ open, children, className }: CollapsibleSec
     const measuredHeight = Math.round(el.getBoundingClientRect().height);
     const currentHeight = wasAnimating ? measuredHeight : measuredHeight || readNaturalHeight();
     if (currentHeight <= 0) {
-      clearTransitionStyles(el);
+      lockCollapsedStyles(el);
       setMounted(false);
       return;
     }
@@ -160,7 +171,9 @@ export function CollapsibleSection({ open, children, className }: CollapsibleSec
     const settleClosed = () => {
       if (cancelled) return;
       cleanup();
-      clearTransitionStyles(el);
+      // Keep the node collapsed until React commits the unmount; clearing styles
+      // beforehand restores height: auto / opacity: 1 for one frame before removal.
+      lockCollapsedStyles(el);
       setMounted(false);
     };
     onEnd = (event: TransitionEvent) => {

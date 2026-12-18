@@ -71,6 +71,15 @@ test("model and compaction use session controls without creating a chat turn", a
     (await sentFakeRelayMessages(page)).filter((m) => m.type === "session_model_update"),
   ).toHaveLength(0);
   await page.mouse.up();
+  const expectEffortSaved = async (effort: string) => {
+    await expect
+      .poll(async () =>
+        (await sentFakeRelayMessages(page)).filter((m) => m.type === "session_model_update").at(-1),
+      )
+      .toMatchObject({ reasoningEffort: effort });
+    await expect(slider).toHaveAttribute("aria-disabled", "false");
+  };
+  await expectEffortSaved("xhigh");
   await picker.getByRole("button", { name: "Astra" }).click();
   await expect(picker.getByRole("button", { name: "Astra" })).toHaveAttribute(
     "aria-pressed",
@@ -79,9 +88,10 @@ test("model and compaction use session controls without creating a chat turn", a
   await picker.getByRole("button", { name: "Beta" }).click();
   await expect(slider).toHaveAttribute("aria-valuetext", "中");
   await expect(slider).toBeFocused();
-  await expect(slider).toHaveAttribute("aria-disabled", "false");
+  await expectEffortSaved("medium");
   await page.keyboard.press("ArrowLeft");
   await expect(slider).toHaveAttribute("aria-valuetext", "低");
+  await expectEffortSaved("low");
   await page.keyboard.press("Escape");
   await expect(picker).toHaveCount(0);
   await expect(menu).toBeFocused();

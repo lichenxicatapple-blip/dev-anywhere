@@ -1,8 +1,57 @@
 #!/usr/bin/env bash
 
-SMOKE_STARTED_VITE_PID="${SMOKE_STARTED_VITE_PID:-}"
-SMOKE_STARTED_VITE_PORT="${SMOKE_STARTED_VITE_PORT:-}"
-SMOKE_STARTED_VITE_LISTENER_PIDS="${SMOKE_STARTED_VITE_LISTENER_PIDS:-}"
+# Never inherit ownership of another process's listener.
+SMOKE_STARTED_VITE_PID=""
+SMOKE_STARTED_VITE_PORT=""
+SMOKE_STARTED_VITE_LISTENER_PIDS=""
+
+smoke_isolate_network() {
+  # Playwright resolves HTTP CDP endpoints via proxy-from-env. curl --noproxy
+  # alone does not protect the subsequent /json/version/ lookup.
+  unset HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy \
+    NPM_CONFIG_PROXY npm_config_proxy NPM_CONFIG_HTTP_PROXY npm_config_http_proxy \
+    NPM_CONFIG_HTTPS_PROXY npm_config_https_proxy NPM_CONFIG_ALL_PROXY npm_config_all_proxy
+  export NO_PROXY="localhost,127.0.0.1,::1,[::1]"
+  export no_proxy="$NO_PROXY" npm_config_no_proxy="$NO_PROXY" NPM_CONFIG_NO_PROXY="$NO_PROXY"
+  export npm_config_noproxy="$NO_PROXY" NPM_CONFIG_NOPROXY="$NO_PROXY"
+}
+
+smoke_on_exit() {
+  local rc=$? cleanup_rc=0
+  trap - EXIT
+  smoke_cleanup || cleanup_rc=$?
+  if [[ "$rc" != 0 ]]; then exit "$rc"; fi
+  exit "$cleanup_rc"
+}
+
+smoke_allocate_ports() {
+  node - "$1" <<'NODE'
+const net = require("node:net");
+const servers = [];
+const ports = [];
+
+function allocate() {
+  if (servers.length === Number(process.argv[2])) {
+    process.stdout.write(`${ports.join(" ")}\n`);
+    let pending = servers.length;
+    for (const server of servers) server.close(() => --pending === 0 && process.exit(0));
+    return;
+  }
+
+  const server = net.createServer();
+  server.once("error", (error) => {
+    process.stderr.write(`failed to allocate isolated release port: ${error.message}\n`);
+    process.exit(1);
+  });
+  server.listen(0, "127.0.0.1", () => {
+    servers.push(server);
+    ports.push(server.address().port);
+    allocate();
+  });
+}
+allocate();
+NODE
+}
 
 smoke_use_stable_node() {
   # Match the production and hosted-gate Node major when it is locally available.
@@ -129,13 +178,31 @@ smoke_start_vite_if_needed() {
   local web_base_url="$3"
   local web_port="${4:-}"
   local vite_host="${5:-127.0.0.1}"
+  local policy="${6:-reuse}"
 
   if curl --noproxy '*' -fsS "$web_base_url" >/dev/null 2>&1; then
+    if [[ "$policy" == "own" ]]; then
+      echo "ERROR: release tests require a private Vite listener at $web_base_url" >&2
+      return 1
+    fi
+    if [[ -n "${RELEASE_VITE_OWNER:-}" ]]; then
+      local listeners pid
+      listeners="$(smoke_vite_listener_pids "${web_base_url##*:}")" || return 1
+      [[ -n "$listeners" ]] || return 1
+      for pid in $listeners; do
+        smoke_pid_is_self_or_descendant "$pid" "$RELEASE_VITE_OWNER" || return 1
+      done
+    fi
     if smoke_check_web_entry "$web_base_url"; then
       return
     fi
     smoke_report_web_entry_error "$web_base_url" "$artifact_dir"
     exit 1
+  fi
+
+  if [[ -n "${RELEASE_VITE_OWNER:-}" ]]; then
+    echo "ERROR: release Vite listener disappeared at $web_base_url" >&2
+    return 1
   fi
 
   if ! smoke_is_local_url "$web_base_url"; then

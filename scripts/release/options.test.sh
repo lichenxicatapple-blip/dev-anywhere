@@ -16,27 +16,18 @@ if grep -q 'wait_until .*listener' <<<"$chaos_script"; then
   exit 1
 fi
 
-grep -q -- "--emergency" <<<"$release_script"
-grep -q "RELEASE_EMERGENCY" <<<"$release_script"
-grep -q "EMERGENCY RELEASE: skipping all tests, runtime smoke, Chaos and Android" <<<"$release_script"
-grep -q "pnpm release:check" <<<"$release_script"
-grep -q 'pnpm release:check --static-only' <<<"$release_script"
-grep -Fq 'git commit -m "release: ${TAG}" -m "[skip tests]"' <<<"$release_script"
-grep -q "Run mandatory process Chaos release gate" <<<"$release_script"
-grep -q "RELEASE_DEEP_SCOPE=chaos RELEASE_DEEP_SKIP_FAST=1 pnpm release:deep" <<<"$release_script"
-grep -q "Run mandatory Android Chrome release gate" <<<"$release_script"
-grep -q "RELEASE_DEEP_SCOPE=mobile RELEASE_DEEP_SKIP_FAST=1 pnpm release:deep" <<<"$release_script"
-
-emergency_checks="$(sed -n '/^if \[\[ "\$EMERGENCY" == "1" \]\]; then$/,/^fi$/p' scripts/release/release.sh | sed -n '/EMERGENCY RELEASE:/,/^else$/p')"
-grep -q 'pnpm format:check' <<<"$emergency_checks"
-grep -q 'pnpm lint' <<<"$emergency_checks"
-grep -q 'pnpm typecheck' <<<"$emergency_checks"
-grep -q 'pnpm release:check --static-only' <<<"$emergency_checks"
-[[ "$emergency_checks" == *"pnpm release:check --static-only"*"pnpm typecheck"* ]]
-if grep -qE '^[[:space:]]*(pnpm (test|release:smoke|release:deep)|RELEASE_DEEP_SCOPE=)' <<<"$emergency_checks"; then
-  echo "emergency release must not run test, smoke, Chaos or Android gates" >&2
-  exit 1
-fi
+# Gate order, opt-out rejection, emergency isolation and commit recovery are
+# exercised behaviorally by release.test.mjs. Keep the shell entrypoint wired.
+grep -Fq 'exec node scripts/release/release.mjs "$@"' <<<"$release_script"
+grep -Fq 'scripts/release/release.test.mjs' scripts/release/check.sh
+grep -Fq 'scripts/release/network.test.mjs' scripts/release/check.sh
+grep -Fq 'scripts/release/npm-registry.test.mjs' scripts/release/check.sh
+for gate in scripts/release/{smoke,deep}.sh scripts/test/{layout,pc,mobile}.sh; do
+  grep -q '^smoke_isolate_network$' "$gate"
+done
+grep -Fq 'RELEASE_VITE_OWNER="$SMOKE_STARTED_VITE_PID"' scripts/release/smoke.sh
+grep -q '^  smoke_allocate_ports 3' scripts/release/deep.sh
+grep -q 'mobile_identity' scripts/release/deep.sh
 
 check_script="$(cat scripts/release/check.sh)"
 grep -q -- '--static-only)' <<<"$check_script"

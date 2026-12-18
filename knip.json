@@ -5,7 +5,10 @@
       "entry": [
         "scripts/dev/validate-profile.mjs",
         "scripts/lib/resolve-dev-profile.mjs",
-        "scripts/release/check-auto-update.mjs"
+        "scripts/release/check-auto-update.mjs",
+        "scripts/release/release.mjs",
+        "scripts/release/npm-registry.mjs",
+        "scripts/release/github-release.mjs"
       ]
     },
     "apps/proxy": {

@@ -25,6 +25,9 @@ bash -n scripts/release/release.sh
 bash -n scripts/release/smoke.sh
 bash -n scripts/release/deep.sh
 bash -n scripts/lib/stage-timing.sh
+bash -n scripts/lib/smoke-common.sh
+bash -n scripts/lib/e2e-tiers.sh
+for script in scripts/test/{mobile,layout,pc}.sh; do bash -n "$script"; done
 bash -n scripts/quality/check.sh
 bash -n scripts/deploy/install-relay.sh
 bash -n install.sh
@@ -41,15 +44,15 @@ bash -n scripts/test/mobile-emulators.test.sh
 node --check scripts/tools/emu-debug.mjs
 node --check scripts/quality/check-source-comment-refs.mjs
 node --check scripts/lib/resolve-dev-profile.mjs
-node --check scripts/release/cli-smoke.mjs
-node --check scripts/release/check-auto-update.mjs
+for script in scripts/release/*.mjs; do node --check "$script"; done
 if [[ "$STATIC_ONLY" != "1" ]]; then
   bash scripts/deploy/install-relay-render.test.sh
   bash scripts/deploy/install-bootstrap.test.sh
   bash scripts/deploy/install-relay-ssh.test.sh
   bash scripts/release/options.test.sh
   node scripts/release/config.test.mjs
-  node --test scripts/release/cli-smoke.test.mjs
+  node --test scripts/release/cli-smoke.test.mjs scripts/release/network.test.mjs \
+    scripts/release/npm-registry.test.mjs scripts/release/release.test.mjs
   bash scripts/test/mobile-emulators.test.sh
 else
   echo "=== Static-only release check: skipping test scripts and runtime smoke ==="

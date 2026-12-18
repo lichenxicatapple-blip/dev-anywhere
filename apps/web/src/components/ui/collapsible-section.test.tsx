@@ -73,6 +73,44 @@ describe("CollapsibleSection", () => {
     expect(screen.queryByText("内容")).toBeNull();
   });
 
+  it("keeps height and opacity locked at 0 on transitionend until React unmounts to prevent a 1-frame flash", () => {
+    const { container, rerender } = render(
+      <CollapsibleSection open>
+        <div>内容</div>
+      </CollapsibleSection>,
+    );
+    const wrapper = container.querySelector<HTMLElement>('[data-slot="collapsible-section"]')!;
+    vi.spyOn(wrapper, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 240, 120));
+
+    rerender(
+      <CollapsibleSection open={false}>
+        <div>内容</div>
+      </CollapsibleSection>,
+    );
+
+    let styleAtTransitionEnd: { height: string; opacity: string; overflow: string } | null = null;
+    wrapper.addEventListener("transitionend", () => {
+      styleAtTransitionEnd = {
+        height: wrapper.style.height,
+        opacity: wrapper.style.opacity,
+        overflow: wrapper.style.overflow,
+      };
+    });
+
+    act(() => {
+      const event = new Event("transitionend", { bubbles: true });
+      Object.defineProperty(event, "propertyName", { value: "height" });
+      wrapper.dispatchEvent(event);
+    });
+
+    expect(styleAtTransitionEnd).toEqual({
+      height: "0px",
+      opacity: "0",
+      overflow: "hidden",
+    });
+    expect(screen.queryByText("内容")).toBeNull();
+  });
+
   it("reverses cleanly without unmounting when reopened mid-collapse", () => {
     const { container, rerender } = render(
       <CollapsibleSection open>

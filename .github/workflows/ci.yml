@@ -8,8 +8,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # main.yml owns cancellation for its calls. Only supersede older PR runs here.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   automatic-updates:
@@ -19,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         mode: [daemon, system]
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +40,40 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: auto-update-${{ matrix.os }}-${{ matrix.mode }}
+          name: auto-update-${{ matrix.os }}-${{ matrix.mode }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: artifacts/auto-update
+
+  macos-native:
+    name: Native macOS acceptance
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      DEV_ANYWHERE_AUTO_UPDATE_RETRY_INITIAL_MS: "10000"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.2"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Native system service (macos-latest)
+        env:
+          DEV_ANYWHERE_TEST_SYSTEM_SERVICE: "1"
+        run: pnpm --filter @dev-anywhere/proxy exec vitest run src/__tests__/integration/system-service-registration.test.ts --maxWorkers=1
+      - name: Native automatic update (macos-latest, daemon)
+        run: pnpm --filter @dev-anywhere/proxy exec tsx scripts/verify-auto-update.ts --daemon
+      - name: Native automatic update (macos-latest, system)
+        run: pnpm --filter @dev-anywhere/proxy exec tsx scripts/verify-auto-update.ts --system
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: auto-update-macos-${{ github.run_attempt }}
           if-no-files-found: warn
           retention-days: 7
           path: artifacts/auto-update
@@ -69,11 +103,12 @@ jobs:
       - run: pnpm test -- --bail=1
 
   browser-smoke:
-    name: Browser smoke
-    # Keep the hosted browser image reproducible across release runs.
+    name: Browser smoke (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [layout, pc]
     runs-on: ubuntu-22.04
-    # Installation, layout and the full serial desktop suite share this budget.
-    # Keep per-test timeouts unchanged while allowing the entire suite to finish.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -93,15 +128,17 @@ jobs:
 
       # Hosted browser gates are intentionally serial. Parallel workers have
       # previously hung before reporting their first test on GitHub runners.
-      - run: pnpm test:layout -- --workers=1 --max-failures=1 --reporter=line
+      - if: matrix.suite == 'layout'
+        run: pnpm test:layout -- --workers=1 --max-failures=1 --reporter=line
 
-      - run: pnpm test:pc -- --workers=1 --max-failures=1 --reporter=line
+      - if: matrix.suite == 'pc'
+        run: pnpm test:pc -- --workers=1 --max-failures=1 --reporter=line
 
       - name: Upload browser diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: browser-smoke-diagnostics
+          name: browser-smoke-${{ matrix.suite }}-${{ github.run_attempt }}
           if-no-files-found: warn
           retention-days: 7
           path: |
@@ -110,12 +147,8 @@ jobs:
             artifacts/test-pc
 
   system-services:
-    name: Native system service (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Native system service (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

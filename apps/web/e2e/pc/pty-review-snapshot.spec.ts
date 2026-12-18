@@ -7,12 +7,28 @@ import {
   expectPtyRendered,
   ptyTerminal,
   readPtyScrollMetrics,
+  resizePty,
   sendPtyOutput,
 } from "../pty-scroll-helpers";
 
 const SESSION_ID = "pty-review-snapshot";
 
 test.use({ viewport: { width: 900, height: 640 } });
+
+async function resizeReviewTerminal(page: import("@playwright/test").Page, rows: number) {
+  await resizePty(page, 80, rows);
+  await expect
+    .poll(() =>
+      page.evaluate((sid) => {
+        const terminal = window.__ccTestPtyTerminals?.get(sid);
+        return [terminal?.cols, terminal?.rows];
+      }, SESSION_ID),
+    )
+    .toEqual([80, rows]);
+  await expect(
+    page.locator('[data-slot="pty-host"] .xterm-screen > .xterm-rows:not([data-slot]) > div'),
+  ).toHaveCount(rows);
+}
 
 async function directRenderedRowsText(page: import("@playwright/test").Page): Promise<string> {
   return page.locator('[data-slot="pty-host"] .xterm-screen').evaluate((screen) => {
@@ -94,8 +110,7 @@ test("keeps a partially visible live status updating after a shallow wheel-up", 
   });
   await expectPtyTerminalMounted(page);
 
-  await page.evaluate(() => window.__ptySmoke.resize(80, 40));
-  await page.waitForTimeout(100);
+  await resizeReviewTerminal(page, 40);
   await sendPtyOutput(
     page,
     `${Array.from(
@@ -154,8 +169,7 @@ test("anchors history during output and traverses appended rows before reaching 
   });
   await expectPtyTerminalMounted(page);
 
-  await page.evaluate(() => window.__ptySmoke.resize(80, 40));
-  await page.waitForTimeout(100);
+  await resizeReviewTerminal(page, 40);
   await sendPtyOutput(
     page,
     Array.from(
@@ -247,8 +261,7 @@ test("keeps dim truecolor foregrounds unchanged while scrolling native rows", as
   });
   await expectPtyTerminalMounted(page);
 
-  await page.evaluate(() => window.__ptySmoke.resize(80, 24));
-  await page.waitForTimeout(100);
+  await resizeReviewTerminal(page, 24);
   await sendPtyOutput(
     page,
     [
@@ -318,8 +331,7 @@ test("keeps native live rows authoritative across passive container scroll event
   });
   await expectPtyTerminalMounted(page);
 
-  await page.evaluate(() => window.__ptySmoke.resize(80, 24));
-  await page.waitForTimeout(100);
+  await resizeReviewTerminal(page, 24);
   await sendPtyOutput(
     page,
     Array.from(
@@ -370,8 +382,7 @@ test("preserves BCE-only padding around Codex prompts while scrolling native row
   });
   await expectPtyTerminalMounted(page);
 
-  await page.evaluate(() => window.__ptySmoke.resize(80, 24));
-  await page.waitForTimeout(100);
+  await resizeReviewTerminal(page, 24);
   const gray = "\u001b[48;2;57;57;57m";
   const reset = "\u001b[0m";
   await sendPtyOutput(

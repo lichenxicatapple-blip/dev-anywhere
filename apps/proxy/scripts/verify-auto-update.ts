@@ -37,8 +37,14 @@ const retryTargetVersion = `${major}.${minor}.${patch! + 2}`;
 const root = await mkdtemp(
   join(process.platform === "win32" ? (process.env.PUBLIC ?? tmpdir()) : "/tmp", "da-update-"),
 );
-const runtimeHome =
-  process.platform === "win32" && mode === "system" ? join(root, "account") : homedir();
+// Both macOS modes share a runner. Give each its own short socket paths and
+// config, including the published CLI, its postinstall and the system service.
+const isolatedMac = process.platform === "darwin";
+const runtimeHome = isolatedMac
+  ? root
+  : process.platform === "win32" && mode === "system"
+    ? join(root, "account")
+    : homedir();
 const profile = `update-${randomUUID().slice(0, 8)}`;
 const paths = buildProxyProfilePaths(runtimeHome, profile);
 const prefix = join(root, "npm");
@@ -135,6 +141,7 @@ const registryAddress = registry.address();
 assert(registryAddress && typeof registryAddress === "object");
 const registryUrl = `http://127.0.0.1:${registryAddress.port}`;
 const runtimeEnv = {
+  ...(isolatedMac ? { HOME: runtimeHome } : {}),
   npm_config_prefix: prefix,
   npm_config_cache: join(root, "npm-cache"),
   npm_config_registry: registryUrl,
@@ -564,10 +571,20 @@ try {
       { recursive: true, dereference: true },
     );
   await delay(6000);
-  await rm(paths.profileDir, { recursive: true, force: true, maxRetries: 5 }).catch(
-    () => undefined,
-  );
-  await rm(root, { recursive: true, force: true, maxRetries: 5 }).catch((error) =>
-    log("retained_runner_files", { error: String(error) }),
-  );
+  if (isolatedMac) {
+    assert.equal(await status(), null, "macOS daemon survived cleanup");
+    for (const pid of [originalWorkerPid, originalShellPid]) {
+      if (pid) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    assert(!existsSync(root), "macOS runtime home survived cleanup");
+    log("cleanup_verified", { mode });
+  } else {
+    await rm(paths.profileDir, { recursive: true, force: true, maxRetries: 5 }).catch(
+      () => undefined,
+    );
+    await rm(root, { recursive: true, force: true, maxRetries: 5 }).catch((error) =>
+      log("retained_runner_files", { error: String(error) }),
+    );
+  }
 }

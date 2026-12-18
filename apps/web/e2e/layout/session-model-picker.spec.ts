@@ -95,16 +95,31 @@ for (const viewport of [
       await expectPlacement();
       const slider = surface.getByRole("slider", { name: "思考强度" });
       await expectTouchTarget(slider);
-      await expect(slider).toHaveAttribute("aria-valuetext", "高");
+      // The thumb moves optimistically. A raw coordinate tap, unlike locator.tap(),
+      // does not wait for the previous save to release the slider.
+      const expectSaved = async (count: number, effort: string, label: string) => {
+        await expect
+          .poll(async () => (await updates(page))[count - 1])
+          .toMatchObject({
+            modelId: "neon",
+            reasoningEffort: effort,
+          });
+        await expect(slider).toHaveAttribute("aria-disabled", "false");
+        await expect(slider).toHaveAttribute("aria-valuetext", label);
+      };
+      await expectSaved(1, "high", "高");
       await expect(surface.getByRole("button")).toHaveCount(1);
       await expect(surface.locator("svg.lucide-zap, svg.lucide-rotate-ccw")).toHaveCount(0);
       const rail = slider.locator('[data-slot="session-effort-rail"]');
-      const rect = await rail.boundingBox();
-      if (!rect) throw new Error("Missing effort rail");
-      await page.touchscreen.tap(rect.x + rect.width / 3, rect.y + rect.height / 2);
-      await expect(slider).toHaveAttribute("aria-valuetext", "中");
-      await page.touchscreen.tap(rect.x + (rect.width * 2) / 3, rect.y + rect.height / 2);
-      await expect(slider).toHaveAttribute("aria-valuetext", "高");
+      const tapStop = async (index: number) => {
+        const rect = await rail.boundingBox();
+        if (!rect) throw new Error("Missing effort rail");
+        await page.touchscreen.tap(rect.x + (rect.width * index) / 3, rect.y + rect.height / 2);
+      };
+      await tapStop(1);
+      await expectSaved(2, "medium", "中");
+      await tapStop(2);
+      await expectSaved(3, "high", "高");
       await expectTouchTarget(neon);
       await neon.tap();
       await expectTouchTarget(surface.getByRole("button", { name: "返回" }));
@@ -113,6 +128,7 @@ for (const viewport of [
       await search.fill("m-54");
       await checked.tap();
       await expect(surface).toHaveCount(0);
+      await expect.poll(async () => (await updates(page)).length).toBe(4);
       const sent = await updates(page);
       expect(sent).toMatchObject([
         { modelId: "neon", reasoningEffort: "high" },

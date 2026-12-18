@@ -328,6 +328,6 @@ RELEASE_DEEP_SCOPE=mobile pnpm release:deep
 - Android E2E：每次正式发布必跑；移动端软键盘、触摸、长按选区、横竖屏或 Voice Pilot 改动还应在开发过程中提前运行。
 - 测试基础设施、Playwright fixture、发布与部署脚本：完整 `release:deep`。
 
-`release:smoke` 与 `release:deep` 都会把各阶段耗时写入 `artifacts/release-*/timing.tsv`。如果某阶段持续变慢，应先治理该层，不要把更多环境依赖重新塞回快速门禁。
+`release:smoke` 和 `release:deep` 分别把各阶段耗时写入 `artifacts/release-smoke/timing.tsv` 和 `artifacts/release-deep/timing-<scope>.tsv`。正式发布中断后可重跑同一命令，复用规则见 [发布流程](../PUBLISHING.md#local-release)。
 
 tag 推送后，GitHub Actions 发布 `@dev-anywhere/proxy`、`@dev-anywhere/relay` 和 Relay Docker 镜像。发布完成后还应验证一次 Quick Tunnel，并用现有 Token 执行一次 VPS 幂等升级。

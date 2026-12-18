@@ -39,6 +39,20 @@ describe("cross-platform package installation", () => {
       ["/package/node-pty/prebuilds/darwin-x64/spawn-helper", 0o755],
     ]);
   });
+
+  it("skips chmod when macOS spawn helpers are already executable", () => {
+    const chmodSync = vi.fn();
+    const fs = {
+      readdirSync: () => ["darwin-arm64", "darwin-x64"],
+      statSync: () => ({ mode: 0o100755 }),
+      chmodSync,
+    };
+    const require = Object.assign((name: string) => (name === "node:fs" ? fs : path.posix), {
+      resolve: () => "/package/node-pty/package.json",
+    });
+    runInNewContext(script, { process: { platform: "darwin", env: {} }, require, console });
+    expect(chmodSync).not.toHaveBeenCalled();
+  });
 });
 
 describe("bundled delegation skill", () => {

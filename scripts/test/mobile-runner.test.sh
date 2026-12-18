@@ -91,6 +91,8 @@ if [[ -n "${FAKE_ADB_FAIL_MATCH:-}" && "$*" == *"$FAKE_ADB_FAIL_MATCH"* ]]; then
   exit 9
 fi
 case "$*" in
+  "-s emulator-5570 shell pidof com.android.chrome") echo 7191 ;;
+  "forward --list") echo "emulator-5570 tcp:$TIER_MOBILE_CDP_PORT localabstract:chrome_devtools_remote" ;;
   "get-state") echo "device" ;;
   "devices")
     printf 'List of devices attached\nemulator-5570\tdevice\n'
@@ -179,6 +181,8 @@ SH
 
 cat >"$RUNNER_ROOT/apps/web/node_modules/.bin/playwright" <<'SH'
 #!/usr/bin/env bash
+[[ -z "$HTTP_PROXY$https_proxy$all_proxy$npm_config_proxy$NPM_CONFIG_HTTPS_PROXY" ]] || exit 85
+[[ "$NO_PROXY" == *127.0.0.1* && "$no_proxy" == "$NO_PROXY" ]] || exit 86
 output_dir=""
 spec=""
 previous=""
@@ -281,6 +285,8 @@ prepare_case() {
 run_mobile() {
   set +e
   env \
+    HTTP_PROXY=http://proxy.invalid https_proxy=http://proxy.invalid all_proxy=http://proxy.invalid \
+    npm_config_proxy=http://proxy.invalid NPM_CONFIG_HTTPS_PROXY=http://proxy.invalid \
     PATH="$FAKE_BIN:$SYSTEM_PATH" \
     BASH_ENV="$TEST_ROOT/bash-env" \
     MOBILE_RUNNER_TEST_FAKE_BIN="$FAKE_BIN" \
@@ -420,6 +426,20 @@ assert_contains "$CASE_DIR/artifacts/mobile-timing.tsv" $'reset-failed'
 [[ ! -f "$CASE_DIR/playwright.log" ]] || fail "Playwright ran without a clean target"
 
 # A successful spec followed by a cleanup failure must not return success.
+for rule in forward reverse; do
+  prepare_case "failed-$rule-teardown"
+  if [[ "$rule" == forward ]]; then
+    CASE_ADB_FAIL_MATCH="forward --remove tcp:$CDP_PORT"
+  else
+    CASE_ADB_FAIL_MATCH="reverse --remove tcp:$VITE_PORT"
+  fi
+  run_mobile e2e/mobile/one.spec.ts
+  assert_eq 1 "$RUN_RC" "failed ADB teardown after a successful spec"
+  assert_contains "$CASE_DIR/artifacts/mobile-timing.tsv" "passed"
+  assert_contains "$CASE_DIR/adb.log" "reverse --remove tcp:$RELAY_PORT"
+  [[ -z "$(ls -A "$CASE_DIR/locks")" ]] || fail "locks remained after ADB teardown failed"
+done
+
 prepare_case cleanup-failure
 CASE_POISON_LOCK="tcp-${RELAY_PORT}.lock"
 run_mobile e2e/mobile/one.spec.ts
@@ -434,6 +454,9 @@ CASE_FAIL_SPEC="first.spec.ts"
 run_mobile e2e/mobile/first.spec.ts e2e/mobile/second.spec.ts
 assert_eq 7 "$RUN_RC" "default fail-fast exit"
 assert_contains "$CASE_DIR/output.log" "stopping after first failed spec"
+assert_contains "$CASE_DIR/artifacts/first-cdp.json" "7191"
+assert_contains "$CASE_DIR/artifacts/first-cdp.json" "new-page"
+assert_contains "$CASE_DIR/artifacts/first-cdp.json" "tcp:$CDP_PORT"
 assert_contains "$CASE_DIR/playwright.log" "first.spec.ts|$CASE_DIR/artifacts/playwright/first"
 assert_not_contains "$CASE_DIR/playwright.log" "second.spec.ts"
 [[ -f "$CASE_DIR/artifacts/playwright/first/invoked" ]] || fail "first failure artifact missing"

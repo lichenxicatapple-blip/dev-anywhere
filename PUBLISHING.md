@@ -14,12 +14,12 @@ A single `vX.Y.Z` git tag produces three public artifacts:
 
 ## Release pipeline
 
-本地 `pnpm release X.Y.Z` 是唯一创建版本的入口。脚本会：
+通过 `bash scripts/release/release.sh X.Y.Z` 或等价的 `pnpm release X.Y.Z` 创建版本。脚本按以下顺序执行。
 
 1. 确认当前分支是与 `origin/main` 一致的 `main`，并校验目标版本和 CHANGELOG。
-2. 确认当前 main 提交通过三平台自动升级验收，再运行发布检查、快速 smoke、进程/网络 Chaos 和完整 Android Chrome 门禁。
-3. 同步根目录和四个 workspace package 的版本号。
-4. 创建 release commit 和 `vX.Y.Z` tag，再推送 commit 与 tag。
+2. 探测当前 main 提交的三平台升级验收，与本地发布检查、smoke、进程/网络 Chaos 和完整 Android Chrome 门禁并行等待。
+3. 再次确认该提交的六项原生升级验收通过，复核远端、工作区和受测产物后同步五个 package 版本号。
+4. 创建 release commit 和附注标签 `vX.Y.Z`，将 main 与标签原子推送。
 
 所有贡献 PR 都会通过 `.github/workflows/ci.yml` 运行单元测试和发布包检查。普通改动推送到 `main` 后，`.github/workflows/main.yml` 会再次运行同一套 CI 和独立 Chaos 检查，但不会修改版本、创建 PR、创建 tag 或发布产物。
 
@@ -27,9 +27,12 @@ A single `vX.Y.Z` git tag produces three public artifacts:
 
 1. `publish-images` 构建 `dev-anywhere-relay`，向 GHCR 以及可选的阿里云 ACR 推送 `latest`、`vX.Y.Z`、`X.Y.Z`、`X.Y` 和 `X`。
 2. `publish-npm` 构建 workspace，先发布 `@dev-anywhere/relay`，再发布依赖相同 Relay 版本的 `@dev-anywhere/proxy`。
-3. `ensure-github-release` 确保手工 tag 的应急发布同样具有 GitHub Release。
+3. `verify-npm` 在 20 分钟内并行检查两个公开包的目标版本和下载信息。若超时，使用 Actions 的 **Re-run failed jobs** 继续核验，避免再次提交已受理的包。
+4. 镜像和 npm 验证均成功后，`ensure-github-release` 检查并补建缺失的 GitHub Release。
 
-发布 workflow 的正常入口只有 `v*.*.*` tag push。`workflow_dispatch` 仅用于对已经存在的 tag 做故障恢复，不负责决定版本或创建 tag。
+每个包的提交回执以 `npm-accepted-<包名>-<版本>` 保存 7 天。遇到 npm 已暂存版本或上传结果未知时，同样保留回执并等待公开仓库验证。回执只用于避免重复上传，两个包的版本、下载地址和完整性字段都通过校验后才算成功。若持续不可见，先核对该版本的 npm 发布记录及回执，避免盲目重发。
+
+发布 workflow 的正常入口只有 `v*.*.*` tag push。恢复已有标签时，从最新 main 手动触发 `workflow_dispatch`。仅恢复镜像时关闭 `publish_npm`，两个 npm 包仍须通过只读验证。若已有更高正式标签，恢复只写精确版本镜像，保留现有的 `latest`、`X` 和 `X.Y`。
 
 GHCR 使用 workflow 的 `GITHUB_TOKEN`；npm 发布需要 `NPM_TOKEN`。阿里云 ACR 发布需要 `ACR_REGISTRY`、`ACR_NAMESPACE`、`ACR_USERNAME` 和 `ACR_PASSWORD`。
 
@@ -64,7 +67,11 @@ gh run watch <run-id> --exit-status
 pnpm release X.Y.Z
 ```
 
-脚本会执行完整发布检查，并同步所有 package 版本、release commit 和 tag。`--emergency` 跳过所有测试、CLI 运行检查、Chaos 和 Android 门禁，只保留格式、lint、类型、脚本语法、构建与包检查；仅在明确选择紧急发布时使用：
+遇到中断，修复原因后在相同 checkout 重跑同一命令。只有 `CHANGELOG.md` 可以预先修改。每次从源提交开始都会执行 `release:check`，并在两小时内复用输入一致、完整通过且清理成功的 smoke、Chaos、Android 结果。Android 续跑会启动专用模拟器核对系统和 Chrome 版本。变更提交、依赖、测试环境或构建产物会使结果失效。使用 `bash scripts/release/release.sh --fresh X.Y.Z` 强制从头验证。
+
+本地记录和互斥锁位于 Git 公共目录下的 `dev-anywhere-release/`。若发布提交已经创建，重跑时会校验其父提交、文件树、附注标签与远端引用后继续推送。若只有一个引用更新或远端已分叉，先核实两个引用，切勿强推或改写已有标签。若进程异常终止且锁仍在，先检查 `lock/owner` 对应的进程及其子进程已退出，再移除该锁。
+
+仅在用户明确授权紧急发布时才可使用 `--emergency`。它跳过测试、CLI 运行检查、Chaos 和 Android 门禁，保留格式、lint、类型、脚本语法、构建与包检查。
 
 ```bash
 pnpm run release -- --emergency X.Y.Z
@@ -122,9 +129,10 @@ The installer prints two credentials:
 
 ## Automatic update acceptance
 
-Normal releases require all six `Native automatic update` CI jobs for the current
-main commit to pass: macOS, Linux and Windows, each in daemon and system service
-mode. `pnpm release` checks these results before creating a version or tag.
+Normal releases require six automatic update checks on the same main commit.
+Linux and Windows run daemon and system service modes in separate jobs. One
+macOS runner checks service registration, then runs both upgrades in isolated
+profiles. Missing or skipped steps block release.
 
 The jobs install the published `0.9.8` baseline, then build the candidate Proxy and
 Relay into two higher versions served only by a registry bound to localhost.

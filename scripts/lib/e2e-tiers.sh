@@ -36,7 +36,7 @@ e2e_mobile_emulator_ready() {
 e2e_mobile_setup_adb_reverse() {
   local v="${1:-$TIER_MOBILE_VITE_PORT}"
   local r="${2:-$TIER_MOBILE_RELAY_PORT}"
-  adb reverse "tcp:$v" "tcp:$v" >/dev/null
+  adb reverse "tcp:$v" "tcp:$v" >/dev/null || return 1
   adb reverse "tcp:$r" "tcp:$r" >/dev/null
 }
 
@@ -44,11 +44,11 @@ e2e_mobile_remove_forward_port() {
   local host_port="$1"
 
   if [[ -n "${ANDROID_SERIAL:-}" ]]; then
-    adb -s "$ANDROID_SERIAL" forward --remove "tcp:$host_port" >/dev/null 2>&1 || true
+    adb -s "$ANDROID_SERIAL" forward --remove "tcp:$host_port" >/dev/null || return 1
     return
   fi
 
-  adb forward --remove "tcp:$host_port" >/dev/null 2>&1 || true
+  adb forward --remove "tcp:$host_port" >/dev/null
 }
 
 e2e_mobile_prepare_soft_keyboard() {
@@ -130,6 +130,8 @@ e2e_mobile_accept_chrome_first_run() {
 e2e_mobile_teardown_adb_reverse() {
   local v="${1:-$TIER_MOBILE_VITE_PORT}"
   local r="${2:-$TIER_MOBILE_RELAY_PORT}"
-  adb reverse --remove "tcp:$v" 2>/dev/null || true
-  adb reverse --remove "tcp:$r" 2>/dev/null || true
+  local rc=0
+  adb reverse --remove "tcp:$v" || rc=1
+  adb reverse --remove "tcp:$r" || rc=1
+  return "$rc"
 }

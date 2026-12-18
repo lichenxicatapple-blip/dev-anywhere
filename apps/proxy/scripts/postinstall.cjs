@@ -9,7 +9,9 @@ if (process.platform === "darwin") {
       if (!entry.startsWith("darwin-")) continue;
       const helper = join(prebuilds, entry, "spawn-helper");
       try {
-        chmodSync(helper, statSync(helper).mode | 0o111);
+        const mode = statSync(helper).mode;
+        const nextMode = mode | 0o111;
+        if (nextMode !== mode) chmodSync(helper, nextMode);
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       }

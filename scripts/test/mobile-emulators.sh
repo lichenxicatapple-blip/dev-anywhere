@@ -208,9 +208,9 @@ wait_stopped() {
   local deadline
   deadline=$((SECONDS + 30))
   while [[ "$SECONDS" -lt "$deadline" ]]; do
-    if ! adb devices 2>/dev/null | awk -v serial="$serial" '
+    if adb devices | awk -v serial="$serial" '
       $1 == serial { found = 1 }
-      END { exit found ? 0 : 1 }
+      END { exit found ? 1 : 0 }
     '; then
       return 0
     fi
@@ -263,13 +263,15 @@ start_pool() {
 }
 
 stop_pool() {
+  local rc=0
   for i in $(seq 1 "$COUNT"); do
     local serial
     serial="$(avd_serial "$i")"
     echo "[mobile-emulators] stopping $serial"
     adb -s "$serial" emu kill >/dev/null 2>&1 || true
-    wait_stopped "$serial" || true
+    wait_stopped "$serial" || rc=1
   done
+  return "$rc"
 }
 
 list_pool() {

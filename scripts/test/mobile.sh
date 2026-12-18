@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 source "$ROOT/scripts/lib/e2e-tiers.sh"
 source "$ROOT/scripts/lib/smoke-common.sh"
+smoke_isolate_network
 
 if [[ "${1:-}" == "--" ]]; then
   shift
@@ -403,6 +404,31 @@ mobile_run_playwright_spec() {
   fi
 }
 
+# Capture before the next reset or teardown destroys the evidence. Do not dump
+# page URLs, titles, CDP WebSocket URLs or other devices' forwarding rules.
+mobile_diagnostics() {
+  local report="$ARTIFACT_DIR/$(basename "$1" .spec.ts)-cdp.json"
+  node - "$CDP_PORT" "$1" >"$report" <<'NODE' || return 0
+const { execFileSync } = require("node:child_process");
+const [port, spec] = process.argv.slice(2);
+const at = new Date().toISOString();
+const read = (command, ...args) => {
+  try {
+    return execFileSync(command, args, { encoding: "utf8", timeout: 2500, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch { return null; }
+};
+const serial = process.env.ANDROID_SERIAL;
+const chromePid = read("adb", "-s", serial, "shell", "pidof", "com.android.chrome");
+const forwards = read("adb", "forward", "--list")?.split("\n").filter(line => line.startsWith(serial+" ") && line.includes("tcp:"+port+" ")) ?? null;
+let targets = null;
+try {
+  targets = JSON.parse(read("curl", "--noproxy", "*", "-fsS", "-m", "2", "http://localhost:"+port+"/json")).map(({id, type}) => ({id, type}));
+} catch { /* Endpoint gone. */ }
+console.log(JSON.stringify({ at, spec, serial, chromePid, forwards, targets }, null, 2));
+NODE
+  echo "[mobile] CDP diagnostics: $report" >&2
+}
+
 mobile_print_timing_report() {
   local count i total_reset_ms total_test_ms total_ms top_n
   count="${#REPORT_SPEC[@]}"
@@ -440,6 +466,7 @@ for spec in "${SPECS[@]}"; do
   SPEC_START_MS="$(mobile_now_ms)"
   RESET_START_MS="$(mobile_now_ms)"
   if ! reset_chrome; then
+    mobile_diagnostics "$spec"
     RESET_MS="$(mobile_elapsed_ms "$RESET_START_MS")"
     TOTAL_MS="$(mobile_elapsed_ms "$SPEC_START_MS")"
     echo "[mobile] $spec reset failed after $(mobile_format_ms "$RESET_MS")"
@@ -459,6 +486,7 @@ for spec in "${SPECS[@]}"; do
     SPEC_STATUS="passed"
   else
     SPEC_RC="$?"
+    mobile_diagnostics "$spec"
     SPEC_STATUS="failed($SPEC_RC)"
     EXIT_CODE="$SPEC_RC"
   fi
