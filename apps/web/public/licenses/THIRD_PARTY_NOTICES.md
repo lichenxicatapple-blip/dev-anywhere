@@ -64,4 +64,4 @@ The Claude Code, Codex, Kimi, Cursor, Antigravity, and Grok icons come from
 See [lobe-icons-MIT.txt](./lobe-icons-MIT.txt).
 
 These licenses apply to their respective components. DEV Anywhere's own source
-code remains available under the MIT license.
+code remains available under the MITNC-1.0 license.

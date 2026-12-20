@@ -43,4 +43,4 @@ The Proxy downloads the upstream macOS arm64 release on first use. The idb sourc
 is distributed under the [MIT License](https://github.com/meta/idb/blob/v1.8.0/LICENSE).
 
 The third-party licenses apply only to their respective components. They do not
-change the MIT license for DEV Anywhere's own source code.
+change the MITNC-1.0 license for DEV Anywhere's own source code.

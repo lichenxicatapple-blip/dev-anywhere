@@ -15,7 +15,7 @@
   </p>
   <p>
     <a href="https://www.npmjs.com/package/@dev-anywhere/proxy"><img src="https://img.shields.io/npm/v/@dev-anywhere/proxy?label=npm" alt="npm version"></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
     <img src="https://img.shields.io/badge/node-%3E%3D22.22.2-339933" alt="Node.js 22.22.2 or later">
   </p>
 </div>
@@ -419,4 +419,4 @@ Local development supports macOS, Linux, and native Windows 11. The default Web 
 
 ## License
 
-[MIT License](./LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)

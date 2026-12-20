@@ -15,7 +15,7 @@
   </p>
   <p>
     <a href="https://www.npmjs.com/package/@dev-anywhere/proxy"><img src="https://img.shields.io/npm/v/@dev-anywhere/proxy?label=npm" alt="npm 版本"></a>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可证"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 许可证"></a>
     <img src="https://img.shields.io/badge/node-%3E%3D22.22.2-339933" alt="Node.js 22.22.2 或更高版本">
   </p>
 </div>
@@ -419,4 +419,4 @@ Coding agent 和 Shell 都运行在开发机上，使用本机的环境和文件
 
 ## 许可证
 
-[MIT License](./LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)

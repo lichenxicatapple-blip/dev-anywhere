@@ -195,4 +195,4 @@ Environment variables are reserved for temporary overrides:
 
 ## License
 
-MIT © catli
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) © catli
