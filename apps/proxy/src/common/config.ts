@@ -14,6 +14,8 @@ export interface ProxyConfig {
   profileName: string;
   // 只跟随当前已认证 Relay 的更高稳定版本；不会独立追 npm latest，也不会降级。
   autoUpdate: boolean;
+  // 保留未设置的状态，启动时按最终 Relay 地址和运行环境选择默认策略。
+  keepAwakeOnAc?: boolean;
   relayName: string;
   relayUrl?: string;
   // /proxy 端点的预共享 token, 和 relay 侧 RELAY_PROXY_TOKEN 对应. 公网 relay 必须设置
@@ -79,6 +81,7 @@ const ProxyConfigFileSchema = z
   .object({
     defaultProfile: z.string().optional(),
     autoUpdate: z.boolean().optional(),
+    keepAwakeOnAc: z.boolean().optional(),
     profiles: z.record(z.string(), ProxyProfileSchema),
     relays: z.record(z.string(), RelayTargetSchema),
     agentCli: AgentCliSchema.optional(),
@@ -228,6 +231,7 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
     profileName: PROFILE_NAME,
     // 自动升级是 daemon 的默认维护策略；用户可在 config.json 显式设 false 关闭。
     autoUpdate: fromFile.autoUpdate ?? true,
+    keepAwakeOnAc: fromFile.keepAwakeOnAc,
     relayName: resolved.relayName,
     relayUrl: env.relayUrl ?? resolved.relay.url,
     relayToken: env.relayProxyToken ?? resolved.relay.proxyToken,

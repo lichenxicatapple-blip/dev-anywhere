@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
+import type { networkInterfaces, NetworkInterfaceInfo } from "node:os";
 import {
   encodeFileStreamFrame,
   ProxyProtocolAdmissionDirection,
@@ -9,13 +10,14 @@ import {
 
 // RelayConnectionState 需要从 relay-connection.ts 导出
 import { RelayConnection, RelayConnectionState, proxyOsName } from "#src/serve/relay-connection.js";
+import { networkFingerprint } from "#src/common/network-address.js";
 
 // mock ws 模块：用 EventEmitter 派生类，每次 new 把实例挂到 static lastInstance 供测试访问
 vi.mock("ws", async () => {
   const { EventEmitter } = await import("node:events");
   class MockWebSocket extends EventEmitter {
     send = vi.fn();
-    ping = vi.fn((cb?: (err?: Error) => void) => {
+    ping = vi.fn((_payload: string, _mask: boolean, cb?: (err?: Error) => void) => {
       cb?.();
     });
     close = vi.fn(() => {
@@ -172,6 +174,7 @@ describe("RelayConnection: async ws events arriving after close()", () => {
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       ...(proxyOsName() ? { osName: proxyOsName() } : {}),
     });
+    conn.close();
   });
 
   it("does not emit queued business traffic or proxy_disconnect before admission", async () => {
@@ -445,6 +448,7 @@ describe("RelayConnection: async ws events arriving after close()", () => {
     );
 
     expect(nonces).toEqual(["connection-1"]);
+    conn.close();
   });
 
   it.each([
@@ -747,5 +751,428 @@ describe("RelayConnection: async ws events arriving after close()", () => {
       conn.close();
       vi.useRealTimers();
     }
+  });
+});
+
+function snapshot(...addresses: string[]): ReturnType<typeof networkInterfaces> {
+  const entries = addresses.map((address): NetworkInterfaceInfo => {
+    const base = { address, internal: false, mac: "", netmask: "", cidr: null };
+    return address.includes(":")
+      ? { ...base, family: "IPv6", scopeid: 0 }
+      : { ...base, family: "IPv4" };
+  });
+  return { en0: entries, utun1: undefined };
+}
+
+it("takes a stable fingerprint without internal, loopback, unspecified or link-local addresses", () => {
+  const ignored = snapshot(
+    "127.1.2.3",
+    "169.254.20.1",
+    "0.0.0.0",
+    "::",
+    "::1",
+    "fe80::a",
+    "febf::123",
+    "::ffff:127.0.0.1",
+  );
+  ignored.lo0 = snapshot("10.0.1.1").en0?.map((nic) => ({ ...nic, internal: true }));
+  expect(networkFingerprint(() => ignored)).toBe("");
+  expect(
+    networkFingerprint(() => ({
+      ...ignored,
+      utun1: snapshot("10.0.0.1", "fd00::1").en0,
+      en1: snapshot("fd00::1", "2409::a", "192.168.1.2").en0,
+    })),
+  ).toBe("10.0.0.1,192.168.1.2,2409::a,fd00::1");
+});
+
+describe("RelayConnection recovery after sleep or a network change", () => {
+  let sockets: MockWsModule["default"];
+  let conn: RelayConnection;
+  let slept: number;
+  const interfaces = vi.fn<typeof networkInterfaces>();
+  const disconnected = vi.fn();
+  const socket = () => sockets.lastInstance!;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    sockets = ((await import("ws")) as unknown as MockWsModule).default;
+    sockets.instances.length = 0;
+    slept = 0;
+    interfaces.mockReset().mockReturnValue(snapshot("192.168.0.2", "fd00::1"));
+    disconnected.mockClear();
+  });
+
+  afterEach(() => {
+    conn?.close();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function start(heartbeatIntervalMs = 15_000) {
+    conn = new RelayConnection("ws://test:1234", {
+      proxyIdPath: "/tmp/test-proxy-id",
+      // Freeze timers while advancing the injected wall clock independently.
+      now: () => Date.now() + slept,
+      networkInterfaces: interfaces,
+      heartbeatIntervalMs,
+    });
+    conn.on("disconnected", disconnected);
+    conn.connect();
+    return socket();
+  }
+
+  function admit(ws: MockWebSocketInstance) {
+    ws.readyState = sockets.OPEN;
+    ws.emit("open");
+    ws.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "proxy_register_response",
+          protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+          status: "new",
+          relayVersion: "0.19.2",
+          connectionId: "recovery",
+        }),
+      ),
+    );
+  }
+
+  function fail(code?: string) {
+    if (code) socket().emit("error", Object.assign(new Error(code), { code }));
+    socket().emit("close", 1006, Buffer.alloc(0));
+  }
+
+  // After 15.5 seconds, the next observer tick is in 500 ms and the next dial in 18.7 s.
+  function longBackoff() {
+    start();
+    for (const delay of [500, 1_000, 2_000, 4_000, 8_000]) {
+      fail();
+      vi.advanceTimersByTime(delay);
+    }
+    vi.mocked(Math.random).mockReturnValue(18_700 / 30_000);
+    fail();
+    expect(conn.getStatus()).toMatchObject({
+      connectionState: "waiting_reconnect",
+      reconnectAttempt: 5,
+    });
+    expect(sockets.instances).toHaveLength(6);
+  }
+
+  it("advances an 18.7s backoff once when addresses appear, debounces DNS and ignores flapping", () => {
+    interfaces.mockReturnValue(snapshot());
+    longBackoff();
+    interfaces.mockReturnValue(snapshot("10.10.1.2"));
+    vi.advanceTimersByTime(899);
+    expect(conn.getStatus().reconnectAttempt).toBe(5);
+    vi.advanceTimersByTime(1);
+    expect(sockets.instances).toHaveLength(7);
+    const old = socket();
+    fail();
+    for (const addr of ["10.10.1.3", "10.10.1.2", "10.10.1.4"]) {
+      interfaces.mockReturnValue(snapshot(addr));
+      old.emit("close", 1006, Buffer.alloc(0));
+      vi.advanceTimersByTime(1_000);
+    }
+    expect(sockets.instances).toHaveLength(7);
+    expect(disconnected).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not postpone a sooner normal dial when network changes or reads fail", () => {
+    longBackoff();
+    interfaces.mockImplementationOnce(() => {
+      throw new Error("transient lookup failure");
+    });
+    interfaces.mockReturnValue(snapshot("fd00::1", "192.168.0.2", "fd00::1"));
+    vi.advanceTimersByTime(18_000);
+    interfaces.mockReturnValue(snapshot("10.1.1.1"));
+    vi.advanceTimersByTime(699);
+    expect(sockets.instances).toHaveLength(6);
+    vi.advanceTimersByTime(1);
+    expect(sockets.instances).toHaveLength(7);
+  });
+
+  it("honors expired deadlines even if the laptop still has no usable interface", () => {
+    interfaces.mockReturnValue(snapshot());
+    longBackoff();
+    slept += 12 * 60_000;
+    vi.advanceTimersByTime(500);
+    expect(sockets.instances).toHaveLength(7);
+    expect(conn.getStatus().reconnectAttempt).toBe(6);
+  });
+
+  it.each([8_000, 60_000])(
+    "preserves a wake across an unknown address sample without duplicating a dial (%i ms gap)",
+    (gap) => {
+      longBackoff();
+      slept += gap;
+      interfaces.mockImplementationOnce(() => {
+        throw new Error("interface table unavailable");
+      });
+      vi.advanceTimersByTime(500);
+      if (gap < 18_700) {
+        expect(sockets.instances).toHaveLength(6);
+        vi.advanceTimersByTime(1_000); // successful same-IP sample
+      }
+      expect(sockets.instances).toHaveLength(7);
+      fail("ENOTFOUND");
+      vi.advanceTimersByTime(999);
+      expect(sockets.instances).toHaveLength(7);
+      vi.advanceTimersByTime(1);
+      expect(sockets.instances).toHaveLength(8);
+    },
+  );
+
+  it("uses two short DNS retries after a same-IP wake, then resumes the original backoff", () => {
+    longBackoff();
+    slept += 8_000;
+    vi.advanceTimersByTime(500);
+    expect(sockets.instances).toHaveLength(7);
+    for (const [code, delay] of [
+      ["ENOTFOUND", 1_000],
+      ["EAI_AGAIN", 3_000],
+      ["ENETUNREACH", 18_700],
+    ] as const) {
+      const before = sockets.instances.length;
+      fail(code);
+      vi.advanceTimersByTime(delay - 1);
+      expect(sockets.instances).toHaveLength(before);
+      vi.advanceTimersByTime(1);
+      expect(sockets.instances).toHaveLength(before + 1);
+    }
+    expect(conn.getStatus().reconnectAttempt).toBe(9);
+    admit(socket());
+    expect(conn.getStatus().reconnectAttempt).toBe(0);
+  });
+
+  it("honors a real interface change during wake recovery without duplicating the next dial", () => {
+    longBackoff();
+    slept += 8_000;
+    vi.advanceTimersByTime(500);
+    fail("EHOSTUNREACH");
+    vi.advanceTimersByTime(1_000);
+    fail("EADDRNOTAVAIL");
+    interfaces.mockReturnValue(snapshot("192.168.0.2", "fd00::1", "10.1.0.1"));
+    vi.advanceTimersByTime(1_400);
+    expect(sockets.instances).toHaveLength(9);
+    const reads = interfaces.mock.calls.length;
+    vi.advanceTimersByTime(3_000);
+    expect(sockets.instances).toHaveLength(9);
+    expect(interfaces).toHaveBeenCalledTimes(reads);
+  });
+
+  it("does not replenish the same recovery window on a second clock gap", () => {
+    longBackoff();
+    slept += 8_000;
+    vi.advanceTimersByTime(500);
+    fail("ENOTFOUND");
+    vi.advanceTimersByTime(1_000);
+    fail("ENOTFOUND");
+    vi.advanceTimersByTime(3_000);
+    fail("ENOTFOUND");
+    expect(sockets.instances).toHaveLength(9);
+    slept += 6_000;
+    vi.advanceTimersByTime(1_000);
+    expect(sockets.instances).toHaveLength(10); // wake dial, 11s into the same window
+    fail("ENOTFOUND");
+    vi.advanceTimersByTime(4_000);
+    expect(sockets.instances).toHaveLength(10);
+  });
+
+  it("does not accelerate unrelated failures or grant short retries after the window expires", () => {
+    longBackoff();
+    slept += 8_000;
+    vi.advanceTimersByTime(500);
+    fail("ECONNREFUSED");
+    vi.advanceTimersByTime(18_699);
+    expect(sockets.instances).toHaveLength(7);
+    vi.advanceTimersByTime(1);
+    fail("ENOTFOUND");
+    vi.advanceTimersByTime(4_000);
+    expect(sockets.instances).toHaveLength(8);
+  });
+
+  it("lets only compatible admission resume after a block, and cancels every timer on close", () => {
+    longBackoff();
+    interfaces.mockReturnValue(snapshot("10.1.0.1"));
+    vi.advanceTimersByTime(500);
+    conn.applyProtocolAdmission(ProxyProtocolAdmissionDirection.RELAY_OUTDATED);
+    conn.connect();
+    expect(vi.getTimerCount()).toBe(0);
+    const reads = interfaces.mock.calls.length;
+    slept += 60_000;
+    vi.advanceTimersByTime(60_000);
+    expect(interfaces).toHaveBeenCalledTimes(reads);
+    expect(sockets.instances).toHaveLength(6);
+    conn.applyProtocolAdmission(ProxyProtocolAdmissionDirection.COMPATIBLE);
+    expect(sockets.instances).toHaveLength(7);
+    fail("ENOTFOUND");
+    conn.close();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    expect(sockets.instances).toHaveLength(7);
+  });
+
+  it("replaces a pending ping when its timeout runs first, ignores its late pong and retires without waiting for close", () => {
+    const ws = start(12_250);
+    admit(ws);
+    ws.terminate.mockImplementationOnce(() => {
+      ws.readyState = 2;
+    });
+    vi.advanceTimersByTime(22_050);
+    const [oldPing, , oldCallback] = ws.ping.mock.calls[0];
+    slept += 12 * 60_000;
+    vi.advanceTimersByTime(200); // 22.25s, before the 23s observer tick
+    expect(ws.ping).toHaveBeenCalledTimes(2);
+    expect(ws.ping.mock.calls[1][0]).not.toEqual(oldPing);
+    oldCallback(new Error("stale ping write"));
+    ws.emit("pong", Buffer.from(oldPing));
+    vi.advanceTimersByTime(1_799);
+    expect(ws.terminate).not.toHaveBeenCalled();
+    expect(interfaces).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(ws.terminate).toHaveBeenCalledTimes(1);
+    expect(disconnected).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(500);
+    expect(sockets.instances).toHaveLength(2);
+    admit(socket());
+    ws.emit("close", 1006, Buffer.alloc(0));
+    ws.emit("error", new Error("late"));
+    vi.advanceTimersByTime(2_000);
+    expect(conn.getStatus().connected).toBe(true);
+    expect(disconnected).toHaveBeenCalledTimes(1);
+    expect(sockets.instances).toHaveLength(2);
+  });
+
+  it("uses one fresh probe when a regular heartbeat runs first and rebases its cadence", () => {
+    const ws = start(10_250);
+    admit(ws);
+    vi.advanceTimersByTime(10_050);
+    slept += 30_000;
+    vi.advanceTimersByTime(200);
+    expect(ws.ping).toHaveBeenCalledTimes(1);
+    const [payload, mask] = ws.ping.mock.calls[0];
+    expect(mask).toBe(true);
+    ws.emit("pong", Buffer.from(payload));
+    vi.advanceTimersByTime(10_249);
+    expect(ws.ping).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(ws.ping).toHaveBeenCalledTimes(2);
+    expect(interfaces).not.toHaveBeenCalled();
+    expect(disconnected).not.toHaveBeenCalled();
+  });
+
+  it("probes a quiet synced socket on the first tick and ignores malformed input and unrelated pongs", () => {
+    const ws = start();
+    admit(ws);
+    slept += 60_000;
+    vi.advanceTimersByTime(1_000);
+    expect(ws.ping).toHaveBeenCalledTimes(1);
+    ws.emit("pong", Buffer.alloc(0));
+    ws.emit("message", Buffer.from("null"));
+    ws.emit("message", Buffer.from("{"));
+    vi.advanceTimersByTime(1_800);
+    expect(ws.terminate).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(500);
+    expect(sockets.instances).toHaveLength(2);
+  });
+
+  it("stops both a wake probe and the clock synchronously on protocol rejection", () => {
+    const ws = start();
+    admit(ws);
+    slept += 60_000;
+    vi.advanceTimersByTime(1_000);
+    const [payload, , callback] = ws.ping.mock.calls[0];
+    conn.applyProtocolAdmission(ProxyProtocolAdmissionDirection.RELAY_OUTDATED);
+    ws.emit("pong", Buffer.from(payload));
+    callback(new Error("late"));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(ws.terminate).toHaveBeenCalledTimes(1);
+    expect(sockets.instances).toHaveLength(1);
+    expect(disconnected).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])(
+    "accepts resumed traffic before and after the wake tick (binary %s)",
+    (binary) => {
+      const ws = start();
+      admit(ws);
+      vi.advanceTimersByTime(15_000);
+      const message = () =>
+        ws.emit("message", Buffer.from('{"type":"session_list_request"}'), binary);
+      slept += 30_000;
+      message();
+      vi.advanceTimersByTime(12_000);
+      expect(ws.ping).toHaveBeenCalledTimes(1);
+      slept += 30_000;
+      vi.advanceTimersByTime(1_000);
+      expect(ws.ping).toHaveBeenCalledTimes(2);
+      message();
+      vi.advanceTimersByTime(14_999);
+      expect(ws.ping).toHaveBeenCalledTimes(2);
+      expect(conn.getStatus().connected).toBe(true);
+      expect(interfaces).not.toHaveBeenCalled();
+      expect(disconnected).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not add normal packets or probe disabled heartbeats after a gap", () => {
+    const ws = start(0);
+    admit(ws);
+    slept += 60_000;
+    vi.advanceTimersByTime(60_000);
+    expect(interfaces).not.toHaveBeenCalled();
+    expect(ws.ping).not.toHaveBeenCalled();
+    expect(socket().send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["connecting", "registering"])(
+    "retires an expired %s attempt once on resume",
+    (state) => {
+      const ws = start();
+      if (state === "registering") {
+        ws.readyState = sockets.OPEN;
+        ws.emit("open");
+      }
+      vi.advanceTimersByTime(500);
+      slept += 40_000;
+      vi.advanceTimersByTime(500);
+      expect(ws.terminate).toHaveBeenCalledTimes(1);
+      expect(disconnected).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(sockets.instances).toHaveLength(2);
+      admit(ws); // stale open and registration
+      ws.emit("close", 1006, Buffer.alloc(0));
+      vi.advanceTimersByTime(1_000);
+      expect(conn.getStatus()).toMatchObject({
+        connectionState: "connecting",
+        reconnectAttempt: 1,
+      });
+      expect(sockets.instances).toHaveLength(2);
+    },
+  );
+
+  it("checks the original handshake deadline even when open arrives before the wake tick", () => {
+    const ws = start();
+    slept += 40_000;
+    ws.readyState = sockets.OPEN;
+    ws.emit("open");
+    expect(ws.send).not.toHaveBeenCalled();
+    expect(ws.terminate).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(sockets.instances).toHaveLength(2);
+  });
+
+  it("allows an unexpired registration to complete after a short gap", () => {
+    const ws = start();
+    slept += 6_000;
+    vi.advanceTimersByTime(1_000);
+    admit(ws);
+    vi.advanceTimersByTime(10_000);
+    expect(ws.terminate).not.toHaveBeenCalled();
+    expect(ws.ping).not.toHaveBeenCalled();
+    expect(conn.getStatus().connected).toBe(true);
   });
 });

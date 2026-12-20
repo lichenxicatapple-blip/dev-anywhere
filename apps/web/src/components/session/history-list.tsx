@@ -34,6 +34,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { useSessionStore } from "@/stores/session-store";
+import { useHistoryListViewState } from "@/stores/session-list-view-state";
 import { useAppStore } from "@/stores/app-store";
 import { useFileStore } from "@/stores/file-store";
 import { relayClientRef } from "@/hooks/use-relay-setup";
@@ -85,9 +86,16 @@ export function HistoryList({ now }: HistoryListProps) {
   const [restorePermissionMode, setRestorePermissionMode] =
     useState<RestorePermissionMode>("default");
   // 整个历史会话区默认折叠, 让活跃会话占据主视野; 点 header 整体展开后再点 group chevron 看行
-  const [sectionExpanded, setSectionExpanded] = useState(false);
-  const [collapsedProviders, setCollapsedProviders] = useState<Set<SessionProvider>>(new Set());
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  // 展开态仅保存在内存中（按开发机隔离），移动端返回列表时保留上次状态，整页刷新仍默认折叠。
+  const {
+    sectionExpanded,
+    collapsedProviders,
+    expandedGroups,
+    setSectionExpanded,
+    toggleSectionExpanded,
+    toggleProviderCollapsed,
+    toggleGroupExpanded,
+  } = useHistoryListViewState(proxyId);
   const [selection, setSelection] = useState<{ scope: PreviewScope; keys: Set<string> } | null>(
     null,
   );
@@ -312,22 +320,11 @@ export function HistoryList({ now }: HistoryListProps) {
   }
 
   function toggleGroup(provider: SessionProvider, dir: string) {
-    const key = historyProjectGroupKey(provider, dir);
-    setExpandedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+    toggleGroupExpanded(historyProjectGroupKey(provider, dir));
   }
 
   function toggleProvider(provider: SessionProvider) {
-    setCollapsedProviders((prev) => {
-      const next = new Set(prev);
-      if (next.has(provider)) next.delete(provider);
-      else next.add(provider);
-      return next;
-    });
+    toggleProviderCollapsed(provider);
   }
 
   const hasHistory = historySessions.length > 0;
@@ -343,7 +340,7 @@ export function HistoryList({ now }: HistoryListProps) {
         section="history"
         count={historySessions.length}
         expanded={sectionExpanded}
-        onToggle={() => setSectionExpanded((expanded) => !expanded)}
+        onToggle={toggleSectionExpanded}
         action={
           <div className="flex items-center">
             {hasHistory && (
@@ -467,7 +464,7 @@ export function HistoryList({ now }: HistoryListProps) {
           )}
           <ul role="list" className="flex flex-col">
             {providerGroups.map((providerGroup) => {
-              const providerCollapsed = collapsedProviders.has(providerGroup.provider);
+              const providerCollapsed = collapsedProviders.includes(providerGroup.provider);
               return (
                 <li key={providerGroup.provider}>
                   <button
@@ -498,7 +495,7 @@ export function HistoryList({ now }: HistoryListProps) {
                     <ul role="list" className="flex flex-col">
                       {providerGroup.projects.map((g) => {
                         const groupKey = historyProjectGroupKey(providerGroup.provider, g.dir);
-                        const expanded = expandedGroups.has(groupKey);
+                        const expanded = expandedGroups.includes(groupKey);
                         return (
                           <li key={groupKey}>
                             <button

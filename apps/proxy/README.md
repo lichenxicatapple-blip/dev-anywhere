@@ -146,6 +146,8 @@ that value in Settings -> Relay Token so the browser client can authenticate.
 
 `dev-anywhere serve start --relay cloud` and `dev-anywhere serve restart --relay cloud` use a named relay without editing the file each time.
 
+On macOS, the installed Proxy uses `caffeinate -s` to keep the Mac awake on AC power, including while reconnecting. This defaults to off for loopback Relays and `quick-tunnel`. It allows the display to sleep and cannot wake a sleeping Mac. Set the top-level `"keepAwakeOnAc": false` and restart the service to opt out. `DEV_ANYWHERE_KEEP_AWAKE_ON_AC` (`0`/`1` or `false`/`true`) overrides the setting in the daemon's environment. For a system service, use the config file.
+
 `autoUpdate` defaults to `true` and runs after this machine connects to the Relay. Set `autoUpdate` to `false` and restart the service to keep the installed version.
 
 The first upgrade from an earlier release to 0.9.2 requires a one-time manual update. Stop the Proxy with the existing CLI before upgrading the Relay or installing the new release:

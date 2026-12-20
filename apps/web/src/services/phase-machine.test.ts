@@ -9,6 +9,7 @@ import {
 } from "./phase-machine";
 import { useAppStore } from "@/stores/app-store";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
+import { getSessionListScrollTop, setSessionListScrollTop } from "@/stores/session-list-view-state";
 import { useFileStore } from "@/stores/file-store";
 import { useChatStore } from "@/stores/chat-store";
 import { useCommandStore } from "@/stores/command-store";
@@ -942,6 +943,7 @@ describe("phase-machine explicit proxy removal", () => {
     } as unknown as RelayClient;
     const timers = reconnectTimers();
     previewController.activate(relay, previewScope);
+    setSessionListScrollTop("page", "proxy-1", 300);
 
     await handleRelayMessage({ type: "proxy_removed", proxyId: "proxy-1" }, timers, relay);
 
@@ -967,6 +969,7 @@ describe("phase-machine explicit proxy removal", () => {
       activeSessionId: null,
       commandsBySessionId: {},
     });
+    expect(getSessionListScrollTop("page", "proxy-1")).toBe(0);
     expect(localStorage.getItem("dev_anywhere_proxyId")).toBeNull();
     expect(router.navigate).toHaveBeenCalledWith("/");
   });

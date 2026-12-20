@@ -145,6 +145,7 @@ const runtimeEnv = {
   npm_config_prefix: prefix,
   npm_config_cache: join(root, "npm-cache"),
   npm_config_registry: registryUrl,
+  DEV_ANYWHERE_KEEP_AWAKE_ON_AC: "0",
   DEV_ANYWHERE_AUTO_UPDATE_RETRY_INITIAL_MS: String(retryInitialMs),
 };
 const env = { ...process.env, ...runtimeEnv };

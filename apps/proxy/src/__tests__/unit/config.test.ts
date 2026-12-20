@@ -63,6 +63,7 @@ describe("proxy config relay selection", () => {
 
     expect(config.profileName).toBe("default");
     expect(config.autoUpdate).toBe(true);
+    expect(config.keepAwakeOnAc).toBeUndefined();
     expect(config.relayName).toBe("cloud");
     expect(config.relayUrl).toBe("wss://cloud.example.com");
     expect(config.relayToken).toBe("secret");
@@ -74,6 +75,18 @@ describe("proxy config relay selection", () => {
 
     const { loadConfig } = await importConfig();
     expect(loadConfig().autoUpdate).toBe(false);
+  });
+
+  it("preserves the optional AC setting during unrelated config writes", async () => {
+    const { loadConfig, saveAgentCliPath } = await importConfig();
+    for (const value of [undefined, false, true]) {
+      writeConfig({ ...currentConfig, keepAwakeOnAc: value });
+      expect(loadConfig().keepAwakeOnAc).toBe(value);
+      saveAgentCliPath("codex", join(homeDir, "codex"));
+      expect(loadConfig().keepAwakeOnAc).toBe(value);
+    }
+    writeConfig({ ...currentConfig, keepAwakeOnAc: "false" });
+    expect(() => loadConfig()).toThrow(/keepAwakeOnAc/);
   });
 
   it("uses --profile to select another profile and that profile's relay", async () => {

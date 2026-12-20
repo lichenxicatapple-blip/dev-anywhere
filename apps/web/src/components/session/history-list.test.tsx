@@ -46,6 +46,7 @@ import { ControlErrorCode, type HistorySession } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
 import { useFileStore } from "@/stores/file-store";
 import { type HistoryLoadStatus, useSessionStore } from "@/stores/session-store";
+import { forgetSessionListViewState } from "@/stores/session-list-view-state";
 import { HistoryList } from "./history-list";
 import { CodexActiveWriterDialog } from "./codex-active-writer-dialog";
 
@@ -103,6 +104,8 @@ function finishDialogExit(dialog: HTMLElement) {
 
 describe("HistoryList", () => {
   beforeEach(() => {
+    forgetSessionListViewState("proxy-1");
+    forgetSessionListViewState("proxy-2");
     useFileStore.setState({ homePath: "/Users/dev" });
     createSession.mockReset();
     createSession.mockResolvedValue({
@@ -853,5 +856,46 @@ describe("HistoryList", () => {
     expect(screen.getByRole("radio", { name: "聊天" })).toBeChecked();
     expect(screen.getByRole("radio", { name: "终端" })).not.toBeChecked();
     finishDialogExit(reopened);
+  });
+
+  it("preserves section and group expansion across remounts per machine", () => {
+    const histories: HistorySession[] = [
+      {
+        id: "claude-1",
+        title: "记住展开状态",
+        projectDir: "/Users/dev/project",
+        updatedAt: Date.now(),
+        provider: "claude",
+      },
+      {
+        id: "codex-1",
+        title: "收起提供商",
+        projectDir: "/Users/dev/other",
+        updatedAt: Date.now() - 1,
+        provider: "codex",
+      },
+    ];
+
+    const first = renderHistoryList(histories);
+    expandHistory(first.container);
+    fireEvent.click(screen.getByRole("button", { name: "Codex 1" }));
+    expect(screen.getByRole("button", { name: "恢复会话：记住展开状态" })).toBeVisible();
+    first.unmount();
+
+    const remounted = renderHistoryList(histories);
+    expect(
+      remounted.container.querySelector('[data-slot="history-section-header"]'),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Codex 1" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: "恢复会话：记住展开状态" })).toBeVisible();
+
+    act(() => useAppStore.setState({ selectedProxyId: "proxy-2" }));
+    expect(
+      remounted.container.querySelector('[data-slot="history-section-header"]'),
+    ).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "恢复会话：记住展开状态" })).toBeNull();
   });
 });

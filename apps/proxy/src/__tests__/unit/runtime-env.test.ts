@@ -9,6 +9,8 @@ describe("loadProxyRuntimeEnv", () => {
       relayProxyToken: undefined,
       hookPort: undefined,
       autoUpdateRetryInitialMs: undefined,
+      keepAwakeOnAc: undefined,
+      isCI: false,
       claudeBin: undefined,
       codexBin: undefined,
       kimiBin: undefined,
@@ -64,5 +66,16 @@ describe("loadProxyRuntimeEnv", () => {
     expect(loadProxyRuntimeEnv({ VITEST: "true" }).isVitest).toBe(true);
     expect(loadProxyRuntimeEnv({ VITEST: "1" }).isVitest).toBe(true);
     expect(loadProxyRuntimeEnv({ VITEST: "" }).isVitest).toBe(false);
+  });
+
+  it.each([
+    ["0", false],
+    [" false ", false],
+    ["1", true],
+    ["TRUE", true],
+    ["", "invalid"],
+    ["no", "invalid"],
+  ])("parses the AC policy %j without breaking CLI startup", (raw, value) => {
+    expect(loadProxyRuntimeEnv({ DEV_ANYWHERE_KEEP_AWAKE_ON_AC: raw }).keepAwakeOnAc).toBe(value);
   });
 });

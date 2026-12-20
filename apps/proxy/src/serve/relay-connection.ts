@@ -1,6 +1,6 @@
 import WebSocket from "ws";
 import { readFileSync, existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, type networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { nanoid } from "nanoid";
 import { EventEmitter } from "node:events";
@@ -21,6 +21,7 @@ import {
 import { atomicWriteFileSync } from "../common/atomic-write.js";
 import { serviceLogger } from "../common/logger.js";
 import { MemoryMessageQueue } from "./message-queue.js";
+import { RelayRecovery } from "./relay-recovery.js";
 import { PROXY_VERSION } from "../version.js";
 
 // 默认 proxyId 存储路径
@@ -43,6 +44,7 @@ const MAX_QUEUE_SIZE = 10000;
 // proxy 侧主动心跳：网络切换时本机 TCP/WebSocket 可能保持半开，不能只等 close 事件。
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10000;
+const WAKE_PROBE_TIMEOUT_MS = 1_800;
 // Covers both the HTTP/WebSocket handshake and Relay registration. A transport which opens but
 // never admits this Proxy is no more usable than one which never opens.
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
@@ -122,6 +124,8 @@ interface RelayConnectionOptions {
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   readyTimeoutMs?: number;
+  now?: () => number;
+  networkInterfaces?: typeof networkInterfaces;
 }
 
 // 管理代理到中转服务器的出站 WebSocket 连接，支持自动重连和消息队列
@@ -131,15 +135,19 @@ export class RelayConnection extends EventEmitter {
   private relayUrl: string;
   private queue: MemoryMessageQueue = new MemoryMessageQueue();
   private reconnectAttempt: number = 0;
-  private reconnectTimer: NodeJS.Timeout | null = null;
+  private readonly now: () => number;
+  private readonly recovery: RelayRecovery;
+  private reconnectTimer?: { timer: NodeJS.Timeout; deadline: number };
   private readyTimeout:
     | {
         socket: WebSocket;
         timer: NodeJS.Timeout;
+        deadline: number;
       }
     | undefined;
   private heartbeatTimer: NodeJS.Timeout | null = null;
-  private heartbeatTimeoutTimer: NodeJS.Timeout | null = null;
+  private probe?: { timer: NodeJS.Timeout; payload: string };
+  private probeSequence = 0;
   private fsm = createFSM({
     initial: RelayConnectionState.DISCONNECTED as RelayConnectionState,
     transitions: RELAY_TRANSITIONS,
@@ -166,6 +174,8 @@ export class RelayConnection extends EventEmitter {
   constructor(relayUrl: string, options?: RelayConnectionOptions) {
     super();
     this.relayUrl = relayUrl;
+    this.now = options?.now ?? Date.now;
+    this.recovery = new RelayRecovery(this.now, options?.networkInterfaces);
     this.proxyId = this.loadOrCreateProxyId(options?.proxyIdPath ?? DEFAULT_PROXY_ID_PATH);
     this.name = options?.name;
     this.token = options?.token;
@@ -197,21 +207,26 @@ export class RelayConnection extends EventEmitter {
 
   // 连接到 relay server
   connect(): void {
+    // Only a compatible bootstrap response can release BLOCKED_REMOTE.
+    if (!this.fsm.is(RelayConnectionState.DISCONNECTED)) return;
     if (!this.fsm.tryTransitionTo(RelayConnectionState.CONNECTING)) return;
     this.doConnect();
   }
 
   // 实际建立 WebSocket 连接的内部方法
   private doConnect(): void {
+    this.recovery.onDial((woke) => this.observeConnection(woke));
     try {
       const base = this.relayUrl.replace(/\/$/, "") + "/proxy";
       const url = this.token ? `${base}?token=${encodeURIComponent(this.token)}` : base;
       this.ws = new WebSocket(url, RELAY_CONNECTION_WEBSOCKET_OPTIONS);
       const socket = this.ws;
+      let socketError: Error | undefined;
       this.startReadyTimeout(socket);
 
       socket.on("open", () => {
         if (this.ws !== socket) return;
+        if (this.expiredDuringSleep(socket)) return;
         // open 属异步回调，若同步 close() 已先切 CLOSED，REGISTERING 会被拒，需跳过后续 register
         if (!this.fsm.tryTransitionTo(RelayConnectionState.REGISTERING)) return;
         serviceLogger.info(
@@ -240,7 +255,7 @@ export class RelayConnection extends EventEmitter {
             this.rejectRelayProtocol(socket, "binary message before registration");
             return;
           }
-          this.clearHeartbeatTimeout();
+          this.recordInbound();
           serviceLogger.warn(
             { bytes: buf.length },
             "Unexpected binary message on Relay control connection",
@@ -261,14 +276,14 @@ export class RelayConnection extends EventEmitter {
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(raw) as Record<string, unknown>;
+          if (!msg || typeof msg.type !== "string") throw new Error("Missing Relay message type");
         } catch (err) {
-          serviceLogger.warn({ error: String(err) }, "Non-JSON message from relay, dropped");
+          serviceLogger.warn({ error: String(err) }, "Invalid JSON message from relay, dropped");
           if (this.fsm.current() !== RelayConnectionState.SYNCED) {
             this.rejectRelayProtocol(socket, "invalid message before registration");
           }
           return;
         }
-        this.clearHeartbeatTimeout();
         if (msg.type === "proxy_register_response") {
           // CLOSED is absorbing: a response already queued by ws after close() has no effect.
           if (this.fsm.current() === RelayConnectionState.CLOSED) return;
@@ -296,10 +311,12 @@ export class RelayConnection extends EventEmitter {
             return;
           }
           const { status, relayVersion, connectionId } = response.data;
+          if (this.expiredDuringSleep(socket)) return;
           serviceLogger.info({ status, relayVersion }, "Received register response");
           if (!this.fsm.tryTransitionTo(RelayConnectionState.SYNCED)) return;
           this.clearReadyTimeout(socket);
           this.reconnectAttempt = 0;
+          this.recovery.resetNetwork();
           this.protocolAdmissionDirection = ProxyProtocolAdmissionDirection.COMPATIBLE;
           this.startHeartbeat();
           this.flushQueue();
@@ -313,6 +330,7 @@ export class RelayConnection extends EventEmitter {
           this.rejectRelayProtocol(socket, "message before registration response");
           return;
         }
+        this.recordInbound();
         this.emit("message", msg);
       });
 
@@ -331,10 +349,8 @@ export class RelayConnection extends EventEmitter {
             : ProxyProtocolAdmissionDirection.PROTOCOL_MISMATCH;
           this.applyProtocolRejection(direction, "websocket", closeMeta);
         } else if (this.fsm.current() !== RelayConnectionState.CLOSED) {
-          this.fsm.tryTransitionTo(RelayConnectionState.WAITING_RECONNECT);
           serviceLogger.info(closeMeta, "Relay connection closed unexpectedly");
-          this.emitDisconnectedOnce();
-          this.scheduleReconnect();
+          this.waitForReconnect(socketError);
         } else {
           serviceLogger.info(closeMeta, "Relay connection closed");
         }
@@ -342,54 +358,60 @@ export class RelayConnection extends EventEmitter {
 
       socket.on("error", (err) => {
         if (this.ws !== socket) return;
+        socketError = err;
         serviceLogger.error({ error: String(err) }, "Relay connection error");
       });
 
-      socket.on("pong", () => {
-        if (this.ws !== socket) return;
+      socket.on("pong", (data: Buffer) => {
+        if (this.ws !== socket || !this.probe || data.toString() !== this.probe.payload) return;
         this.clearHeartbeatTimeout();
       });
     } catch (err) {
       serviceLogger.error({ error: String(err) }, "Failed to create relay connection");
-      if (this.fsm.current() !== RelayConnectionState.CLOSED) {
-        this.fsm.tryTransitionTo(RelayConnectionState.WAITING_RECONNECT);
-        this.scheduleReconnect();
+      this.waitForReconnect(err);
+    }
+  }
+
+  private observeConnection(woke: boolean): void {
+    if (this.fsm.is(RelayConnectionState.WAITING_RECONNECT)) {
+      const delay = this.recovery.retryDelay(woke);
+      const pending = this.reconnectTimer;
+      if (pending && (pending.deadline <= this.now() || delay === 0)) {
+        this.runReconnect(pending.timer);
+      } else if (delay !== undefined) {
+        this.scheduleReconnect(delay);
       }
+    } else if (this.readyTimeout && this.now() >= this.readyTimeout.deadline) {
+      this.expireReady(this.readyTimeout.socket, woke);
+    } else if (woke && this.fsm.is(RelayConnectionState.SYNCED)) {
+      this.probeAfterWake();
     }
   }
 
   private startReadyTimeout(socket: WebSocket): void {
     this.clearReadyTimeout();
     const timer = setTimeout(() => {
-      if (this.readyTimeout?.socket !== socket) return;
-      this.readyTimeout = undefined;
-      if (
-        this.ws !== socket ||
-        (this.fsm.current() !== RelayConnectionState.CONNECTING &&
-          this.fsm.current() !== RelayConnectionState.REGISTERING)
-      ) {
-        return;
-      }
-
-      serviceLogger.warn(
-        { timeoutMs: this.readyTimeoutMs, state: this.fsm.current() },
-        "Relay connection did not become ready in time",
-      );
-      // Retire the attempt before terminating its transport. This makes a response racing with
-      // the timeout stale and ensures the later close event cannot schedule a second reconnect.
-      this.stopHeartbeat();
-      this.ws = null;
-      if (!this.fsm.tryTransitionTo(RelayConnectionState.WAITING_RECONNECT)) return;
-      this.emitDisconnectedOnce();
-      this.scheduleReconnect();
-      try {
-        socket.terminate();
-      } catch (error) {
-        serviceLogger.debug({ error: String(error) }, "Timed-out Relay socket was already closed");
-      }
+      if (this.readyTimeout?.timer === timer) this.expireReady(socket, this.recovery.consumeWake());
     }, this.readyTimeoutMs);
-    timer.unref?.();
-    this.readyTimeout = { socket, timer };
+    timer.unref();
+    this.readyTimeout = { socket, timer, deadline: this.now() + this.readyTimeoutMs };
+  }
+
+  // The first open/registration callback may precede both overdue timers on resume.
+  private expiredDuringSleep(socket: WebSocket): boolean {
+    const woke = this.recovery.consumeWake();
+    if (!this.readyTimeout || this.now() < this.readyTimeout.deadline) return false;
+    this.expireReady(socket, woke);
+    return true;
+  }
+
+  private expireReady(socket: WebSocket, woke: boolean): void {
+    if (this.ws !== socket || this.readyTimeout?.socket !== socket) return;
+    serviceLogger.warn(
+      { timeoutMs: this.readyTimeoutMs, state: this.fsm.current() },
+      "Relay connection did not become ready in time",
+    );
+    this.retireSocket(socket, woke);
   }
 
   private clearReadyTimeout(socket?: WebSocket): void {
@@ -402,10 +424,13 @@ export class RelayConnection extends EventEmitter {
     this.stopHeartbeat();
     if (this.heartbeatIntervalMs <= 0 || this.heartbeatTimeoutMs <= 0) return;
 
-    this.heartbeatTimer = setInterval(() => {
-      this.sendHeartbeat();
+    const timer = setInterval(() => {
+      if (this.heartbeatTimer !== timer) return;
+      if (this.recovery.consumeWake()) this.probeAfterWake();
+      else this.sendHeartbeat(this.heartbeatTimeoutMs);
     }, this.heartbeatIntervalMs);
-    this.heartbeatTimer.unref?.();
+    timer.unref();
+    this.heartbeatTimer = timer;
   }
 
   private stopHeartbeat(): void {
@@ -417,48 +442,64 @@ export class RelayConnection extends EventEmitter {
   }
 
   private clearHeartbeatTimeout(): void {
-    if (!this.heartbeatTimeoutTimer) return;
-    clearTimeout(this.heartbeatTimeoutTimer);
-    this.heartbeatTimeoutTimer = null;
+    clearTimeout(this.probe?.timer);
+    this.probe = undefined;
   }
 
-  private sendHeartbeat(): void {
+  private recordInbound(): void {
+    this.clearHeartbeatTimeout();
+    if (this.recovery.consumeWake()) this.startHeartbeat();
+  }
+
+  private probeAfterWake(): void {
+    // Replace the pre-sleep probe and rebase the normal heartbeat interval on resume.
+    this.startHeartbeat();
+    if (this.heartbeatTimer)
+      this.sendHeartbeat(Math.min(WAKE_PROBE_TIMEOUT_MS, this.heartbeatTimeoutMs));
+  }
+
+  private sendHeartbeat(timeoutMs: number): void {
     const ws = this.ws;
-    if (!ws || this.fsm.current() !== RelayConnectionState.SYNCED) return;
-
+    if (!ws || !this.fsm.is(RelayConnectionState.SYNCED) || this.probe) return;
     if (ws.readyState !== WebSocket.OPEN) {
-      this.terminateStaleSocket(ws, "heartbeat socket is not open");
+      this.retireSocket(ws);
       return;
     }
 
-    if (this.heartbeatTimeoutTimer) {
-      this.terminateStaleSocket(ws, "previous heartbeat did not receive pong");
-      return;
-    }
-
-    this.heartbeatTimeoutTimer = setTimeout(() => {
-      if (this.ws === ws && this.fsm.current() !== RelayConnectionState.CLOSED) {
-        this.terminateStaleSocket(ws, "relay heartbeat pong timeout");
+    const payload = String(++this.probeSequence);
+    const fail = (reason: string) => {
+      if (this.ws !== ws || this.probe?.payload !== payload) return;
+      if (this.recovery.consumeWake()) {
+        this.probeAfterWake();
+        return;
       }
-    }, this.heartbeatTimeoutMs);
-    this.heartbeatTimeoutTimer.unref?.();
-
+      serviceLogger.warn({ reason, timeoutMs }, "Relay connection heartbeat failed");
+      this.retireSocket(ws);
+    };
+    const timer = setTimeout(() => fail("pong timeout"), timeoutMs);
+    timer.unref();
+    this.probe = { timer, payload };
     try {
-      ws.ping((err?: Error) => {
-        if (err && this.ws === ws && this.fsm.current() !== RelayConnectionState.CLOSED) {
-          this.terminateStaleSocket(ws, `relay heartbeat ping failed: ${String(err)}`);
-        }
+      ws.ping(payload, true, (err) => {
+        if (err) fail(String(err));
       });
     } catch (err) {
-      this.terminateStaleSocket(ws, `relay heartbeat ping threw: ${String(err)}`);
+      fail(String(err));
     }
   }
 
-  private terminateStaleSocket(ws: WebSocket, reason: string): void {
-    this.clearHeartbeatTimeout();
-    if (this.ws !== ws || this.fsm.current() === RelayConnectionState.CLOSED) return;
-    serviceLogger.warn({ reason }, "Relay connection heartbeat failed; terminating stale socket");
-    ws.terminate();
+  // Never rely on when (or whether) terminate triggers close. Detach this attempt first.
+  private retireSocket(socket: WebSocket, woke = false): void {
+    if (this.ws !== socket) return;
+    this.ws = null;
+    this.clearReadyTimeout(socket);
+    this.stopHeartbeat();
+    this.waitForReconnect(undefined, woke);
+    try {
+      socket.terminate();
+    } catch (error) {
+      serviceLogger.debug({ error: String(error) }, "Retired Relay socket was already closed");
+    }
   }
 
   private rejectRelayProtocol(
@@ -505,12 +546,7 @@ export class RelayConnection extends EventEmitter {
       return;
     }
 
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.clearReadyTimeout();
-    this.stopHeartbeat();
+    this.stopTimers();
     const socket = this.ws;
     this.ws = null;
     this.protocolAdmissionDirection = direction;
@@ -559,26 +595,51 @@ export class RelayConnection extends EventEmitter {
     }
   }
 
-  // 计算全抖动指数退避延迟并调度重连
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer || this.fsm.current() !== RelayConnectionState.WAITING_RECONNECT) {
-      return;
-    }
+  private waitForReconnect(error?: unknown, woke = this.recovery.consumeWake()): void {
+    if (this.ws || !this.fsm.tryTransitionTo(RelayConnectionState.WAITING_RECONNECT)) return;
     const backoff =
       Math.random() *
       Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, this.reconnectAttempt));
+    const recoveryDelay = this.recovery.retryDelay(woke, error);
+    this.scheduleReconnect(Math.min(backoff, recoveryDelay ?? backoff));
+    this.emitDisconnectedOnce();
+  }
+
+  // All triggers compete for the same earliest deadline. Rescheduling never counts as a dial.
+  private scheduleReconnect(delay: number): void {
+    if (this.ws || !this.fsm.is(RelayConnectionState.WAITING_RECONNECT)) return;
+    const deadline = this.now() + delay;
+    if (this.reconnectTimer && this.reconnectTimer.deadline <= deadline) return;
+    clearTimeout(this.reconnectTimer?.timer);
     serviceLogger.info(
-      { attempt: this.reconnectAttempt + 1, backoffMs: Math.round(backoff) },
+      { attempt: this.reconnectAttempt + 1, backoffMs: Math.round(delay) },
       "Scheduling reconnect",
     );
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.reconnectAttempt++;
-      // 必须先回 CONNECTING 才能让 open handler 合法转到 REGISTERING；
-      // 若 close() 抢先切 CLOSED（clearTimeout 理论上拦得住，保险再守一层），跳过重连
-      if (!this.fsm.tryTransitionTo(RelayConnectionState.CONNECTING)) return;
-      this.doConnect();
-    }, backoff);
+    const timer = setTimeout(() => this.runReconnect(timer), delay);
+    this.reconnectTimer = { timer, deadline };
+  }
+
+  private runReconnect(timer: NodeJS.Timeout): void {
+    if (
+      this.reconnectTimer?.timer !== timer ||
+      this.ws ||
+      !this.fsm.is(RelayConnectionState.WAITING_RECONNECT)
+    )
+      return;
+    clearTimeout(timer);
+    this.reconnectTimer = undefined;
+    this.recovery.consumeWake();
+    if (!this.fsm.tryTransitionTo(RelayConnectionState.CONNECTING)) return;
+    this.reconnectAttempt++;
+    this.doConnect();
+  }
+
+  private stopTimers(): void {
+    this.recovery.stop();
+    clearTimeout(this.reconnectTimer?.timer);
+    this.reconnectTimer = undefined;
+    this.clearReadyTimeout();
+    this.stopHeartbeat();
   }
 
   // 发送 MessageEnvelope 到 relay，离线时自动入队
@@ -638,12 +699,7 @@ export class RelayConnection extends EventEmitter {
     if (this.fsm.is(RelayConnectionState.CLOSED)) return;
     const wasSynced = this.fsm.is(RelayConnectionState.SYNCED);
     this.fsm.tryTransitionTo(RelayConnectionState.CLOSED);
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.clearReadyTimeout();
-    this.stopHeartbeat();
+    this.stopTimers();
     const socket = this.ws;
     this.ws = null;
     if (socket) {

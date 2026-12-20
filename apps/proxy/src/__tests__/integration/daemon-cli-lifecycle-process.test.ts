@@ -107,6 +107,8 @@ async function createFixture(profile = "default", sharedRoot?: string): Promise<
     USERPROFILE: root,
     NODE_ENV: "test",
     VITEST: "1",
+    // Some lifecycle cases remove VITEST to inspect real service logs.
+    DEV_ANYWHERE_KEEP_AWAKE_ON_AC: "0",
     DEV_ANYWHERE_HOOK_PORT: String(await reservePort()),
   });
   const fixture = { root, profile, env, paths, observedInstances: new Map<string, number>() };

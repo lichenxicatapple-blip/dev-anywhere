@@ -26,6 +26,7 @@ vi.mock("@/components/preview/preview-list", () => ({ PreviewList: () => null })
 
 import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
+import { forgetSessionListViewState } from "@/stores/session-list-view-state";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CreateSessionButton, SessionList } from "./session-list";
 
@@ -54,6 +55,8 @@ function renderCreate(layout: "desktop" | "mobile") {
 
 describe("terminal shell creation choices", () => {
   beforeEach(() => {
+    forgetSessionListViewState("windows");
+    forgetSessionListViewState("linux");
     useAppStore.setState(useAppStore.getInitialState(), true);
     useAppStore.setState({
       selectedProxyId: "windows",
@@ -143,6 +146,100 @@ describe("terminal shell creation choices", () => {
     act(() => useAppStore.setState({ selectedProxyId: "windows" }));
     expect(terminal()).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(terminal());
+  });
+
+  it("restores mobile scroll position across remounts without letting hidden mounts clobber it", () => {
+    const mountPage = () =>
+      render(
+        <MemoryRouter initialEntries={["/sessions"]}>
+          <TooltipProvider>
+            <SessionList layout="page" />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+
+    const first = mountPage();
+    const firstScroll = first.container.querySelector<HTMLDivElement>(
+      '[data-slot="session-list-scroll"]',
+    )!;
+    firstScroll.scrollTop = 460;
+    fireEvent.scroll(firstScroll);
+    first.unmount();
+
+    // Navigating back to /sessions restores the saved scroll offset before paint.
+    const second = mountPage();
+    const secondScroll = second.container.querySelector<HTMLDivElement>(
+      '[data-slot="session-list-scroll"]',
+    )!;
+    expect(secondScroll.scrollTop).toBe(460);
+
+    // Simulate a display:none sibling mount (desktop /sessions) where the browser
+    // keeps el.scrollTop at 0 and emits no scroll event before unmounting.
+    secondScroll.scrollTop = 0;
+    second.unmount();
+
+    const third = mountPage();
+    const thirdScroll = third.container.querySelector<HTMLDivElement>(
+      '[data-slot="session-list-scroll"]',
+    )!;
+    expect(thirdScroll.scrollTop).toBe(460);
+
+    // Explicit scroll back to top records 0 and stays at top on next mount.
+    thirdScroll.scrollTop = 0;
+    fireEvent.scroll(thirdScroll);
+    third.unmount();
+
+    const fourth = mountPage();
+    const fourthScroll = fourth.container.querySelector<HTMLDivElement>(
+      '[data-slot="session-list-scroll"]',
+    )!;
+    expect(fourthScroll.scrollTop).toBe(0);
+  });
+
+  it("isolates scroll position across machines and layouts and restores after loading finishes", () => {
+    const first = render(
+      <MemoryRouter initialEntries={["/sessions"]}>
+        <TooltipProvider>
+          <SessionList layout="page" />
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    const pageScroll = first.container.querySelector<HTMLDivElement>(
+      '[data-slot="session-list-scroll"]',
+    )!;
+    pageScroll.scrollTop = 320;
+    fireEvent.scroll(pageScroll);
+
+    // Switching to another proxy resets to that proxy's scroll offset (0).
+    act(() => useAppStore.setState({ selectedProxyId: "linux", selectedProxyName: "Linux" }));
+    expect(pageScroll.scrollTop).toBe(0);
+    pageScroll.scrollTop = 120;
+    fireEvent.scroll(pageScroll);
+
+    // Switching back to windows restores 320 after session list loading finishes.
+    act(() => {
+      useAppStore.setState({ selectedProxyId: "windows", selectedProxyName: "Windows" });
+      useSessionStore.setState({ sessionListLoaded: false });
+    });
+    expect(first.container.querySelector('[data-slot="session-list-scroll"]')).toBeNull();
+    act(() => useSessionStore.setState({ sessionListLoaded: true }));
+    const restoredPageScroll = first.container.querySelector<HTMLDivElement>(
+      '[data-slot="session-list-scroll"]',
+    )!;
+    expect(restoredPageScroll.scrollTop).toBe(320);
+
+    // Sidebar layout maintains an independent scroll offset from mobile page layout.
+    const sidebar = render(
+      <MemoryRouter initialEntries={["/sessions"]}>
+        <TooltipProvider>
+          <SessionList layout="sidebar" />
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    const sidebarScroll = sidebar.container.querySelector<HTMLDivElement>(
+      '[data-slot="session-list-scroll"]',
+    )!;
+    expect(sidebarScroll.scrollTop).toBe(0);
   });
 
   it.each([

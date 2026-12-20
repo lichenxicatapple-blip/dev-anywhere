@@ -6,6 +6,7 @@ import { removeLocalIpcEndpoint } from "../common/local-ipc-endpoint.js";
 // 单次执行守卫，便于以纯单元测试的方式覆盖双信号场景而不必拉起整个 service。
 export interface ServeShutdownDeps {
   logger: Logger;
+  keepAwakeDispose?: () => void;
   autoUpdaterDispose?: () => void;
   sessionManagerStopReaper: () => void;
   relayRouterDestroy: () => void;
@@ -31,6 +32,7 @@ export function createServeShutdown(deps: ServeShutdownDeps): () => Promise<void
     if (shuttingDown) return;
     shuttingDown = true;
     deps.logger.info("Shutting down service");
+    deps.keepAwakeDispose?.();
     deps.autoUpdaterDispose?.();
     deps.sessionManagerStopReaper();
     // 先 destroy router：清掉 pending session-create retry timer，并 cleanupPendingJsonSession
@@ -38,8 +40,10 @@ export function createServeShutdown(deps: ServeShutdownDeps): () => Promise<void
     // 会在 timer 命中后失去 parent 引用变孤儿（只有 sock destroy，没人发 SIGTERM 给 worker）。
     deps.relayRouterDestroy();
     deps.previewRuntimeDetach?.();
-    await deps.hookServerClose();
+    // Initiate hook cancellation first, but stop Relay retries before waiting for HTTP drain.
+    const hooksClosed = deps.hookServerClose();
     deps.relayConnectionClose();
+    await hooksClosed;
     deps.workerRegistryDestroyAll();
     deps.terminalAdmissionDestroyAll?.();
     deps.ipcServerClose();

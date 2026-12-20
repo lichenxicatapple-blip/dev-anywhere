@@ -26,6 +26,8 @@ interface ProxyRuntimeEnv {
   hookPort: number | undefined;
   // DEV_ANYWHERE_AUTO_UPDATE_RETRY_INITIAL_MS —— 自动更新失败后的首次重试间隔。
   autoUpdateRetryInitialMs: number | undefined;
+  keepAwakeOnAc: boolean | "invalid" | undefined;
+  isCI: boolean;
   // CLAUDE_BIN / CODEX_BIN / KIMI_BIN / CURSOR_BIN / AGY_BIN / GROK_BIN —— 覆盖 config.agentCli 里的 CLI 可执行文件路径。
   claudeBin: string | undefined;
   codexBin: string | undefined;
@@ -62,6 +64,21 @@ function nonEmpty(value: string | undefined): string | undefined {
   return value && value.length > 0 ? value : undefined;
 }
 
+// logger 在所有 CLI 入口都会读环境。仅在 daemon 启动防休眠策略时报告非法值。
+function parseKeepAwake(value: string | undefined): ProxyRuntimeEnv["keepAwakeOnAc"] {
+  if (value === undefined) return undefined;
+  switch (value.trim().toLowerCase()) {
+    case "0":
+    case "false":
+      return false;
+    case "1":
+    case "true":
+      return true;
+    default:
+      return "invalid";
+  }
+}
+
 function parseRetryInterval(value: string | undefined): number | undefined {
   if (!value) return undefined;
   const interval = Number(value);
@@ -79,6 +96,8 @@ export function loadProxyRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Proxy
     relayProxyToken: nonEmpty(env.RELAY_PROXY_TOKEN),
     hookPort: parsePort(env.DEV_ANYWHERE_HOOK_PORT, "DEV_ANYWHERE_HOOK_PORT"),
     autoUpdateRetryInitialMs: parseRetryInterval(env.DEV_ANYWHERE_AUTO_UPDATE_RETRY_INITIAL_MS),
+    keepAwakeOnAc: parseKeepAwake(env.DEV_ANYWHERE_KEEP_AWAKE_ON_AC),
+    isCI: env.CI === "true" || env.CI === "1",
     claudeBin: nonEmpty(env.CLAUDE_BIN),
     codexBin: nonEmpty(env.CODEX_BIN),
     kimiBin: nonEmpty(env.KIMI_BIN),

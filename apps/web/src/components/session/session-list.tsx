@@ -6,12 +6,17 @@
 //
 // 历史会话区 (HistoryList) 渲染在活跃列表下方, 即使无活跃会话但有历史时也可见,
 // 只要历史非空就提供 "继续上次对话" 的入口, 空态仅在 active=0 && history=0 时出现
-import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type UIEvent } from "react";
 import { useNavigate, useMatch } from "react-router";
 import { ArrowLeft, Bot, Loader2, MonitorSmartphone, PlusCircle, Terminal } from "lucide-react";
 import { useVoicePilotControls } from "@/voice/voice-pilot-context";
 import { useSessionStore } from "@/stores/session-store";
 import { useSidebarSections } from "@/stores/sidebar-sections";
+import {
+  getSessionListScrollTop,
+  setSessionListScrollTop,
+  type SessionListLayout,
+} from "@/stores/session-list-view-state";
 import { useChatStore } from "@/stores/chat-store";
 import { useAppStore } from "@/stores/app-store";
 import { Button } from "@/components/ui/button";
@@ -46,7 +51,7 @@ import { PreviewList } from "@/components/preview/preview-list";
 import { samePreviewScope } from "@/services/preview-scope";
 
 interface SessionListProps {
-  layout: "page" | "sidebar";
+  layout: SessionListLayout;
 }
 
 export function SessionList({ layout }: SessionListProps) {
@@ -82,6 +87,8 @@ export function SessionList({ layout }: SessionListProps) {
     sections: { terminal: terminalExpanded },
     toggleSection,
   } = useSidebarSections(selectedProxyId);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollActive = !isLoading && hasProxy;
   // Keep relative times current every minute and on tab return.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -93,6 +100,29 @@ export function SessionList({ layout }: SessionListProps) {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (!scrollActive || !selectedProxyId) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const saved = getSessionListScrollTop(layout, selectedProxyId);
+    if (el.scrollTop !== saved) {
+      el.scrollTop = saved;
+    }
+    return () => {
+      // A hidden sibling layout (display:none) always reports scrollTop === 0.
+      // Only flush positive offsets on unmount so it never clobbers a saved position;
+      // scrolling back to 0 is already captured by handleScroll.
+      if (el.scrollTop > 0) {
+        setSessionListScrollTop(layout, selectedProxyId, el.scrollTop);
+      }
+    };
+  }, [layout, selectedProxyId, scrollActive]);
+
+  function handleScroll(event: UIEvent<HTMLDivElement>) {
+    if (!selectedProxyId) return;
+    setSessionListScrollTop(layout, selectedProxyId, event.currentTarget.scrollTop);
+  }
 
   function handleRowClick(sessionId: string, mode: "pty" | "json") {
     if (mode === "json" && sessionId !== activeSessionId) voice?.startOnEntry(sessionId, "gesture");
@@ -278,7 +308,14 @@ export function SessionList({ layout }: SessionListProps) {
       <div className="flex flex-col h-full">
         {/* 用原生 overflow-y-auto 而不是 radix ScrollArea: 后者内部 `display:table` wrapper */}
         {/* 会把 history 行按内容宽度撑到 800+px, 使 `truncate` 完全失效 */}
-        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">{sections}</div>
+        <div
+          ref={scrollRef}
+          data-slot="session-list-scroll"
+          onScroll={handleScroll}
+          className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
+        >
+          {sections}
+        </div>
         <div className="px-4 pt-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] border-t border-border">
           <Button
             className="min-h-11 w-full md:min-h-0"
@@ -350,7 +387,14 @@ export function SessionList({ layout }: SessionListProps) {
   // 直接用 overflow-y-auto 而非 ScrollArea，避免 radix ScrollArea 内部 table-wrapper 打破 truncate 链路
   return (
     <>
-      <div className="dev-sidebar-scroll h-full overflow-y-auto overscroll-contain">{sections}</div>
+      <div
+        ref={scrollRef}
+        data-slot="session-list-scroll"
+        onScroll={handleScroll}
+        className="dev-sidebar-scroll h-full overflow-y-auto overscroll-contain"
+      >
+        {sections}
+      </div>
       <CreateSessionDialog open={createOpen} onOpenChange={setCreateOpen} />
       <SessionTerminationDialog
         open={pendingTermination !== null}

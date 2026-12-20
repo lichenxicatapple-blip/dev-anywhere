@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { serializeControl } from "@dev-anywhere/shared";
 import { flushLogger } from "@dev-anywhere/shared/logger";
 import { serviceLogger } from "./common/logger.js";
+import { startMacKeepAwake } from "./common/macos-keep-awake.js";
 import { SessionManager } from "./serve/session-manager.js";
 import { RelayConnection } from "./serve/relay-connection.js";
 import {
@@ -500,9 +501,11 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
 
   let control: Awaited<ReturnType<typeof startServiceControl>> | undefined = undefined;
+  let keepAwake: ReturnType<typeof startMacKeepAwake> = undefined;
   let stopping = false;
   const shutdown = createServeShutdown({
     logger: serviceLogger,
+    keepAwakeDispose: () => keepAwake?.dispose(),
     autoUpdaterDispose: () => {
       upgradeBootstrap.dispose();
       autoUpdater.dispose();
@@ -558,6 +561,13 @@ export async function startService(options?: ServiceOptions): Promise<void> {
         })),
       },
     }),
+  });
+  if (stopping) return;
+  keepAwake = startMacKeepAwake({
+    profileName: PROFILE_NAME,
+    relayUrl,
+    keepAwakeOnAc: proxyConfig.keepAwakeOnAc,
+    logger: serviceLogger,
   });
   serviceReadyForAutoUpdate = true;
   if (pendingRelayVersion) autoUpdater.considerRelayVersion(pendingRelayVersion);
