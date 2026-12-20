@@ -29,7 +29,10 @@ async function issue(
   const ws = control as unknown as WebSocket;
   registry.registerProxy("p", ws, "test");
   bridge.registerFileChannel("p", ws);
-  bridge.openFileChannel("p", ws, file as unknown as WebSocket);
+  bridge.requestFileChannel("p", ws);
+  const admission = bridge.takeFileChannelTicket(JSON.parse(control.send.mock.calls[0][0]).ticket)!;
+  bridge.openFileChannel("p", ws, file as unknown as WebSocket, admission.generation);
+  control.send.mockClear();
   const pending = bridge.createUrl({
     clientId: "c",
     proxyId: "p",

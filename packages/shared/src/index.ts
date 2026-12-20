@@ -335,6 +335,11 @@ export {
   fileStreamFrameHeaderLength,
 } from "./binary-frame.js";
 export type { DecodedBinaryFrame, DecodedFileStreamFrame } from "./binary-frame.js";
+export {
+  FileSocketTransport,
+  fileSocketErrorCode,
+  RELAY_UPLOAD_ACK_BYTES,
+} from "./file-socket-transport.js";
 
 export {
   DEVICE_PREVIEW_FRAME_MAX_BYTES,

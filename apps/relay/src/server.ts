@@ -267,7 +267,13 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
         return;
       }
       fileStreamWss.handleUpgrade(request, socket, head, (ws) => {
-        remoteFileBridge.openFileChannel(admission.proxyId, admission.socket, ws);
+        Object.assign(ws, { proxyId: admission.proxyId });
+        remoteFileBridge.openFileChannel(
+          admission.proxyId,
+          admission.socket,
+          ws,
+          admission.generation,
+        );
         fileStreamWss.emit("connection", ws, request);
       });
       return;
@@ -385,6 +391,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   const fileStreamHeartbeat = setupHeartbeat(fileStreamWss, heartbeatInterval, {
     logger,
     peerType: "file-stream",
+    describePeer: (ws) => ({ proxyId: (ws as { proxyId?: string }).proxyId }),
   });
   const voiceHeartbeat = setupHeartbeat(voiceRealtimeWss, heartbeatInterval, {
     logger,

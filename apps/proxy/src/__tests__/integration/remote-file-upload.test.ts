@@ -85,7 +85,12 @@ describe("resumable HTTP uploads over the dedicated Relay file socket", () => {
     ]);
     channel = new RelayFileChannel(
       wsUrl,
-      { sendRaw: (raw) => proxy.send(raw) },
+      {
+        sendRawNow: (raw) => {
+          proxy.send(raw);
+          return true;
+        },
+      },
       sessions,
       new FileUploadReceiver(dir),
     );
@@ -177,6 +182,7 @@ describe("resumable HTTP uploads over the dedicated Relay file socket", () => {
     expect((await append(415_123, payload.subarray(415_123))).status).toBe(409);
     req.destroy();
     channel.close();
+    channel.request();
     expect(await status()).toMatchObject({ offset: 415_123 });
     expect((await append(256_000, payload.subarray(256_000))).status).toBe(409);
     expect((await finish()).status).toBe(409);

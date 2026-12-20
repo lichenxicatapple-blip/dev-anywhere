@@ -12,6 +12,7 @@ export interface ServeShutdownDeps {
   relayRouterDestroy: () => void;
   previewRuntimeDetach?: () => void;
   hookServerClose: () => Promise<void>;
+  relayFileChannelDispose: () => void;
   relayConnectionClose: () => void;
   workerRegistryDestroyAll: () => void;
   terminalAdmissionDestroyAll?: () => void;
@@ -42,6 +43,7 @@ export function createServeShutdown(deps: ServeShutdownDeps): () => Promise<void
     deps.previewRuntimeDetach?.();
     // Initiate hook cancellation first, but stop Relay retries before waiting for HTTP drain.
     const hooksClosed = deps.hookServerClose();
+    deps.relayFileChannelDispose();
     deps.relayConnectionClose();
     await hooksClosed;
     deps.workerRegistryDestroyAll();

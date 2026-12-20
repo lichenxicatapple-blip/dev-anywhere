@@ -1,6 +1,7 @@
 import { PassThrough } from "node:stream";
 import {
   ControlErrorCode,
+  RELAY_UPLOAD_ACK_BYTES,
   type DecodedFileStreamFrame,
   serializeControl,
   type ControlMessage,
@@ -9,7 +10,6 @@ import { FileUploadReceiver, UploadConflict } from "./file-upload-receiver.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 
-const UPLOAD_ACK_INTERVAL_BYTES = 256 * 1024;
 type UploadRequest = ControlMessage<"remote_file_upload_stream_request">;
 
 interface RemoteFileUploadManagerDeps {
@@ -100,7 +100,7 @@ export class RemoteFileUploadManager {
           let acknowledged = offset;
           for await (const bytes of chunk.body) {
             const written = await write(bytes);
-            if (written - acknowledged >= UPLOAD_ACK_INTERVAL_BYTES) {
+            if (written - acknowledged >= RELAY_UPLOAD_ACK_BYTES) {
               relayConnection.sendRaw(
                 serializeControl({
                   type: "remote_file_upload_stream_ack",

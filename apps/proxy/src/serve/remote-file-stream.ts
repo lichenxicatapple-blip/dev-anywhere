@@ -15,13 +15,16 @@ import { serviceLogger } from "../common/logger.js";
 import { encodeImagePreview } from "./image-preview-encoder.js";
 import { classifyPathError } from "./path-errors.js";
 import { guessMimeType, resolveRemoteFilePath } from "./remote-file-path.js";
-import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 
 const FILE_STREAM_WINDOW_CHUNKS = 4;
 
 interface RemoteFileStreamManagerDeps {
-  relayConnection: Pick<RelayConnection, "sendRaw" | "sendBinary">;
+  generation?: number;
+  relayConnection: {
+    sendRaw(data: string, written?: (ok: boolean) => void): void;
+    sendBinary(data: Uint8Array, written?: (ok: boolean) => void): void;
+  };
   sessionManager: SessionManager;
 }
 
@@ -30,6 +33,8 @@ interface ActiveFileStream {
   chunkSeq: number;
   acknowledgedSeq: number;
   headersSent: boolean;
+  headersWritten?: boolean;
+  firstBlockWritten?: boolean;
   wake?: () => void;
 }
 
@@ -75,10 +80,7 @@ export function readRemoteFileMetadata(
       };
     }
 
-    serviceLogger.info(
-      { sessionId, requestId, path, size: stat.size },
-      "Remote file metadata resolved",
-    );
+    serviceLogger.info({ sessionId, requestId, size: stat.size }, "Remote file metadata resolved");
     return {
       ...response,
       success: true,
@@ -90,10 +92,7 @@ export function readRemoteFileMetadata(
     };
   } catch (err) {
     const code = errorCode(err);
-    serviceLogger.warn(
-      { sessionId, requestId, path, errorCode: code, error: String(err) },
-      "Remote file metadata failed",
-    );
+    serviceLogger.warn({ sessionId, requestId, errorCode: code }, "Remote file metadata failed");
     return {
       ...response,
       success: false,
@@ -144,6 +143,10 @@ export class RemoteFileStreamManager {
       headersSent: false,
     };
     this.activeStreams.set(streamId, active);
+    serviceLogger.debug(
+      { streamId, generation: this.deps.generation },
+      "Remote file stream accepted",
+    );
     void this.stream(msg, session.cwd, active).then(
       () => {
         if (this.activeStreams.get(streamId) !== active) return;
@@ -234,18 +237,27 @@ export class RemoteFileStreamManager {
       const size = preview?.length ?? (range ? range.end - range.start + 1 : stat.size);
       const fileName = basename(resolvedPath) || "download";
       active.headersSent = true;
-      this.sendResponse({
-        streamId,
-        sessionId,
-        success: true,
-        path,
-        size,
-        actualRepresentation: representation && (preview ? "webp95" : "original"),
-        mimeType: preview ? "image/webp" : mimeType,
-        fileName: preview ? fileName + ".webp" : fileName,
-        statusCode: range ? 206 : 200,
-        ...(range && { contentRange: `bytes ${range.start}-${range.end}/${stat.size}` }),
-      });
+      this.sendResponse(
+        {
+          streamId,
+          sessionId,
+          success: true,
+          path,
+          size,
+          actualRepresentation: representation && (preview ? "webp95" : "original"),
+          mimeType: preview ? "image/webp" : mimeType,
+          fileName: preview ? fileName + ".webp" : fileName,
+          statusCode: range ? 206 : 200,
+          ...(range && { contentRange: `bytes ${range.start}-${range.end}/${stat.size}` }),
+        },
+        (ok) => {
+          active.headersWritten = ok;
+          serviceLogger.debug(
+            { streamId, generation: this.deps.generation, ok },
+            "File headers locally written",
+          );
+        },
+      );
       if (msg.head || size === 0) return;
 
       // Both representations share the same per-stream cumulative ACK window.
@@ -269,8 +281,14 @@ export class RemoteFileStreamManager {
         // arrives. Withhold the final bytes if an in-place write raced the read.
         if (version && offset === size) await verify();
         signal.throwIfAborted();
+        const sequence = active.chunkSeq++;
         this.deps.relayConnection.sendBinary(
-          encodeFileStreamFrame(streamId, active.chunkSeq++, chunk),
+          encodeFileStreamFrame(streamId, sequence, chunk),
+          sequence === 0
+            ? (ok) => {
+                active.firstBlockWritten = ok;
+              }
+            : undefined,
         );
       }
     } finally {
@@ -286,36 +304,56 @@ export class RemoteFileStreamManager {
     });
   }
 
-  cancel(msg: ControlMessage<"remote_file_stream_cancel">): void {
+  cancel(
+    msg: ControlMessage<"remote_file_stream_cancel">,
+    source: "relay" | "socket" = "relay",
+  ): void {
     const active = this.activeStreams.get(msg.streamId);
     if (!active) return;
     this.activeStreams.delete(msg.streamId);
     active.abort.abort();
     active.wake?.();
-    serviceLogger.info({ streamId: msg.streamId }, "Remote file stream canceled");
+    serviceLogger.info(
+      {
+        streamId: msg.streamId,
+        generation: this.deps.generation,
+        source,
+        headersQueued: active.headersSent,
+        headersWritten: active.headersWritten,
+        firstBlockWritten: active.firstBlockWritten,
+        chunksQueued: active.chunkSeq,
+        acknowledgedSeq: active.acknowledgedSeq,
+      },
+      "Remote file stream canceled",
+    );
   }
 
-  acknowledge(msg: ControlMessage<"remote_file_stream_ack">): void {
+  acknowledge(msg: ControlMessage<"remote_file_stream_ack">): boolean {
     const active = this.activeStreams.get(msg.streamId);
     if (!active || msg.chunkSeq <= active.acknowledgedSeq || msg.chunkSeq >= active.chunkSeq)
-      return;
+      return false;
     active.acknowledgedSeq = msg.chunkSeq;
     active.wake?.();
     active.wake = undefined;
+    return true;
   }
 
   cancelAll(): void {
     for (const streamId of this.activeStreams.keys()) {
-      this.cancel({ type: "remote_file_stream_cancel", streamId });
+      this.cancel({ type: "remote_file_stream_cancel", streamId }, "socket");
     }
   }
 
-  private sendResponse(payload: Omit<ControlMessage<"remote_file_stream_response">, "type">): void {
+  private sendResponse(
+    payload: Omit<ControlMessage<"remote_file_stream_response">, "type">,
+    written?: (ok: boolean) => void,
+  ): void {
     this.deps.relayConnection.sendRaw(
       serializeControl({
         type: "remote_file_stream_response",
         ...payload,
       }),
+      written,
     );
   }
 }

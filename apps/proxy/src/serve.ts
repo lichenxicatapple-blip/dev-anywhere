@@ -514,6 +514,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relayRouterDestroy: () => relayRouter.destroy(),
     previewRuntimeDetach: () => previewRuntime.close(),
     hookServerClose: () => hookRuntime.hookServer.close(),
+    relayFileChannelDispose: () => relayFileChannel.dispose(),
     relayConnectionClose: () => relayConnection.close(),
     workerRegistryDestroyAll: () => workerRegistry.destroyAll(),
     terminalAdmissionDestroyAll: () => terminalAdmission.destroyAll(),

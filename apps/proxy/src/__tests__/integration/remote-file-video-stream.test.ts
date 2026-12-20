@@ -19,12 +19,12 @@ import { readRemoteFileMetadata, RemoteFileStreamManager } from "#src/serve/remo
 import type { SessionManager } from "#src/serve/session-manager.js";
 import { createSessionManagerFake } from "../unit/test-fakes.js";
 
-function waitForControl(ws: WebSocket, type: RelayControlMessage["type"]) {
+function waitForControl(ws: WebSocket, type: RelayControlMessage["type"], timeoutMs = 3000) {
   return new Promise<RelayControlMessage>((resolve, reject) => {
     const timer = setTimeout(() => {
       ws.off("message", onMessage);
       reject(new Error(`Timed out waiting for ${type}`));
-    }, 3000);
+    }, timeoutMs);
     function onMessage(data: { toString(): string }, binary: boolean) {
       if (binary) return;
       const parsed = RelayControlSchema.safeParse(JSON.parse(data.toString()));
@@ -51,6 +51,15 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
   let proxyControls: RelayControlMessage[];
   const idleMs = 300;
   const contents = Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz");
+
+  function onFileMessage(data: WebSocket.RawData, binary: boolean) {
+    if (binary) return;
+    const msg = RelayControlSchema.parse(JSON.parse(data.toString()));
+    proxyControls.push(msg);
+    if (msg.type === "remote_file_stream_request" && !holdStreams) manager.start(msg);
+    if (msg.type === "remote_file_stream_cancel") manager.cancel(msg);
+    if (msg.type === "remote_file_stream_ack") manager.acknowledge(msg);
+  }
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), "dev-anywhere-video-stream-"));
@@ -118,14 +127,7 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
       },
       sessionManager,
     });
-    fileSocket.on("message", (data, binary) => {
-      if (binary) return;
-      const msg = RelayControlSchema.parse(JSON.parse(data.toString()));
-      proxyControls.push(msg);
-      if (msg.type === "remote_file_stream_request" && !holdStreams) manager.start(msg);
-      if (msg.type === "remote_file_stream_cancel") manager.cancel(msg);
-      if (msg.type === "remote_file_stream_ack") manager.acknowledge(msg);
-    });
+    fileSocket.on("message", onFileMessage);
     proxy.send(
       JSON.stringify({
         type: "session_sync",
@@ -155,6 +157,7 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     manager?.cancelAll();
     fileSocket?.terminate();
@@ -181,6 +184,35 @@ describe("remote video HTTP streaming through the relay and proxy", () => {
     }
     return `${origin}${msg.url}`;
   }
+
+  it("repairs a one-way file socket inside the first HTTP download", async () => {
+    const bytes = Buffer.alloc(590 * 1024, 0x5a);
+    writeFileSync(join(dir, "video.mp4"), bytes);
+    const url = await issueUrl("video.mp4", "download");
+    holdStreams = true;
+    // Receive control messages but suppress the entire return path, including auto-pong.
+    const lostPong = vi.spyOn(fileSocket, "pong").mockImplementation(() => {});
+    const replace = waitForControl(proxy, "remote_file_channel_response", 12_000).then(
+      async (grant) => {
+        if (grant.type !== "remote_file_channel_response") throw new Error("Missing file ticket");
+        expect(lostPong).toHaveBeenCalledOnce();
+        holdStreams = false;
+        fileSocket = new WebSocket(
+          origin.replace("http:", "ws:") + "/proxy-files?ticket=" + grant.ticket,
+        );
+        fileSocket.on("message", onFileMessage);
+        await once(fileSocket, "open");
+      },
+    );
+    const [res] = await Promise.all([fetch(url, { signal: AbortSignal.timeout(14_000) }), replace]);
+    expect(res.status).toBe(200);
+    expect(Buffer.from(await res.arrayBuffer()).equals(bytes)).toBe(true);
+    const attempts = proxyControls.filter((msg) => msg.type === "remote_file_stream_request");
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1].streamId).not.toBe(attempts[0].streamId);
+    expect(bytesRead).toBe(bytes.length);
+    expect(proxy.readyState).toBe(WebSocket.OPEN);
+  }, 15_000);
 
   it("reuses one inline URL for initial playback, forward and backward seeks", async () => {
     const url = await issueUrl();

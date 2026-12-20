@@ -25,7 +25,7 @@ export function transient(error) {
   )
     return false;
   if (error.httpStatus >= 400) return error.httpStatus === 429 || error.httpStatus >= 500;
-  return /\bEOF\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|UND_ERR_SOCKET|connection (?:reset|timed out|closed)|timed? ?out|remote end hung up|could not resolve host|HTTP(?:\/\S+)? (?:429|5\d\d)|error: (?:429|5\d\d)|\bE(?:429|5\d\d)\b|curl (?:18|28|52|56|92)\b|socket hang up/i.test(
+  return /\bEOF\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|UND_ERR_SOCKET|connection (?:reset|timed out|closed)|timed? ?out|remote end hung up|could not resolve host|HTTP(?:\/\S+)? (?:429|5\d\d)|error: (?:429|5\d\d)|\bE(?:429|5\d\d)\b|curl (?:18|28|52|56|92)\b|\bempty reply from server\b|socket hang up/i.test(
     detail,
   );
 }

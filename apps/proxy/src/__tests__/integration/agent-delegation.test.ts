@@ -124,7 +124,7 @@ describe("delegation over v3 control and /proxy-files", () => {
         progress(event) {
           events.push(event);
           if (event.phase === "written" && event.offset === DELEGATION_ACK_BYTES)
-            (side === "sender" ? a : b).channel.close();
+            (side === "sender" ? a : b).fileSocket.terminate();
         },
       });
       expect(results[0].status).toBe("delivered");
@@ -153,7 +153,7 @@ describe("delegation over v3 control and /proxy-files", () => {
     const original = b.uploads.finish.bind(b.uploads);
     const finish = vi.spyOn(b.uploads, "finish").mockImplementationOnce(async (upload) => {
       const receipt = await original(upload);
-      b.channel.close();
+      b.fileSocket.terminate();
       return receipt;
     });
     const [result] = await a.agent.send(a.input([file("original.patch", "patch")]));

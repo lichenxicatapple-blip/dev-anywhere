@@ -104,7 +104,7 @@ export function useDelegationHarness({ relayOnly = false } = {}) {
       uploads,
     );
     if (relayOnly) vi.spyOn(agent.peers, "offer").mockReturnValue(undefined);
-    const channel = new RelayFileChannel(url, { sendRaw: control }, sessions, uploads, agent);
+    const channel = new RelayFileChannel(url, { sendRawNow: control }, sessions, uploads, agent);
     const worker = vi.fn((_id: string, _message: { content: string }) => true);
     const canSend = vi.fn((_id: string) => true);
     const observer = createJsonObserverFake();

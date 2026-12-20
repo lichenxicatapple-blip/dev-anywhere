@@ -525,7 +525,7 @@ export function handleProxyConnection(
         return;
       }
       if (proxyWs.proxyId && result.message.type === "remote_file_channel_request") {
-        remoteFileBridge?.issueFileChannel(proxyWs.proxyId, proxyWs);
+        remoteFileBridge?.requestFileChannel(proxyWs.proxyId, proxyWs);
         return;
       }
       if (proxyWs.proxyId && result.message.type === "session_snapshot") {

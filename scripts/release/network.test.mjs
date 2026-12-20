@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { checkAutoUpdate, pendingAcceptance, githubRepository } from "./check-auto-update.mjs";
-import { retryAfter, retryNetwork } from "./network.mjs";
+import { retryAfter, retryNetwork, transient } from "./network.mjs";
 import { ensureRelease, historicalTag } from "./github-release.mjs";
 import { pushAtomic, remoteRef } from "./release-git.mjs";
 
@@ -46,6 +46,14 @@ const fakeTime = () => {
 };
 const failure = (message, fields) => Object.assign(new Error(message), fields);
 const repository = "test/sample";
+
+test("git may report an empty reply without a curl code, but permanent errors still win", () => {
+  const stderr = "fatal: unable to access origin: Empty reply from server";
+  assert.equal(transient(failure("git fetch", { stderr })), true);
+  assert.equal(transient(new Error(stderr.toUpperCase())), true);
+  assert.equal(transient(failure("Permission denied", { stderr })), false);
+  assert.equal(transient(failure("git fetch", { stderr, httpStatus: 403 })), false);
+});
 
 test("transient reads retry EOF, connection reset, rate limit and server errors with a strict cap", async () => {
   const clock = fakeTime();

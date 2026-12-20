@@ -121,15 +121,20 @@ describe("versioned inline image grants", () => {
     await select();
     files = new RelayFileChannel(
       ws,
-      { sendRaw: (data) => proxy.send(data) },
+      {
+        sendRawNow: (data) => {
+          proxy.send(data);
+          return true;
+        },
+      },
       sessions,
       new FileUploadReceiver(dir),
     );
-    const grant = await request(
-      proxy,
-      { type: "remote_file_channel_request" },
-      "remote_file_channel_response",
-    );
+    const ticket = once(proxy, "message");
+    files.request();
+    const [raw] = await ticket;
+    const grant = RelayControlSchema.parse(JSON.parse(raw.toString()));
+    if (grant.type !== "remote_file_channel_response") throw new Error("Missing file ticket");
     files.open(grant.ticket);
     proxy.on("message", (data) => {
       const result = RelayControlSchema.safeParse(JSON.parse(data.toString()));
@@ -229,7 +234,7 @@ describe("versioned inline image grants", () => {
     const meta = await issue();
     const blocked = vi
       .spyOn(RemoteFileStreamManager.prototype, "acknowledge")
-      .mockImplementation(() => {});
+      .mockReturnValue(false);
     const response = await fetch(origin + meta.url);
     expect(response.status).toBe(200);
     expect(Number(response.headers.get("content-length"))).toBe(png.length);
@@ -245,9 +250,7 @@ describe("versioned inline image grants", () => {
 
   it("cancels the actual Proxy stream when a viewer aborts with a full credit window", async () => {
     const meta = await issue();
-    const ack = vi
-      .spyOn(RemoteFileStreamManager.prototype, "acknowledge")
-      .mockImplementation(() => {});
+    const ack = vi.spyOn(RemoteFileStreamManager.prototype, "acknowledge").mockReturnValue(false);
     const cancel = vi.spyOn(RemoteFileStreamManager.prototype, "cancel");
     const controller = new AbortController();
     const response = await fetch(origin + meta.url, { signal: controller.signal });

@@ -30,6 +30,7 @@ describe("createServeShutdown reentry guard", () => {
       relayRouterDestroy: ReturnType<typeof vi.fn>;
       hookServerClose: ReturnType<typeof vi.fn>;
       previewRuntimeDetach: ReturnType<typeof vi.fn>;
+      relayFileChannelDispose: ReturnType<typeof vi.fn>;
       relayConnectionClose: ReturnType<typeof vi.fn>;
       workerRegistryDestroyAll: ReturnType<typeof vi.fn>;
       terminalAdmissionDestroyAll: ReturnType<typeof vi.fn>;
@@ -40,6 +41,7 @@ describe("createServeShutdown reentry guard", () => {
   } {
     const stopReaper = vi.fn();
     const relayRouterDestroy = vi.fn();
+    const relayFileChannelDispose = vi.fn();
     const relayConnectionClose = vi.fn();
     const workerRegistryDestroyAll = vi.fn();
     const terminalAdmissionDestroyAll = vi.fn();
@@ -67,6 +69,7 @@ describe("createServeShutdown reentry guard", () => {
       relayRouterDestroy,
       hookServerClose,
       previewRuntimeDetach,
+      relayFileChannelDispose,
       relayConnectionClose,
       workerRegistryDestroyAll,
       terminalAdmissionDestroyAll,
@@ -83,6 +86,7 @@ describe("createServeShutdown reentry guard", () => {
         relayRouterDestroy,
         hookServerClose,
         previewRuntimeDetach,
+        relayFileChannelDispose,
         relayConnectionClose,
         workerRegistryDestroyAll,
         terminalAdmissionDestroyAll,
@@ -101,6 +105,7 @@ describe("createServeShutdown reentry guard", () => {
     // 第一路触发并卡在 hookServerClose 的 pending promise 上
     const first = shutdown();
     expect(keepAwakeDispose).toHaveBeenCalledBefore(spies.hookServerClose);
+    expect(spies.relayFileChannelDispose).toHaveBeenCalledBefore(spies.relayConnectionClose);
     expect(spies.relayConnectionClose).toHaveBeenCalledTimes(1);
     expect(spies.stopReaper).toHaveBeenCalledTimes(1);
     expect(spies.hookServerClose).toHaveBeenCalledTimes(1);
@@ -108,6 +113,7 @@ describe("createServeShutdown reentry guard", () => {
 
     // 第二路在第一路 await 期间到达：守卫应让其立即返回，不再触碰任何资源
     const second = shutdown();
+    expect(spies.relayFileChannelDispose).toHaveBeenCalledOnce();
 
     // 释放 hookServerClose，让第一路把后续步骤跑完
     releaseHookClose();
