@@ -62,7 +62,7 @@ export function SessionRenameDialog({
         <form className="grid gap-4" onSubmit={(event) => void handleSubmit(event)}>
           <DialogHeader>
             <DialogTitle>重命名会话</DialogTitle>
-            <DialogDescription>自定义名称会显示在会话列表和顶部标题中。</DialogDescription>
+            <DialogDescription>自定义名称会显示在会话列表和顶部标题中</DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
             <label htmlFor="session-rename-title" className="text-sm font-medium">

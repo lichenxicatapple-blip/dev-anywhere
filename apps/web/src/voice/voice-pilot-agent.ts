@@ -188,7 +188,7 @@ export class VoicePilotAgent {
 
   resume() {
     if (this.autoSend && this.pilot?.pendingDispatch) this.schedule(this.pilot.pendingDispatch);
-    this.sync();
+    this.sync(true);
   }
 
   handle(action: VoiceCopilotAction) {

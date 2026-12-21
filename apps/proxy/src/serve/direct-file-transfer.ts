@@ -1,3 +1,4 @@
+import type { DesktopChannelHandler } from "./remote-desktop/desktop-media.js";
 import type { PeerConnection } from "node-datachannel";
 import {
   DIRECT_FILE_CHANNEL,
@@ -51,8 +52,9 @@ export class DirectFileTransfers {
     private readonly relay: Pick<RelayConnection, "sendRawNow" | "getProxyId">,
     uploads: FileUploadReceiver,
     previewSource?: PreviewSource,
+    desktop?: DesktopChannelHandler,
   ) {
-    this.files = new FilePeerControl(sessions, uploads, previewSource);
+    this.files = new FilePeerControl(sessions, uploads, previewSource, desktop);
   }
 
   async start({ peerId, scope, clientId }: Start): Promise<void> {

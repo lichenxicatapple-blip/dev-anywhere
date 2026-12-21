@@ -25,6 +25,7 @@ import { mountWebApp } from "./web-app.js";
 import { PtySnapshotRouteRegistry } from "./pty-snapshot-route-registry.js";
 import { SessionHistoryRouteRegistry } from "./session-history-route-registry.js";
 import { WebPreviewRouteRegistry } from "./web-preview-route-registry.js";
+import { RemoteDesktopBridge } from "./remote-desktop-bridge.js";
 import { DevicePreviewBridge } from "./device-preview-bridge.js";
 
 export interface RelayServerOptions {
@@ -142,6 +143,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     fetchImpl: options.voiceFetchImpl,
   });
   const relayChaos = chaos?.enabled ? createRelayChaos(chaos, logger) : undefined;
+  const desktop = new RemoteDesktopBridge(registry, clientToken);
   const devicePreviewBridge = new DevicePreviewBridge({
     registry,
     logger,
@@ -202,6 +204,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   app.put("/api/remote-uploads/:token", handleUpload);
   app.post("/api/remote-uploads/:token/finish", handleUpload);
   app.delete("/api/remote-uploads/:token", handleUpload);
+  app.get("/api/remote-desktop-streams/:token", (req, res) => desktop.handleHttpRequest(req, res));
   app.get("/api/device-preview-streams/:token", (req, res) => {
     devicePreviewBridge.handleHttpRequest(req, res);
   });
@@ -226,6 +229,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   });
   // JPEG frames use a dedicated, non-compressed socket so large bursts cannot head-of-line block
   // PTY/control traffic on the Proxy's main WebSocket.
+  const desktopWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: DEVICE_PREVIEW_FRAME_MAX_BYTES + 512,
+    perMessageDeflate: false,
+  });
   const devicePreviewStreamWss = new WebSocketServer({
     noServer: true,
     maxPayload: DEVICE_PREVIEW_FRAME_MAX_BYTES + 512,
@@ -257,6 +265,21 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       return;
     }
 
+    if (pathname === "/proxy-desktop") {
+      const accept = desktop.takeTicket(
+        firstHeaderValue(request.headers["x-desktop-ticket"]) ?? "",
+      );
+      if (!accept) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      desktopWss.handleUpgrade(request, socket, head, (ws) => {
+        desktopWss.emit("connection", ws, request);
+        accept(ws);
+      });
+      return;
+    }
     if (pathname === "/proxy-files") {
       const admission = remoteFileBridge.takeFileChannelTicket(
         url.searchParams.get("ticket") ?? "",
@@ -336,6 +359,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       remoteFileBridge,
       options.proxyAdmissionTimeoutMs,
       agentDelegation,
+      desktop,
     );
   });
 
@@ -361,6 +385,12 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
         remoteAddress: requestRemoteAddress(request),
       },
       options.clientAdmissionTimeoutMs,
+      desktop,
+      proxyTokenRequired &&
+        clientTokenRequired &&
+        !!request.headers.origin?.startsWith("https://") &&
+        (allowedOriginsSet?.has(request.headers.origin) ??
+          request.headers.origin === "https://" + request.headers.host),
     );
   });
 
@@ -388,6 +418,10 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       proxyId: (ws as { devicePreviewProxyId?: string }).devicePreviewProxyId,
     }),
   });
+  const desktopHeartbeat = setupHeartbeat(desktopWss, heartbeatInterval, {
+    logger,
+    peerType: "desktop-stream",
+  });
   const fileStreamHeartbeat = setupHeartbeat(fileStreamWss, heartbeatInterval, {
     logger,
     peerType: "file-stream",
@@ -406,6 +440,9 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     clearInterval(voiceHeartbeat);
     webPreviewRoutes.dispose();
     devicePreviewBridge.dispose();
+    clearInterval(desktopHeartbeat);
+    desktop.dispose();
+    for (const ws of desktopWss.clients) ws.terminate();
 
     for (const ws of proxyWss.clients) {
       ws.terminate();
@@ -424,6 +461,9 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     }
 
     await Promise.all([
+      new Promise<void>((resolve, reject) => {
+        desktopWss.close((err) => (err ? reject(err) : resolve()));
+      }),
       new Promise<void>((resolve, reject) => {
         proxyWss.close((err) => {
           if (err) reject(err);

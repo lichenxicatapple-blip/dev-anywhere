@@ -27,143 +27,158 @@ export function watchDirectDevicePreview(
     requestKeyframe: (sequence: number) => boolean,
   ) => (bytes: Uint8Array) => Promise<boolean>,
 ): void {
-  let previous: RTCDataChannel | undefined;
-  direct.route.watchDevicePreview(
-    direct.leaseId,
+  watchDirectMedia(
+    direct.route.watchDevicePreview.bind(direct.route),
+    direct,
     signal,
-    (channel, markUnreachable, noteActivity, peerId, openInput) => {
-      const replaced = previous;
-      previous = channel;
-      replaced?.close();
-      const lifetime = new AbortController();
-      let pending = Promise.resolve();
-      let queuedBytes = 0;
-      let receivedBytes = 0;
-      let reportedBytes = 0;
-      let lastActivity = performance.now();
-      let lastReport = lastActivity;
-      let heartbeat: ReturnType<typeof setInterval> | undefined;
-      let syncedMedia = false;
-      let input: RTCDataChannel | undefined;
-      let setup: ReturnType<typeof setTimeout> | undefined;
-      const stop = () => {
-        if (lifetime.signal.aborted) return;
-        lifetime.abort();
-        clearTimeout(setup);
-        clearInterval(heartbeat);
-        signal.removeEventListener("abort", stop);
-        input?.close();
-        channel.close();
-        // A one-way UDP partition can also swallow SCTP close. The authenticated
-        // main WS can detach this peer without cancelling the HTTP reader.
-        if (!signal.aborted && previous === channel) direct.onRoute?.(peerId, false);
-      };
-      const unreachable = () => {
-        markUnreachable();
+    createReader,
+  );
+}
+
+export function watchDirectMedia(
+  watch: DirectFileRoute["watchDesktop"],
+  direct: Omit<DirectDevicePreview, "route"> & { onRtt?: (ms: number) => void },
+  signal: AbortSignal,
+  createReader: Parameters<typeof watchDirectDevicePreview>[2],
+) {
+  let previous: RTCDataChannel | undefined;
+  watch(direct.leaseId, signal, (channel, markUnreachable, noteActivity, peerId, openInput) => {
+    const replaced = previous;
+    previous = channel;
+    replaced?.close();
+    const lifetime = new AbortController();
+    let pending = Promise.resolve();
+    let queuedBytes = 0;
+    let receivedBytes = 0;
+    let reportedBytes = 0;
+    let lastActivity = performance.now();
+    let lastReport = lastActivity;
+    let pingAt: number | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let syncedMedia = false;
+    let input: RTCDataChannel | undefined;
+    let setup: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      if (lifetime.signal.aborted) return;
+      lifetime.abort();
+      clearTimeout(setup);
+      clearInterval(heartbeat);
+      signal.removeEventListener("abort", stop);
+      input?.close();
+      channel.close();
+      // A one-way UDP partition can also swallow SCTP close. The authenticated
+      // main WS can detach this peer without cancelling the HTTP reader.
+      if (!signal.aborted && previous === channel) direct.onRoute?.(peerId, false);
+    };
+    const unreachable = () => {
+      markUnreachable();
+      stop();
+    };
+    const send = (message: string): boolean => {
+      if (
+        lifetime.signal.aborted ||
+        signal.aborted ||
+        previous !== channel ||
+        channel.readyState !== "open"
+      )
+        return false;
+      try {
+        channel.send(message);
+        return true;
+      } catch {
         stop();
-      };
-      const send = (message: string): boolean => {
-        if (
-          lifetime.signal.aborted ||
-          signal.aborted ||
-          previous !== channel ||
-          channel.readyState !== "open"
-        )
-          return false;
-        try {
-          channel.send(message);
-          return true;
-        } catch {
-          stop();
-          return false;
-        }
-      };
-      const read = createReader(
-        (sequence) => send(`ack:${sequence}`),
-        (sequence) => send(`resync:${sequence}`),
-      );
-      const opened = () => {
-        if (heartbeat || lifetime.signal.aborted) return;
-        clearTimeout(setup);
-        lastActivity = performance.now();
-        // A capture can legitimately spend minutes installing its tool.
-        // Probe an idle transport independently from the Relay capture timer.
-        heartbeat = setInterval(() => {
-          const silent = performance.now() - lastActivity;
-          if (channel.readyState !== "open" || silent >= 6_000) unreachable();
-          else if (silent >= 2_000) send(DEVICE_PREVIEW_DIRECT_PING);
-        }, 2_000);
-      };
-      if (peerId !== direct.peerId && direct.onRoute && !direct.onRoute(peerId, true))
-        return stop();
-      if (channel.readyState === "open") opened();
-      else {
-        setup = setTimeout(unreachable, 1200);
-        channel.addEventListener("open", opened, { once: true, signal: lifetime.signal });
+        return false;
       }
-      channel.addEventListener(
-        "message",
-        ({ data }) => {
-          if (signal.aborted || previous !== channel) return;
-          if (data === DEVICE_PREVIEW_DIRECT_PONG) {
+    };
+    const read = createReader(
+      (sequence) => send(`ack:${sequence}`),
+      (sequence) => send(`resync:${sequence}`),
+    );
+    const opened = () => {
+      if (heartbeat || lifetime.signal.aborted) return;
+      clearTimeout(setup);
+      lastActivity = performance.now();
+      // A capture can legitimately spend minutes installing its tool.
+      // Probe an idle transport independently from the Relay capture timer.
+      heartbeat = setInterval(() => {
+        const silent = performance.now() - lastActivity;
+        if (channel.readyState !== "open" || silent >= 6_000) unreachable();
+        else if (silent >= 2_000) {
+          pingAt ??= performance.now();
+          send(DEVICE_PREVIEW_DIRECT_PING);
+        }
+      }, 2_000);
+    };
+    if (peerId !== direct.peerId && direct.onRoute && !direct.onRoute(peerId, true)) return stop();
+    if (channel.readyState === "open") opened();
+    else {
+      setup = setTimeout(unreachable, 1200);
+      channel.addEventListener("open", opened, { once: true, signal: lifetime.signal });
+    }
+    channel.addEventListener(
+      "message",
+      ({ data }) => {
+        if (signal.aborted || previous !== channel) return;
+        if (data === DEVICE_PREVIEW_DIRECT_PONG) {
+          lastActivity = performance.now();
+          if (pingAt !== undefined) direct.onRtt?.(lastActivity - pingAt);
+          pingAt = undefined;
+          noteActivity();
+          return;
+        }
+        if (
+          !(data instanceof ArrayBuffer) ||
+          !data.byteLength ||
+          data.byteLength > DEVICE_PREVIEW_DIRECT_CHUNK_BYTES
+        ) {
+          stop();
+          return;
+        }
+        queuedBytes += data.byteLength;
+        if (queuedBytes > DEVICE_PREVIEW_FRAME_MAX_BYTES + DEVICE_PREVIEW_DIRECT_CHUNK_BYTES) {
+          stop();
+          return;
+        }
+        pending = pending
+          .then(async () => {
+            queuedBytes -= data.byteLength;
+            if (lifetime.signal.aborted || previous !== channel) return;
+            const synced = await read(new Uint8Array(data));
+            if (lifetime.signal.aborted || previous !== channel) return;
             lastActivity = performance.now();
             noteActivity();
-            return;
-          }
-          if (
-            !(data instanceof ArrayBuffer) ||
-            !data.byteLength ||
-            data.byteLength > DEVICE_PREVIEW_DIRECT_CHUNK_BYTES
-          ) {
-            stop();
-            return;
-          }
-          queuedBytes += data.byteLength;
-          if (queuedBytes > DEVICE_PREVIEW_FRAME_MAX_BYTES + DEVICE_PREVIEW_DIRECT_CHUNK_BYTES) {
-            stop();
-            return;
-          }
-          pending = pending
-            .then(async () => {
-              queuedBytes -= data.byteLength;
-              if (lifetime.signal.aborted || previous !== channel) return;
-              const synced = await read(new Uint8Array(data));
-              if (lifetime.signal.aborted || previous !== channel) return;
-              lastActivity = performance.now();
-              noteActivity();
-              receivedBytes += data.byteLength;
-              if (receivedBytes - reportedBytes >= 32 * 1024 || lastActivity - lastReport >= 250) {
-                if (!send(`rx:${receivedBytes}`)) return;
-                reportedBytes = receivedBytes;
-                lastReport = lastActivity;
-              }
-              if (!syncedMedia) {
-                if (synced) {
-                  syncedMedia = true;
-                  clearTimeout(setup);
-                  if (direct.onInputChannel) {
-                    // Input is optional. Its setup must not tear down a healthy picture.
-                    try {
-                      input = openInput();
-                      if (input) direct.onInputChannel(input);
-                    } catch {
-                      input?.close();
-                    }
+            receivedBytes += data.byteLength;
+            if (receivedBytes - reportedBytes >= 32 * 1024 || lastActivity - lastReport >= 250) {
+              if (!send(`rx:${receivedBytes}`)) return;
+              reportedBytes = receivedBytes;
+              lastReport = lastActivity;
+            }
+            if (!syncedMedia) {
+              if (synced) {
+                syncedMedia = true;
+                clearTimeout(setup);
+                if (direct.onInputChannel) {
+                  // Input is optional. Its setup must not tear down a healthy picture.
+                  try {
+                    input = openInput();
+                    if (input) direct.onInputChannel(input);
+                  } catch {
+                    input?.close();
                   }
-                } else if (receivedBytes <= 2 * DEVICE_PREVIEW_FRAME_MAX_BYTES) {
-                  clearTimeout(setup);
-                  setup = setTimeout(unreachable, 3000);
                 }
+              } else if (receivedBytes <= 2 * DEVICE_PREVIEW_FRAME_MAX_BYTES) {
+                clearTimeout(setup);
+                setup = setTimeout(unreachable, 3000);
               }
-            })
-            .catch(stop);
-        },
-        { signal: lifetime.signal },
-      );
-      channel.addEventListener("close", stop, { signal: lifetime.signal });
-      channel.addEventListener("error", stop, { signal: lifetime.signal });
-      signal.addEventListener("abort", stop, { once: true });
-      if (signal.aborted) stop();
-    },
-  );
+            }
+          })
+          .catch(stop);
+      },
+      { signal: lifetime.signal },
+    );
+    channel.addEventListener("close", stop, { signal: lifetime.signal });
+    channel.addEventListener("error", stop, { signal: lifetime.signal });
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+  });
 }

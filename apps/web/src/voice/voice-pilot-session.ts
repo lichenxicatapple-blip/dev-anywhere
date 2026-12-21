@@ -163,7 +163,7 @@ class VoicePilotSession {
     }
   }
 
-  private beginIfReady() {
+  private beginIfReady(resuming = false) {
     if (!this.ready || !this.capture || this.paused) return;
     if (!this.started) {
       this.capture.start();
@@ -171,7 +171,7 @@ class VoicePilotSession {
       this.trace("listening");
     }
     this.patch({ phase: this.capture.microphoneUnavailable() ? "connecting" : "listening" });
-    this.agent.sync(true);
+    if (!resuming) this.agent.sync(true);
   }
 
   private silence() {
@@ -194,6 +194,14 @@ class VoicePilotSession {
 
   private receive(message: VoiceRealtimeServerMessage) {
     if (this.lifetime.signal.aborted) return;
+    if (message.type === "session_ended") {
+      this.trace("idle-timeout");
+      this.stop();
+      toast.info(`超过 ${message.idleMinutes} 分钟未检测到语音，已自动退出 Voice Pilot`, {
+        duration: 4000,
+      });
+      return;
+    }
     if (message.type === "error") {
       if (message.errorCode === "not_configured") store().setConfigured(false);
       if (
@@ -227,6 +235,7 @@ class VoicePilotSession {
       return;
     }
     if (message.type === "ready") {
+      const sameDialogue = this.ready && this.dialogId === message.dialogId;
       clearTimeout(this.reconnectTimer);
       clearTimeout(this.reconnectResetTimer);
       if (this.hasBeenReady && message.dialogId !== this.dialogId) {
@@ -245,6 +254,8 @@ class VoicePilotSession {
         this.reconnectAttempts = 0;
       }, 5000);
       this.trace("ready");
+      // Resume replaces only the recognizer. A readout may already be playing.
+      if (sameDialogue) return;
       store().setConfigured(true);
       if (this.paused) this.socket?.send({ type: "pause" });
       this.beginIfReady();
@@ -405,7 +416,7 @@ class VoicePilotSession {
     const { signal } = recovery;
     const requireGesture = () => {
       if (signal.aborted || this.lifetime.signal.aborted || this.paused) return;
-      // Keep the recognition socket open. The next explicit click can retry just the input.
+      // Keep the dialogue, but stop recognition until the next explicit gesture.
       this.setPaused(true);
       this.patch({ phase: "error", error: "返回前台后请轻触恢复麦克风" });
       this.trace("microphone-needs-gesture");
@@ -464,13 +475,20 @@ class VoicePilotSession {
     this.recovery?.abort();
     this.capture?.setPaused(paused);
     this.background?.setPaused(paused);
-    if (this.ready) this.socket?.send({ type: paused ? "pause" : "resume" });
     if (paused) {
+      this.socket?.send({ type: "pause" });
       clearTimeout(this.reconnectTimer);
       clearTimeout(this.reconnectResetTimer);
       this.agent.pause();
       this.silence();
-      this.patch({ phase: "paused" });
+      // ASR closes on pause, so only finalized segments can still be submitted.
+      this.currentSegment = "";
+      this.patch({
+        phase: "paused",
+        userTranscript: this.turnPrefix,
+        userTranscriptFinal: !!this.turnPrefix,
+        silentHold: !!this.turnPrefix,
+      });
     } else {
       this.patch({ phase: "connecting", error: null });
       if (!this.ready && this.hasBeenReady) {
@@ -482,8 +500,8 @@ class VoicePilotSession {
           sessionId: this.id,
           sessionTitle: sessionTitle || undefined,
         });
-      }
-      this.beginIfReady();
+      } else this.socket?.send({ type: "resume" });
+      this.beginIfReady(true);
       this.recoverAudio(true);
       this.agent.resume();
     }

@@ -1,10 +1,12 @@
 import { useEffect, useId, useRef, useState, type Ref } from "react";
 import { Check, ChevronDown, Play, RefreshCw, Save, Trash2 } from "lucide-react";
 import {
+  DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES,
   DOUBAO_DEFAULT_SPEAKER,
   DOUBAO_DEFAULT_SPEECH_STYLE,
   getDoubaoSpeechStyles,
   resolveDoubaoSpeakerGender,
+  voiceIdleTimeoutValues,
   voiceSpeakerGenderValues,
   DOUBAO_OFFICIAL_VOICES,
   isDoubaoOfficialVoice,
@@ -39,6 +41,16 @@ const selectTrigger =
   "min-h-11 w-full bg-background text-base shadow-none sm:min-h-10 sm:text-sm dark:bg-background dark:hover:bg-background";
 const manualId = "manual/";
 const unavailable = "暂时无法同步我的音色，仍可手动填写音色 ID。";
+const idleTimeoutOptions = voiceIdleTimeoutValues.map((minutes) => ({
+  minutes,
+  label: minutes === 0 ? "关闭" : `${minutes} 分钟`,
+  description:
+    minutes === DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES
+      ? "默认"
+      : minutes === 0
+        ? "不自动退出"
+        : undefined,
+}));
 
 type Mode = "loading" | "idle" | "saving" | "testing" | "playing";
 type Feedback = { text: string; error?: boolean };
@@ -116,6 +128,8 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
   const ak = draft.openApiAccessKeyId ?? config?.openApiAccessKeyId ?? "";
   const speaker = draft.speaker ?? config?.speaker ?? DOUBAO_DEFAULT_SPEAKER;
   const speechStyle = draft.speechStyle ?? config?.speechStyle ?? DOUBAO_DEFAULT_SPEECH_STYLE;
+  const idleTimeoutMinutes =
+    draft.idleTimeoutMinutes ?? config?.idleTimeoutMinutes ?? DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES;
   const speakerGender = draft.speakerGender ?? config?.speakerGender ?? "female";
   const effectiveGender = resolveDoubaoSpeakerGender(speaker.trim(), speakerGender);
   const speechStyles = getDoubaoSpeechStyles(effectiveGender);
@@ -242,7 +256,11 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
     setMode("saving");
     setFeedback(undefined);
     try {
-      const result = await relayClientRef?.updateVoiceConfig({ ...voiceFields(), ...syncFields() });
+      const result = await relayClientRef?.updateVoiceConfig({
+        ...voiceFields(),
+        ...syncFields(),
+        ...(draft.idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
+      });
       if (!mounted.current) return;
       if (!result?.success || !result.config)
         throw new Error(result?.error || "保存失败，请检查连接");
@@ -575,6 +593,45 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                   </p>
                 )}
               </div>
+            </div>
+            <hr className="border-border" />
+            <div className="space-y-2">
+              <label htmlFor="voice-idle-timeout" className="block text-sm font-medium">
+                无语音自动退出
+              </label>
+              <Select
+                value={String(idleTimeoutMinutes)}
+                disabled={!config || busy}
+                onValueChange={(value) => {
+                  const option = idleTimeoutOptions.find(
+                    ({ minutes }) => String(minutes) === value,
+                  );
+                  if (option) edit({ idleTimeoutMinutes: option.minutes });
+                }}
+              >
+                <SelectTrigger
+                  id="voice-idle-timeout"
+                  aria-label="无语音自动退出"
+                  className={selectTrigger}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent position="popper">
+                  {idleTimeoutOptions.map(({ minutes, label, description }) => (
+                    <SelectItem
+                      key={minutes}
+                      value={String(minutes)}
+                      description={description}
+                      className="min-h-11 sm:min-h-9"
+                    >
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="dev-voice-secondary text-xs leading-relaxed">
+                连续未识别到语音超过设定时长后自动退出；Agent 执行与播报期间不计时
+              </p>
             </div>
             <hr className="border-border" />
             <div ref={syncSectionRef} className="text-sm">

@@ -588,7 +588,7 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
         >
           <SheetHeader className="px-0 pb-1 pt-0 text-left">
             <SheetTitle>新建网页预览</SheetTitle>
-            <SheetDescription>输入本机网站地址，或选择 HTML 网页文件或目录。</SheetDescription>
+            <SheetDescription>输入本机网站地址，或选择 HTML 网页文件或目录</SheetDescription>
           </SheetHeader>
           {form}
         </SheetContent>
@@ -612,7 +612,7 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
       >
         <DialogHeader>
           <DialogTitle>新建网页预览</DialogTitle>
-          <DialogDescription>输入本机网站地址，或选择 HTML 网页文件或目录。</DialogDescription>
+          <DialogDescription>输入本机网站地址，或选择 HTML 网页文件或目录</DialogDescription>
         </DialogHeader>
         {form}
       </DialogContent>

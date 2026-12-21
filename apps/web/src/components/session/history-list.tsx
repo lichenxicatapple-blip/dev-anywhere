@@ -573,7 +573,7 @@ export function HistoryList({ now }: HistoryListProps) {
                   ? "删除会话？"
                   : `删除 ${trash?.sessions.length ?? 0} 条会话？`}
             </DialogTitle>
-            <DialogDescription>删除会将 Agent 的本机历史移入开发机的系统回收站。</DialogDescription>
+            <DialogDescription>删除会将 Agent 的本机历史移入开发机的系统回收站</DialogDescription>
           </DialogHeader>
           {trash?.errors ? (
             <ul className="max-h-48 space-y-2 overflow-y-auto text-sm" role="list">

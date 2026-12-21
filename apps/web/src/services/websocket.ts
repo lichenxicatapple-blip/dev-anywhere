@@ -364,6 +364,18 @@ export class WebSocketManager {
     this.doConnect();
   }
 
+  /** Credentials and viewer tickets may only traverse the live same-origin WSS. */
+  get secureDesktopTransport(): boolean {
+    if (
+      !this.protocolReady ||
+      this.ws?.readyState !== WebSocket.OPEN ||
+      location.protocol !== "https:"
+    )
+      return false;
+    const url = new URL(this.ws.url);
+    return url.protocol === "wss:" && url.host === location.host;
+  }
+
   send(data: string, options: SendOptions = {}): boolean {
     if (!this.protocolReady) {
       if (options.queueWhenDisconnected && !this.closed) {

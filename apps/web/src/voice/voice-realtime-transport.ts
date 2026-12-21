@@ -19,8 +19,18 @@ export function connectRealtimeVoice(options: TransportOptions) {
   let current: WebSocket | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
+  let paused = false;
+  let waitingForReady: (() => void) | undefined;
 
   function send(message: VoiceRealtimeClientMessage | Uint8Array): boolean {
+    // A pause can precede both the browser socket opening and the first ASR ready.
+    if ("type" in message && (message.type === "pause" || message.type === "resume")) {
+      paused = message.type === "pause";
+      if (waitingForReady) {
+        clearTimeout(timer);
+        if (!paused) timer = setTimeout(waitingForReady, 20000);
+      }
+    }
     if (!current || current.readyState !== WebSocket.OPEN) return false;
     try {
       if (message instanceof Uint8Array) {
@@ -70,8 +80,13 @@ export function connectRealtimeVoice(options: TransportOptions) {
       if (socket !== current) return;
       opened = true;
       clearTimeout(timer);
-      timer = setTimeout(failed, 20000);
-      send({ type: "start", sessionId: options.sessionId, sessionTitle: options.sessionTitle });
+      waitingForReady = failed;
+      if (
+        !send({ type: "start", sessionId: options.sessionId, sessionTitle: options.sessionTitle })
+      )
+        return;
+      if (paused) send({ type: "pause" });
+      else timer = setTimeout(failed, 20000);
     };
     socket.onclose = socket.onerror = failed;
     socket.onmessage = ({ data }) => {
@@ -89,7 +104,10 @@ export function connectRealtimeVoice(options: TransportOptions) {
       }
       const parsed = VoiceRealtimeServerMessageSchema.safeParse(json);
       if (!parsed.success) return;
-      if (parsed.data.type === "ready") clearTimeout(timer);
+      if (parsed.data.type === "ready") {
+        clearTimeout(timer);
+        waitingForReady = undefined;
+      }
       options.onMessage(parsed.data);
     };
   }

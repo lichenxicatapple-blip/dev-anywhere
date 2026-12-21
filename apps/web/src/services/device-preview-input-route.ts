@@ -7,11 +7,13 @@ import { samePreviewScope } from "./preview-scope";
 
 type Ack = ControlMessage<"device_preview_input_ack">;
 type Event = Pick<ControlMessage<"device_preview_input">, "grantEpoch" | "inputSeq" | "input">;
-type Request = {
-  event: Event;
+type Sequenced = { inputSeq: number; grantEpoch: number };
+type Acknowledgement = Sequenced & { leaseId: string; scope: PreviewScope };
+type Request<E, A> = {
+  event: E;
   signal: AbortSignal;
-  relay: () => Promise<Ack>;
-  resolve: (ack: Ack) => void;
+  relay: () => Promise<A>;
+  resolve: (ack: A) => void;
   reject: (error: unknown) => void;
   cleanup: () => void;
 };
@@ -21,10 +23,13 @@ const DIRECT_ACK_MS = 850;
 
 /** A route switch is a barrier, not a per-point wait. On ambiguous delivery
  * only the original epoch/sequence may cross to the reliable WS route. */
-export class DevicePreviewInputRoute {
+export class OrderedInputRoute<
+  E extends Sequenced & { input: { kind: string } },
+  A extends Acknowledgement,
+> {
   private channel?: RTCDataChannel;
-  private readonly pending = new Map<number, Request>();
-  private readonly waiting: Request[] = [];
+  private readonly pending = new Map<number, Request<E, A>>();
+  private readonly waiting: Request<E, A>[] = [];
   private relaying = 0;
   private closed = false;
   private lastSeq?: number;
@@ -46,6 +51,7 @@ export class DevicePreviewInputRoute {
   constructor(
     private readonly scope: PreviewScope,
     private readonly leaseId: string,
+    private readonly ackSchema: { parse(value: unknown): A },
   ) {}
 
   attach(channel: RTCDataChannel) {
@@ -61,7 +67,7 @@ export class DevicePreviewInputRoute {
       if (this.channel !== channel) return;
       try {
         if (typeof data !== "string" || data.length > 8192) return stop();
-        const ack = DevicePreviewInputAckSchema.parse(JSON.parse(data));
+        const ack = this.ackSchema.parse(JSON.parse(data));
         const request = this.pending.get(ack.inputSeq);
         if (
           !request ||
@@ -79,15 +85,15 @@ export class DevicePreviewInputRoute {
     });
   }
 
-  send(event: Event, signal: AbortSignal, relay: () => Promise<Ack>): Promise<Ack> {
+  send(event: E, signal: AbortSignal, relay: () => Promise<A>): Promise<A> {
     if (this.closed || signal.aborted)
       return Promise.reject(signal.reason ?? new Error("控制连接已关闭"));
     if (this.pending.size + this.waiting.length + this.relaying >= MAX_PENDING)
       return Promise.reject(new Error("设备输入队列已满"));
     if (event.grantEpoch !== this.authorized) return Promise.reject(new Error("设备控制权已失效"));
     this.lastSeq = event.inputSeq;
-    return new Promise<Ack>((resolve, reject) => {
-      const request: Request = { event, signal, relay, resolve, reject, cleanup: () => {} };
+    return new Promise<A>((resolve, reject) => {
+      const request: Request<E, A> = { event, signal, relay, resolve, reject, cleanup: () => {} };
       const channel = this.channel;
       if (
         event.input.kind === "text" ||
@@ -121,7 +127,7 @@ export class DevicePreviewInputRoute {
     });
   }
 
-  private overRelay(request: Request) {
+  private overRelay(request: Request<E, A>) {
     if (request.signal.aborted) return request.reject(request.signal.reason);
     this.relaying++;
     try {
@@ -146,7 +152,8 @@ export class DevicePreviewInputRoute {
     previous?.close();
     for (const request of this.pending.values()) {
       request.cleanup();
-      this.overRelay(request);
+      if (request.event.input.kind === "shortcut") request.reject(new Error("快捷键发送结果未知"));
+      else this.overRelay(request);
     }
     this.flush();
   }
@@ -164,5 +171,11 @@ export class DevicePreviewInputRoute {
     this.closed = true;
     this.cancel();
     this.fallback();
+  }
+}
+
+export class DevicePreviewInputRoute extends OrderedInputRoute<Event, Ack> {
+  constructor(scope: PreviewScope, leaseId: string) {
+    super(scope, leaseId, DevicePreviewInputAckSchema);
   }
 }

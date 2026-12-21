@@ -62,6 +62,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - name: Remote desktop native encoder and RFB smoke
+        run: node --test scripts/test/remote-desktop-native.test.mjs
       - name: Native system service (macos-latest)
         env:
           DEV_ANYWHERE_TEST_SYSTEM_SERVICE: "1"

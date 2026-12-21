@@ -27,7 +27,7 @@ export function PreviewCloseDialog({
       <DialogContent data-slot="preview-close-dialog">
         <DialogHeader>
           <DialogTitle>关闭预览？</DialogTitle>
-          <DialogDescription>关闭后，当前预览链接将立即失效。</DialogDescription>
+          <DialogDescription>关闭后，当前预览链接将立即失效</DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button

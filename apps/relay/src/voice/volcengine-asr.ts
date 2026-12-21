@@ -33,7 +33,6 @@ export class VolcengineAsrClient {
   private readonly resources: string[];
   private readonly packet: Buffer;
   private ready = false;
-  private paused = false;
   private committed = 0;
   private hasInterim = false;
   private pcm = Buffer.alloc(SILENCE.length);
@@ -120,18 +119,14 @@ export class VolcengineAsrClient {
             this.events.onDefinite?.();
             if (text || this.hasInterim) {
               this.hasInterim = false;
-              if (!this.paused) this.events.onResult(text, true);
+              this.events.onResult(text, true);
             }
           }
-          if (!this.paused) {
-            for (let i = this.committed; i < utterances.length; i++) {
-              const part = utterances[i];
-              const text = part?.text?.trim();
-              if (!text) continue;
-              interim += text;
-            }
+          for (let i = this.committed; i < utterances.length; i++) {
+            const text = utterances[i]?.text?.trim();
+            if (text) interim += text;
           }
-        } else if (!this.paused && !this.committed && typeof result?.text === "string") {
+        } else if (!this.committed && typeof result?.text === "string") {
           interim = result.text.trim();
         }
         if (interim) {
@@ -144,7 +139,7 @@ export class VolcengineAsrClient {
   }
 
   sendPcm(data: Buffer) {
-    if (this.paused || !this.ready || !data.length) return;
+    if (!this.ready || !data.length) return;
     let offset = 0;
     while (offset < data.length) {
       const n = data.copy(this.pcm, this.used, offset);
@@ -178,15 +173,6 @@ export class VolcengineAsrClient {
     this.used = 0;
     this.socket?.send(packet);
     if (this.ready) this.armKeepalive();
-  }
-
-  setPaused(paused: boolean) {
-    this.paused = paused;
-    if (paused) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = undefined;
-      this.used = 0;
-    }
   }
 
   close() {

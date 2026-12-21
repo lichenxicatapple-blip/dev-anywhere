@@ -89,7 +89,7 @@ export function CreateFrontendPreviewDialog({
           <DialogContent className="sm:max-w-lg" data-slot="create-frontend-preview-dialog">
             <DialogHeader>
               <DialogTitle>新建预览</DialogTitle>
-              <DialogDescription>选择预览类型。</DialogDescription>
+              <DialogDescription>选择预览类型</DialogDescription>
             </DialogHeader>
             {choices}
           </DialogContent>
@@ -104,7 +104,7 @@ export function CreateFrontendPreviewDialog({
           >
             <SheetHeader className="px-0 pb-1 pt-0 text-left">
               <SheetTitle>新建预览</SheetTitle>
-              <SheetDescription>选择预览类型。</SheetDescription>
+              <SheetDescription>选择预览类型</SheetDescription>
             </SheetHeader>
             {choices}
           </SheetContent>

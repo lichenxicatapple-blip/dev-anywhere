@@ -13,6 +13,7 @@ class FakeWebSocketManager {
   sent: string[] = [];
   admissionSent: string[] = [];
   connected = true;
+  secureDesktopTransport = false;
   closed = false;
   permanentFailure: RelayProtocolRejectReasonType | null = null;
   protocolReadyCount = 0;
@@ -107,6 +108,49 @@ function restorePreviewScope(
 describe("RelayClient request handling", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("does not send desktop requests to an old Relay, a stale binding or an insecure connection", async () => {
+    const { relay, ws } = createClient();
+    const scope = restorePreviewScope(relay, ws);
+    expect(await relay.requestDesktop(scope, { kind: "probe" })).toMatchObject({
+      code: "unsupported",
+    });
+    const registered = {
+      type: "client_register_response",
+      protocolVersion: 5,
+      status: "restored",
+      ...scope,
+      remoteDesktopVersions: [1],
+    };
+    ws.emit(registered);
+    expect(await relay.requestDesktop(scope, { kind: "probe" })).toMatchObject({
+      code: "insecure",
+    });
+    ws.secureDesktopTransport = true;
+    expect(
+      await relay.requestDesktop({ ...scope, bindingId: "other" }, { kind: "probe" }),
+    ).toMatchObject({ code: "disconnected" });
+    expect(ws.sent).toHaveLength(0);
+    const response = relay.requestDesktop(scope, { kind: "probe" });
+    const reply = {
+      type: "remote_desktop_response",
+      requestId: sentRequestId(ws),
+      scope,
+      result: { kind: "probe", state: "ready", username: "user" },
+    };
+    ws.emit({
+      ...reply,
+      scope: { ...scope, bindingId: "stale" },
+      result: { kind: "error", code: "forbidden" },
+    });
+    ws.emit(reply);
+    expect(await response).toEqual(reply.result);
+    restorePreviewScope(relay, ws);
+    expect(await relay.requestDesktop(scope, { kind: "probe" })).toMatchObject({
+      code: "unsupported",
+    });
+    expect(ws.sent).toHaveLength(1);
   });
 
   it("registers a device descriptor for client management", () => {
@@ -1308,6 +1352,7 @@ describe("RelayClient request handling", () => {
     speaker: "S_demo",
     speakerGender: "female",
     speechStyle: "natural",
+    idleTimeoutMinutes: 5,
     botName: "小助",
     resourceId: "volc.seedasr.sauc.duration",
   };

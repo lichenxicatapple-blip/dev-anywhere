@@ -32,6 +32,23 @@ describe("RelayRegistry", () => {
     registry = new RelayRegistry();
   });
 
+  it("notifies both file and desktop owners once per binding and allows independent cleanup", () => {
+    const a = vi.fn(),
+      b = vi.fn();
+    const unlisten = registry.onBindingCleared(a);
+    registry.onBindingCleared(b);
+    const client = createMockWs();
+    registerProxy(registry, "p", createMockWs());
+    const first = registry.bindClientById("c", "p", client);
+    const second = registry.bindClientById("c", "p", client);
+    expect(a).toHaveBeenCalledWith(first);
+    expect(b).toHaveBeenCalledWith(first);
+    unlisten();
+    registry.unbindClientById("c");
+    expect(a).toHaveBeenCalledOnce();
+    expect(b).toHaveBeenLastCalledWith(second);
+  });
+
   describe("proxy registration", () => {
     it("preserves reported OS offline and replaces it with each new registration", () => {
       registry.registerProxy("p1", createMockWs(), "0.9.5", "Workstation", "Windows");

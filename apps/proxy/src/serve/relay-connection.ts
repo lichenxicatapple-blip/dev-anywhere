@@ -11,6 +11,7 @@ import {
   ProxyProtocolAdmissionDirection,
   RELAY_JSON_MESSAGE_MAX_BYTES,
   RELAY_CONTROL_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_VERSION,
   RelayCloseCode,
   RelayControlSchema,
   serializeControl,
@@ -237,6 +238,9 @@ export class RelayConnection extends EventEmitter {
         socket.send(
           serializeControl({
             type: "proxy_register",
+            ...(this.token && this.relayUrl.startsWith("wss://")
+              ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] }
+              : {}),
             protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
             proxyId: this.proxyId,
             ...(this.name ? { name: this.name } : {}),
@@ -277,8 +281,8 @@ export class RelayConnection extends EventEmitter {
         try {
           msg = JSON.parse(raw) as Record<string, unknown>;
           if (!msg || typeof msg.type !== "string") throw new Error("Missing Relay message type");
-        } catch (err) {
-          serviceLogger.warn({ error: String(err) }, "Invalid JSON message from relay, dropped");
+        } catch {
+          serviceLogger.warn("Invalid JSON message from relay, dropped");
           if (this.fsm.current() !== RelayConnectionState.SYNCED) {
             this.rejectRelayProtocol(socket, "invalid message before registration");
           }
@@ -331,6 +335,7 @@ export class RelayConnection extends EventEmitter {
           return;
         }
         this.recordInbound();
+        if (msg.type === "remote_desktop_command" && Buffer.isBuffer(buf)) buf.fill(0);
         this.emit("message", msg);
       });
 

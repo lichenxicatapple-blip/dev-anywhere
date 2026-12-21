@@ -118,6 +118,7 @@ requireFile("scripts/install-delegation-skill.cjs");
 requireFile("scripts/postinstall.cjs");
 requireFile("assets/fonts/sarasa-fixed-sc/result.css");
 requireFile("assets/scrcpy/scrcpy-server-v4.1");
+requireFile("assets/macos/rfb-vt-bridge.swift");
 requireFile("README.md");
 requireFile("LICENSE");
 requireFile("THIRD_PARTY_NOTICES.md");

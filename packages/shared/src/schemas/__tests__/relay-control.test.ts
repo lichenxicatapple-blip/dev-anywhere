@@ -384,6 +384,7 @@ describe("RelayControlSchema", () => {
       speaker: "S_demo",
       speakerGender: "female",
       speechStyle: "natural",
+      idleTimeoutMinutes: 5,
       resourceId: "volc.seedasr.sauc.duration",
       botName: "小助",
     };

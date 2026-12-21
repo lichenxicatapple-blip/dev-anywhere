@@ -8,6 +8,8 @@ const DEFAULT_FRAME_DURATION_MS = 1000 / 30;
 interface PlayerOptions {
   onSize: (size: { width: number; height: number }) => void;
   onStart: () => void;
+  onPaint?: () => void;
+  keepPictureOnError?: boolean;
   onError: (error: Error) => void;
   onResyncRequired?: (error: Error) => void;
 }
@@ -114,11 +116,11 @@ export class DevicePreviewWebCodecsPlayer {
     }
   }
 
-  destroy(): void {
+  destroy(keepPicture = false): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.resetDecoder();
-    this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    if (!keepPicture) this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
   }
 
   private createDecoder(codec: string): VideoDecoder {
@@ -149,6 +151,7 @@ export class DevicePreviewWebCodecsPlayer {
         this.canvas.height = height;
       }
       this.context.drawImage(frame, 0, 0, width, height);
+      this.options.onPaint?.();
       if (resized || !this.started) this.options.onSize({ width, height });
       if (!this.started) {
         this.started = true;
@@ -169,7 +172,7 @@ export class DevicePreviewWebCodecsPlayer {
   }
 
   private fail(error: unknown): void {
-    this.destroy();
+    this.destroy(this.options.keepPictureOnError);
     this.options.onError(error instanceof Error ? error : new Error(String(error)));
   }
 }

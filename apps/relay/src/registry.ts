@@ -59,7 +59,13 @@ interface ClientConnectionMetadata {
 export class RelayRegistry {
   private proxyStates = new Map<string, ProxyState>();
   readonly filePeers = new FilePeerRoutes(this);
-  onBindingCleared?: (bindingId: string) => void;
+  private readonly bindingCleanup = new Set<(bindingId: string) => void>();
+  onBindingCleared(listener: (bindingId: string) => void): () => void {
+    this.bindingCleanup.add(listener);
+    return () => {
+      this.bindingCleanup.delete(listener);
+    };
+  }
   private clientBindings = new Map<string, ClientBinding>();
   private connectedClients = new Map<WebSocket, ClientConnectionMetadata>();
 
@@ -339,7 +345,7 @@ export class RelayRegistry {
     const socket = ws as BoundClientSocket;
     if (socket.bindingId) {
       this.filePeers.revoke(socket.bindingId);
-      this.onBindingCleared?.(socket.bindingId);
+      for (const cleanup of this.bindingCleanup) cleanup(socket.bindingId);
     }
     delete socket.boundProxyId;
     delete socket.bindingId;

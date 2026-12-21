@@ -25,6 +25,9 @@ interface Connection {
   startAsr(): void;
   tts: VolcengineTtsClient;
   turns: RealtimeTurns;
+  idleTimer?: NodeJS.Timeout;
+  syncIdle(reset?: boolean): void;
+  paused: boolean;
   ready: boolean;
   pending: Buffer[];
   pendingBytes: number;
@@ -39,7 +42,6 @@ export function handleVoiceRealtimeConnection(
 ): void {
   const turnLogger = createVoiceTurnLogger(dataDir);
   let active: Connection | undefined;
-  let paused = false;
 
   function send(data: VoiceRealtimeServerMessage | Buffer) {
     if (ws.readyState === WebSocket.OPEN)
@@ -49,6 +51,7 @@ export function handleVoiceRealtimeConnection(
   function disconnect(): void {
     const previous = active;
     active = undefined;
+    clearTimeout(previous?.idleTimer);
     previous?.turns.close();
     previous?.capture?.close();
     previous?.asr?.close();
@@ -69,7 +72,6 @@ export function handleVoiceRealtimeConnection(
 
   function connect(start: Start) {
     disconnect();
-    paused = false;
     const config = store.readSecret();
     if (!config.appId || !config.accessToken) return fail(new VoiceError("not_configured"));
     const dialogId = randomUUID();
@@ -79,11 +81,11 @@ export function handleVoiceRealtimeConnection(
       {
         started: (replyId) => send({ type: "tts_started", replyId }),
         audio: send,
-        finished: (replyId) => send({ type: "tts_finished", replyId }),
+        finished: finishSpeech,
         error: (error, replyId) => {
           // Synthesis has its own connection. A failed readout must not end dictation.
           logger.warn({ code: error.code, reason: error.reason }, "Voice synthesis failed");
-          send({ type: "tts_finished", replyId });
+          finishSpeech(replyId);
         },
       },
       provider.socketFactory,
@@ -102,41 +104,85 @@ export function handleVoiceRealtimeConnection(
         send(message);
       },
       cleaner,
-      () => tts.cancel(),
+      () => {
+        const interrupted = tts.cancel();
+        syncIdle();
+        return interrupted;
+      },
       (entry) => turnLogger?.(logSession, entry),
       () => tts.isSpeaking(),
+      syncIdle,
     );
     const connection: Connection = {
       capture,
       tts,
       turns,
       startAsr,
+      syncIdle,
+      paused: false,
       ready: false,
       pending: [],
       pendingBytes: 0,
     };
     active = connection;
 
+    function finishSpeech(replyId: string) {
+      if (active !== connection) return;
+      send({ type: "tts_finished", replyId });
+      syncIdle();
+    }
+
+    // Repeated context snapshots don't buy more time. Busy periods remove the
+    // deadline entirely, so the last transition back to idle grants a full window.
+    function syncIdle(reset = false) {
+      const idleMinutes = config.idleTimeoutMinutes;
+      if (!idleMinutes || active !== connection) return;
+      const busy = !connection.paused && (turns.isActive() || tts.isSpeaking());
+      if (reset || busy) {
+        clearTimeout(connection.idleTimer);
+        connection.idleTimer = undefined;
+      }
+      if (busy || connection.idleTimer) return;
+      connection.idleTimer = setTimeout(() => {
+        if (active !== connection) return;
+        send({ type: "session_ended", reason: "idle_timeout", idleMinutes });
+        disconnect();
+        ws.close(1000, "idle_timeout");
+      }, idleMinutes * 60_000);
+      connection.idleTimer.unref();
+    }
+
     function startAsr() {
+      const isCurrent = () => active === connection && connection.asr === asr;
       const asr = new VolcengineAsrClient(
         config,
         start.sessionId,
         {
           onReady() {
+            if (!isCurrent()) return;
             connection.ready = true;
+            syncIdle(true);
             send({ type: "ready", dialogId, speaker: config.speaker });
             for (const chunk of connection.pending) asr.sendPcm(chunk);
             connection.pending = [];
             connection.pendingBytes = 0;
           },
-          onRawFrame: (payload) => capture?.record("asr_frame", payload),
-          onDefinite: capture?.checkpoint,
-          onResult: (text, definite) => turns.onResult(text, definite),
+          onRawFrame(payload) {
+            if (isCurrent()) capture?.record("asr_frame", payload);
+          },
+          onDefinite() {
+            if (isCurrent()) capture?.checkpoint();
+          },
+          onResult(text, definite) {
+            if (!isCurrent()) return;
+            turns.onResult(text, definite);
+            syncIdle(text.trim().length > 0);
+          },
           onError(error) {
-            if (active !== connection) return;
+            if (!isCurrent()) return;
             connection.asr = undefined;
             connection.ready = false;
-            if (!paused) fail(error);
+            fail(error);
           },
         },
         { socketFactory: provider.socketFactory, enableDdc: !cleaner.enabled },
@@ -145,12 +191,14 @@ export function handleVoiceRealtimeConnection(
       asr.start();
     }
 
+    syncIdle();
     startAsr();
     cleaner.prewarm();
     tts.prewarm();
   }
 
   ws.on("message", (data, binary) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
     const bytes = Array.isArray(data)
       ? Buffer.concat(data)
       : Buffer.isBuffer(data)
@@ -158,7 +206,7 @@ export function handleVoiceRealtimeConnection(
         : Buffer.from(data);
     try {
       if (binary) {
-        if (!active || paused || !bytes.length) return;
+        if (!active || active.paused || !bytes.length) return;
         active.capture?.append(bytes);
         if (active.ready) return active.asr?.sendPcm(bytes);
         active.pendingBytes += bytes.length;
@@ -184,31 +232,40 @@ export function handleVoiceRealtimeConnection(
           break;
         case "session_context":
           active.turns.setContext(input);
+          active.syncIdle();
           break;
-        case "pause":
-          paused = true;
+        case "pause": {
+          if (active.paused) return;
+          active.paused = true;
           active.pending = [];
           active.pendingBytes = 0;
           active.turns.setPaused(true);
-          active.asr?.setPaused(true);
+          const asr = active.asr;
+          active.asr = undefined;
+          active.ready = false;
+          asr?.close();
           active.tts.cancel();
+          active.syncIdle(true);
           break;
+        }
         case "resume":
-          if (!paused) return;
-          paused = false;
-          if (active.asr) active.asr.setPaused(false);
-          else active.startAsr();
+          if (!active.paused) return;
+          active.paused = false;
+          active.startAsr();
           active.turns.setPaused(false);
+          active.syncIdle(true);
           break;
         case "flush_pending":
           void active.turns.flushPending(true);
+          active.syncIdle(true);
           break;
         case "discard_pending":
           active.turns.discardPending();
+          active.syncIdle(true);
           break;
         case "agent_event":
         case "speak_text": {
-          if (paused) break;
+          if (active.paused) break;
           const { speechStyle, speakerGender } = store.readSecret();
           let tone: VoiceTtsTone = speechStyle;
           if (input.type === "agent_event" && input.kind === "result" && active.turnTone) {
@@ -216,6 +273,7 @@ export function handleVoiceRealtimeConnection(
             active.turnTone = undefined;
           }
           active.tts.speak(input.content, tone, speakerGender);
+          active.syncIdle();
           break;
         }
       }

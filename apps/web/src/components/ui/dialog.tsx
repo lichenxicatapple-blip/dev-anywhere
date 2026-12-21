@@ -41,6 +41,7 @@ function DialogOverlay({
 function DialogContent({
   className,
   children,
+  portalContainer,
   showCloseButton = true,
   focusSurfaceOnOpen = false,
   onOpenAutoFocus,
@@ -48,12 +49,13 @@ function DialogContent({
   "aria-disabled": ariaDisabled,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
+  portalContainer?: React.ComponentProps<typeof DialogPrimitive.Portal>["container"];
   showCloseButton?: boolean;
   focusSurfaceOnOpen?: boolean;
 }) {
   const relayInteractionBlocked = useRelayInteractionBlocked();
   return (
-    <DialogPortal data-slot="dialog-portal">
+    <DialogPortal data-slot="dialog-portal" container={portalContainer}>
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"

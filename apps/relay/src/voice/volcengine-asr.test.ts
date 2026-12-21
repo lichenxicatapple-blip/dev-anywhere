@@ -312,13 +312,11 @@ describe("SAUC transport", () => {
     expect(ws.send).toHaveBeenCalledTimes(3);
     vi.advanceTimersByTime(1);
     expect(audio(3)).toEqual(Buffer.alloc(40, 8));
-    client.setPaused(true);
-    client.sendPcm(Buffer.alloc(3200, 3));
     vi.advanceTimersByTime(5000);
     expect(audio(4)).toEqual(Buffer.alloc(3200));
-    client.setPaused(false);
     client.sendPcm(Buffer.from([1, 2]));
     client.close();
+    client.sendPcm(Buffer.alloc(3200, 3));
     expect(audio(5)).toEqual(Buffer.from([1, 2]));
     expect(ws.send.mock.calls[5][0].subarray(0, 4)).toEqual(Buffer.from([0x11, 0x22, 1, 0]));
     vi.advanceTimersByTime(15000);

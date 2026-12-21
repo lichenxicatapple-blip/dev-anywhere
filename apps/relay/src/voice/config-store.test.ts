@@ -22,6 +22,7 @@ const defaults = {
   speaker: "zh_female_vv_uranus_bigtts",
   botName: "小助",
   speechStyle: "natural",
+  idleTimeoutMinutes: 5,
   speakerGender: "female",
   resourceId: "volc.seedasr.sauc.duration",
 };
@@ -35,6 +36,18 @@ describe("Doubao VoiceConfigStore", () => {
     file = join(dataDir, "voice-config.json");
   });
   afterEach(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  it("persists the timeout including zero and rejects invalid updates without changing it", () => {
+    const store = createVoiceConfigStore({ dataDir });
+    for (const idleTimeoutMinutes of [5, 10, 15, 30, 0] as const) {
+      expect(store.update({ idleTimeoutMinutes }).idleTimeoutMinutes).toBe(idleTimeoutMinutes);
+      expect(createVoiceConfigStore({ dataDir }).readSecret().idleTimeoutMinutes).toBe(
+        idleTimeoutMinutes,
+      );
+    }
+    expect(() => store.update(JSON.parse('{"idleTimeoutMinutes":8}'))).toThrow();
+    expect(store.update({ botName: "助手" }).idleTimeoutMinutes).toBe(0);
+  });
 
   it.each([
     ["zh_female_vv_jupiter_bigtts", "zh_female_vv_uranus_bigtts"],
@@ -56,6 +69,7 @@ describe("Doubao VoiceConfigStore", () => {
       appId: "demo",
       speaker,
       resourceId: defaults.resourceId,
+      idleTimeoutMinutes: 5,
       speechStyle: "natural",
     });
     expect(readFileSync(file, "utf8")).toBe(saved);

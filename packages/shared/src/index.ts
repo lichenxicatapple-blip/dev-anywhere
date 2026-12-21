@@ -91,6 +91,9 @@ export type {
 } from "./schemas/system.js";
 export {
   VoiceConfigUpdateSchema,
+  VoiceIdleTimeoutMinutesSchema,
+  voiceIdleTimeoutValues,
+  DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES,
   VoiceCapabilitiesSchema,
   VoiceOptionSchema,
   VoiceProviderConfigSchema,
@@ -114,6 +117,7 @@ export {
 export type {
   VoiceCapabilities,
   VoiceConfigUpdate,
+  VoiceIdleTimeoutMinutes,
   VoiceOption,
   VoiceProviderConfig,
   VoiceSpeechStyle,
@@ -411,3 +415,21 @@ export {
   RemoteFileDirectRangeSchema,
   type RemoteFileDirectRange,
 } from "./remote-file-range.js";
+export {
+  REMOTE_DESKTOP_VERSION,
+  REMOTE_DESKTOP_MEDIA_PREFIX,
+  REMOTE_DESKTOP_INPUT_PREFIX,
+  desktopTextMode,
+  RemoteDesktopActionSchema,
+  RemoteDesktopDirectInputSchema,
+  RemoteDesktopInputAckSchema,
+  RemoteDesktopFailure,
+  type RemoteDesktopInput,
+  type RemoteDesktopDirectInput,
+  type RemoteDesktopInputAck,
+  type RemoteDesktopAction,
+  type RemoteDesktopResult,
+  type RemoteDesktopEvent,
+  type RemoteDesktopErrorCode,
+  type RemoteDesktopQuality,
+} from "./schemas/remote-desktop.js";

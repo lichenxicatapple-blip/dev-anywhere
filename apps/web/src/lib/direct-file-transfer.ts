@@ -1,6 +1,8 @@
 import { createClientUuid } from "./client-operation-id";
 import {
   DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
+  REMOTE_DESKTOP_MEDIA_PREFIX,
+  REMOTE_DESKTOP_INPUT_PREFIX,
   DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX,
   FILE_PEER_SETUP_MS,
   DirectFileChannel,
@@ -50,9 +52,18 @@ type PeerFileConnection = {
   close(completed?: boolean): void;
 };
 
+type MediaChannelListener = (
+  channel: RTCDataChannel,
+  markUnreachable: () => void,
+  noteActivity: () => void,
+  peerId: string,
+  openInput: () => RTCDataChannel | undefined,
+) => void;
+
 export class DirectFileRoute {
   private peer?: WarmPeer;
   private readonly peerEvents = new EventTarget();
+  private readonly failedDesktopPeers = new WeakSet<WarmPeer>();
   private readonly failedPreviewPeers = new WeakSet<WarmPeer>();
   private binding?: AbortController;
   private bindingId?: string;
@@ -243,27 +254,32 @@ export class DirectFileRoute {
     }
   }
 
-  /** Do not replace a live simulator channel just because a new file peer is ready. */
-  watchDevicePreview(
+  watchDevicePreview(leaseId: string, signal: AbortSignal, onChannel: MediaChannelListener) {
+    this.watchMedia(leaseId, signal, onChannel, false);
+  }
+  watchDesktop(leaseId: string, signal: AbortSignal, onChannel: MediaChannelListener) {
+    this.watchMedia(leaseId, signal, onChannel, true);
+  }
+  /** A new file peer must not interrupt a live desktop or simulator channel. */
+  private watchMedia(
     leaseId: string,
     signal: AbortSignal,
-    onChannel: (
-      channel: RTCDataChannel,
-      markUnreachable: () => void,
-      noteActivity: () => void,
-      peerId: string,
-      openInput: () => RTCDataChannel | undefined,
-    ) => void,
+    onChannel: MediaChannelListener,
+    desktop: boolean,
   ): void {
     if (signal.aborted) return;
+    const failed = desktop ? this.failedDesktopPeers : this.failedPreviewPeers;
+    const mediaPrefix = desktop
+      ? REMOTE_DESKTOP_MEDIA_PREFIX
+      : DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX;
+    const inputPrefix = desktop ? REMOTE_DESKTOP_INPUT_PREFIX : DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX;
     let watching = false;
     const open = () => {
       const peer = this.peer;
-      if (watching || !peer || this.failedPreviewPeers.has(peer) || !this.ready || signal.aborted)
-        return;
+      if (watching || !peer || failed.has(peer) || !this.ready || signal.aborted) return;
       let channel: RTCDataChannel;
       try {
-        channel = peer.pc.createDataChannel(DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX + leaseId);
+        channel = peer.pc.createDataChannel(mediaPrefix + leaseId);
       } catch {
         return;
       }
@@ -288,7 +304,7 @@ export class DirectFileRoute {
       peer.lifetime.signal.addEventListener("abort", close, { once: true });
       onChannel(
         channel,
-        () => this.failedPreviewPeers.add(peer),
+        () => failed.add(peer),
         () => {
           // Healthy preview traffic also covers the idle control probe. An
           // explicit file-open failure still requires its own control recheck.
@@ -300,7 +316,7 @@ export class DirectFileRoute {
           if (signal.aborted || peer.lifetime.signal.aborted || channel.readyState !== "open")
             return;
           try {
-            input ??= peer.pc.createDataChannel(DEVICE_PREVIEW_INPUT_CHANNEL_PREFIX + leaseId, {
+            input ??= peer.pc.createDataChannel(inputPrefix + leaseId, {
               ordered: true,
             });
             return input;

@@ -6,6 +6,8 @@ import type { Socket } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEVICE_PREVIEW_DIRECT_CHANNEL_PREFIX,
+  REMOTE_DESKTOP_INPUT_PREFIX,
+  REMOTE_DESKTOP_MEDIA_PREFIX,
   FILE_PEER_LEASE_MS,
   FILE_PEER_SETUP_MS,
   FILE_PEER_STUN_SERVERS,
@@ -96,6 +98,7 @@ describe("Proxy file peer authority", () => {
   let transfers: DirectFileTransfers;
   let sent: RelayControlMessage[];
   let directory: string;
+  const desktop = vi.fn();
   const media = Object.assign(new EventEmitter(), { destroy: vi.fn(), write: vi.fn() });
   beforeEach(() => {
     vi.useFakeTimers();
@@ -125,6 +128,7 @@ describe("Proxy file peer authority", () => {
       },
       new FileUploadReceiver(directory),
       () => media as unknown as Socket,
+      desktop,
     );
   });
   afterEach(() => {
@@ -135,6 +139,24 @@ describe("Proxy file peer authority", () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
+  it("separates desktop channels from worker IPC and carries the authenticated peer identity", async () => {
+    const msg = start();
+    await transfers.start(msg);
+    const peer = native[0]!;
+    const video = new Channel(REMOTE_DESKTOP_MEDIA_PREFIX + "desktop");
+    const input = new Channel(REMOTE_DESKTOP_INPUT_PREFIX + "desktop");
+    peer.emit("data", video);
+    peer.emit("data", input);
+    expect(desktop).toHaveBeenCalledTimes(2);
+    expect(desktop.mock.calls[0]?.slice(0, 4)).toEqual([
+      expect.objectContaining({ ...identity, peerId: msg.peerId }),
+      "desktop",
+      false,
+      video,
+    ]);
+    expect(desktop.mock.calls[1]?.[2]).toBe(true);
+    expect(media.listenerCount("data")).toBe(0);
+  });
   it("trickles before gathering completes, queues early ICE and never sends null to native", async () => {
     const msg = start();
     const loading = transfers.start(msg);

@@ -18,6 +18,7 @@ import type { RelayRegistry } from "../registry.js";
 import { parseMessage, routeProxyMessage } from "../router.js";
 import type { RelayChaos } from "../chaos.js";
 import { completeRelayProxyLatencyProbe } from "../latency-probes.js";
+import type { RemoteDesktopBridge } from "../remote-desktop-bridge.js";
 import type { RemoteFileBridge } from "../remote-file-bridge.js";
 import type { PtySnapshotRouteRegistry } from "../pty-snapshot-route-registry.js";
 import type { SessionHistoryRouteRegistry } from "../session-history-route-registry.js";
@@ -233,6 +234,7 @@ export function handleProxyConnection(
   remoteFileBridge?: RemoteFileBridge,
   proxyAdmissionTimeoutMs = DEFAULT_PROXY_ADMISSION_TIMEOUT_MS,
   agentDelegation?: AgentDelegation,
+  desktop?: RemoteDesktopBridge,
 ): void {
   const proxyWs = ws as ProxySocket;
   proxyWs.isAlive = true;
@@ -364,6 +366,7 @@ export function handleProxyConnection(
       proxyWs.proxyId = proxyId;
       registrationCompleted = true;
       const connectionId = devicePreviewBridge.registerProxyConnection(proxyId, proxyWs);
+      desktop?.register(proxyId, proxyWs, connectionId, result.message.remoteDesktopVersions);
       if (status === "reconnected") {
         ptySnapshotRoutes.clearProxy(proxyId);
         sessionHistoryRoutes.clearProxy(proxyId);
@@ -413,6 +416,7 @@ export function handleProxyConnection(
         webPreviewRoutes.clearProxy(proxyWs.proxyId);
         devicePreviewBridge.clearProxy(proxyWs.proxyId);
         remoteFileBridge?.disconnectProxy(proxyWs.proxyId);
+        desktop?.disconnected(proxyWs.proxyId, proxyWs);
         notifyClientsProxyOffline(proxyWs.proxyId, registry, logger, chaos);
         registry.unregisterProxy(proxyWs.proxyId);
         logger.info(
@@ -458,6 +462,14 @@ export function handleProxyConnection(
 
     // proxy 发给 client 的控制消息：直接转发给绑定的客户端，不进 session buffer
     if (result.kind === "control") {
+      if (result.message.type.startsWith("remote_desktop_")) {
+        if (
+          result.message.type === "remote_desktop_event" ||
+          result.message.type === "remote_desktop_result"
+        )
+          desktop?.fromProxy(proxyWs, result.message);
+        return;
+      }
       if (result.message.type.startsWith("agent_delegate_")) {
         if (proxyWs.proxyId) agentDelegation?.handle(proxyWs.proxyId, proxyWs, result.message);
         return;
@@ -721,12 +733,15 @@ export function handleProxyConnection(
     }
 
     if (result.kind === "invalid") {
-      logger.error({ error: result.error, raw: raw.slice(0, 200) }, "Invalid message from proxy");
+      logger.error(
+        { error: result.error, bytes: Buffer.byteLength(raw) },
+        "Invalid message from proxy",
+      );
       proxyWs.send(
         JSON.stringify({
           type: "relay_error",
           code: RelayErrorCode.INVALID_MESSAGE,
-          message: `${result.error} | raw: ${raw.slice(0, 200)}`,
+          message: result.error,
         }),
       );
       return;
@@ -734,6 +749,7 @@ export function handleProxyConnection(
   });
 
   proxyWs.on("close", (code: number, reason: Buffer) => {
+    if (proxyWs.proxyId) desktop?.disconnected(proxyWs.proxyId, proxyWs);
     agentDelegation?.disconnect(proxyWs);
     clearAdmissionTimeout();
     if (!proxyWs.proxyId) return;

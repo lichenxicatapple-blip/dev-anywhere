@@ -4,6 +4,7 @@ import {
   ControlErrorCode,
   isClientToProxyRelayControlType,
   RELAY_CONTROL_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_VERSION,
   RelayCloseCode,
   RelayErrorCode,
   RelayProtocolRejectReason,
@@ -31,6 +32,7 @@ import {
   type WebPreviewRequestMessage,
   type WebPreviewRouteRegistry,
 } from "../web-preview-route-registry.js";
+import type { RemoteDesktopBridge } from "../remote-desktop-bridge.js";
 import type { DevicePreviewBridge } from "../device-preview-bridge.js";
 import { isDevicePreviewRequestMessage } from "../device-preview-route-registry.js";
 import {
@@ -79,6 +81,7 @@ function handleClientRegister(
   logger: Logger,
   webPreviewRoutes: WebPreviewRouteRegistry,
   devicePreviewBridge: DevicePreviewBridge,
+  desktopAvailable: boolean,
 ): void {
   const binding = registry.getClientBinding(registration.clientId);
   const liveOwner = binding?.ws;
@@ -110,6 +113,7 @@ function handleClientRegister(
       serializeControl({
         type: "client_register_response",
         devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
+        ...(desktopAvailable ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] } : {}),
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "new",
       }),
@@ -142,6 +146,7 @@ function handleClientRegister(
       serializeControl({
         type: "client_register_response",
         devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
+        ...(desktopAvailable ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] } : {}),
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "proxy_offline",
         ...assignedId,
@@ -158,6 +163,7 @@ function handleClientRegister(
     serializeControl({
       type: "client_register_response",
       devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
+      ...(desktopAvailable ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] } : {}),
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "restored",
       ...assignedId,
@@ -663,6 +669,8 @@ export function handleClientConnection(
   remoteFileBridge?: RemoteFileBridge,
   connectionInfo: ClientConnectionInfo = {},
   clientAdmissionTimeoutMs = DEFAULT_CLIENT_ADMISSION_TIMEOUT_MS,
+  desktop?: RemoteDesktopBridge,
+  secureDesktop = false,
 ): void {
   const clientWs = ws as ClientSocket;
   clientWs.isAlive = true;
@@ -745,10 +753,11 @@ export function handleClientConnection(
 
     if (result.kind === "control") {
       const msg = result.message;
-      logger.info(
-        { type: msg.type, clientId: clientWs.clientId, bound: clientWs.boundProxyId },
-        "Client message received",
-      );
+      if (!msg.type.startsWith("remote_desktop_"))
+        logger.info(
+          { type: msg.type, clientId: clientWs.clientId, bound: clientWs.boundProxyId },
+          "Client message received",
+        );
 
       if (msg.type === "client_register") {
         handleClientRegister(
@@ -758,6 +767,7 @@ export function handleClientConnection(
           logger,
           webPreviewRoutes,
           devicePreviewBridge,
+          !!desktop,
         );
         clientWs.admissionPhase = "ready";
         clearAdmissionTimeout();
@@ -772,6 +782,20 @@ export function handleClientConnection(
         return;
       }
 
+      if (msg.type.startsWith("remote_desktop_")) {
+        if (msg.type === "remote_desktop_request") {
+          try {
+            desktop?.fromClient(clientWs.clientId, clientWs, msg, secureDesktop);
+          } finally {
+            if (msg.action.kind === "auth") {
+              msg.action.password = "";
+              msg.action.username = "";
+              if (Buffer.isBuffer(data)) data.fill(0);
+            }
+          }
+        }
+        return;
+      }
       if (
         msg.type === "remote_file_peer_start" ||
         msg.type === "remote_file_peer_answer" ||

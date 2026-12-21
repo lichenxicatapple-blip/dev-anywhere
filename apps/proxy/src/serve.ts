@@ -51,6 +51,8 @@ import { claimServiceRuntime, getProxyName } from "./serve/service-files.js";
 import { handleTerminalConnection } from "./serve/terminal-ipc.js";
 import { createTerminalIpcAdmissionController } from "./serve/terminal-ipc-admission.js";
 import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
+import { RemoteDesktopManager } from "./serve/remote-desktop/manager.js";
+import { MacOsScreenSharingAdapter } from "./serve/remote-desktop/mac-helper.js";
 import { createServeShutdown } from "./serve/shutdown.js";
 import { FileUploadReceiver } from "./serve/file-upload-receiver.js";
 import { recoverInterruptedUploads } from "./serve/upload-storage.js";
@@ -370,11 +372,16 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     delegationReplies,
     uploads,
   );
+  const desktop =
+    relayToken && relayUrl.startsWith("wss://")
+      ? new RemoteDesktopManager(relayConnection, relayUrl, new MacOsScreenSharingAdapter())
+      : undefined;
   const directFileTransfers = new DirectFileTransfers(
     sessionManager,
     relayConnection,
     uploads,
     (request) => previewRuntime.openDirectChannel(request),
+    desktop?.attach,
   );
   const relayFileChannel = new RelayFileChannel(
     relayUrl,
@@ -385,6 +392,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   );
 
   relayConnection.on("stream_connection", (connectionId: string) => {
+    desktop?.register(connectionId);
     previewRuntime.register(connectionId);
   });
 
@@ -422,6 +430,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     getAgentCliSuggestions,
     setAgentCliPath,
     directFileTransfers,
+    desktop,
     relayFileChannel,
     terminalSubscriptionBacklog,
     agentDelegation,
@@ -447,6 +456,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     broadcastBridgeStatus(true);
   });
   relayConnection.on("disconnected", () => {
+    desktop?.disconnect();
     agentDelegation.disconnect();
     previewRuntime.disconnectRelay();
     directFileTransfers.closeAll();
@@ -524,6 +534,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   const shutdown = createServeShutdown({
     logger: serviceLogger,
     keepAwakeDispose: () => keepAwake?.dispose(),
+    desktopDispose: () => desktop?.dispose(),
     autoUpdaterDispose: () => {
       upgradeBootstrap.dispose();
       autoUpdater.dispose();

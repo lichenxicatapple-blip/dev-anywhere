@@ -38,7 +38,18 @@ export class RealtimeTurns {
     private readonly interrupt: () => boolean,
     private readonly log?: (entry: VoiceTurnDiagnosticEntry) => void,
     private readonly isTtsSpeaking?: () => boolean,
+    private readonly onCleaningChange?: () => void,
   ) {}
+
+  isActive() {
+    // An unanswered approval or a held draft alone must not keep recognition alive.
+    return (
+      this.context.agentBusy ||
+      !!this.context.ttsPlaying ||
+      this.speaking ||
+      (this.cleaner.enabled && !!this.cleaning)
+    );
+  }
 
   setContext({ agentBusy, pendingApproval, lastAssistantText = null, ttsPlaying }: VoiceContext) {
     this.context = {
@@ -144,6 +155,7 @@ export class RealtimeTurns {
     this.cancelCleanup();
     const controller = new AbortController();
     this.cleaning = { controller, forced: force };
+    this.onCleaningChange?.();
     const { questionId, pendingTranscript: rawTranscript } = this;
     const context = this.deferredSpeech ? { ...this.context, ttsPlaying: true } : this.context;
     let action: VoiceCopilotAction;
@@ -155,6 +167,7 @@ export class RealtimeTurns {
     }
     if (this.cleaning?.controller !== controller) return;
     this.cleaning = undefined;
+    this.onCleaningChange?.();
     if (action.kind !== "chat") this.pendingTranscript = "";
     // A card may have been answered or replaced on screen while Ark was working.
     if (
@@ -201,6 +214,11 @@ export class RealtimeTurns {
     if (this.paused === paused) return;
     this.paused = paused;
     if (paused) {
+      // The retired recognizer will never finalize an in-progress breath.
+      if (this.speaking) {
+        this.speaking = false;
+        this.deferredSpeech = false;
+      }
       this.discardingSpeech = false;
       this.pendingForceFlush = false;
       this.cancelCleanup();

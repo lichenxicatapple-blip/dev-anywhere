@@ -291,7 +291,7 @@ export function CreateDevicePreviewDialog({
   );
 
   const title = `新建 ${PLATFORM_LABEL[platform]} 预览`;
-  const description = "选择开发机上已经启动的模拟器。";
+  const description = "选择开发机上已经启动的模拟器";
 
   if (!isDesktop) {
     return (

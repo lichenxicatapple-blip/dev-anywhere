@@ -1,0 +1,377 @@
+import { spawn, execFile, type ChildProcess } from "node:child_process";
+import {
+  createCipheriv,
+  createDiffieHellman,
+  createHash,
+  randomBytes,
+  randomUUID,
+} from "node:crypto";
+import { readFile, chmod, link, lstat, mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { Writable } from "node:stream";
+import { promisify } from "node:util";
+import { userInfo } from "node:os";
+import {
+  DEVICE_PREVIEW_FRAME_MAX_BYTES,
+  RemoteDesktopFailure,
+  type RemoteDesktopInput,
+} from "@dev-anywhere/shared";
+import { PROXY_PACKAGE_ROOT } from "../../version.js";
+import { APP_DIR } from "../../common/paths.js";
+import {
+  DesktopError,
+  type RemoteDesktopAdapter,
+  type DesktopCapture,
+  type DesktopCallbacks,
+  type DesktopCredentials,
+  type DesktopProbe,
+} from "./adapter.js";
+
+const execute = promisify(execFile);
+const compiler = "/usr/bin/swiftc";
+const flags = ["-O", "-swift-version", "5"];
+const toolEnv = { PATH: "/usr/bin:/bin", HOME: process.env.HOME };
+const source = join(PROXY_PACKAGE_ROOT, "assets", "macos", "rfb-vt-bridge.swift");
+
+async function compile(signal: AbortSignal) {
+  const opts = { env: toolEnv, timeout: 5000, signal, maxBuffer: 128 * 1024 };
+  const version = await (async () => {
+    await execute("/usr/bin/xcode-select", ["-p"], opts);
+    await execute("/usr/bin/xcrun", ["--find", "swiftc"], opts);
+    return (await execute(compiler, ["--version"], opts)).stdout;
+  })().catch(() => {
+    throw new DesktopError("missing_tools");
+  });
+  const hash = createHash("sha256")
+    .update(await readFile(source))
+    .update(JSON.stringify({ arch: process.arch, flags, version }))
+    .digest("hex");
+  const dir = join(APP_DIR, "cache", "remote-desktop");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const info = await lstat(dir);
+  if (!info.isDirectory() || info.uid !== process.getuid?.())
+    throw new DesktopError("compile_failed");
+  await chmod(dir, 0o700);
+  const file = join(dir, hash);
+  async function cached() {
+    const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (!stat) return false;
+    if (!stat.isFile() || stat.uid !== info.uid || (stat.mode & 0o777) !== 0o700 || !stat.size)
+      throw new DesktopError("compile_failed");
+    return true;
+  }
+  if (await cached()) return file;
+  const temp = join(dir, "." + randomUUID());
+  try {
+    await execute(compiler, [...flags, source, "-o", temp], { ...opts, timeout: 75000 });
+    await chmod(temp, 0o700);
+    try {
+      await link(temp, file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !(await cached())) throw error;
+    }
+    return file;
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+// ARD security type 30 fixes the wire format. Keep the legacy suite local
+// to this handshake. The helper receives no reusable password or private key.
+export function ardResponse(
+  credentials: DesktopCredentials,
+  generator: number,
+  challenge: Buffer,
+): Buffer {
+  const length = challenge.byteLength / 2;
+  const fields = [credentials.username, credentials.password];
+  if (fields.some((v) => !v || v.includes("\0") || Buffer.byteLength(v) > 63))
+    throw new DesktopError("auth_failed");
+  if (
+    !Number.isInteger(length) ||
+    length < 64 ||
+    length > 512 ||
+    !Number.isInteger(generator) ||
+    generator < 2 ||
+    generator > 65535
+  )
+    throw new DesktopError("unsupported_server");
+  const exchange = createDiffieHellman(challenge.subarray(0, length), generator);
+  const publicKey = exchange.generateKeys();
+  const secret = exchange.computeSecret(challenge.subarray(length));
+  const key = createHash("md5").update(secret).digest();
+  secret.fill(0);
+  const plain = randomBytes(128);
+  try {
+    fields.forEach((value, i) => {
+      const offset = i * 64;
+      plain[offset + plain.write(value, offset, 63, "utf8")] = 0;
+    });
+    const cipher = createCipheriv("aes-128-ecb", key, null).setAutoPadding(false);
+    return Buffer.concat([
+      cipher.update(plain),
+      cipher.final(),
+      Buffer.alloc(length - publicKey.length),
+      publicKey,
+    ]);
+  } finally {
+    key.fill(0);
+    plain.fill(0);
+  }
+}
+
+type Header = {
+  type: string;
+  bytes: number;
+  generator: number;
+  generation: number;
+  code: string;
+  serial: number;
+  ok: boolean;
+  utf8: boolean;
+  keyframe: boolean;
+  durationMs: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  width: number;
+  height: number;
+};
+class NativeReader {
+  private line = Buffer.alloc(0);
+  private header?: Header;
+  private body: Buffer = Buffer.alloc(0);
+  private offset = 0;
+  push(chunk: Buffer, handle: (header: Header, body: Buffer) => void) {
+    while (chunk.byteLength) {
+      if (!this.header) {
+        const i = chunk.indexOf(10);
+        const n = i < 0 ? chunk.length : i;
+        if (this.line.length + n > 4096) throw new DesktopError("protocol");
+        this.line = Buffer.concat([this.line, chunk.subarray(0, n)]);
+        if (i < 0) return;
+        const header = JSON.parse(this.line.toString()) as Header;
+        this.line = Buffer.alloc(0);
+        if (
+          !Number.isInteger(header.bytes) ||
+          header.bytes < 0 ||
+          header.bytes > DEVICE_PREVIEW_FRAME_MAX_BYTES
+        )
+          throw new DesktopError("protocol");
+        this.header = header;
+        this.body = Buffer.allocUnsafe(header.bytes);
+        this.offset = 0;
+        chunk = chunk.subarray(i + 1);
+      }
+      const n = chunk.copy(this.body, this.offset);
+      this.offset += n;
+      chunk = chunk.subarray(n);
+      if (this.offset === this.body.length) {
+        const header = this.header;
+        this.header = undefined;
+        handle(header, this.body);
+      }
+    }
+  }
+}
+
+export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
+  readonly resumable = false;
+  private readonly stop = new AbortController();
+  private tool?: Promise<string>;
+  private readonly active = new Set<ChildProcess>();
+  // The login form can outlive the Proxy process that answered the probe.
+  private ensureTool() {
+    if (this.stop.signal.aborted) throw new DesktopError("disconnected");
+    if (process.platform !== "darwin") throw new DesktopError("platform_unsupported");
+    this.tool ??= compile(this.stop.signal).catch((error) => {
+      this.tool = undefined;
+      throw error instanceof DesktopError ? error : new DesktopError("compile_failed");
+    });
+    return this.tool;
+  }
+  async probe(): Promise<DesktopProbe> {
+    const username = userInfo().username;
+    try {
+      const file = await this.ensureTool();
+      const { stdout } = await execute(file, ["--probe"], {
+        signal: this.stop.signal,
+        timeout: 6500,
+        maxBuffer: 8192,
+        env: toolEnv,
+      });
+      if (JSON.parse(stdout).type !== "probe") throw new DesktopError("protocol");
+      return { kind: "probe", username, state: "ready" };
+    } catch (error) {
+      if (
+        error instanceof DesktopError &&
+        (error.code === "missing_tools" || error.code === "platform_unsupported")
+      )
+        return { kind: "probe", state: error.code, username };
+      if (error instanceof DesktopError) throw error;
+      const state = (error as { stdout?: string }).stdout?.includes("unsupported_server")
+        ? "unsupported_server"
+        : "setup_required";
+      return { kind: "probe", state, username };
+    }
+  }
+
+  async open(
+    credentials: DesktopCredentials,
+    callbacks: DesktopCallbacks,
+    signal: AbortSignal,
+  ): Promise<DesktopCapture> {
+    if (signal.aborted) throw new DesktopError("disconnected");
+    const path = await this.ensureTool();
+    if (signal.aborted || this.stop.signal.aborted) throw new DesktopError("disconnected");
+    return new Promise((resolve, reject) => {
+      const proc = spawn(path, [], { env: toolEnv, stdio: ["pipe", "pipe", "ignore", "pipe"] });
+      this.active.add(proc);
+      const pipe = proc.stdio[3] as Writable | null;
+      const stdin = proc.stdin,
+        stdout = proc.stdout;
+      const reader = new NativeReader();
+      const pending = new Map<number, { done: (ok: boolean) => void; timer: NodeJS.Timeout }>();
+      let ready = false,
+        closed = false,
+        serial = 0,
+        generation = 0,
+        answered = false;
+      const authTimer = setTimeout(() => finish("timeout"), 15_000).unref();
+      const abort = () => finish("disconnected");
+      const finish = (code: DesktopError["code"], notify = true) => {
+        if (closed) return;
+        closed = true;
+        clearTimeout(authTimer);
+        signal.removeEventListener("abort", abort);
+        for (const p of pending.values()) {
+          clearTimeout(p.timer);
+          p.done(false);
+        }
+        pending.clear();
+        credentials.password = "";
+        credentials.username = "";
+        proc.stdin?.destroy();
+        pipe?.destroy();
+        this.terminate(proc);
+        if (!ready) reject(new DesktopError(code));
+        else if (notify) callbacks.event({ kind: "closed", code });
+      };
+      proc.once("error", abort);
+      proc.once("close", () => {
+        this.active.delete(proc);
+        abort();
+      });
+      for (const stream of [stdin, stdout, pipe]) stream?.on("error", abort);
+      if (!stdin || !stdout || !pipe) return finish("disconnected");
+      const write = (command: unknown) => {
+        if (closed || !stdin.writable || stdin.writableLength > 128 * 1024) {
+          finish("disconnected");
+          return;
+        }
+        stdin.write(JSON.stringify(command) + "\n");
+      };
+      const capture: DesktopCapture = {
+        capture: (hd) => write({ type: "capture", hd, generation: ++generation }),
+        pause: () => {
+          ++generation;
+          write({ type: "pause" });
+        },
+        resync: () => write({ type: "resync" }),
+        input: (input: RemoteDesktopInput) =>
+          new Promise<boolean>((done) => {
+            if (closed || pending.size >= 32) return done(false);
+            const id = ++serial;
+            const timer = setTimeout(() => finish("timeout"), 3000).unref();
+            pending.set(id, { done, timer });
+            write({ type: "input", serial: id, input });
+          }),
+        close: () => finish("disconnected", false),
+      };
+      const handle = (h: Header, body: Buffer) => {
+        if (closed) return;
+        if (h.type === "error")
+          return finish(RemoteDesktopFailure.safeParse(h.code).data ?? "protocol");
+        if (h.type === "challenge" && !answered && !ready) {
+          answered = true;
+          const response = ardResponse(credentials, h.generator, body);
+          credentials.username = "";
+          credentials.password = "";
+          pipe.end(response, () => response.fill(0));
+          return;
+        }
+        if (h.type === "ready" && answered && !ready) {
+          ready = true;
+          clearTimeout(authTimer);
+          resolve(capture);
+          return;
+        }
+        if (!ready) return finish("protocol");
+        // A quality change can occur between the SPS/PPS record and its IDR.
+        // Never pass the second half of that older pair into a new profile.
+        if (
+          (h.type === "frame" || h.type === "configuration" || h.type === "size") &&
+          h.generation !== generation
+        )
+          return;
+        switch (h.type) {
+          case "configuration":
+          case "frame":
+            callbacks.packet({
+              configuration: h.type === "configuration",
+              keyframe: !!h.keyframe,
+              durationMs: h.durationMs ?? 0,
+              annexB: body,
+            });
+            break;
+          case "size":
+            callbacks.event({
+              kind: "size",
+              width: h.width,
+              height: h.height,
+              sourceWidth: h.sourceWidth,
+              sourceHeight: h.sourceHeight,
+            });
+            break;
+          case "clipboard":
+            callbacks.event({ kind: "clipboard", utf8: h.utf8 });
+            break;
+          case "ack": {
+            const p = pending.get(h.serial);
+            if (p) {
+              pending.delete(h.serial);
+              clearTimeout(p.timer);
+              p.done(h.ok);
+            }
+            break;
+          }
+          default:
+            finish("protocol");
+        }
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      stdout.on("data", (data: Buffer) => {
+        try {
+          reader.push(data, handle);
+        } catch (error) {
+          finish(error instanceof DesktopError ? error.code : "protocol");
+        }
+      });
+    });
+  }
+
+  private terminate(proc: ChildProcess) {
+    if (proc.exitCode !== null || proc.signalCode !== null || proc.killed) return;
+    proc.kill("SIGTERM");
+    const timer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }, 1000).unref();
+    proc.once("close", () => clearTimeout(timer));
+  }
+  dispose() {
+    this.stop.abort();
+    for (const proc of this.active) this.terminate(proc);
+  }
+}

@@ -100,10 +100,10 @@ function settingsViewTitle(view: SettingsView): string {
 }
 
 function settingsViewDescription(view: SettingsView): string {
-  if (view === "version") return "Web 与 Relay 服务器版本。";
-  if (view === "relay-token") return "连接受保护的 Relay 服务器，保存后立即重连。";
-  if (view === "clients") return "管理当前连接的 Web 客户端。";
-  return "设置豆包实时语音和音色。";
+  if (view === "version") return "Web 与 Relay 服务器版本";
+  if (view === "relay-token") return "连接受保护的 Relay 服务器，保存后立即重连";
+  if (view === "clients") return "管理当前连接的 Web 客户端";
+  return "设置豆包实时语音和音色";
 }
 
 export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
@@ -282,7 +282,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
           ) : (
             <>
               <DialogTitle>设置</DialogTitle>
-              <DialogDescription>连接、外观、通知和高级诊断选项。</DialogDescription>
+              <DialogDescription>连接、外观、通知和高级诊断选项</DialogDescription>
             </>
           )}
         </DialogHeader>

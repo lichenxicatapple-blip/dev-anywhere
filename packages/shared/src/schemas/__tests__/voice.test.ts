@@ -7,6 +7,7 @@ import {
   DOUBAO_OFFICIAL_VOICES,
   DOUBAO_SPEECH_STYLES,
   voiceSpeechStyleValues,
+  voiceIdleTimeoutValues,
   resolveDoubaoSpeakerGender,
   getDoubaoSpeechStyles,
   VoiceConfigUpdateSchema,
@@ -28,6 +29,23 @@ describe("Doubao configuration", () => {
     botName: DOUBAO_DEFAULT_BOT_NAME,
     resourceId: DOUBAO_DEFAULT_RESOURCE_ID,
   };
+
+  it("defaults old configs to five minutes without overwriting omitted updates", () => {
+    expect(voiceIdleTimeoutValues).toEqual([5, 10, 15, 30, 0]);
+    expect(VoiceConfigUpdateSchema.parse({})).toEqual({});
+    for (const idleTimeoutMinutes of voiceIdleTimeoutValues) {
+      expect(VoiceConfigUpdateSchema.parse({ idleTimeoutMinutes })).toEqual({ idleTimeoutMinutes });
+      expect(
+        VoiceProviderConfigSchema.parse({ ...config, idleTimeoutMinutes }).idleTimeoutMinutes,
+      ).toBe(idleTimeoutMinutes);
+    }
+    for (const idleTimeoutMinutes of [null, -1, 1, 5.5, 60, "5", false]) {
+      expect(VoiceConfigUpdateSchema.safeParse({ idleTimeoutMinutes }).success).toBe(false);
+      expect(VoiceProviderConfigSchema.safeParse({ ...config, idleTimeoutMinutes }).success).toBe(
+        false,
+      );
+    }
+  });
 
   it("supports all four fixed speech styles and rejects unknown styles", () => {
     expect(voiceSpeechStyleValues).toEqual(voiceTtsToneValues);
@@ -73,6 +91,7 @@ describe("Doubao configuration", () => {
     expect(voiceProviderValues).toEqual(["volcengine-doubao"]);
     expect(VoiceProviderConfigSchema.parse({ ...config, extra: true })).toEqual({
       ...config,
+      idleTimeoutMinutes: 5,
       speechStyle: "natural",
       speakerGender: "female",
       openApiAccessKeyId: "",

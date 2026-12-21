@@ -546,6 +546,71 @@ describe("one-click duplex session and stage", () => {
     expect(slot("floating")).toBeNull();
   });
 
+  it.each(["listening", "paused"])("ends quietly on an idle timeout while %s", async (phase) => {
+    await start();
+    if (phase === "paused") fireEvent.click(slot("primary-toggle"));
+    expect(pilot().phase).toBe(phase);
+    emit({ type: "session_ended", reason: "idle_timeout", idleMinutes: 15 });
+    act(() => {
+      events().onError("迟到的断连");
+      events().onMessage(ready);
+      capture().onFrame(frame);
+    });
+    advance(60_000);
+    expect(useVoicePilotStore.getState().activeSessionId).toBeNull();
+    expect(pilot()).toBeUndefined();
+    expect(slot("stage")).toBeNull();
+    expect(mock.info).toHaveBeenCalledExactlyOnceWith(
+      "超过 15 分钟未检测到语音，已自动退出 Voice Pilot",
+      { duration: 4000 },
+    );
+    expect(mock.connect).toHaveBeenCalledOnce();
+    expect(mock.close).toHaveBeenCalledOnce();
+    expect(mock.stop).toHaveBeenCalledOnce();
+    expect(mock.mediaClose).toHaveBeenCalledOnce();
+    expect(mock.release).toHaveBeenCalledOnce();
+    expect(mock.unlock).toHaveBeenCalledExactlyOnceWith("voice-pilot:s1");
+    expect(mock.send).not.toHaveBeenCalledWith(frame.pcm);
+    expect(mock.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "start" }));
+    expect(mock.cue).not.toHaveBeenCalled();
+    expect(mock.play).not.toHaveBeenCalled();
+  });
+
+  it("only retains the finalized draft when pausing mid-sentence", async () => {
+    await start();
+    speech();
+    emit({ type: "user_transcript", text: "保留", final: true });
+    action({ kind: "chat" });
+    speech();
+    emit({ type: "user_transcript", text: "未完", final: false });
+    fireEvent.click(slot("primary-toggle"));
+    expect(pilot()).toMatchObject({ phase: "paused", userTranscript: "保留", silentHold: true });
+    fireEvent.click(slot("primary-toggle"));
+    emit(ready);
+    action({ kind: "chat" });
+    expect(pilot().userTranscript).toBe("保留");
+    speech();
+    emit({ type: "user_transcript", text: "继续", final: false });
+    expect(pilot().userTranscript).toBe("保留，继续");
+  });
+
+  it("resends context once on resume without interrupting a readout on the new ASR ready", async () => {
+    await start();
+    fireEvent.click(slot("primary-toggle"));
+    mock.send.mockClear();
+    fireEvent.click(slot("primary-toggle"));
+    expect(mock.send.mock.calls.map(([message]) => message.type)).toEqual([
+      "resume",
+      "session_context",
+    ]);
+    emit({ type: "tts_started", replyId: "readout" });
+    emit(ready);
+    expect(pilot().phase).toBe("speaking");
+    expect(mock.send).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "session_context", ttsPlaying: true }),
+    );
+  });
+
   it("stays alive on visibility changes and releases the device on pagehide", async () => {
     await start();
     fireEvent(document, new Event("visibilitychange"));

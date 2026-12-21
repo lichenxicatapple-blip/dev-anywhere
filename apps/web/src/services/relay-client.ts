@@ -6,6 +6,11 @@ import {
   MessageEnvelopeSchema,
   FileVersionConflict,
   RELAY_CONTROL_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_VERSION,
+  RemoteDesktopActionSchema,
+  type RemoteDesktopAction,
+  type RemoteDesktopResult,
+  type ControlMessage,
   RelayControlSchema,
   RelayProtocolRejectReason,
 } from "@dev-anywhere/shared";
@@ -157,7 +162,7 @@ type RelayTransport = Pick<
   | "onStatusChange"
   | "send"
   | "sendAdmission"
->;
+> & { readonly secureDesktopTransport?: boolean };
 type SessionCreateRequest = Extract<RelayControlMessage, { type: "session_create" }>;
 type SessionCreateResponse = Extract<RelayControlMessage, { type: "session_create_response" }>;
 type SessionCreateInput<T> = T extends unknown
@@ -306,7 +311,6 @@ function parseInboundMessage(raw: string): InboundMessage | null {
   } catch {
     console.warn("RelayClient: invalid inbound JSON dropped", {
       length: raw.length,
-      preview: raw.slice(0, MAX_INBOUND_DIAGNOSTIC_LENGTH),
     });
     return null;
   }
@@ -355,6 +359,7 @@ export class RelayClient {
   private devicePreviewInputSequence = 0;
   private readonly inputRoutes = new Map<string, DevicePreviewInputRoute>();
   private registered = false;
+  private remoteDesktopSupported = false;
   devicePreviewCapabilities: Extract<
     RelayControlMessage,
     { type: "client_register_response" }
@@ -380,6 +385,8 @@ export class RelayClient {
         this.clearImages();
         this.registered = true;
         this.devicePreviewCapabilities = parsed.devicePreviewCapabilities;
+        this.remoteDesktopSupported =
+          parsed.remoteDesktopVersions?.includes(REMOTE_DESKTOP_VERSION) === true;
         if (parsed.status === "restored" || parsed.status === "proxy_offline") {
           if (parsed.clientId && parsed.clientId !== this.clientId) {
             if (useAppStore.getState().clientId === this.clientId) {
@@ -425,6 +432,7 @@ export class RelayClient {
         this.startDirectFileRoute();
       }
       if (this.messageHandlers.size === 0) {
+        if (parsed.type.startsWith("remote_desktop_")) return;
         this.pendingMessages.push(parsed);
         return;
       }
@@ -448,6 +456,7 @@ export class RelayClient {
     this.resetFileRoutes();
     this.registered = false;
     this.devicePreviewCapabilities = undefined;
+    this.remoteDesktopSupported = false;
     this.boundProxyId = null;
     this.previewScope = null;
     const clientDevice = describeCurrentClientDevice();
@@ -1419,6 +1428,38 @@ export class RelayClient {
             error: resp.error,
             errorCode: resp.errorCode,
           },
+    );
+  }
+
+  requestDesktop(
+    scope: PreviewScope,
+    action: RemoteDesktopAction,
+    signal?: AbortSignal,
+  ): Promise<RemoteDesktopResult> {
+    if (!this.registered || !this.previewScope || !samePreviewScope(this.previewScope, scope))
+      return Promise.resolve({ kind: "error", code: "disconnected" });
+    if (!this.remoteDesktopSupported)
+      return Promise.resolve({ kind: "error", code: "unsupported" });
+    if (!this.ws.secureDesktopTransport)
+      return Promise.resolve({ kind: "error", code: "insecure" });
+    if (!RemoteDesktopActionSchema.safeParse(action).success)
+      return Promise.resolve({ kind: "error", code: "protocol" });
+    const requestId = nextRequestId("desktop");
+    // Never use offline replay for desktop commands, including keyboard and clipboard input.
+    return this.waitForMessage(
+      (msg): msg is ControlMessage<"remote_desktop_response"> =>
+        msg.type === "remote_desktop_response" &&
+        msg.requestId === requestId &&
+        samePreviewScope(scope, msg.scope),
+      () =>
+        this.ws.send(JSON.stringify({ type: "remote_desktop_request", requestId, scope, action })),
+      "远程桌面响应超时",
+      action.kind === "probe" ? 95_000 : action.kind === "auth" ? 25_000 : 8000,
+      requestId,
+      signal,
+    ).then(
+      (msg) => msg.result,
+      () => ({ kind: "error", code: "transport" }) as const,
     );
   }
 

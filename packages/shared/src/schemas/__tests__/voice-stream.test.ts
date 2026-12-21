@@ -6,6 +6,20 @@ import {
 } from "../voice-stream.js";
 
 describe("Voice Pilot realtime controls", () => {
+  it("distinguishes an idle timeout from recoverable upstream errors", () => {
+    const message = { type: "session_ended", reason: "idle_timeout", idleMinutes: 5 };
+    expect(VoiceRealtimeServerMessageSchema.parse(message)).toEqual(message);
+    for (const override of [
+      { reason: "connection_lost" },
+      { idleMinutes: 0 },
+      { idleMinutes: 1.5 },
+    ]) {
+      expect(VoiceRealtimeServerMessageSchema.safeParse({ ...message, ...override }).success).toBe(
+        false,
+      );
+    }
+  });
+
   it("preserves explicit playback tones only from the supported set", () => {
     for (const action of [
       { kind: "ignore", transcript: "原话" },

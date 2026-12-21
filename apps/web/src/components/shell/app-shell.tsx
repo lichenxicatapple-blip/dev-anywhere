@@ -12,6 +12,7 @@ import { Toaster, toast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
 import { VoicePilotController } from "@/components/chat/voice-pilot-controller";
 import { PtyAutoYesController } from "@/components/chat/pty-auto-yes-controller";
+import { RemoteDesktopBinding } from "@/components/remote-desktop/remote-desktop-binding";
 import { MediaPreviewHost } from "@/components/chat/media-preview";
 import { usePreviewStore } from "@/stores/preview-store";
 import { PtyKeepAliveProvider } from "@/components/chat/pty-keepalive-provider";
@@ -22,6 +23,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { getTopLevelSubtitle } from "@/lib/top-level-subtitle";
 import { cn } from "@/lib/utils";
 import { useDocumentScrollLock, useVisualViewportHeightVar } from "@/hooks/use-visual-viewport";
+import { useMediaQuery } from "@/hooks/use-media-query";
 import {
   clearLastChatRoute,
   hasRestoredThisSession,
@@ -48,7 +50,14 @@ function AppShellContents() {
   const navigate = useNavigate();
   const isChatRoute = location.pathname.startsWith("/chat/");
   const isDevicePreviewRoute = location.pathname.startsWith("/preview/device/");
-  const isFocusRoute = isChatRoute || isDevicePreviewRoute;
+  const isRemoteDesktopRoute = location.pathname === "/remote-desktop";
+  // Require min-width: 600px so Android Chrome shrinking layout viewport height below
+  // portrait width when the soft keyboard opens never falsely triggers landscape mode.
+  const isMobileLandscape = useMediaQuery(
+    "(orientation: landscape) and (min-width: 600px) and (max-height: 540px)",
+  );
+  const hideDesktopSidebar = isRemoteDesktopRoute && isMobileLandscape;
+  const isFocusRoute = isChatRoute || isDevicePreviewRoute || isRemoteDesktopRoute;
   const isTopLevelRoute = location.pathname === "/" || location.pathname === "/sessions";
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [standaloneDisplay, setStandaloneDisplay] = useState(() => isStandaloneDisplayMode());
@@ -197,28 +206,29 @@ function AppShellContents() {
 
         <PtyAutoYesController />
 
-        <div className="flex flex-1 overflow-hidden">
-          <Sidebar className="hidden md:flex" />
-          <main className="relative flex-1 overflow-hidden" role="main">
-            <MediaPreviewHost scope={mediaScope} routeKey={location.pathname}>
-              <PtyKeepAliveProvider>
-                {/* 顶层移动页保留 hero 常驻；chat/session 切换仍保留轻量 fade。 */}
-                <div
-                  key={isTopLevelRoute ? "top-level" : location.pathname}
-                  className={cn(
-                    "h-full",
-                    !isTopLevelRoute &&
-                      "animate-in fade-in-0 duration-200 motion-reduce:animate-none",
-                  )}
-                  data-slot="route-content"
-                >
-                  <Outlet />
-                </div>
-              </PtyKeepAliveProvider>
-            </MediaPreviewHost>
-          </main>
-        </div>
-
+        <RemoteDesktopBinding scope={mediaScope}>
+          <div className="flex flex-1 overflow-hidden">
+            {!hideDesktopSidebar ? <Sidebar className="hidden md:flex" /> : null}
+            <main className="relative flex-1 overflow-hidden" role="main">
+              <MediaPreviewHost scope={mediaScope} routeKey={location.pathname}>
+                <PtyKeepAliveProvider>
+                  {/* 顶层移动页保留 hero 常驻；chat/session 切换仍保留轻量 fade。 */}
+                  <div
+                    key={isTopLevelRoute ? "top-level" : location.pathname}
+                    className={cn(
+                      "h-full",
+                      !isTopLevelRoute &&
+                        "animate-in fade-in-0 duration-200 motion-reduce:animate-none",
+                    )}
+                    data-slot="route-content"
+                  >
+                    <Outlet />
+                  </div>
+                </PtyKeepAliveProvider>
+              </MediaPreviewHost>
+            </main>
+          </div>
+        </RemoteDesktopBinding>
         <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
         <CodexActiveWriterDialog />
         <BrowserStateDumpController />

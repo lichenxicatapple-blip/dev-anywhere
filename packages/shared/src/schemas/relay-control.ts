@@ -4,6 +4,12 @@ import {
   ActiveSessionLayoutChangeSchema,
   ActiveSessionLayoutSchema,
 } from "../active-session-layout.js";
+import {
+  RemoteDesktopVersions,
+  RemoteDesktopActionSchema,
+  RemoteDesktopResultSchema,
+  RemoteDesktopEventSchema,
+} from "./remote-desktop.js";
 import { IdSchema } from "./id.js";
 import {
   DelegationFileSchema,
@@ -362,6 +368,7 @@ const ProxySelectResponseSchema = z.discriminatedUnion("success", [
 const ClientRegisterResponseShape = {
   type: z.literal("client_register_response"),
   protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
+  remoteDesktopVersions: RemoteDesktopVersions.optional(),
   devicePreviewCapabilities: z
     .object({ frameAck: z.boolean(), directMaxFps: z.number().int().min(1).max(60).optional() })
     .optional(),
@@ -884,7 +891,51 @@ const SessionCreateResponseSchema = z.discriminatedUnion("success", [
 
 // 中转服务器控制消息，独立于 MessageEnvelope 的传输层协议
 const relayControlDefinitions = [
+  // Desktop requests have no generic forwarding direction. Both Relay
+  // handlers rebuild the authenticated route and address only that viewer.
+  strictControl("remote_desktop_request", {
+    ...RequiredRequestIdShape,
+    scope: PreviewScopeSchema,
+    action: RemoteDesktopActionSchema,
+  }),
+  strictControl("remote_desktop_command", {
+    ...RequiredRequestIdShape,
+    scope: PreviewScopeSchema,
+    clientId: IdSchema,
+    action: RemoteDesktopActionSchema,
+  }),
+  strictControl("remote_desktop_result", {
+    ...RequiredRequestIdShape,
+    scope: PreviewScopeSchema,
+    clientId: IdSchema,
+    result: RemoteDesktopResultSchema,
+  }),
+  strictControl("remote_desktop_response", {
+    ...RequiredRequestIdShape,
+    scope: PreviewScopeSchema,
+    result: RemoteDesktopResultSchema,
+  }),
+  strictControl("remote_desktop_event", {
+    scope: PreviewScopeSchema,
+    leaseId: IdSchema,
+    event: RemoteDesktopEventSchema,
+  }),
+  strictControl("remote_desktop_stream_start", {
+    scope: PreviewScopeSchema,
+    clientId: IdSchema,
+    leaseId: IdSchema,
+    streamId: IdSchema,
+    connectionId: IdSchema,
+    ticket: IdSchema,
+    failedPeerId: IdSchema.optional(),
+  }),
+  strictControl("remote_desktop_revoke", {
+    scope: PreviewScopeSchema,
+    clientId: IdSchema,
+    leaseId: IdSchema.optional(),
+  }),
   control("proxy_register", {
+    remoteDesktopVersions: RemoteDesktopVersions.optional(),
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
     proxyId: IdSchema,
     name: z.string().optional(),

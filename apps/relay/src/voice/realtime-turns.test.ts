@@ -424,6 +424,28 @@ describe("streaming dictation", () => {
     expect(finals()).toMatchObject([{ action: { kind: "ignore" } }]);
   });
 
+  it("drops an unfinished breath on pause, reschedules the final draft and starts fresh speech", async () => {
+    const { turns, messages, clean } = fixture(true);
+    turns.onResult("保留这句", true);
+    turns.onResult("未说完", false);
+    expect(turns.isActive()).toBe(true);
+    turns.setPaused(true);
+    expect(turns.isActive()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(clean).not.toHaveBeenCalled();
+    turns.setPaused(false);
+    await vi.advanceTimersByTimeAsync(550);
+    expect(clean).toHaveBeenCalledExactlyOnceWith(
+      "保留这句",
+      context,
+      expect.any(AbortSignal),
+      false,
+    );
+    messages.length = 0;
+    turns.onResult("新一句", false);
+    expect(messages.map(({ type }) => type)).toEqual(["user_speech_started", "user_transcript"]);
+  });
+
   it("retains a draft across pause, recovers failed cleanup and never submits after closing", async () => {
     const { turns, clean, finals } = fixture();
     turns.onResult("我我说的话", true);

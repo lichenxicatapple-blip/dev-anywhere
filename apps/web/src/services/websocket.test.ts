@@ -70,6 +70,29 @@ describe("WebSocketManager", () => {
     globalThis.WebSocket = originalWebSocket;
   });
 
+  it.each([
+    ["https:", "wss://relay/client", true],
+    ["https:", "ws://relay/client", false],
+    ["https:", "wss://elsewhere/client", false],
+    ["https:", "wss://relay:8443/client", false],
+    ["http:", "wss://relay/client", false],
+  ] as const)("checks desktop security after admission from %s to %s", (protocol, url, allowed) => {
+    vi.stubGlobal("location", { protocol, host: "relay" });
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const manager = new WebSocketManager({ probeConnectionAfterBackground: false });
+    try {
+      manager.connect(url);
+      expect(manager.secureDesktopTransport).toBe(false);
+      const socket = sockets[0]!;
+      openAndAdmit(manager, socket);
+      expect(manager.secureDesktopTransport).toBe(allowed);
+      socket.readyState = FakeWebSocket.CLOSING;
+      expect(manager.secureDesktopTransport).toBe(false);
+    } finally {
+      manager.close();
+      vi.unstubAllGlobals();
+    }
+  });
   it("keeps ordinary traffic behind admission and flushes it after registration", () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
     const manager = new WebSocketManager();

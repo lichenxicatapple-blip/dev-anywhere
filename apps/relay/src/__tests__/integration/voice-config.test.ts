@@ -26,6 +26,7 @@ const defaults = {
   speaker: "zh_female_vv_uranus_bigtts",
   botName: "小助",
   speechStyle: "natural",
+  idleTimeoutMinutes: 5,
   speakerGender: "female",
   resourceId: "volc.seedasr.sauc.duration",
 };
@@ -142,6 +143,7 @@ describe("relay-local voice controls", () => {
     const update = {
       appId: "demo",
       accessToken: "stored-test-token",
+      idleTimeoutMinutes: 0,
       speaker: "S_demo",
       botName: "小安",
     };
@@ -150,6 +152,7 @@ describe("relay-local voice controls", () => {
       appId: "demo",
       configured: true,
       hasAccessToken: true,
+      idleTimeoutMinutes: 0,
       speaker: "S_demo",
       botName: "小安",
     };
@@ -163,7 +166,7 @@ describe("relay-local voice controls", () => {
     await expect(request("voice_config_update", { clearCredentials: true })).resolves.toMatchObject(
       {
         success: true,
-        config: { ...defaults, speaker: "S_demo", botName: "小安" },
+        config: { ...defaults, speaker: "S_demo", botName: "小安", idleTimeoutMinutes: 0 },
       },
     );
     expect(readFileSync(join(dataDir, "voice-config.json"), "utf8")).not.toContain(

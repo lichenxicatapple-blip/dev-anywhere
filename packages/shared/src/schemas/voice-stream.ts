@@ -50,6 +50,11 @@ const replyId = z.string().optional();
 
 export const VoiceRealtimeServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready"), dialogId: z.string(), speaker: z.string() }),
+  z.object({
+    type: z.literal("session_ended"),
+    reason: z.literal("idle_timeout"),
+    idleMinutes: z.number().int().positive(),
+  }),
   z.object({ type: z.literal("user_speech_started"), questionId, interrupted: z.boolean() }),
   z.object({
     type: z.literal("user_transcript"),

@@ -1,3 +1,4 @@
+import type { RemoteDesktopManager } from "./remote-desktop/manager.js";
 import type { Socket } from "node:net";
 import {
   MessageEnvelopeSchema,
@@ -67,6 +68,7 @@ interface RelayRouterDeps {
   getAgentCliSuggestions: () => Partial<Record<ProviderId, string[]>>;
   setAgentCliPath: (provider: ProviderId, path: string) => void;
   directFileTransfers?: DirectFileTransfers;
+  desktop?: RemoteDesktopManager;
   relayFileChannel?: RelayFileChannel;
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
   agentDelegation?: AgentDelegation;
@@ -166,7 +168,10 @@ export class RelayRouter {
       serviceLogger.warn(
         {
           type: typeof rawMsg.type === "string" ? rawMsg.type : "<missing>",
-          controlIssues: asControl.error.issues.slice(0, 3),
+          controlIssues:
+            typeof rawMsg.type === "string" && rawMsg.type.startsWith("remote_desktop_")
+              ? undefined
+              : asControl.error.issues.slice(0, 3),
         },
         "Relay message rejected by both envelope and control schemas",
       );
@@ -176,11 +181,22 @@ export class RelayRouter {
     try {
       this.dispatch(msg);
     } catch (err) {
-      serviceLogger.warn({ type: msg.type, error: String(err) }, "Relay handler threw");
+      serviceLogger.warn(
+        { type: msg.type, error: msg.type.startsWith("remote_desktop_") ? undefined : String(err) },
+        "Relay handler threw",
+      );
     }
   }
 
   private dispatch(msg: RelayControlMessage): void {
+    if (
+      msg.type === "remote_desktop_command" ||
+      msg.type === "remote_desktop_stream_start" ||
+      msg.type === "remote_desktop_revoke"
+    ) {
+      this.deps.desktop?.handle(msg);
+      return;
+    }
     if (isPreviewControlRequest(msg)) {
       void Promise.resolve(this.deps.previewRuntime.handle(msg)).catch((error: unknown) => {
         serviceLogger.warn({ type: msg.type, error: String(error) }, "Relay handler threw");

@@ -3,10 +3,12 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import {
   DOUBAO_DEFAULT_BOT_NAME,
+  DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES,
   DOUBAO_DEFAULT_RESOURCE_ID,
   DOUBAO_DEFAULT_SPEAKER,
   DOUBAO_DEFAULT_SPEECH_STYLE,
   type VoiceSpeechStyle,
+  type VoiceIdleTimeoutMinutes,
   type VoiceSpeakerGender,
   isValidDoubaoSpeaker,
   VoiceConfigUpdateSchema,
@@ -24,12 +26,16 @@ export interface StoredVoiceConfig {
   speaker: string;
   speakerGender: VoiceSpeakerGender;
   speechStyle: VoiceSpeechStyle;
+  idleTimeoutMinutes: VoiceIdleTimeoutMinutes;
   botName: string;
   resourceId: string;
 }
 
 export type VoiceDefaults = Partial<
-  Pick<StoredVoiceConfig, "speaker" | "speakerGender" | "speechStyle" | "botName" | "resourceId">
+  Pick<
+    StoredVoiceConfig,
+    "speaker" | "speakerGender" | "speechStyle" | "idleTimeoutMinutes" | "botName" | "resourceId"
+  >
 >;
 
 interface VoiceConfigStoreOptions {
@@ -53,6 +59,7 @@ const DEFAULT_CONFIG: StoredVoiceConfig = {
   speaker: DOUBAO_DEFAULT_SPEAKER,
   speakerGender: "female",
   speechStyle: DOUBAO_DEFAULT_SPEECH_STYLE,
+  idleTimeoutMinutes: DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES,
   botName: DOUBAO_DEFAULT_BOT_NAME,
   resourceId: DOUBAO_DEFAULT_RESOURCE_ID,
 };
@@ -83,6 +90,7 @@ function applyUpdate(current: StoredVoiceConfig, update: VoiceConfigUpdate): Sto
     speaker: oldSpeakers.get(speaker) ?? speaker,
     speakerGender: parsed.speakerGender ?? current.speakerGender,
     speechStyle: parsed.speechStyle ?? current.speechStyle,
+    idleTimeoutMinutes: parsed.idleTimeoutMinutes ?? current.idleTimeoutMinutes,
     botName: parsed.botName ?? current.botName,
     resourceId:
       parsed.resourceId === "volc.speech.dialog"

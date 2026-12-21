@@ -6,9 +6,26 @@
 //
 // 历史会话区 (HistoryList) 渲染在活跃列表下方, 即使无活跃会话但有历史时也可见,
 // 只要历史非空就提供 "继续上次对话" 的入口, 空态仅在 active=0 && history=0 时出现
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type UIEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type UIEvent,
+} from "react";
 import { useNavigate, useMatch } from "react-router";
-import { ArrowLeft, Bot, Loader2, MonitorSmartphone, PlusCircle, Terminal } from "lucide-react";
+import {
+  ArrowLeft,
+  Bot,
+  Loader2,
+  MonitorSmartphone,
+  PlusCircle,
+  ScreenShare,
+  Terminal,
+} from "lucide-react";
 import { useVoicePilotControls } from "@/voice/voice-pilot-context";
 import { useSessionStore } from "@/stores/session-store";
 import { useSidebarSections } from "@/stores/sidebar-sections";
@@ -48,7 +65,9 @@ import { toast } from "@/components/toast";
 import { resolveSessionRowState } from "@/lib/session-row-state";
 import { CreateFrontendPreviewDialog } from "@/components/preview/create-frontend-preview-dialog";
 import { PreviewList } from "@/components/preview/preview-list";
+import { RemoteDesktopSection } from "@/components/remote-desktop/remote-desktop-row";
 import { samePreviewScope } from "@/services/preview-scope";
+import { selectRemoteDesktopSession, useRemoteDesktopStore } from "@/stores/remote-desktop-store";
 
 interface SessionListProps {
   layout: SessionListLayout;
@@ -298,6 +317,7 @@ export function SessionList({ layout }: SessionListProps) {
           </CollapsibleSection>
         </section>
       )}
+      <RemoteDesktopSection />
       <PreviewList />
       <HistoryList key={`history:${selectedProxyId}`} now={now} />
     </>
@@ -345,6 +365,13 @@ export function SessionList({ layout }: SessionListProps) {
           onCreatePreview={() => {
             setCreateTypeOpen(false);
             setCreatePreviewOpen(true);
+          }}
+          onOpenRemoteDesktop={() => {
+            setCreateTypeOpen(false);
+            if (selectedProxyId) {
+              useRemoteDesktopStore.getState().open(selectedProxyId);
+              navigate("/remote-desktop");
+            }
           }}
         />
         <CreateTerminalShellDialog
@@ -523,15 +550,20 @@ function shouldChooseTerminalShell(): boolean {
 
 // 未绑定 proxy 时: 视觉置灰 (aria-disabled + 手动 class), 但点击触发 Tooltip 解释原因
 export function CreateSessionButton() {
+  const navigate = useNavigate();
   const [typeMenuOpen, setTypeMenuOpen] = useState(false);
   const [shellOpen, setShellOpen] = useState(false);
   const [open, setOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [tipOpen, setTipOpen] = useState(false);
   const suppressMenuRestoreFocusRef = useRef(false);
-  const hasProxy = useAppStore((s) => !!s.selectedProxyId);
+  const selectedProxyId = useAppStore((s) => s.selectedProxyId);
+  const hasProxy = !!selectedProxyId;
   const switchingProxy = useAppStore((s) => s.proxySwitchTarget !== null);
   const canCreate = hasProxy && !switchingProxy;
+  const hasRemoteDesktop = useRemoteDesktopStore(
+    (s) => selectRemoteDesktopSession(s, selectedProxyId) !== null,
+  );
   const { creatingTerminal, creatingShell, createTerminal } = useTerminalCreator();
 
   function showBlockedTip() {
@@ -570,6 +602,16 @@ export function CreateSessionButton() {
     setPreviewOpen(true);
   }
 
+  function handleOpenRemoteDesktop() {
+    if (!canCreate || !selectedProxyId) {
+      showBlockedTip();
+      return;
+    }
+    suppressMenuRestoreFocusRef.current = true;
+    useRemoteDesktopStore.getState().open(selectedProxyId);
+    navigate("/remote-desktop");
+  }
+
   function handleBlockedTrigger(event: MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     showBlockedTip();
@@ -597,7 +639,7 @@ export function CreateSessionButton() {
       <DropdownMenuTrigger asChild>{triggerButton}</DropdownMenuTrigger>
       <DropdownMenuContent
         align="start"
-        className="w-80"
+        className="w-72 p-1.5"
         data-slot="create-session-type-menu"
         onCloseAutoFocus={(event) => {
           if (!suppressMenuRestoreFocusRef.current) return;
@@ -605,37 +647,49 @@ export function CreateSessionButton() {
           event.preventDefault();
         }}
       >
-        <DropdownMenuItem
-          className="min-h-9 gap-2.5"
-          data-slot="create-agent-session-item"
+        <CreateMenuOption
+          slot="create-agent-session-item"
+          icon={<Bot className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
+          title="Agent 会话"
+          description="启动 Claude、Codex 等 AI 助手"
           onSelect={handleCreateAgent}
-        >
-          <Bot className="size-4 text-muted-foreground" aria-hidden="true" />
-          Agent 会话
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          className="min-h-9 gap-2.5"
-          data-slot="create-terminal-session-item"
+        />
+        <CreateMenuOption
+          slot="create-terminal-session-item"
+          icon={
+            <Terminal className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          }
+          title={creatingTerminal ? "正在创建 Shell 会话..." : "Shell 会话"}
+          description="在开发机打开交互式终端"
           disabled={creatingTerminal}
           onSelect={handleCreateTerminal}
-        >
-          <Terminal className="size-4 text-muted-foreground" aria-hidden="true" />
-          {creatingTerminal ? "正在创建 Shell 会话..." : "Shell 会话"}
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          className="min-h-[3.75rem] items-start gap-2.5 py-2"
-          data-slot="create-frontend-preview-item"
+        />
+        <DropdownMenuSeparator className="my-1.5" />
+        <CreateMenuOption
+          slot="create-frontend-preview-item"
+          icon={
+            <MonitorSmartphone
+              className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+              aria-hidden="true"
+            />
+          }
+          title="预览"
+          description="在浏览器中预览网页或设备模拟器"
           onSelect={handleCreatePreview}
-        >
-          <MonitorSmartphone className="mt-0.5 size-4 text-muted-foreground" aria-hidden="true" />
-          <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-1.5 font-medium">预览</span>
-            <span className="mt-0.5 block text-xs leading-4 text-muted-foreground">
-              在浏览器中预览网页或设备模拟器
-            </span>
-          </span>
-        </DropdownMenuItem>
+        />
+        <CreateMenuOption
+          slot="create-remote-desktop-item"
+          icon={
+            <ScreenShare
+              className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+              aria-hidden="true"
+            />
+          }
+          title="远程桌面"
+          badge={hasRemoteDesktop ? "已开启" : undefined}
+          description="查看和操控当前开发机桌面"
+          onSelect={handleOpenRemoteDesktop}
+        />
       </DropdownMenuContent>
     </DropdownMenu>
   ) : (
@@ -682,6 +736,7 @@ function CreateSessionTypeSheet({
   onCreateAgent,
   onCreateTerminal,
   onCreatePreview,
+  onOpenRemoteDesktop,
 }: {
   open: boolean;
   creatingTerminal: boolean;
@@ -689,8 +744,13 @@ function CreateSessionTypeSheet({
   onCreateAgent: () => void;
   onCreateTerminal: () => void;
   onCreatePreview: () => void;
+  onOpenRemoteDesktop: () => void;
 }) {
   const suppressRestoreFocusRef = useRef(false);
+  const selectedProxyId = useAppStore((s) => s.selectedProxyId);
+  const hasRemoteDesktop = useRemoteDesktopStore(
+    (s) => selectRemoteDesktopSession(s, selectedProxyId) !== null,
+  );
   function chooseSessionType(create: () => void) {
     suppressRestoreFocusRef.current = true;
     create();
@@ -713,47 +773,55 @@ function CreateSessionTypeSheet({
         <SheetHeader className="px-1 pb-1 pt-0 text-left">
           <SheetTitle>新建</SheetTitle>
         </SheetHeader>
-        <div className="grid gap-2 pb-1" data-slot="create-session-type-options">
-          <Button
-            type="button"
-            variant="ghost"
-            className="min-h-12 justify-start gap-3 rounded-md px-3 text-left"
-            data-slot="create-agent-session-sheet-item"
+        <div className="grid gap-1 pb-1" data-slot="create-session-type-options">
+          <CreateSheetOption
+            slot="create-agent-session-sheet-item"
+            icon={
+              <Bot className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            }
+            title="Agent 会话"
+            description="启动 Claude、Codex 等 AI 助手"
             onClick={() => chooseSessionType(onCreateAgent)}
-          >
-            <Bot className="size-4 text-muted-foreground" aria-hidden="true" />
-            Agent 会话
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            className="min-h-12 justify-start gap-3 rounded-md px-3 text-left"
-            data-slot="create-terminal-session-sheet-item"
+          />
+          <CreateSheetOption
+            slot="create-terminal-session-sheet-item"
+            icon={
+              <Terminal
+                className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+            }
+            title={creatingTerminal ? "正在创建 Shell 会话..." : "Shell 会话"}
+            description="在开发机打开交互式终端"
             disabled={creatingTerminal}
             onClick={() => chooseSessionType(onCreateTerminal)}
-          >
-            <Terminal className="size-4 text-muted-foreground" aria-hidden="true" />
-            {creatingTerminal ? "正在创建 Shell 会话..." : "Shell 会话"}
-          </Button>
-          <div className="mx-1 h-px bg-border" aria-hidden="true" />
-          <Button
-            type="button"
-            variant="ghost"
-            className="min-h-16 justify-start gap-3 rounded-md px-3 text-left"
-            data-slot="create-frontend-preview-sheet-item"
+          />
+          <div className="mx-1 my-1 h-px bg-border" aria-hidden="true" />
+          <CreateSheetOption
+            slot="create-frontend-preview-sheet-item"
+            icon={
+              <MonitorSmartphone
+                className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+            }
+            title="预览"
+            description="在浏览器中预览网页或设备模拟器"
             onClick={() => chooseSessionType(onCreatePreview)}
-          >
-            <MonitorSmartphone
-              className="size-4 shrink-0 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <span className="min-w-0">
-              <span className="flex items-center gap-1.5 font-medium">预览</span>
-              <span className="mt-0.5 block text-xs leading-4 text-muted-foreground">
-                在浏览器中预览网页或设备模拟器
-              </span>
-            </span>
-          </Button>
+          />
+          <CreateSheetOption
+            slot="create-remote-desktop-sheet-item"
+            icon={
+              <ScreenShare
+                className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+            }
+            title="远程桌面"
+            badge={hasRemoteDesktop ? "已开启" : undefined}
+            description="查看和操控当前开发机桌面"
+            onClick={() => chooseSessionType(onOpenRemoteDesktop)}
+          />
         </div>
       </SheetContent>
     </Sheet>
@@ -869,5 +937,102 @@ function CreateTerminalShellDialog({
         {content}
       </DialogContent>
     </Dialog>
+  );
+}
+
+function CreateMenuOption({
+  slot,
+  icon,
+  title,
+  description,
+  badge,
+  disabled,
+  onSelect,
+}: {
+  slot: string;
+  icon: ReactNode;
+  title: string;
+  description: string;
+  badge?: string;
+  disabled?: boolean;
+  onSelect: () => void;
+}) {
+  const titleId = useId();
+  const descId = useId();
+  return (
+    <DropdownMenuItem
+      className="items-start gap-2.5 rounded-md px-2.5 py-2"
+      data-slot={slot}
+      disabled={disabled}
+      aria-labelledby={titleId}
+      aria-describedby={descId}
+      onSelect={onSelect}
+    >
+      {icon}
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center justify-between gap-2 leading-5">
+          <span id={titleId} className="font-medium text-foreground">
+            {title}
+          </span>
+          {badge ? (
+            <span className="text-[11px] font-normal text-muted-foreground">{badge}</span>
+          ) : null}
+        </span>
+        <span id={descId} className="mt-0.5 block text-xs leading-4 text-muted-foreground">
+          {description}
+        </span>
+      </span>
+    </DropdownMenuItem>
+  );
+}
+
+function CreateSheetOption({
+  slot,
+  icon,
+  title,
+  description,
+  badge,
+  disabled,
+  onClick,
+}: {
+  slot: string;
+  icon: ReactNode;
+  title: string;
+  description: string;
+  badge?: string;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  const titleId = useId();
+  const descId = useId();
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      className="h-auto items-start justify-start gap-3 rounded-md px-3 py-2.5 text-left"
+      data-slot={slot}
+      disabled={disabled}
+      aria-labelledby={titleId}
+      aria-describedby={descId}
+      onClick={onClick}
+    >
+      {icon}
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center justify-between gap-2 leading-5">
+          <span id={titleId} className="font-medium text-foreground">
+            {title}
+          </span>
+          {badge ? (
+            <span className="text-[11px] font-normal text-muted-foreground">{badge}</span>
+          ) : null}
+        </span>
+        <span
+          id={descId}
+          className="mt-0.5 block whitespace-normal text-xs leading-4 text-muted-foreground"
+        >
+          {description}
+        </span>
+      </span>
+    </Button>
   );
 }

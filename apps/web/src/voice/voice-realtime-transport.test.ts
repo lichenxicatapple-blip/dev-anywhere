@@ -79,6 +79,36 @@ describe("duplex transport", () => {
     expect(sockets).toHaveLength(2);
     expect(onError).toHaveBeenCalledOnce();
   });
+  it.each(["connecting", "open"])("allows a pause before ASR ready while %s", (phase) => {
+    const { transport, onError, onMessage } = setup();
+    const ws = sockets[0];
+    if (phase === "open") ws.open();
+    transport.send({ type: "pause" });
+    if (phase === "connecting") ws.open();
+    expect(ws.send.mock.calls.map(([raw]) => JSON.parse(raw).type)).toEqual(["start", "pause"]);
+    vi.advanceTimersByTime(60_000);
+    expect(onError).not.toHaveBeenCalled();
+    transport.send({ type: "resume" });
+    vi.advanceTimersByTime(19_999);
+    const ready = { type: "ready", dialogId: "same", speaker: "S_demo" };
+    ws.onmessage({ data: JSON.stringify(ready) });
+    expect(onMessage).toHaveBeenCalledWith(ready);
+    expect(vi.getTimerCount()).toBe(0);
+    transport.close();
+  });
+  it("delivers the terminal event before the normal close without reporting a lost socket", () => {
+    const { transport, onError, onMessage } = setup();
+    const ws = sockets[0];
+    ws.open();
+    onMessage.mockImplementation(() => transport.close());
+    const end = { type: "session_ended", reason: "idle_timeout", idleMinutes: 5 };
+    ws.onmessage({ data: JSON.stringify(end) });
+    ws.onclose();
+    vi.advanceTimersByTime(60_000);
+    expect(onMessage).toHaveBeenCalledExactlyOnceWith(end);
+    expect(onError).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(1);
+  });
   it("does not retry a live dialogue, or reopen after an explicit stop", () => {
     const { onError } = setup();
     sockets[0].open();

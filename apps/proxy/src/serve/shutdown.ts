@@ -12,6 +12,7 @@ export interface ServeShutdownDeps {
   relayRouterDestroy: () => void;
   previewRuntimeDetach?: () => void;
   hookServerClose: () => Promise<void>;
+  desktopDispose?: () => void;
   relayFileChannelDispose: () => void;
   relayConnectionClose: () => void;
   workerRegistryDestroyAll: () => void;
@@ -33,6 +34,7 @@ export function createServeShutdown(deps: ServeShutdownDeps): () => Promise<void
     if (shuttingDown) return;
     shuttingDown = true;
     deps.logger.info("Shutting down service");
+    deps.desktopDispose?.();
     deps.keepAwakeDispose?.();
     deps.autoUpdaterDispose?.();
     deps.sessionManagerStopReaper();

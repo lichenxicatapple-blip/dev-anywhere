@@ -7,6 +7,10 @@ export const voiceOptionGenderValues = ["male", "female", "unknown"] as const;
 export const DOUBAO_DEFAULT_RESOURCE_ID = "volc.seedasr.sauc.duration";
 export const DOUBAO_DEFAULT_SPEAKER = "zh_female_vv_uranus_bigtts";
 export const DOUBAO_DEFAULT_BOT_NAME = "小助";
+export const DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES = 5;
+export const voiceIdleTimeoutValues = [5, 10, 15, 30, 0] as const;
+export const VoiceIdleTimeoutMinutesSchema = z.literal(voiceIdleTimeoutValues);
+export type VoiceIdleTimeoutMinutes = z.infer<typeof VoiceIdleTimeoutMinutesSchema>;
 
 export const voiceSpeechStyleValues = ["natural", "gentle", "playful", "serious"] as const;
 export type VoiceSpeechStyle = (typeof voiceSpeechStyleValues)[number];
@@ -54,6 +58,7 @@ export const VoiceProviderConfigSchema = z.object({
   speaker: z.string().min(1),
   speakerGender: z.enum(voiceSpeakerGenderValues).default("female"),
   speechStyle: z.enum(voiceSpeechStyleValues).default(DOUBAO_DEFAULT_SPEECH_STYLE),
+  idleTimeoutMinutes: VoiceIdleTimeoutMinutesSchema.default(DOUBAO_DEFAULT_IDLE_TIMEOUT_MINUTES),
   botName: z.string().min(1),
   resourceId: z.string().min(1),
   accessToken: z.never().optional(),
@@ -72,6 +77,7 @@ export const VoiceConfigUpdateSchema = z
     clearOpenApiCredentials: z.boolean().optional(),
     speakerGender: z.enum(voiceSpeakerGenderValues).optional(),
     speechStyle: z.enum(voiceSpeechStyleValues).optional(),
+    idleTimeoutMinutes: VoiceIdleTimeoutMinutesSchema.optional(),
     speaker: z.string().trim().min(1).max(128).optional(),
     botName: z.string().trim().min(1).max(24).optional(),
     resourceId: z.string().trim().min(1).max(128).optional(),

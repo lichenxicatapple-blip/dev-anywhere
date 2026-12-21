@@ -198,9 +198,10 @@ describe("voice websocket endpoints", () => {
     const { dialogId } = JSON.parse(await pending);
     send({ type: "pause" });
     send(Buffer.alloc(640, 7));
+    const resumed = waitForMessageType(ws, "ready");
     send({ type: "resume" });
-    await syncSocket(ws);
-    const asr = upstream.recognizers[0];
+    expect(JSON.parse(await resumed).dialogId).toBe(dialogId);
+    const asr = upstream.recognizers[1];
     const frame = (text: string, definite: boolean) => ({
       prefetch: !definite,
       result: {
@@ -440,8 +441,9 @@ describe("voice websocket endpoints", () => {
         );
       } else if (reason === "pause") {
         send({ type: "pause" });
-        await syncSocket(ws);
+        const resumed = waitForMessageType(ws, "ready");
         send({ type: "resume" });
+        await resumed;
       }
       send({ type: "agent_event", kind: "progress", content: "新进度" });
       await vi.waitFor(() => expect(tts.frames.filter((f) => f.event === 102)).toHaveLength(2));
@@ -517,18 +519,17 @@ describe("voice websocket endpoints", () => {
     expect(upstream.synthesizers).toHaveLength(1);
   });
 
-  it("drops paused PCM, restores a lost recognizer on resume and closes both services on stop", async () => {
+  it("closes recognition on pause, drops paused PCM and resumes the same dialogue", async () => {
     const asr = await ready();
+    const closed = once(asr.ws, "close");
     send({ type: "pause" });
     send(Buffer.alloc(3200, 1));
     send({ type: "speak_text", content: "ignored" });
     await syncSocket(ws);
-    asr.result("忽略", true);
-    await syncSocket(asr.ws);
-    expect(asr.frames).toHaveLength(1);
-    const closed = once(upstream.connections[0].socket, "close");
-    asr.ws.close();
     await closed;
+    expect(asr.frames).toHaveLength(2);
+    expect(asr.frames[1]).toEqual({ header: [0x11, 0x22, 1, 0], body: Buffer.alloc(0) });
+    expect(upstream.synthesizers[0].ws.readyState).toBe(WebSocket.OPEN);
     expect(received).toHaveLength(1);
     send({ type: "resume" });
     await vi.waitFor(() => expect(received).toHaveLength(2));

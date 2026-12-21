@@ -40,6 +40,7 @@ const config = {
   speaker: DOUBAO_DEFAULT_SPEAKER,
   speakerGender: "female",
   speechStyle: "natural",
+  idleTimeoutMinutes: 5,
   botName: "小助",
   resourceId: "volc.seedasr.sauc.duration",
   openApiAccessKeyId: "",
@@ -161,6 +162,40 @@ describe("Doubao settings", () => {
     expect(label).toHaveClass("min-w-[2em]", "truncate");
     expect(label.parentElement).toHaveClass("gap-2.5");
     expect(label.nextElementSibling).toHaveTextContent("灵动女声");
+  });
+
+  it("loads the saved idle timeout and saves zero without changing the voice test", async () => {
+    await open({ ...config, idleTimeoutMinutes: 15 });
+    const trigger = screen.getByRole("combobox", { name: "无语音自动退出" });
+    expect(trigger).toHaveTextContent("15 分钟");
+    fireEvent.click(trigger);
+    const list = within(screen.getByRole("listbox"));
+    expect(list.getAllByRole("option").map((item) => item.textContent)).toEqual([
+      "5 分钟默认",
+      "10 分钟",
+      "15 分钟",
+      "30 分钟",
+      "关闭不自动退出",
+    ]);
+    fireEvent.click(list.getByText("10 分钟"));
+    fireEvent.click(button("测试"));
+    expect(mock.testVoiceConfig.mock.calls[0][0]).not.toHaveProperty("idleTimeoutMinutes");
+    await screen.findByText("测试完成");
+    fireEvent.click(trigger);
+    fireEvent.click(within(screen.getByRole("listbox")).getByText("关闭"));
+    expect(trigger).toHaveTextContent("关闭");
+    expect(screen.getByText("测试完成")).toBeVisible();
+    expect(mock.updateVoiceConfig).not.toHaveBeenCalled();
+    mock.updateVoiceConfig.mockResolvedValue({
+      success: true,
+      config: { ...config, idleTimeoutMinutes: 0 },
+    });
+    fireEvent.click(button("保存"));
+    await screen.findByText("已保存");
+    expect(mock.updateVoiceConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ idleTimeoutMinutes: 0 }),
+    );
+    expect(trigger).toHaveTextContent("关闭");
   });
 
   it("previews unsaved speech styles, resets feedback and saves the selected style", async () => {

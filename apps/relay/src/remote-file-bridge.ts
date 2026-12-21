@@ -220,7 +220,7 @@ export class RemoteFileBridge {
   })();
 
   constructor(private readonly deps: RemoteFileBridgeDeps) {
-    deps.registry.onBindingCleared = (bindingId) => this.revokeImages(bindingId);
+    deps.registry.onBindingCleared((bindingId) => this.revokeImages(bindingId));
   }
 
   private currentBinding(access: RemoteFileAccess): boolean {
