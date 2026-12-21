@@ -10,6 +10,7 @@ import { RelayRouter } from "#src/serve/relay-router.js";
 import { PreviewControlRouter } from "#src/serve/preview/preview-control-router.js";
 import type { PreviewControlRequest } from "#src/ipc/preview-worker-protocol.js";
 import { RelayInputHandlers } from "#src/serve/relay-input-handlers.js";
+import { PtyDelegationQueue } from "#src/serve/pty-delegation-queue.js";
 import { PermissionBroker } from "#src/serve/permission-broker.js";
 import { AgentStatusRegistry } from "#src/serve/agent-status-registry.js";
 import type { DevicePreviewManager } from "#src/serve/device-preview/device-preview-manager.js";
@@ -2147,6 +2148,31 @@ describe("RelayRouter input routing", () => {
     expect(ipc.type).toBe("pty_input");
     if (ipc.type === "pty_input") {
       expect(ipc.traceId).toBe("trace-1");
+    }
+  });
+
+  it("registers PTY shortcuts as input only after a socket accepts them, including backpressure", () => {
+    const activity = vi.spyOn(PtyDelegationQueue.prototype, "recordInput");
+    const terminalWrite = vi.fn(() => false);
+    const router = createRouter({ mode: "pty", terminalWrite });
+    const offline = createRouter({ mode: "pty" });
+    try {
+      for (const instance of [offline, router]) {
+        instance.handle({ type: "session_worker_abort", sessionId: "s1" });
+        instance.handle({ type: "permission_mode_change", sessionId: "s1", mode: "plan" });
+      }
+      expect(activity.mock.calls).toEqual([
+        ["s1", "\x03"],
+        ["s1", "\x1b[Z"],
+      ]);
+      expect(terminalWrite).toHaveBeenCalledTimes(2);
+      expect(terminalWrite.mock.invocationCallOrder[0]).toBeLessThan(
+        activity.mock.invocationCallOrder[0],
+      );
+    } finally {
+      activity.mockRestore();
+      router.destroy();
+      offline.destroy();
     }
   });
 

@@ -1,5 +1,12 @@
 import { createHash, randomInt } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   readDelegationReceipt,
@@ -35,6 +42,14 @@ export class DelegationReplies {
       writeFileSync(join(directory, "receipt"), reference, { flag: "wx", mode: 0o600 });
       return code;
     }
+  }
+
+  // Only used for a freshly allocated local code after definite non-delivery.
+  discardUnused(code: string): void {
+    if (!replyIdPattern.test(code)) return;
+    const directory = join(this.directory, code);
+    unlinkSync(join(directory, "receipt"));
+    rmdirSync(directory);
   }
 
   resolve(reference: string): Receipt {

@@ -19,6 +19,7 @@ import type { HookEventRouter } from "./hook-event-router.js";
 import { findCodexActiveWriter } from "../common/codex-active-writer.js";
 import { codexActiveWriterMessage } from "../common/codex-session-conflict.js";
 import type { PermissionBroker } from "./permission-broker.js";
+import type { PtyDelegationQueue } from "./pty-delegation-queue.js";
 import { applyPtyStateToSession } from "./pty-session-bridge.js";
 import type { PtySessionBridgeDeps } from "./pty-session-bridge.js";
 import type { RelayConnection } from "./relay-connection.js";
@@ -35,6 +36,7 @@ import type { TerminalSubscriptionBacklog } from "./terminal-subscription-backlo
 interface TerminalConnectionDeps {
   sessionManager: SessionManager;
   terminalSockets: Map<string, Socket>;
+  ptyDelegations?: Pick<PtyDelegationQueue, "onTerminalRegistered">;
   terminalClaims: Map<string, Socket>;
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
   relayConnection: RelayConnection;
@@ -354,6 +356,7 @@ export function handleTerminalConnection(
               "Pending PTY subscribes forwarded to terminal",
             );
           }
+          deps.ptyDelegations?.onTerminalRegistered(msg.sessionId);
           serviceLogger.info({ sessionId: msg.sessionId }, "PTY session registered");
           break;
         }

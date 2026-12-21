@@ -9,6 +9,8 @@ import {
 import { getSeqCounterFor } from "../common/seq-counter.js";
 import { serviceLogger } from "../common/logger.js";
 import { serializeRawPtyInput } from "./pty-input.js";
+import { PtyDelegationQueue, type PtyDelegationSubmission } from "./pty-delegation-queue.js";
+import type { PermissionBroker } from "./permission-broker.js";
 import type { JsonObserver } from "./json-observer.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
@@ -20,11 +22,17 @@ interface RelayInputHandlersDeps {
   workerRegistry: WorkerRegistry;
   relayConnection: RelayConnection;
   terminalSockets: Map<string, Socket>;
+  ptyDelegations?: PtyDelegationQueue;
+  permissionBroker?: PermissionBroker;
   jsonObserver: JsonObserver;
 }
 
 export class RelayInputHandlers {
-  constructor(private readonly deps: RelayInputHandlersDeps) {}
+  readonly ptyDelegations: PtyDelegationQueue;
+
+  constructor(private readonly deps: RelayInputHandlersDeps) {
+    this.ptyDelegations = deps.ptyDelegations ?? new PtyDelegationQueue(deps);
+  }
 
   onUserInput(msg: Envelope<"user_input">, displayText = msg.payload.text): boolean {
     const { sessionId } = msg;
@@ -76,14 +84,21 @@ export class RelayInputHandlers {
     return false;
   }
 
-  checkDelegation(sessionId: string): "session_missing" | "target_unavailable" | undefined {
+  queuedDeliveryId(messageId: string) {
+    return this.ptyDelegations.queuedDeliveryId(messageId);
+  }
+
+  checkDelegation(
+    sessionId: string,
+    submission?: PtyDelegationSubmission,
+  ): "session_missing" | "target_unavailable" | undefined {
     const session = this.deps.sessionManager.getSession(sessionId);
     if (!session) return "session_missing";
     if (session.kind !== "agent" || session.state === "terminated") return "target_unavailable";
     const writable =
       session.mode === "json"
         ? this.deps.workerRegistry.canSend(sessionId)
-        : this.deps.terminalSockets.get(sessionId)?.writable;
+        : this.ptyDelegations.canAccept(session, submission);
     return writable ? undefined : "target_unavailable";
   }
 
@@ -92,6 +107,7 @@ export class RelayInputHandlers {
     text: string,
     displayText: string,
     messageId: string,
+    deliveryId = messageId,
   ): DelegationResult["status"] {
     const session = this.deps.sessionManager.getSession(sessionId);
     if (!session) return "session_missing";
@@ -106,31 +122,28 @@ export class RelayInputHandlers {
       );
       return this.onUserInput(envelope, displayText) ? "delivered" : "target_unavailable";
     }
+    return this.ptyDelegations.deliver(session, { messageId, deliveryId, prompt: text });
+  }
+
+  sendPtyInput(sessionId: string, data: string, traceId?: string): boolean {
     const socket = this.deps.terminalSockets.get(sessionId);
-    if (!socket?.writable) return "target_unavailable";
-    const paste = text.replace(/\r\n|\n/g, "\r");
-    // ConPTY can deliver a paste as rapid keystrokes. Codex then absorbs Enter
-    // as a newline. End flushes the paste without adding text. Keep the entire
-    // submission in one IPC frame so concurrent delegations cannot interleave.
-    const platform = this.deps.platform ?? process.platform;
-    const submit = platform === "win32" && session.provider === "codex" ? "\x1b[F\r" : "\r";
-    socket.write(serializeRawPtyInput(sessionId, `\x1b[200~${paste}\x1b[201~${submit}`));
-    return "delivered";
+    if (!socket?.writable || socket.destroyed || socket.writableEnded) return false;
+    socket.write(serializeRawPtyInput(sessionId, data, traceId));
+    this.ptyDelegations.recordInput(sessionId, data);
+    return true;
   }
 
   onRemoteInputRaw(msg: ControlMessage<"remote_input_raw">): void {
     const { sessionId, data, traceId } = msg;
     if (!sessionId || data === undefined) return;
 
-    const ts = this.deps.terminalSockets.get(sessionId);
-    if (!ts?.writable) {
+    if (!this.sendPtyInput(sessionId, data, traceId)) {
       serviceLogger.warn(
         { sessionId, traceId },
         "Raw PTY input dropped: terminal socket unavailable",
       );
       return;
     }
-    ts.write(serializeRawPtyInput(sessionId, data, traceId));
     serviceLogger.info({ sessionId, traceId, bytes: data.length }, "Raw PTY input forwarded");
   }
 }

@@ -21,6 +21,9 @@ describe("proxy profile paths", () => {
     );
     expect(paths.sessionsPath).toBe("/home/dev/.dev-anywhere/state/sessions.json");
     expect(paths.sessionLayoutPath).toBe("/home/dev/.dev-anywhere/state/session-layout.json");
+    expect(paths.pendingPtyDelegationsPath).toBe(
+      "/home/dev/.dev-anywhere/state/pending-pty-delegations.json",
+    );
     expect(paths.historyMetadataPath).toBe("/home/dev/.dev-anywhere/state/history-metadata.json");
     expect(paths.previewsPath).toBe("/home/dev/.dev-anywhere/state/previews.json");
     expect(paths.previewRunDir).toBe("/home/dev/.dev-anywhere/run/previews");
@@ -47,6 +50,9 @@ describe("proxy profile paths", () => {
     expect(paths.sessionsPath).toBe("/home/dev/.dev-anywhere/profiles/local/state/sessions.json");
     expect(paths.sessionLayoutPath).toBe(
       "/home/dev/.dev-anywhere/profiles/local/state/session-layout.json",
+    );
+    expect(paths.pendingPtyDelegationsPath).toBe(
+      "/home/dev/.dev-anywhere/profiles/local/state/pending-pty-delegations.json",
     );
     expect(paths.historyMetadataPath).toBe(
       "/home/dev/.dev-anywhere/profiles/local/state/history-metadata.json",

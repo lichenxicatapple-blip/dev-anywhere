@@ -95,6 +95,7 @@ interface SessionManagerOptions {
   historyMetadataPath?: string;
   reaperIntervalMs?: number;
   onSessionRemoved?: (id: string, context?: SessionRemoveContext) => void;
+  onPtyApprovalReleased?: (id: string) => void;
   isProcessAlive?: (pid: number) => boolean;
   isManagedSessionProcess?: (pid: number, identity: ManagedSessionProcessIdentity) => boolean;
   terminateManagedSession?: (pid: number) => void;
@@ -211,6 +212,7 @@ export class SessionManager {
   private readonly historyMetadataPath?: string;
   private readonly reaperIntervalMs: number;
   private readonly onSessionRemoved?: (id: string, context?: SessionRemoveContext) => void;
+  private readonly onPtyApprovalReleased?: (id: string) => void;
   private readonly allowSessionRuntimeHandover: { terminal: boolean; worker: boolean };
   private readonly processAlive: (pid: number) => boolean;
   private readonly managedSessionProcess: (
@@ -224,6 +226,7 @@ export class SessionManager {
     this.historyMetadataPath = options.historyMetadataPath;
     this.reaperIntervalMs = options.reaperIntervalMs ?? 60000;
     this.onSessionRemoved = options.onSessionRemoved;
+    this.onPtyApprovalReleased = options.onPtyApprovalReleased;
     this.allowSessionRuntimeHandover = options.allowSessionRuntimeHandover;
     this.processAlive =
       options.isProcessAlive ??
@@ -514,6 +517,13 @@ export class SessionManager {
     if (newState === SessionState.TERMINATED) this.reconcileLayout();
     session.updatedAt = Date.now();
     this.save();
+    if (
+      session.mode === "pty" &&
+      oldState === SessionState.WAITING_APPROVAL &&
+      newState !== SessionState.TERMINATED
+    ) {
+      this.onPtyApprovalReleased?.(id);
+    }
     serviceLogger.info({ sessionId: id, from: oldState, to: newState }, "Session state changed");
     return true;
   }

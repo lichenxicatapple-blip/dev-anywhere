@@ -132,9 +132,11 @@ describe("local terminal IPC state ownership", () => {
       const terminalSockets = new Map<string, Socket>();
       const terminalClaims = new Map<string, Socket>();
       const sendBinary = vi.fn();
+      const registered = vi.fn((id: string) => terminalSockets.get(id));
       const deps = {
         sessionManager: manager,
         terminalSockets,
+        ptyDelegations: { onTerminalRegistered: registered },
         terminalClaims,
         terminalSubscriptionBacklog: { take: () => [], delete: vi.fn() },
         relayConnection: {
@@ -199,6 +201,7 @@ describe("local terminal IPC state ownership", () => {
         // ownership back from the newer connection, even before the newer one registers.
         oldSocket.push(register);
         await tick();
+        expect(registered).toHaveBeenCalledTimes(Number(oldRegistered) + Number(newRegistered));
         expect(terminalClaims.get(session.id)).toBe(newRegistered ? undefined : newSocket);
         if (newRegistered) expect(terminalSockets.get(session.id)).toBe(newSocket);
         oldSocket.destroy();
@@ -243,6 +246,8 @@ describe("local terminal IPC state ownership", () => {
         ]);
         recoveredSocket.push(register);
         await tick();
+        expect(registered).toHaveBeenCalledTimes(Number(oldRegistered) + 2);
+        expect(registered.mock.results.at(-1)?.value).toBe(recoveredSocket);
         expect(manager.listRecentExits()).toEqual([]);
         expect(deps.relayConnection.sendEnvelope).toHaveBeenLastCalledWith(
           expect.objectContaining({

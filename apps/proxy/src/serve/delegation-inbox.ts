@@ -13,14 +13,20 @@ import type { RelayInputHandlers } from "./relay-input-handlers.js";
 
 type Prepare = ControlMessage<"agent_delegate_prepare">;
 type Status = DelegationResult["status"];
-type Handlers = Pick<RelayInputHandlers, "checkDelegation" | "onDelegation">;
+export type DelegationHandlers = Pick<
+  RelayInputHandlers,
+  "checkDelegation" | "onDelegation" | "queuedDeliveryId"
+>;
 
-function format(message: Prepare, paths: string[], reference: string) {
+function format(message: Prepare, paths: string[]) {
   const { sourceSessionId, replyTo, mode, text } = message;
   const original = replyTo ? ` · 原消息 ${replyTo.slice(0, 8)}` : "";
   const header = `来自会话 ${sourceSessionId}${original} · ${mode === "directive" ? "命令模式" : "协作模式"}`;
   const body = paths.map((path) => `\n- ${path}`).join("") + (text ? `\n\n${text}` : "");
-  return { prompt: `${header} · da-delegate 回复编号 ${reference}${body}`, display: header + body };
+  return {
+    prompt: (reference: string) => `${header} · da-delegate 回复编号 ${reference}${body}`,
+    display: header + body,
+  };
 }
 
 /** Preparation has no session side effects. Only a commit for a still
@@ -43,12 +49,13 @@ export class DelegationInbox {
     this.relay.sendRawNow(serializeControl({ type: "agent_delegate_ack", deliveryId, status }));
   }
 
-  prepare(message: Prepare, handlers: Handlers): void {
+  prepare(message: Prepare, handlers: DelegationHandlers): void {
     const { deliveryId, targetProxyId, sourceProxyId, targetSessionId, messageId, files } = message;
     if (this.pending.has(deliveryId)) return;
     if (
       targetProxyId !== this.relay.getProxyId() ||
       this.completed.has(messageId) ||
+      handlers.queuedDeliveryId(messageId) !== undefined ||
       (!message.text && !files.length)
     )
       return this.acknowledge(deliveryId, "target_unavailable");
@@ -68,18 +75,39 @@ export class DelegationInbox {
 
   commit(
     { deliveryId, requestId }: ControlMessage<"agent_delegate_commit">,
-    handlers: Handlers,
+    handlers: DelegationHandlers,
   ): void {
     const entry = this.pending.get(deliveryId);
-    const previous = this.completed.get(requestId);
-    if (!entry || entry.message.messageId !== requestId) {
-      if (previous?.deliveryId === deliveryId) this.acknowledge(deliveryId, previous.status);
-      return;
+    if (entry && entry.message.messageId !== requestId) return;
+    if (entry) {
+      clearTimeout(entry.timer);
+      this.pending.delete(deliveryId);
     }
-    clearTimeout(entry.timer);
-    this.pending.delete(deliveryId);
-    const { message } = entry;
+    // The in-memory commit cache may have been lost across daemon handover.
+    // A queued prompt already owns its reply code and any published files.
+    const queued = handlers.queuedDeliveryId(requestId);
+    const previous =
+      this.completed.get(requestId) ??
+      (queued === undefined ? undefined : { deliveryId: queued, status: "delivered" as const });
+    if (previous) {
+      const same = previous.deliveryId === deliveryId;
+      if (entry) void this.receiver.release(deliveryId, !same);
+      return this.acknowledge(deliveryId, same ? previous.status : "target_unavailable");
+    }
+    if (!entry) return;
+    const status = this.submit(entry.message, handlers);
+    const keep = status === "delivered" || status === "delivery_unknown";
+    if (keep) {
+      this.completed.set(requestId, { deliveryId, status });
+      if (this.completed.size > 4096) this.completed.delete(this.completed.keys().next().value!);
+    }
+    void this.receiver.release(deliveryId, !keep);
+    this.acknowledge(deliveryId, status);
+  }
+
+  private submit(message: Prepare, handlers: DelegationHandlers): Status {
     const {
+      deliveryId,
       messageId,
       sourceSessionId,
       targetSessionId,
@@ -89,41 +117,49 @@ export class DelegationInbox {
       files,
     } = message;
     const unavailable = handlers.checkDelegation(targetSessionId);
-    let status: Status = unavailable ?? "target_unavailable";
-    if (!previous && !unavailable && targetProxyId === this.relay.getProxyId()) {
-      try {
-        status = "transfer_failed";
-        const paths =
-          sourceProxyId === targetProxyId
-            ? this.localPaths(message)
-            : files.length
-              ? this.receiver.paths(deliveryId)
-              : [];
-        if (paths.some((path) => /[\p{Cc}\p{Zl}\p{Zp}]/u.test(path)))
-          throw new Error("委派附件路径无效");
-        status = "target_unavailable";
-        const reference = this.replies.store({
-          messageId,
-          sourceSessionId,
-          targetSessionId,
-          replyProof,
-        });
-        const { prompt, display } = format(message, paths, reference);
-        // From the first possible socket write onwards, an exception does
-        // not prove non-delivery. Never delete files the agent may be using.
-        status = "delivery_unknown";
-        status = handlers.onDelegation(targetSessionId, prompt, display, messageId);
-      } catch (err) {
-        serviceLogger.warn({ targetSessionId, err }, "Agent delegation delivery failed");
-      }
+    if (unavailable) return unavailable;
+    if (targetProxyId !== this.relay.getProxyId()) return "target_unavailable";
+    let status: Status = "transfer_failed";
+    try {
+      const paths =
+        sourceProxyId === targetProxyId
+          ? this.localPaths(message)
+          : files.length
+            ? this.receiver.paths(deliveryId)
+            : [];
+      if (paths.some((path) => /[\p{Cc}\p{Zl}\p{Zp}]/u.test(path)))
+        throw new Error("委派附件路径无效");
+      status = "target_unavailable";
+      const { prompt, display } = format(message, paths);
+      // Check the complete prompt including local paths with a placeholder
+      // occupying exactly the six ASCII bytes of the real reply code.
+      const rejected = handlers.checkDelegation(targetSessionId, {
+        messageId,
+        deliveryId,
+        prompt: prompt("000000"),
+      });
+      if (rejected) return rejected;
+      const reference = this.replies.store({
+        messageId,
+        sourceSessionId,
+        targetSessionId,
+        replyProof,
+      });
+      // From the first possible socket write onwards, an exception does
+      // not prove non-delivery. Never delete files the agent may be using.
+      status = "delivery_unknown";
+      status = handlers.onDelegation(
+        targetSessionId,
+        prompt(reference),
+        display,
+        messageId,
+        deliveryId,
+      );
+      if (status === "target_unavailable") this.replies.discardUnused(reference);
+    } catch {
+      serviceLogger.warn({ targetSessionId, status }, "Agent delegation delivery failed");
     }
-    const keep = status === "delivered" || status === "delivery_unknown";
-    if (keep) {
-      this.completed.set(messageId, { deliveryId, status });
-      if (this.completed.size > 4096) this.completed.delete(this.completed.keys().next().value!);
-    }
-    void this.receiver.release(deliveryId, !keep);
-    this.acknowledge(deliveryId, status);
+    return status;
   }
 
   abort(deliveryId: string) {

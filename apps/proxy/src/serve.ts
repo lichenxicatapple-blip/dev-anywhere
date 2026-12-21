@@ -16,6 +16,7 @@ import {
   STOPPED_PATH,
   SESSIONS_PATH,
   SESSION_LAYOUT_PATH,
+  PENDING_PTY_DELEGATIONS_PATH,
   DATA_DIR,
   SESSION_RUNTIME_IPC_VERSION_PATH,
   HISTORY_METADATA_PATH,
@@ -40,6 +41,7 @@ import { WorkerRegistry } from "./serve/worker-registry.js";
 import { RelayRouter } from "./serve/relay-router.js";
 import { JsonObserver } from "./serve/json-observer.js";
 import { PermissionBroker } from "./serve/permission-broker.js";
+import { PtyDelegationQueue } from "./serve/pty-delegation-queue.js";
 import { HookEventRouter } from "./serve/hook-event-router.js";
 import { AgentStatusRegistry } from "./serve/agent-status-registry.js";
 import { TerminalWorkerSpawner } from "./serve/terminal-worker-spawner.js";
@@ -147,13 +149,15 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   const instanceId = randomUUID();
 
   const permissionBroker = new PermissionBroker((sessionId) => {
+    const waiting = permissionBroker.listSession(sessionId).length > 0;
+    if (!waiting) ptyDelegations.onApprovalChange(sessionId);
     const socket = terminalSockets.get(sessionId);
     if (socket?.writable) {
       socket.write(
         serializeIpc({
           type: "pty_approval_context",
           sessionId,
-          waiting: permissionBroker.listSession(sessionId).length > 0,
+          waiting,
         }),
       );
     }
@@ -188,6 +192,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     sessionLayoutPath: SESSION_LAYOUT_PATH,
     historyMetadataPath: HISTORY_METADATA_PATH,
     allowSessionRuntimeHandover,
+    onPtyApprovalReleased: (id) => ptyDelegations.onApprovalChange(id),
     onSessionRemoved: (id, context) => {
       if (!context?.preserveProviderHooks) {
         unregisterHookSession(id);
@@ -211,6 +216,12 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   sessionManager.startReaper();
 
   const terminalSockets = new Map<string, Socket>();
+  const ptyDelegations = new PtyDelegationQueue({
+    persistPath: PENDING_PTY_DELEGATIONS_PATH,
+    sessionManager,
+    terminalSockets,
+    permissionBroker,
+  });
   const terminalClaims = new Map<string, Socket>();
   const proxyName = getProxyName();
 
@@ -314,6 +325,11 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
   cleanupRemovedSessionRuntime = (sessionId) => {
     terminalClaims.delete(sessionId);
+    try {
+      ptyDelegations.removeSession(sessionId);
+    } catch {
+      serviceLogger.warn({ sessionId }, "Could not clear pending PTY delegations");
+    }
     eventBridge.cleanupSessionResources(sessionId);
   };
   const jsonObserver = new JsonObserver({
@@ -392,6 +408,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relayConnection,
     relaySend,
     terminalSockets,
+    ptyDelegations,
     terminalWorkerSpawner,
     broadcastSessionList: () => broadcastSessionList(relayConnection, sessionManager),
     broadcastSessionSync: () => broadcastSessionSync(relayConnection, sessionManager),
@@ -454,6 +471,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   const terminalConnectionDeps = {
     sessionManager,
     terminalSockets,
+    ptyDelegations,
     terminalClaims,
     terminalSubscriptionBacklog,
     relayConnection,

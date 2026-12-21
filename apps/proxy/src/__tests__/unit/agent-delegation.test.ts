@@ -32,6 +32,7 @@ describe("Agent delegation reply IDs", () => {
   });
 
   const handlers = {
+    queuedDeliveryId: () => undefined,
     checkDelegation: () => undefined,
     onDelegation: vi.fn(
       (_session: string, _prompt: string, _display: string, _id: string) => "delivered" as const,

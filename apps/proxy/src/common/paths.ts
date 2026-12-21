@@ -35,6 +35,7 @@ interface ProxyProfilePaths {
   stateDir: string;
   sessionsPath: string;
   sessionLayoutPath: string;
+  pendingPtyDelegationsPath: string;
   sessionRuntimeIpcVersionPath: string;
   historyMetadataPath: string;
   previewsPath: string;
@@ -149,6 +150,7 @@ export function buildProxyProfilePaths(
     stateDir,
     sessionsPath: `${stateDir}/sessions.json`,
     sessionLayoutPath: `${stateDir}/session-layout.json`,
+    pendingPtyDelegationsPath: `${stateDir}/pending-pty-delegations.json`,
     sessionRuntimeIpcVersionPath: `${stateDir}/session-runtime-ipc-version`,
     historyMetadataPath: `${stateDir}/history-metadata.json`,
     previewsPath: `${stateDir}/previews.json`,
@@ -209,6 +211,7 @@ export const AUTO_UPDATE_LOCK_PATH = `${APP_DIR}/run/auto-update.lock`;
 const STATE_DIR = PROFILE_PATHS.stateDir;
 export const SESSIONS_PATH = PROFILE_PATHS.sessionsPath;
 export const SESSION_LAYOUT_PATH = PROFILE_PATHS.sessionLayoutPath;
+export const PENDING_PTY_DELEGATIONS_PATH = PROFILE_PATHS.pendingPtyDelegationsPath;
 export const SESSION_RUNTIME_IPC_VERSION_PATH = PROFILE_PATHS.sessionRuntimeIpcVersionPath;
 export const HISTORY_METADATA_PATH = PROFILE_PATHS.historyMetadataPath;
 export const PREVIEWS_PATH = PROFILE_PATHS.previewsPath;

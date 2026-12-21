@@ -22,6 +22,7 @@ import type { HookEventRouter } from "./hook-event-router.js";
 import type { AgentStatusRegistry } from "./agent-status-registry.js";
 import { terminateSessionByOwnership } from "./session-termination.js";
 import { RelayInputHandlers } from "./relay-input-handlers.js";
+import type { PtyDelegationQueue } from "./pty-delegation-queue.js";
 import { RelayHistoryHandlers } from "./relay-history-handlers.js";
 import { trashSessionHistory } from "./history/trash.js";
 import { nativeSessionKey } from "./history/types.js";
@@ -48,6 +49,7 @@ interface RelayRouterDeps {
   relayConnection: RelayConnection;
   relaySend: RelaySend;
   terminalSockets: Map<string, Socket>;
+  ptyDelegations?: PtyDelegationQueue;
   terminalWorkerSpawner: TerminalWorkerSpawner;
   broadcastSessionList: () => void;
   broadcastSessionSync: () => void;
@@ -95,6 +97,8 @@ export class RelayRouter {
       workerRegistry: deps.workerRegistry,
       relayConnection: deps.relayConnection,
       terminalSockets: deps.terminalSockets,
+      ptyDelegations: deps.ptyDelegations,
+      permissionBroker: deps.permissionBroker,
       jsonObserver: deps.jsonObserver,
     });
     this.resourceHandlers = new RelayResourceHandlers({
@@ -132,6 +136,7 @@ export class RelayRouter {
   // shutdown 链路上提供单一 destroy 入口：把 sessionCreateHandler 内部 pending retry timer 清掉
   // 并 cleanup 已 spawn 但未 connect 的 worker 子进程，避免在 SIGTERM 之后变成孤儿。
   destroy(): void {
+    this.inputHandlers.ptyDelegations.destroy();
     this.sessionCreateHandler.destroy();
   }
 
@@ -507,9 +512,7 @@ export class RelayRouter {
 
     if (session.mode === "pty") {
       // PTY 会话直接把 Ctrl+C 写入 PTY stdin，避免杀掉 terminal wrapper 进程
-      const ts = this.deps.terminalSockets.get(sid);
-      if (ts?.writable) {
-        ts.write(serializeIpc({ type: "pty_input", sessionId: sid, data: "\x03" }));
+      if (this.inputHandlers.sendPtyInput(sid, "\x03")) {
         serviceLogger.info({ sessionId: sid }, "session_worker_abort: Ctrl+C sent to PTY");
       } else {
         serviceLogger.warn(
@@ -555,9 +558,7 @@ export class RelayRouter {
 
     // PTY 会话：发 Shift+Tab (CSI Z) 让 claude CLI 循环 permission mode
     // mode 字段当前保留但不使用 —— Claude CLI 仅支持循环键，无法一键直选档位
-    const ts = this.deps.terminalSockets.get(sid);
-    if (ts?.writable) {
-      ts.write(serializeIpc({ type: "pty_input", sessionId: sid, data: "\x1b[Z" }));
+    if (this.inputHandlers.sendPtyInput(sid, "\x1b[Z")) {
       serviceLogger.info({ sessionId: sid, mode }, "Permission mode cycle: Shift+Tab sent to PTY");
     } else {
       serviceLogger.warn(

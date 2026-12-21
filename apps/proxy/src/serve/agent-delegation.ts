@@ -11,11 +11,10 @@ import { hasDelegationProof } from "../common/delegation-identity.js";
 import type { DelegationContext, DelegationInput } from "../common/service-control.js";
 import { DelegationPeers } from "./delegation-peer.js";
 import { DelegationFileSender, type AttachmentTransfer } from "./delegation-file-sender.js";
-import { DelegationInbox } from "./delegation-inbox.js";
+import { DelegationInbox, type DelegationHandlers } from "./delegation-inbox.js";
 import { DelegationSource } from "./delegation-sources.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import type { RelayConnection } from "./relay-connection.js";
-import type { RelayInputHandlers } from "./relay-input-handlers.js";
 import type { SessionManager } from "./session-manager.js";
 import type { DelegationReplies } from "./delegation-replies.js";
 
@@ -249,10 +248,7 @@ export class AgentDelegation {
     }
   }
 
-  handle(
-    message: RelayControlMessage,
-    handlers: Pick<RelayInputHandlers, "checkDelegation" | "onDelegation">,
-  ) {
+  handle(message: RelayControlMessage, handlers: DelegationHandlers) {
     if (isDelegationPeerMessage(message)) return this.peers.handle(message, this.receiver);
     switch (message.type) {
       case "agent_delegate_ready": {
