@@ -1,6 +1,8 @@
 import type {
+  DesktopVersion,
   RemoteDesktopErrorCode,
   RemoteDesktopEvent,
+  RemoteDesktopDisplays,
   RemoteDesktopInput,
   RemoteDesktopResult,
   RemoteDesktopUnicodeInput,
@@ -21,18 +23,22 @@ export type DesktopRate = {
   refineBitrate: number;
   blocked?: boolean;
 };
+export type DesktopLayout = RemoteDesktopDisplays & { sourceWidth: number; sourceHeight: number };
 export type DesktopCallbacks = {
   packet: (packet: DesktopPacket) => void;
   event: (
     event:
       | Extract<RemoteDesktopEvent, { kind: "size" | "clipboard" | "closed" }>
       | { kind: "lock"; locked: boolean }
+      | { kind: "displays"; layout: DesktopLayout }
       | { kind: "unicode_input"; unicodeInput: RemoteDesktopUnicodeInput }
       | { kind: "clipboard_text"; syncId: number; text: string },
   ) => void;
 };
 export interface DesktopCapture {
   readonly locked?: boolean;
+  readonly layout?: DesktopLayout;
+  selectDisplay?(displayId: string): Promise<boolean>;
   readonly utf8?: boolean;
   readonly unicodeInput?: RemoteDesktopUnicodeInput;
   requestUnicodeAccess?(): Promise<boolean>;
@@ -55,7 +61,7 @@ export interface RemoteDesktopAdapter {
     credentials: DesktopCredentials,
     callbacks: DesktopCallbacks,
     signal: AbortSignal,
-    version?: 1 | 2,
+    version?: DesktopVersion,
   ): Promise<DesktopCapture>;
   verifyViewer?(credentials: DesktopCredentials, signal: AbortSignal): Promise<boolean>;
   dispose(): void;

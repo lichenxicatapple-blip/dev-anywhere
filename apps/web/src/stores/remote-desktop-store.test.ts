@@ -18,11 +18,28 @@ describe("remote desktop display state", () => {
     state().open("a");
     expect(session()).toMatchObject({ username: "test", touchMode: "direct", status: "paused" });
   });
-  it("drops the old binding, ignores late updates, and removes the sidebar entry on disconnect", () => {
+  it("reopens an idle record only on explicit entry", () => {
     state().open("a");
+    state().update("a", { status: "idle" });
+    state().returnToAuth("a");
+    expect(session()).toBeNull();
+    state().open("a");
+    expect(session()?.status).toBe("connecting");
+  });
+  it("retains each developer machine's entry until its own explicit disconnect", () => {
+    state().open("a");
+    state().update("a", { status: "streaming", username: "demo", touchMode: "direct" });
+    state().returnToAuth("a", "expired");
     state().open("b");
-    state().update("a", { status: "streaming" });
+    expect(session()).toMatchObject({
+      status: "auth",
+      authError: "expired",
+      username: "demo",
+      touchMode: "direct",
+    });
     state().disconnect("a");
+    state().update("a", { status: "streaming" });
+    state().returnToAuth("a");
     expect(session()).toBeNull();
     expect(session("b")?.status).toBe("connecting");
     state().disconnect("b");

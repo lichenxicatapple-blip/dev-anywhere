@@ -45,7 +45,7 @@ function gop(seq: number) {
   return records;
 }
 const streams: RemoteDesktopStream[] = [];
-function fixture(ready: boolean, displayGeneration?: number) {
+function fixture(ready: boolean, displayGeneration?: number, background?: () => boolean) {
   let open!: Parameters<DirectFileRoute["watchDesktop"]>[2];
   const http: ReadableStreamDefaultController<Uint8Array>[] = [];
   const fetchMock = vi.fn(async (_url: string, opts: RequestInit) => {
@@ -82,6 +82,7 @@ function fixture(ready: boolean, displayGeneration?: number) {
     },
     leaseId: "lease",
     displayGeneration,
+    background,
     rtt: () => 68,
     canvas,
     request,
@@ -229,6 +230,70 @@ describe("desktop route handoff", () => {
       expect(f.failed).not.toHaveBeenCalled();
     },
   );
+  it.each(["p2p", "relay"] as const)(
+    "retains the last presented %s sequence with one or two frames still decoding",
+    async (source) => {
+      let queued = 0;
+      vi.mocked(desktopPlayback).mockReturnValueOnce({
+        feed: vi.fn(),
+        queued: () => queued,
+        close: vi.fn(),
+      });
+      const f = fixture(source === "p2p", 1);
+      const channel = source === "p2p" ? f.direct() : undefined;
+      await tick();
+      const receive = async (bytes: Uint8Array) => {
+        if (channel) channel.receive(bytes.buffer);
+        else f.http[0]!.enqueue(bytes);
+        await tick();
+      };
+      await receive(gop(1));
+      f.decoder(0).paint(false);
+      await tick();
+      expect(f.stream.continuity()).toBeUndefined();
+      f.decoder(0).paint(true);
+      const proof = { source, first: 2, sequence: 2 };
+      for (const lag of [1, 2]) {
+        queued = lag;
+        await receive(packet(2 + lag, "delta"));
+        expect(f.stream.continuity()).toEqual(proof);
+      }
+      queued = 3;
+      expect(f.stream.continuity()).toBeUndefined();
+      queued = 2;
+      await receive(packet(5, "delta"));
+      expect(f.stream.continuity()).toBeUndefined();
+      f.decoder(0).paint(true);
+      expect(f.stream.continuity()).toEqual({ ...proof, sequence: 5 });
+      await receive(packet(6, "config"));
+      expect(f.stream.continuity()).toBeUndefined();
+    },
+  );
+  it("does not permanently downgrade a hidden peer or treat suspended paints as network congestion", async () => {
+    let hidden = false;
+    const f = fixture(true, 1, () => hidden);
+    const channel = f.direct();
+    channel.receive(gop(1).buffer);
+    await tick();
+    expect(f.stream.continuity()).toBeUndefined();
+    f.decoder(0).paint();
+    await tick();
+    expect(f.stream.continuity()).toEqual({ source: "p2p", first: 2, sequence: 2 });
+    hidden = true;
+    for (let seq = 3; seq <= 5; seq++) channel.receive(packet(seq, "delta").buffer);
+    await vi.advanceTimersByTimeAsync(12000);
+    expect(f.stream.continuity()).toBeUndefined();
+    expect(channel.close).not.toHaveBeenCalled();
+    expect(f.request.mock.calls.map(([a]) => a.kind)).toEqual(["display_ack"]);
+    hidden = false;
+    channel.receive("pong");
+    f.decoder(0).paint(false);
+    expect(f.stream.continuity()).toBeUndefined();
+    f.decoder(0).paint(true);
+    expect(f.stream.continuity()).toMatchObject({ sequence: 5 });
+    await vi.advanceTimersByTimeAsync(800);
+    expect(f.request.mock.calls.at(-1)?.[0].kind).toBe("feedback");
+  });
   it("opens a hot peer without HTTP, confirms only after paint, and probes a static picture", async () => {
     const f = fixture(true),
       channel = f.direct();

@@ -900,7 +900,7 @@ const relayControlDefinitions = [
     action: RemoteDesktopActionSchema,
   }),
   strictControl("remote_desktop_command", {
-    desktopVersion: z.literal(2).optional(),
+    desktopVersion: z.union([z.literal(2), z.literal(3)]).optional(),
     ...RequiredRequestIdShape,
     scope: PreviewScopeSchema,
     clientId: IdSchema,

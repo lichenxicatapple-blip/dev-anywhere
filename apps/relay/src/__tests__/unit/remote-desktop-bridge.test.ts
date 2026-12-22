@@ -43,7 +43,7 @@ function fixture(versions = [1], clientVersions?: number[]) {
         true,
       );
     }
-    const login = (v2 = false) => {
+    const login = (v2: boolean | 3 = false) => {
       request({ kind: "auth", username: "demo", password: "only-here", quality: "auto" }, "auth");
       const sent = proxy.messages.at(-1);
       if (sent?.type !== "remote_desktop_command") throw Error("missing command");
@@ -59,7 +59,8 @@ function fixture(versions = [1], clientVersions?: number[]) {
             controller: true,
             grantEpoch: 1,
             utf8: false,
-            resumable: v2,
+            resumable: !!v2,
+            ...(v2 === 3 ? { desktopVersion: 3 as const } : {}),
             ...(v2
               ? { display: { displayGeneration: 1, locked: false, unicodeInput: "ready" as const } }
               : {}),
@@ -90,6 +91,8 @@ describe("desktop binding cancellation", () => {
   });
   it.each([
     [[1, 2], undefined, false],
+    [[1, 2], [1, 2, 3], true],
+    [[1, 2, 3], [1, 2], true],
     [[1], [1, 2], false],
     [[1, 2], [1, 2], true],
   ] as [number[], number[] | undefined, boolean][])(
@@ -116,6 +119,130 @@ describe("desktop binding cancellation", () => {
       f.bridge.dispose();
     },
   );
+  it.each([[1], [2]])("blocks v3-only commands to a v%s proxy", (max) => {
+    const f = fixture(max === 1 ? [1] : [1, 2], [1, 2, 3]);
+    const a = f.client("a");
+    a.login(max === 2)();
+    a.request(
+      {
+        kind: "select_display",
+        leaseId: "leasea",
+        displayId: "all",
+        grantEpoch: 1,
+        displayGeneration: 1,
+      },
+      "display",
+    );
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "protocol" } });
+    a.request({ kind: "quality", leaseId: "leasea", quality: "balanced" }, "q");
+    a.request({ kind: "background", leaseId: "leasea", revision: 1 }, "bg");
+    expect(f.proxy.messages).toHaveLength(1);
+    expect(a.messages.slice(-2)).toMatchObject([
+      { result: { code: "protocol" } },
+      { result: { code: "protocol" } },
+    ]);
+    f.bridge.dispose();
+  });
+  it("routes displays only to the matching v3 binding and rejects stale, hidden and locked selection", () => {
+    for (const version of [2, 3]) {
+      const f = fixture([1, 2, 3], [version]);
+      const a = f.client("a");
+      a.login(version === 3 ? 3 : true)();
+      const leaseId = "leasea";
+      const update = (displayGeneration: number) =>
+        f.bridge.fromProxy(f.proxy.ws, {
+          type: "remote_desktop_event",
+          scope: a.scope,
+          leaseId,
+          event: { kind: "displays", displayGeneration, activeDisplayId: "all", displays: [] },
+        });
+      const before = a.messages.length;
+      update(2);
+      update(1);
+      expect(a.messages).toHaveLength(before + (version === 3 ? 1 : 0));
+      if (version === 3) {
+        const action = {
+          kind: "select_display",
+          leaseId,
+          displayId: "all",
+          displayGeneration: 1,
+          grantEpoch: 1,
+        } as const;
+        a.request({ ...action, grantEpoch: 2 }, "old");
+        a.request({ ...action, displayGeneration: 2 }, "future");
+        expect(f.proxy.messages).toHaveLength(1);
+        a.request(action, "select");
+        expect(f.proxy.messages.at(-1)).toMatchObject({ action, desktopVersion: 3 });
+        a.confirm();
+        a.request({ kind: "background", leaseId, revision: 1 }, "bg");
+        a.confirm();
+        a.request(action, "hidden");
+        expect(a.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
+        const b = f.client("b");
+        b.login(3)();
+        f.bridge.fromProxy(f.proxy.ws, {
+          type: "remote_desktop_event",
+          scope: b.scope,
+          leaseId: "leaseb",
+          event: {
+            kind: "display",
+            displayGeneration: 2,
+            locked: true,
+            unicodeInput: "unavailable",
+          },
+        });
+        b.request({ ...action, leaseId: "leaseb", displayGeneration: 2 }, "locked");
+        expect(b.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
+      }
+      f.bridge.dispose();
+    }
+  });
+  it("requires an explicit v3 grant and retires offers only for the current held revision", () => {
+    const f = fixture([1, 2, 3], [1, 2, 3]);
+    const bad = f.client("old");
+    bad.login(true)();
+    expect(bad.messages.at(-1)).toMatchObject({ result: { code: "protocol" } });
+    const a = f.client("a");
+    a.login(3)();
+    expect(a.messages.at(-1)).toMatchObject({ result: { desktopVersion: 3 } });
+    const leaseId = "leasea";
+    a.request({ kind: "quality", leaseId, quality: "balanced" }, "q");
+    expect(f.proxy.messages.at(-1)).toMatchObject({
+      desktopVersion: 3,
+      action: { quality: "balanced" },
+    });
+    a.confirm();
+    a.request({ kind: "background", leaseId, revision: 2 }, "b");
+    a.confirm();
+    const held = (revision: number) =>
+      f.bridge.fromProxy(f.proxy.ws, {
+        type: "remote_desktop_event",
+        scope: a.scope,
+        leaseId,
+        event: { kind: "held", revision },
+      });
+    held(1);
+    a.request({ kind: "relay", leaseId, displayGeneration: 1 }, "r");
+    expect(a.messages.at(-1)).toMatchObject({ result: { kind: "relay" } });
+    a.request(
+      {
+        kind: "input",
+        leaseId,
+        displayGeneration: 1,
+        inputSeq: 1,
+        grantEpoch: 1,
+        input: { kind: "release" },
+      },
+      "i",
+    );
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
+    held(2);
+    a.request({ kind: "relay", leaseId, displayGeneration: 1 }, "r2");
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "expired" } });
+    a.request({ kind: "foreground", leaseId, revision: 1 }, "f");
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "expired" } });
+    f.bridge.dispose();
+  });
   it("routes clipboard changes only to the current controller for this display and opt-in", () => {
     const f = fixture([1, 2], [1, 2]),
       a = f.client("a"),

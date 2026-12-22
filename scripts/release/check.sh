@@ -96,7 +96,7 @@ fi
 PROXY_PACK_JSON="$(cd apps/proxy && npm pack --dry-run --json --ignore-scripts)"
 PACK_JSON="$PROXY_PACK_JSON" node <<'NODE'
 const { createHash } = require("node:crypto");
-const { readFileSync } = require("node:fs");
+const { readFileSync, existsSync } = require("node:fs");
 const pack = JSON.parse(process.env.PACK_JSON)[0];
 const files = new Set(pack.files.map((file) => file.path));
 
@@ -120,6 +120,17 @@ requireFile("assets/fonts/sarasa-fixed-sc/result.css");
 requireFile("assets/scrcpy/scrcpy-server-v4.1");
 requireFile("assets/macos/rfb-vt-bridge.swift");
 requireFile("assets/macos/desktop-unicode-input.swift");
+requireFile("assets/macos/DEV-Anywhere-Aux.plist");
+const auxZip = "assets/macos/DEV-Anywhere-Aux.app.zip";
+const auxManifest = "assets/macos/DEV-Anywhere-Aux.manifest.json";
+if ([auxZip, auxManifest].some(path => existsSync("apps/proxy/" + path))) {
+  requireFile(auxZip);
+  requireFile(auxManifest);
+  const manifest = JSON.parse(readFileSync("apps/proxy/" + auxManifest, "utf8"));
+  const actual = createHash("sha256").update(readFileSync("apps/proxy/" + auxZip)).digest("hex");
+  if (manifest.signed !== true || !Number.isSafeInteger(manifest.build) || manifest.build < 1 || manifest.sha256 !== actual)
+    throw new Error("Invalid or unsigned DEV Anywhere Aux package");
+}
 requireFile("README.md");
 requireFile("LICENSE");
 requireFile("THIRD_PARTY_NOTICES.md");

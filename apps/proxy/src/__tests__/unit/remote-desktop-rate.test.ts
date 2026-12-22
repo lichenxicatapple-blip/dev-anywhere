@@ -31,7 +31,7 @@ describe("desktop delivery budget", () => {
     "starts %s with separate Relay and direct budgets and permits immediate refinements",
     (quality, height, relay, direct, cap) => {
       for (const overRelay of [true, false]) {
-        const rate = new DesktopRateControl(quality, overRelay);
+        const rate = new DesktopRateControl(quality, overRelay, 2);
         const tick = samples(rate);
         expect(rate.maxHeight).toBe(height);
         expect(rate.settings()).toEqual({
@@ -47,7 +47,7 @@ describe("desktop delivery budget", () => {
     },
   );
   it("raises the rate on sparse office updates, respecting cooldown, queue and paint progress", () => {
-    const rate = new DesktopRateControl("auto", true);
+    const rate = new DesktopRateControl("auto", true, 2);
     const tick = samples(rate);
     const small = { frames: 2, bytes: 700, painted: 1, queued: 2 };
     tick(1, { ...small, painted: 0 });
@@ -63,7 +63,7 @@ describe("desktop delivery budget", () => {
     expect(rate.settings()).toEqual({ bitrate: 7_031_250, refineBitrate: 12_000_000, fps: 60 });
   });
   it("starts at 1080p on Relay, tolerates ordinary RTT and reduces only on sustained backlog", () => {
-    const rate = new DesktopRateControl("auto", true);
+    const rate = new DesktopRateControl("auto", true, 2);
     const tick = samples(rate);
     expect(rate.maxHeight).toBe(1080);
     tick(1, { inFlight: 30000, rttMs: 115, frames: 1, painted: 1 });
@@ -98,4 +98,46 @@ describe("desktop delivery budget", () => {
       expect(rate.maxHeight).toBe(quality === "hd" ? 1440 : 720);
     },
   );
+
+  it.each([
+    [1920, 1080, [720, 720]],
+    [1080, 1920, [720, 720]],
+    [1600, 900, [720, 720]],
+    [2560, 1080, [1080, 720]],
+    [3840, 2160, [1080, 720]],
+    [640, 480, [1440, 1440]],
+  ] as const)(
+    "v3 skips duplicate outputs on %sx%s and restores one effective step at a time",
+    (sourceWidth, sourceHeight, expected) => {
+      const rate = new DesktopRateControl("auto", true, 3, { sourceWidth, sourceHeight });
+      expect(rate.settings().bitrate).toBe(6_000_000);
+      const tick = samples(rate);
+      for (const next of expected) {
+        tick(4, { blocked: true, elapsed: 1000 });
+        expect(rate.maxHeight).toBe(next);
+      }
+      tick(11, { elapsed: 1000 });
+      expect(rate.maxHeight).toBe(expected[1]);
+      tick(1, { elapsed: 1000 });
+      expect(rate.maxHeight).toBe(expected[0] === 1080 ? 1080 : 1440);
+      tick(12, { elapsed: 1000 });
+      expect(rate.maxHeight).toBe(1440);
+    },
+  );
+  it("keeps the automatic step across route upgrades and locks balanced", () => {
+    const auto = new DesktopRateControl("auto", false, 3, undefined, 720);
+    expect(auto.maxHeight).toBe(720);
+    expect(auto.settings().bitrate).toBe(10_000_000);
+    for (const relay of [true, false]) {
+      const rate = new DesktopRateControl("balanced", relay);
+      expect(rate.settings().bitrate).toBe(relay ? 4_500_000 : 8_000_000);
+      const tick = samples(rate);
+      tick(80, { blocked: true });
+      expect(rate.maxHeight).toBe(1080);
+      expect(rate.settings()).toMatchObject({ bitrate: 800_000, fps: 20 });
+      tick(200);
+      expect(rate.maxHeight).toBe(1080);
+      expect(rate.settings().bitrate).toBe(12_000_000);
+    }
+  });
 });

@@ -2,7 +2,8 @@ import { z } from "zod";
 import { IdSchema } from "./id.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
 
-export const REMOTE_DESKTOP_VERSIONS = [1, 2] as const;
+export const REMOTE_DESKTOP_VERSIONS = [1, 2, 3] as const;
+export type DesktopVersion = (typeof REMOTE_DESKTOP_VERSIONS)[number];
 
 // A v1 request has no advertisement. Only send extensions after the current
 // Relay and the current Proxy have both advertised the requested version.
@@ -44,7 +45,7 @@ export const REMOTE_DESKTOP_MEDIA_PREFIX = "remote-desktop-v1:";
 export const REMOTE_DESKTOP_INPUT_PREFIX = "remote-desktop-input-v1:";
 export const RemoteDesktopVersions = z.array(z.number().int().min(1).max(65535)).max(16);
 const epoch = z.number().int().positive().safe();
-const quality = z.enum(["auto", "smooth", "hd"]);
+const quality = z.enum(["auto", "hd", "balanced", "smooth"]);
 const symbol = z.number().int().min(1).max(0xffff);
 const username = z
   .string()
@@ -105,6 +106,48 @@ export const RemoteDesktopDirectInputSchema = z
   .refine(validInput);
 const lease = { leaseId: IdSchema };
 const display = z.strictObject({ displayGeneration: epoch, locked: z.boolean(), unicodeInput });
+const displayId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u);
+const dimension = z.number().int().min(2).max(65535);
+const monitor = z.strictObject({
+  id: displayId.refine((id) => id !== "all"),
+  label: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^\P{Cc}+$/u),
+  width: dimension,
+  height: dimension,
+  primary: z.boolean(),
+});
+export type RemoteDesktopDisplay = z.infer<typeof monitor>;
+const layout = { displays: z.array(monitor).max(8), activeDisplayId: displayId };
+function validLayout({
+  displays,
+  activeDisplayId,
+}: {
+  displays: RemoteDesktopDisplay[];
+  activeDisplayId: string;
+}) {
+  const ids = new Set(displays.map((d) => d.id));
+  return (
+    ids.size === displays.length &&
+    displays.filter((d) => d.primary).length === (displays.length ? 1 : 0) &&
+    (activeDisplayId === "all" || ids.has(activeDisplayId))
+  );
+}
+export const RemoteDesktopDisplaysSchema = z.strictObject(layout).refine(validLayout);
+export type RemoteDesktopDisplays = z.infer<typeof RemoteDesktopDisplaysSchema>;
+const grantedDisplay = display
+  .extend({
+    displays: layout.displays.optional(),
+    activeDisplayId: displayId.optional(),
+  })
+  .refine(({ displays, activeDisplayId }) =>
+    displays === undefined
+      ? activeDisplayId === undefined
+      : activeDisplayId !== undefined && validLayout({ displays, activeDisplayId }),
+  );
+
 const source = z.enum(["p2p", "relay"]);
 const count = z.number().int().min(0).safe();
 const receipt = { ...lease, displayGeneration: epoch, source, sequence: epoch };
@@ -150,6 +193,33 @@ export const RemoteDesktopActionSchema = z.discriminatedUnion("kind", [
     ...lease,
     failedPeerId: IdSchema.optional(),
     displayGeneration: epoch.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("background"),
+    ...lease,
+    revision: epoch,
+    immediate: z.literal(true).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("foreground"),
+    ...lease,
+    revision: epoch,
+    continuity: z
+      .strictObject({
+        displayGeneration: epoch,
+        locked: z.boolean(),
+        source,
+        first: epoch,
+        sequence: epoch,
+      })
+      .optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("select_display"),
+    ...lease,
+    displayId,
+    displayGeneration: epoch,
+    grantEpoch: epoch,
   }),
   z.strictObject({ kind: z.literal("display_ack"), ...receipt }),
   z.strictObject({
@@ -199,16 +269,21 @@ export const RemoteDesktopResultSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("authorized"),
+    desktopVersion: z.literal(3).optional(),
     ...lease,
     ...grant,
     utf8: z.boolean(),
     resumable: z.boolean(),
-    display: display.optional(),
+    display: grantedDisplay.optional(),
   }),
   z.strictObject({ kind: z.literal("relay"), streamId: IdSchema, ticket: IdSchema }),
   z.strictObject({ kind: z.literal("ok") }),
 ]);
 export const RemoteDesktopEventSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("held"), revision: epoch }),
+  z
+    .strictObject({ kind: z.literal("displays"), displayGeneration: epoch, ...layout })
+    .refine(validLayout),
   z.strictObject({ kind: z.literal("display"), ...display.shape }),
   z.strictObject({ kind: z.literal("unicode_input"), displayGeneration: epoch, unicodeInput }),
   z.strictObject({
@@ -221,13 +296,19 @@ export const RemoteDesktopEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("closed"), code: RemoteDesktopFailure }),
   z.strictObject({ kind: z.literal("control"), ...grant }),
   z.strictObject({ kind: z.literal("clipboard"), utf8: z.boolean() }),
-  z.strictObject({
-    kind: z.literal("size"),
-    width: epoch,
-    height: epoch,
-    sourceWidth: epoch,
-    sourceHeight: epoch,
-  }),
+  z
+    .strictObject({
+      kind: z.literal("size"),
+      width: epoch,
+      height: epoch,
+      sourceWidth: epoch,
+      sourceHeight: epoch,
+      displayGeneration: epoch.optional(),
+      activeDisplayId: displayId.optional(),
+    })
+    .refine(
+      (size) => (size.displayGeneration === undefined) === (size.activeDisplayId === undefined),
+    ),
 ]);
 export const RemoteDesktopInputAckSchema = z.strictObject({
   scope: PreviewScopeSchema,

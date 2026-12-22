@@ -94,6 +94,21 @@ export class DesktopMedia {
     if (!this.painted) return;
     return this.displayed === this.direct ? "p2p" : "relay";
   }
+  continuous(
+    proof: NonNullable<Extract<RemoteDesktopAction, { kind: "foreground" }>["continuity"]>,
+  ) {
+    const route = this.displayed;
+    return (
+      !!route &&
+      this.displayedSource === proof.source &&
+      !route.blocked &&
+      !route.needsKeyframe &&
+      proof.first === route.acknowledged &&
+      proof.sequence >= proof.first &&
+      proof.sequence <= route.last &&
+      route.last - proof.sequence <= 12
+    );
+  }
   confirm(receipt: Receipt) {
     const route = receipt.source === "p2p" ? this.direct : this.relay;
     if (

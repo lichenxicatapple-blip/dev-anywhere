@@ -43,18 +43,17 @@ export const DESKTOP_SHORTCUTS: readonly DesktopShortcutAction[] = [
   { id: "cmd-c", label: "复制", keys: "⌘ C", group: "editing" },
   { id: "cmd-v", label: "粘贴", keys: "⌘ V", group: "editing" },
   { id: "cmd-a", label: "全选", keys: "⌘ A", group: "editing" },
-  { id: "cmd-w", label: "关闭窗口", keys: "⌘ W", group: "editing" },
+  { id: "cmd-w", label: "关闭窗口", keys: "⌘ W", group: "navigation" },
   { id: "ctrl-cmd-q", label: "锁定屏幕", keys: "⌃ ⌘ Q", group: "system" },
   { id: "cmd-opt-esc", label: "强制退出应用", keys: "⌘ ⌥ Esc", group: "system" },
 ];
 
 const SHORTCUT_GROUPS: ReadonlyArray<{ id: DesktopShortcutAction["group"]; label: string }> = [
   { id: "navigation", label: "窗口与切换" },
-  { id: "editing", label: "常用编辑" },
   { id: "system", label: "系统操作" },
 ];
 
-export const QUALITY_OPTIONS: ReadonlyArray<{
+const legacyQuality: ReadonlyArray<{
   value: RemoteDesktopQuality;
   label: string;
   description: string;
@@ -63,6 +62,16 @@ export const QUALITY_OPTIONS: ReadonlyArray<{
   { value: "auto", label: "均衡", description: "画质与流畅平衡" },
   { value: "smooth", label: "流畅", description: "更省流量" },
 ];
+
+const qualityV3: typeof legacyQuality = [
+  { value: "auto", label: "自动", description: "随网络调节" },
+  legacyQuality[0],
+  { ...legacyQuality[1], value: "balanced" },
+  legacyQuality[2],
+];
+export function desktopQualityOptions(session: RemoteDesktopSession) {
+  return session.desktopVersion === 3 ? qualityV3 : legacyQuality;
+}
 
 function toolbarActionClass(compact = false) {
   return cn(
@@ -74,14 +83,94 @@ function toolbarActionClass(compact = false) {
 const qualityTriggerClass =
   "gap-1 border-transparent bg-transparent px-2 text-xs font-normal text-muted-foreground shadow-none hover:bg-accent hover:text-foreground dark:bg-transparent dark:hover:bg-accent/50";
 
+export function DesktopDisplaySelector({
+  session,
+  compact = false,
+  onRestoreKeyboard,
+  onOpenChange,
+  onMobileSelect,
+}: {
+  session: RemoteDesktopSession;
+  compact?: boolean;
+  onRestoreKeyboard?: (event?: Event) => void;
+  onOpenChange?: (open: boolean) => void;
+  onMobileSelect?: () => void;
+}) {
+  const client = useRemoteDesktopClient();
+  if (session.desktopVersion !== 3 || session.displays.length < 2) return null;
+  const choices = [...session.displays, { id: "all", label: "全部屏幕" }];
+  const disabled =
+    session.locked || session.status !== "streaming" || session.controlMode !== "controlling";
+  const select = (id: string) => {
+    void client?.selectDisplay(id);
+    onMobileSelect?.();
+  };
+  if (onMobileSelect)
+    return (
+      <fieldset className="min-w-0" disabled={disabled}>
+        <legend className="mb-1.5 text-xs font-medium text-muted-foreground">显示器</legend>
+        <div
+          data-slot="remote-desktop-mobile-displays"
+          className="flex gap-1 overflow-x-auto rounded-lg bg-muted p-1"
+        >
+          {choices.map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={session.activeDisplayId === id}
+              className="min-h-11 shrink-0 grow rounded-md px-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm"
+              onClick={() => select(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+    );
+  return (
+    <Select
+      value={session.activeDisplayId}
+      onValueChange={select}
+      disabled={disabled}
+      onOpenChange={onOpenChange}
+    >
+      <SelectTrigger
+        size="sm"
+        aria-label="切换显示器"
+        data-slot="remote-desktop-display-select"
+        className={cn(
+          qualityTriggerClass,
+          compact ? "rounded-full data-[size=sm]:h-7" : "h-8 shrink-0",
+        )}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent
+        position="popper"
+        align={compact ? "center" : "end"}
+        onCloseAutoFocus={onRestoreKeyboard}
+        portalContainer={compact ? document.fullscreenElement : undefined}
+      >
+        {choices.map(({ id, label }) => (
+          <SelectItem key={id} value={id} className="text-xs">
+            {label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
 export function DesktopClipboardSwitch({
   session,
   mobile = false,
   compact = false,
+  onRestoreKeyboard,
 }: {
   session: RemoteDesktopSession;
   mobile?: boolean;
   compact?: boolean;
+  onRestoreKeyboard?: (event?: Event) => void;
 }) {
   const client = useRemoteDesktopClient();
   if (!session.supportsClipboardSync) return null;
@@ -100,7 +189,10 @@ export function DesktopClipboardSwitch({
         session.controlMode !== "controlling" ||
         session.clipboardStarting
       }
-      onClick={() => void client?.setClipboardSync(!session.clipboardSync)}
+      onClick={() => {
+        void client?.setClipboardSync(!session.clipboardSync);
+        onRestoreKeyboard?.();
+      }}
       className={cn(
         "inline-flex shrink-0 items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
         mobile
@@ -144,6 +236,7 @@ interface RemoteDesktopToolbarProps {
   onSendShortcut: (shortcut: DesktopShortcutAction) => void;
 
   onQualityChange: (quality: RemoteDesktopQuality) => void;
+  onRestoreKeyboard: (event?: Event) => void;
   onScaleModeToggle: () => void;
   onToggleFullscreen: () => void;
   onDisconnect: () => void;
@@ -158,6 +251,7 @@ export function RemoteDesktopHeader({
   onSendShortcut,
 
   onQualityChange,
+  onRestoreKeyboard,
   onScaleModeToggle,
   onToggleFullscreen,
   onDisconnect,
@@ -203,8 +297,12 @@ export function RemoteDesktopHeader({
 
           {/* Desktop toolbar actions */}
           <div className="hidden shrink-0 items-center gap-1 md:flex">
-            <RemoteDesktopShortcutsPopover disabled={!canControl} onSendShortcut={onSendShortcut} />
-            <DesktopClipboardSwitch session={session} />
+            <RemoteDesktopShortcutsPopover
+              onRestoreKeyboard={onRestoreKeyboard}
+              disabled={!canControl}
+              onSendShortcut={onSendShortcut}
+            />
+            <DesktopClipboardSwitch onRestoreKeyboard={onRestoreKeyboard} session={session} />
 
             <Tooltip delayDuration={400}>
               <TooltipTrigger asChild>
@@ -227,6 +325,7 @@ export function RemoteDesktopHeader({
               </TooltipContent>
             </Tooltip>
 
+            <DesktopDisplaySelector session={session} onRestoreKeyboard={onRestoreKeyboard} />
             <Select
               value={session.quality}
               onValueChange={(value) => onQualityChange(value as RemoteDesktopQuality)}
@@ -239,8 +338,13 @@ export function RemoteDesktopHeader({
               >
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent position="popper" align="end" className="min-w-52">
-                {QUALITY_OPTIONS.map((opt) => (
+              <SelectContent
+                onCloseAutoFocus={onRestoreKeyboard}
+                position="popper"
+                align="end"
+                className="min-w-52"
+              >
+                {desktopQualityOptions(session).map((opt) => (
                   <SelectItem
                     key={opt.value}
                     value={opt.value}
@@ -303,6 +407,7 @@ export function RemoteDesktopFullscreenBar({
   onSendShortcut,
 
   onQualityChange,
+  onRestoreKeyboard,
   onScaleModeToggle,
   onExitFullscreen,
   onDisconnect,
@@ -315,6 +420,7 @@ export function RemoteDesktopFullscreenBar({
   onSendShortcut: (shortcut: DesktopShortcutAction) => void;
 
   onQualityChange: (quality: RemoteDesktopQuality) => void;
+  onRestoreKeyboard: (event?: Event) => void;
   onScaleModeToggle: () => void;
   onExitFullscreen: () => void;
   onDisconnect: () => void;
@@ -335,12 +441,13 @@ export function RemoteDesktopFullscreenBar({
       aria-label="全屏远程桌面工具栏"
     >
       <RemoteDesktopShortcutsPopover
+        onRestoreKeyboard={onRestoreKeyboard}
         disabled={!canControl}
         compact
         onOpenChange={onPopoverOpenChange}
         onSendShortcut={onSendShortcut}
       />
-      <DesktopClipboardSwitch session={session} compact />
+      <DesktopClipboardSwitch onRestoreKeyboard={onRestoreKeyboard} session={session} compact />
 
       <Button
         type="button"
@@ -352,6 +459,12 @@ export function RemoteDesktopFullscreenBar({
         <span className="tabular-nums">{session.scaleMode === "fit" ? "适应" : "1:1"}</span>
       </Button>
 
+      <DesktopDisplaySelector
+        session={session}
+        compact
+        onRestoreKeyboard={onRestoreKeyboard}
+        onOpenChange={onPopoverOpenChange}
+      />
       <Select
         value={session.quality}
         onValueChange={(value) => onQualityChange(value as RemoteDesktopQuality)}
@@ -364,8 +477,14 @@ export function RemoteDesktopFullscreenBar({
         >
           <SelectValue />
         </SelectTrigger>
-        <SelectContent position="popper" align="center" className="min-w-52">
-          {QUALITY_OPTIONS.map((opt) => (
+        <SelectContent
+          onCloseAutoFocus={onRestoreKeyboard}
+          portalContainer={document.fullscreenElement}
+          position="popper"
+          align="center"
+          className="min-w-52"
+        >
+          {desktopQualityOptions(session).map((opt) => (
             <SelectItem
               key={opt.value}
               value={opt.value}
@@ -392,7 +511,10 @@ export function RemoteDesktopFullscreenBar({
             )}
             aria-label={pinned ? "取消固定工具栏" : "固定工具栏"}
             aria-pressed={pinned}
-            onClick={() => onPinnedChange(!pinned)}
+            onClick={() => {
+              onPinnedChange(!pinned);
+              onRestoreKeyboard();
+            }}
             data-slot="remote-desktop-fullscreen-pin"
           >
             {pinned ? (
@@ -444,11 +566,13 @@ export function RemoteDesktopFullscreenBar({
 function RemoteDesktopShortcutsPopover({
   disabled,
   compact = false,
+  onRestoreKeyboard,
   onOpenChange,
   onSendShortcut,
 }: {
   disabled: boolean;
   compact?: boolean;
+  onRestoreKeyboard?: (event?: Event) => void;
   onOpenChange?: (open: boolean) => void;
   onSendShortcut: (shortcut: DesktopShortcutAction) => void;
 }) {
@@ -475,6 +599,8 @@ function RemoteDesktopShortcutsPopover({
         </Button>
       </PopoverTrigger>
       <PopoverContent
+        onCloseAutoFocus={onRestoreKeyboard}
+        portalContainer={compact ? document.fullscreenElement : undefined}
         align="end"
         sideOffset={8}
         className="w-72 p-2"

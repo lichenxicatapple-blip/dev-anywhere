@@ -24,6 +24,8 @@ const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = 
   flags: {
     unicodeInput: "ready" as RemoteDesktopUnicodeInput,
     v2: false,
+    v3: false,
+    multi: false,
     mobile: false,
     landscape: false,
     utf8: true,
@@ -59,6 +61,9 @@ vi.mock("@/services/remote-desktop-stream", () => ({
       reconnecting.mockImplementation(options.reconnecting);
     }
     start() {}
+    continuity() {
+      return { first: 2, sequence: 3, source: "p2p" };
+    }
     close() {
       stop();
     }
@@ -70,6 +75,10 @@ vi.mock("@/hooks/use-media-query", () => ({
       ? flags.landscape
       : !flags.mobile && query === "(min-width: 768px)",
 }));
+const panels = [
+  { id: "42", label: "显示器 1", width: 1920, height: 1080, primary: true },
+  { id: "7", label: "显示器 2", width: 1440, height: 900, primary: false },
+];
 const scope = { proxyId: "mac", bindingId: "bound" };
 const grant = {
   kind: "authorized",
@@ -80,16 +89,21 @@ const grant = {
   resumable: false,
 } as const;
 function page(sidebar = false) {
-  return render(
+  const tree = (live: boolean, bindingId = scope.bindingId) => (
     <MemoryRouter initialEntries={["/remote-desktop?state=p2p"]}>
       <TooltipProvider>
-        <RemoteDesktopBinding scope={scope}>
+        <RemoteDesktopBinding scope={{ ...scope, bindingId }}>
           {sidebar ? <RemoteDesktopSection /> : null}
-          <RemoteDesktopPage />
+          {live ? <RemoteDesktopPage /> : null}
         </RemoteDesktopBinding>
       </TooltipProvider>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  const view = render(tree(true));
+  return {
+    ...view,
+    route: (live: boolean, bindingId?: string) => view.rerender(tree(live, bindingId)),
+  };
 }
 const slot = (name: string) =>
   document.querySelector<HTMLElement>(`[data-slot="remote-desktop-${name}"]`)!;
@@ -141,7 +155,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   flags.unicodeInput = "ready";
   localStorage.removeItem(preference);
-  flags.v2 = false;
+  flags.v2 = flags.v3 = flags.multi = false;
   flags.mobile = false;
   flags.landscape = false;
   flags.utf8 = true;
@@ -151,17 +165,23 @@ beforeEach(() => {
   useRemoteDesktopStore.setState({ byProxyId: {} });
   request.mockReset().mockImplementation(async (action) => {
     if (action.kind === "probe") return { kind: "probe", username: "testuser", state: "ready" };
-    if (action.kind === "resume" || action.kind === "auth")
+    if (action.kind === "resume" || action.kind === "auth" || action.kind === "foreground")
       return {
         ...grant,
+        grantEpoch: action.kind === "foreground" ? 3 : 1,
         utf8: flags.utf8,
         resumable: flags.resumable,
-        ...(flags.v2
+        ...(flags.v3 ? { desktopVersion: 3 as const } : {}),
+        ...(flags.v2 || flags.v3
           ? {
               display: {
-                displayGeneration: action.kind === "resume" ? 2 : 1,
+                displayGeneration:
+                  action.kind === "resume" || (action.kind === "foreground" && !action.continuity)
+                    ? 2
+                    : 1,
                 locked: false,
                 unicodeInput: flags.unicodeInput,
+                ...(flags.multi ? { displays: panels, activeDisplayId: "42" } : {}),
               },
             }
           : {}),
@@ -172,6 +192,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.removeItem(preference);
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   expect(handlers.size).toBe(0);
 });
@@ -215,6 +236,183 @@ describe("remote desktop page", () => {
     },
   );
 
+  it.each([false, true])(
+    "offers four qualities only after the final v3 grant (mobile=%s)",
+    async (mobile) => {
+      flags.v3 = flags.resumable = true;
+      flags.mobile = mobile;
+      await login();
+      expect(commands.find((c) => c.kind === "auth")).toMatchObject({ quality: "auto" });
+      if (mobile) {
+        fireEvent.click(slot("mobile-more-trigger"));
+        const group = slot("mobile-quality");
+        expect(group).toHaveClass("grid-cols-4");
+        const choices = within(group).getAllByRole("button");
+        expect(choices.map((b) => b.textContent)).toEqual(["自动", "高清", "均衡", "流畅"]);
+        fireEvent.click(choices[2]);
+      } else {
+        expect(slot("quality-select")).toHaveTextContent("自动");
+        fireEvent.click(slot("quality-select"));
+        const choices = await screen.findAllByRole("option");
+        expect(choices.map((o) => o.textContent)).toEqual([
+          "自动随网络调节",
+          "高清画面最清晰",
+          "均衡画质与流畅平衡",
+          "流畅更省流量",
+        ]);
+        fireEvent.click(choices[2]);
+      }
+      expect(commands.at(-1)).toEqual({ kind: "quality", leaseId: "one", quality: "balanced" });
+    },
+  );
+  it("distinguishes transient refusals, blur and authoritative control revocation", async () => {
+    flags.v2 = true;
+    await login();
+    request.mockResolvedValueOnce({ kind: "error", code: "forbidden" });
+    fireEvent.keyDown(slot("keyboard-proxy"), { key: "a", code: "KeyA" });
+    request.mockResolvedValueOnce({ kind: "error", code: "timeout" });
+    await act(async () => fireEvent(window, new Event("blur")));
+    expect(warn).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(inputs().filter((i) => i.kind === "release")).toHaveLength(2);
+    emit({ kind: "control", controller: false, grantEpoch: 2 });
+    emit({ kind: "control", controller: false, grantEpoch: 2 });
+    expect(toast.info).toHaveBeenCalledExactlyOnceWith("桌面控制权已变更");
+  });
+  it("reports uncertain user input once without blaming a control change or replaying it", async () => {
+    flags.v3 = flags.resumable = true;
+    await login();
+    request.mockResolvedValueOnce({ kind: "error", code: "timeout" });
+    await act(async () => fireEvent.keyDown(slot("keyboard-proxy"), { key: "a", code: "KeyA" }));
+    expect(warn).toHaveBeenCalledExactlyOnceWith("未能确认输入，请检查远程画面");
+    expect(inputs().filter((i) => i.kind === "key")).toHaveLength(1);
+    expect(toast.info).not.toHaveBeenCalled();
+  });
+  it("parks one v3 surface and restores sync only after foreground proof, never showing auth", async () => {
+    flags.v3 = flags.resumable = true;
+    localStorage.setItem(preference, "1");
+    await login();
+    await waitFor(() => expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "true"));
+    const canvas = slot("canvas");
+    visibilityChange("hidden");
+    expect(canvas.style.visibility).toBe("hidden");
+    expect(slot("canvas")).toBeNull();
+    expect(stop).not.toHaveBeenCalled();
+    expect(commands.at(-1)).toMatchObject({ kind: "background", revision: 1 });
+    emit({ kind: "control", controller: false, grantEpoch: 2 });
+    expect(toast.info).not.toHaveBeenCalled();
+    visibilityChange("visible");
+    expect(slot("password-input")).toBeNull();
+    expect(slot("reconnecting-overlay")).toBeNull();
+    expect(slot("canvas")).toBe(canvas);
+    expect(canvas.style.visibility).toBe("hidden");
+    await waitFor(() => expect(slot("page").dataset.status).toBe("streaming"));
+    expect(canvas.style.visibility).toBe("");
+    expect(document.activeElement).toBe(slot("keyboard-proxy"));
+    expect(syncs().at(-1)).toMatchObject({ enabled: true, grantEpoch: 3 });
+    expect(commands).toContainEqual(
+      expect.objectContaining({
+        kind: "foreground",
+        revision: 2,
+        continuity: { source: "p2p", displayGeneration: 1, locked: false, first: 2, sequence: 3 },
+      }),
+    );
+    expect(stop).not.toHaveBeenCalled();
+  });
+  it("keeps the bound media element across route unmounts and handles pagehide away from the desktop", async () => {
+    flags.v3 = flags.resumable = true;
+    const view = page(true);
+    await submitLogin();
+    const canvas = slot("canvas");
+    view.route(false);
+    expect(slot("page")).toBeNull();
+    expect(canvas.isConnected).toBe(true);
+    expect(canvas.closest('[aria-hidden="true"]')).toBeTruthy();
+    expect(canvas.style.visibility).toBe("hidden");
+    expect(commands.at(-1)).toMatchObject({ kind: "background", revision: 1 });
+    expect(stop).not.toHaveBeenCalled();
+    view.route(true);
+    await waitFor(() => expect(slot("page").dataset.status).toBe("streaming"));
+    expect(slot("canvas")).toBe(canvas);
+    view.route(false);
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    expect(commands.at(-1)).toMatchObject({ kind: "background", immediate: true, revision: 4 });
+    expect(stop).toHaveBeenCalledOnce();
+    expect(syncs()).toHaveLength(0);
+    view.unmount();
+    expect(canvas.isConnected).toBe(false);
+  });
+  it("seals a superseded foreground proof before revealing pixels or restoring input", async () => {
+    flags.v3 = flags.resumable = true;
+    await login();
+    const canvas = slot("canvas");
+    visibilityChange("hidden");
+    let resolve!: (value: RemoteDesktopResult) => void;
+    request.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    visibilityChange("visible");
+    await waitFor(() => expect(commands.at(-1)?.kind).toBe("foreground"));
+    visibilityChange("hidden");
+    const late = {
+      ...grant,
+      grantEpoch: 3,
+      desktopVersion: 3,
+      resumable: true,
+      display: { displayGeneration: 1, locked: false, unicodeInput: "ready" },
+    } as const;
+    await act(async () => resolve(late));
+    emit({ kind: "control", controller: true, grantEpoch: 3 });
+    expect(slot("page").dataset.status).toBe("paused");
+    expect(canvas.style.visibility).toBe("hidden");
+    expect(slot("keyboard-proxy")).toBeNull();
+    visibilityChange("visible");
+    await waitFor(() => expect(slot("page").dataset.status).toBe("streaming"));
+    expect(
+      commands.filter((action) => action.kind === "foreground").map((a) => a.revision),
+    ).toEqual([2, 4]);
+    expect(slot("canvas")).toBe(canvas);
+    expect(warn).not.toHaveBeenCalled();
+  });
+  it.each(["freeze", "pagehide", "held", "lock"])(
+    "clears a parked v3 stream on %s, hides old paints and delays the cold overlay",
+    async (cause) => {
+      flags.v3 = flags.resumable = true;
+      await login();
+      const late = paint.getMockImplementation()!;
+      visibilityChange("hidden");
+      if (cause === "held") emit({ kind: "held", revision: 1 });
+      else if (cause === "lock")
+        emit({ kind: "display", displayGeneration: 2, locked: true, unicodeInput: "unavailable" });
+      else if (cause === "freeze") act(() => document.dispatchEvent(new Event("freeze")));
+      else act(() => window.dispatchEvent(new Event("pagehide")));
+      expect(stop).toHaveBeenCalledOnce();
+      if (cause === "pagehide")
+        expect(commands.at(-1)).toMatchObject({ kind: "background", revision: 2, immediate: true });
+      vi.useFakeTimers();
+      try {
+        visibilityChange("visible");
+        act(() => late());
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(299);
+        });
+        expect(slot("password-input")).toBeNull();
+        expect(slot("reconnecting-overlay")).toBeNull();
+        expect(slot("canvas").style.visibility).toBe("hidden");
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1);
+        });
+        expect(slot("reconnecting-overlay")).toBeTruthy();
+        act(() => paint());
+        expect(slot("canvas").style.visibility).toBe("");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
   it("keeps the header, sidebar and fullscreen toolbar free of transport details across routes", async () => {
     page(true);
     await submitLogin();
@@ -288,6 +486,192 @@ describe("remote desktop page", () => {
     expect(within(slot("row")).getByRole("status")).toHaveAccessibleName("远程桌面状态：已连接");
   });
 
+  it.each(["expired", "disconnected"] as const)(
+    "retains the waiting entry after a background %s, until explicit disconnect",
+    async (code) => {
+      flags.v3 = flags.multi = flags.resumable = true;
+      const view = page(true);
+      await submitLogin();
+      view.route(false);
+      emit({ kind: "closed", code });
+      expect(stop).toHaveBeenCalledOnce();
+      expect(slot("row-select")).toHaveTextContent("等待验证");
+      expect(useRemoteDesktopStore.getState().byProxyId.mac).toMatchObject({
+        status: "auth",
+        username: "testuser",
+        authError: expect.stringMatching(/重新验证/),
+        displays: [],
+        activeDisplayId: "all",
+        locked: false,
+        sourceResolution: null,
+        controlMode: "view_only",
+        clipboardSync: false,
+        supportsClipboardSync: false,
+      });
+      view.route(true);
+      await waitFor(() => expect(slot("auth-error")).toHaveTextContent("重新验证"));
+      view.route(false);
+      fireEvent.keyDown(slot("row-menu-trigger"), { key: "Enter" });
+      fireEvent.click(await screen.findByText("断开连接"));
+      expect(slot("row")).toBeNull();
+      expect(useRemoteDesktopStore.getState().byProxyId).toEqual({});
+    },
+  );
+  it("retires the old binding in the background without deleting the row or creating rows for idle bindings", async () => {
+    flags.v3 = flags.multi = flags.resumable = true;
+    const view = page(true);
+    await submitLogin();
+    const canvas = slot("canvas");
+    view.route(false);
+    view.route(false, "rebound");
+    expect(commands.filter((a) => a.kind === "disconnect")).toEqual([
+      { kind: "disconnect", leaseId: "one" },
+    ]);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(canvas.isConnected).toBe(false);
+    expect(slot("row-select")).toHaveTextContent("等待验证");
+    expect(useRemoteDesktopStore.getState().byProxyId.mac).toMatchObject({
+      status: "auth",
+      displays: [],
+      clipboardSync: false,
+      username: "testuser",
+    });
+    act(() => useRemoteDesktopStore.getState().disconnect("mac"));
+    view.route(false, "empty");
+    expect(useRemoteDesktopStore.getState().byProxyId).toEqual({});
+    act(() => {
+      useRemoteDesktopStore.getState().open("mac");
+      useRemoteDesktopStore.getState().update("mac", { status: "idle" });
+    });
+    view.route(false, "other");
+    expect(useRemoteDesktopStore.getState().byProxyId.mac?.status).toBe("idle");
+    expect(slot("row")).toBeNull();
+  });
+  it("keeps an expired background desktop addressable when its local holding deadline passes", async () => {
+    flags.v3 = flags.resumable = true;
+    const view = page(true);
+    await submitLogin();
+    vi.useFakeTimers();
+    try {
+      view.route(false);
+      await act(async () => vi.advanceTimersByTimeAsync(17 * 60_000));
+      expect(commands.at(-1)).toMatchObject({ kind: "disconnect", leaseId: "one" });
+      expect(slot("row")).toHaveAttribute("data-status", "auth");
+      expect(useRemoteDesktopStore.getState().byProxyId.mac?.authError).toContain("登录已过期");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["header", "fullscreen", "mobile"])(
+    "exposes only identified displays to the v3 controller in %s",
+    async (surface) => {
+      flags.v3 = flags.multi = true;
+      flags.mobile = surface === "mobile";
+      await login();
+      if (flags.mobile) {
+        fireEvent.click(slot("mobile-more-trigger"));
+        const choices = within(slot("mobile-displays")).getAllByRole("button");
+        expect(choices.map((b) => b.textContent)).toEqual(["显示器 1", "显示器 2", "全部屏幕"]);
+        expect(choices[0]).toHaveAttribute("aria-pressed", "true");
+        fireEvent.click(choices[1]);
+      } else {
+        if (surface === "fullscreen") fireEvent.click(slot("fullscreen-trigger"));
+        expect(slot("display-select")).toHaveTextContent("显示器 1");
+        fireEvent.click(slot("display-select"));
+        const options = await screen.findAllByRole("option");
+        expect(options.map((o) => o.textContent)).toEqual(["显示器 1", "显示器 2", "全部屏幕"]);
+        fireEvent.click(options[surface === "fullscreen" ? 2 : 1]);
+      }
+      const displayId = surface === "fullscreen" ? "all" : "7";
+      expect(commands).toContainEqual({
+        kind: "select_display",
+        leaseId: "one",
+        grantEpoch: 1,
+        displayGeneration: 1,
+        displayId,
+      });
+      const session = () => useRemoteDesktopStore.getState().byProxyId.mac!;
+      expect(session().activeDisplayId).toBe("42");
+      const canvas = slot("canvas");
+      emit({ kind: "display", locked: false, displayGeneration: 2, unicodeInput: "ready" });
+      expect(canvas.style.visibility).toBe("hidden");
+      expect(slot("reconnecting-overlay")).toBeNull();
+      if (flags.mobile) {
+        expect(slot("keyboard-trigger")).toBeNull();
+        fireEvent.keyDown(slot("keyboard-proxy"), { key: "Enter" });
+        expect(inputs().some((input) => input.kind === "key")).toBe(false);
+      } else expect(slot("keyboard-proxy")).toBeNull();
+      expect(stop).toHaveBeenCalledOnce();
+      emit({
+        kind: "displays",
+        displayGeneration: 2,
+        displays: panels,
+        activeDisplayId: displayId,
+      });
+      emit({ kind: "displays", displayGeneration: 1, displays: panels, activeDisplayId: "42" });
+      emit({
+        kind: "size",
+        displayGeneration: 1,
+        activeDisplayId: "42",
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        width: 1280,
+        height: 720,
+      });
+      expect(session().activeDisplayId).toBe(displayId);
+      expect(session().sourceResolution?.width).not.toBe(1920);
+      act(() => paint());
+      if (!flags.mobile) {
+        expect(slot("display-select")).toHaveTextContent(
+          displayId === "all" ? "全部屏幕" : "显示器 2",
+        );
+        emit({ kind: "control", controller: false, grantEpoch: 2 });
+        expect(slot("display-select")).toBeDisabled();
+      }
+      emit({ kind: "display", locked: false, displayGeneration: 3, unicodeInput: "ready" });
+      emit({ kind: "displays", displayGeneration: 3, displays: [], activeDisplayId: "all" });
+      act(() => paint());
+      expect(slot("display-select")).toBeNull();
+      if (flags.mobile) {
+        fireEvent.click(slot("mobile-more-trigger"));
+        expect(slot("mobile-displays")).toBeNull();
+      }
+    },
+  );
+  it.each([1, 2, 3])(
+    "hides display controls until an eligible v3 list exists (v%s)",
+    async (version) => {
+      flags.v2 = version === 2;
+      flags.v3 = version === 3;
+      await login();
+      expect(slot("display-select")).toBeNull();
+      emit({ kind: "displays", displayGeneration: 1, displays: panels, activeDisplayId: "42" });
+      if (version !== 3) return expect(slot("display-select")).toBeNull();
+      expect(slot("display-select")).toBeEnabled();
+      emit({ kind: "display", locked: true, displayGeneration: 2, unicodeInput: "unavailable" });
+      act(() => paint());
+      expect(slot("display-select")).toBeDisabled();
+    },
+  );
+  it.each([false, true])(
+    "keeps all ten shortcuts on phones and only seven in the PC menu (mobile=%s)",
+    async (mobile) => {
+      flags.mobile = mobile;
+      await login();
+      fireEvent.click(slot(mobile ? "mobile-shortcuts-trigger" : "shortcuts-trigger"));
+      const shortcuts = within(slot(mobile ? "mobile-shortcuts-sheet" : "shortcuts-popover"));
+      const expectKeys = ["⌘ Tab", "⌘ Space", "⌃ ↑", "Esc", "⌘ W", "⌃ ⌘ Q", "⌘ ⌥ Esc"];
+      for (const key of expectKeys) expect(shortcuts.getByText(key)).toBeTruthy();
+      for (const key of ["⌘ C", "⌘ V", "⌘ A"])
+        expect(Boolean(shortcuts.queryByText(key))).toBe(mobile);
+      if (!mobile) expect(shortcuts.queryByText("常用编辑")).toBeNull();
+      if (mobile) {
+        fireEvent.click(shortcuts.getByText("⌘ C"));
+        expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe7, 99] });
+      }
+    },
+  );
   it("keeps the clipboard switch accessible in both desktop toolbars", async () => {
     flags.v2 = true;
     await login();
@@ -499,14 +883,17 @@ describe("remote desktop page", () => {
         shiftKey: shifted,
       };
       expect(fireEvent.keyDown(proxy, event)).toBe(false);
-      expect(inputs()).toEqual(
-        [...modifiers.map((key) => symbols.get(key)), event.key.charCodeAt(0)].map((keysym) => ({
+      const downs = [...modifiers.map((key) => symbols.get(key)), event.key.charCodeAt(0)].map(
+        (keysym) => ({
           kind: "key",
           keysym,
           down: true,
-        })),
+        }),
       );
+      const up = { kind: "key", keysym: event.key.charCodeAt(0), down: false };
+      expect(inputs()).toEqual(event.metaKey ? [...downs, up] : downs);
       fireEvent.keyUp(proxy, event);
+      expect(inputs()).toEqual([...downs, up]);
       expect(inputs().at(-1)).toEqual({
         kind: "key",
         keysym: event.key.charCodeAt(0),
@@ -514,6 +901,212 @@ describe("remote desktop page", () => {
       });
     },
   );
+  it("resolves physical Command chords under an IME and pairs missing macOS keyups", async () => {
+    await login();
+    const proxy = slot("keyboard-proxy");
+    const shortcut = { key: "Process", keyCode: 229, metaKey: true, isComposing: true };
+    fireEvent.compositionStart(proxy);
+    expect(fireEvent.keyDown(proxy, { ...shortcut, code: "KeyA" })).toBe(true);
+    fireEvent.compositionEnd(proxy, { data: "" });
+    expect(inputs()).toHaveLength(0);
+    for (const code of [
+      "KeyA",
+      "KeyC",
+      "KeyF",
+      "KeyS",
+      "KeyZ",
+      "KeyX",
+      "KeyK",
+      "KeyP",
+      "Digit1",
+      "BracketLeft",
+      "F5",
+    ]) {
+      expect(fireEvent.keyDown(proxy, { ...shortcut, code })).toBe(false);
+    }
+    fireEvent.keyUp(proxy, { key: "a", code: "KeyA", metaKey: true });
+    fireEvent.keyUp(proxy, { key: "Meta", code: "MetaRight" });
+    const key = (keysym: number, down: boolean) => ({ kind: "key", keysym, down });
+    expect(inputs()).toEqual([
+      key(0xffe7, true),
+      ...[97, 99, 102, 115, 122, 120, 107, 112, 49, 91, 0xffc2].flatMap((symbol) => [
+        key(symbol, true),
+        key(symbol, false),
+      ]),
+      key(0xffe7, false),
+    ]);
+  });
+  it("reconciles missing modifiers without intercepting AltGraph or an active composition", async () => {
+    await login();
+    const proxy = slot("keyboard-proxy");
+    expect(fireEvent.keyDown(proxy, { key: "Process", code: "KeyF", keyCode: 229 })).toBe(true);
+    expect(
+      fireEvent.keyDown(proxy, { key: "AltGraph", code: "AltRight", ctrlKey: true, altKey: true }),
+    ).toBe(true);
+    expect(
+      fireEvent.keyDown(proxy, {
+        key: "。",
+        code: "Period",
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: true,
+      }),
+    ).toBe(false);
+    fireEvent.keyUp(proxy, { key: "Process", code: "Period" });
+    fireEvent.keyDown(proxy, { key: "a", code: "KeyA" });
+    expect(inputs()).toEqual([
+      ...[0xffe3, 0xffe9, 0xffe1, 62].map((keysym) => ({ kind: "key", keysym, down: true })),
+      ...[62, 0xffe3, 0xffe9, 0xffe1].map((keysym) => ({ kind: "key", keysym, down: false })),
+      { kind: "key", keysym: 97, down: true },
+    ]);
+  });
+  it("restores Command after native paste even while the user holds it down", async () => {
+    flags.v2 = true;
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    await login();
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    const proxy = slot("keyboard-proxy");
+    fireEvent.keyDown(proxy, { key: "Meta", code: "MetaLeft", metaKey: true });
+    expect(
+      fireEvent.keyDown(proxy, { key: "Process", keyCode: 229, code: "KeyV", metaKey: true }),
+    ).toBe(true);
+    paste(proxy, "local");
+    fireEvent.keyDown(proxy, { key: "Process", keyCode: 229, code: "KeyA", metaKey: true });
+    fireEvent.keyUp(proxy, { key: "Meta", code: "MetaLeft" });
+    expect(inputs().slice(-5)).toEqual([
+      { kind: "text", text: "local", clipboard: true, syncId: 1 },
+      { kind: "key", keysym: 0xffe7, down: true },
+      { kind: "key", keysym: 97, down: true },
+      { kind: "key", keysym: 97, down: false },
+      { kind: "key", keysym: 0xffe7, down: false },
+    ]);
+  });
+  it("returns focus after toolbar actions and menus but respects an independent local editor", async () => {
+    flags.v2 = true;
+    await login();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const proxy = slot("keyboard-proxy");
+    expect(document.activeElement).toBe(proxy);
+    for (const name of [
+      "scale-toggle",
+      "clipboard-sync",
+      "fullscreen-trigger",
+      "fullscreen-pin",
+      "exit-fullscreen",
+    ]) {
+      const button = slot(name);
+      act(() => button.focus());
+      await act(async () => fireEvent.click(button));
+      expect(document.activeElement).toBe(proxy);
+    }
+    act(() => slot("quality-select").focus());
+    fireEvent.click(slot("quality-select"));
+    fireEvent.click((await screen.findAllByRole("option"))[0]);
+    await waitFor(() => expect(document.activeElement).toBe(proxy));
+    act(() => slot("shortcuts-trigger").focus());
+    fireEvent.click(slot("shortcuts-trigger"));
+    fireEvent.click(slot("shortcut-cmd-tab"));
+    await waitFor(() => expect(document.activeElement).toBe(proxy));
+    const editor = document.createElement("input");
+    document.body.append(editor);
+    try {
+      act(() => editor.focus());
+      act(() => reconnecting());
+      act(() => paint());
+      expect(document.activeElement).toBe(editor);
+    } finally {
+      editor.remove();
+    }
+  });
+
+  describe("native Keyboard Lock", () => {
+    const lock = vi.fn<(codes: string[]) => Promise<void>>();
+    const unlock = vi.fn();
+    let element: Element | null;
+    beforeEach(() => {
+      element = null;
+      lock.mockReset().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "keyboard", { configurable: true, value: { lock, unlock } });
+      Object.defineProperty(document, "fullscreenElement", {
+        configurable: true,
+        get: () => element,
+      });
+    });
+    afterEach(() => {
+      Reflect.deleteProperty(navigator, "keyboard");
+      Reflect.deleteProperty(document, "fullscreenElement");
+    });
+    async function enter() {
+      await login();
+      fireEvent.click(slot("fullscreen-trigger"));
+      expect(lock).not.toHaveBeenCalled();
+      element = slot("page");
+      await act(async () => fireEvent(document, new Event("fullscreenchange")));
+      expect(lock).toHaveBeenCalledWith(["KeyW", "KeyT", "KeyN", "KeyR", "KeyL", "Escape"]);
+    }
+    it("forwards Escape only after native lock and releases on blur, exit and control revocation", async () => {
+      await enter();
+      const proxy = slot("keyboard-proxy");
+      fireEvent.keyDown(proxy, { key: "Escape", code: "Escape" });
+      fireEvent.keyUp(proxy, { key: "Escape", code: "Escape" });
+      expect(inputs()).toEqual([
+        { kind: "key", keysym: 0xff1b, down: true },
+        { kind: "key", keysym: 0xff1b, down: false },
+      ]);
+      expect(slot("fullscreen-bar")).toBeTruthy();
+      fireEvent(window, new Event("blur"));
+      expect(unlock).toHaveBeenCalledTimes(1);
+      await act(async () => fireEvent(window, new Event("focus")));
+      expect(lock).toHaveBeenCalledTimes(2);
+      element = null;
+      fireEvent(document, new Event("fullscreenchange"));
+      expect(unlock).toHaveBeenCalledTimes(2);
+      expect(slot("fullscreen-bar")).toBeNull();
+      element = slot("page");
+      fireEvent.click(slot("fullscreen-trigger"));
+      expect(lock).toHaveBeenCalledTimes(3);
+      emit({ kind: "control", controller: false, grantEpoch: 2 });
+      expect(unlock).toHaveBeenCalledTimes(3);
+      expect(slot("keyboard-proxy")).toBeNull();
+    });
+    it("keeps native menus in the fullscreen tree and stops locking on hide", async () => {
+      flags.v3 = flags.resumable = true;
+      await enter();
+      fireEvent.click(slot("shortcuts-trigger"));
+      expect(slot("page")).toContainElement(slot("shortcuts-popover"));
+      fireEvent.click(slot("shortcut-cmd-tab"));
+      await waitFor(() => expect(document.activeElement).toBe(slot("keyboard-proxy")));
+      unlock.mockClear();
+      visibilityChange("hidden");
+      expect(unlock).toHaveBeenCalledOnce();
+    });
+    it.each(["denied", "unsupported", "late"])(
+      "preserves the fullscreen exit fallback when lock is %s",
+      async (mode) => {
+        let settle = () => {};
+        lock.mockImplementation(() => {
+          if (mode === "unsupported") throw new Error("unavailable");
+          if (mode === "denied") return Promise.reject(new Error("denied"));
+          return new Promise<void>((resolve) => {
+            settle = resolve;
+          });
+        });
+        await enter();
+        fireEvent.keyDown(slot("keyboard-proxy"), { key: "Escape", code: "Escape" });
+        await act(async () => settle());
+        expect(slot("fullscreen-bar")).toBeNull();
+        expect(inputs()).toHaveLength(0);
+        if (mode === "late") expect(unlock).toHaveBeenCalledOnce();
+      },
+    );
+  });
   it("keeps Mac Command-C/V on the remote machine until the user explicitly enables sync", async () => {
     flags.v2 = true;
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
@@ -579,32 +1172,55 @@ describe("remote desktop page", () => {
   it("uses the real setup response, rechecks and never activates a query preset", async () => {
     request.mockResolvedValueOnce({ kind: "probe", state: "missing_tools", username: "dev" });
     page();
-    expect(await screen.findByText("xcode-select --install")).toBeTruthy();
+    expect(await screen.findByText("xcode-select --install", { selector: "pre" })).toBeTruthy();
+    expect(slot("setup")).toHaveTextContent("请在开发机终端执行：");
     expect(slot("setup")).not.toHaveTextContent("辅助功能");
     expect(slot("setup-back")).toBeNull();
     fireEvent.click(slot("recheck"));
+    expect(slot("recheck")).toBeDisabled();
+    expect(slot("recheck")).toHaveTextContent("正在检测...");
     await screen.findByPlaceholderText("输入登录密码");
+    expect(toast.success).toHaveBeenCalledWith("已检测到屏幕共享服务就绪");
     expect(commands.map((c) => c.kind)).toEqual(["probe", "probe"]);
     fireEvent.click(slot("open-guide"));
-    expect(slot("setup")).toHaveTextContent(
-      "如需直接输入中文，连入后按提示开启 隐私与安全性 → 辅助功能",
-    );
-    expect(slot("setup-back")).toBeTruthy();
+    const guide = within(slot("setup"));
+    expect(guide.getByRole("heading")).toHaveTextContent("开发机未开启屏幕共享");
+    const steps = within(guide.getByRole("list")).getAllByRole("listitem");
+    expect(steps).toHaveLength(2);
+    expect(steps[0]).toHaveTextContent(/打开\s*系统设置\s*通用\s*共享/);
+    expect(steps[0].querySelectorAll('svg[aria-hidden="true"]')).toHaveLength(2);
+    expect(steps[1]).toHaveTextContent("开启 屏幕共享，并允许账户 testuser 访问");
+    expect(steps[1].querySelector("code")).toHaveTextContent("testuser");
+    expect(slot("setup")).not.toHaveTextContent("辅助功能");
+    expect(slot("setup-back")).toHaveTextContent("返回登录");
     fireEvent.click(slot("setup-back"));
     expect(slot("auth-submit")).toBeTruthy();
     expect(request).toHaveBeenCalledTimes(2);
   });
-  it.each(["insecure", "setup_required", "platform_unsupported", "transport"] as const)(
-    "never invites a password submission after a %s probe failure",
-    async (code) => {
-      request.mockResolvedValueOnce({ kind: "error", code });
-      page();
-      await waitFor(() => expect(slot("recheck")).toBeTruthy());
-      expect(slot("setup-back")).toBeNull();
-      expect(slot("password-input")).toBeNull();
-      expect(commands).toEqual([{ kind: "probe" }]);
-    },
-  );
+  it.each([
+    "insecure",
+    "setup_required",
+    "platform_unsupported",
+    "unsupported",
+    "unsupported_server",
+    "compile_failed",
+    "transport",
+  ] as const)("never invites a password submission after a %s probe failure", async (code) => {
+    request.mockResolvedValueOnce({ kind: "error", code });
+    page();
+    await waitFor(() => expect(slot("recheck")).toBeTruthy());
+    expect(slot("setup-back")).toBeNull();
+    expect(slot("password-input")).toBeNull();
+    if (code === "setup_required") {
+      expect(within(slot("setup")).getAllByRole("listitem")).toHaveLength(2);
+      expect(slot("setup")).toHaveTextContent("并允许当前账户访问");
+      expect(slot("setup").querySelector("code")).toBeNull();
+    } else {
+      expect(slot("setup").querySelectorAll("p")).toHaveLength(1);
+      expect(slot("setup").querySelector("ol, pre")).toBeNull();
+    }
+    expect(commands).toEqual([{ kind: "probe" }]);
+  });
   it("keeps unsubmitted credentials local across a temporary background visit and clears them on exit", async () => {
     const view = page();
     await waitFor(() => expect((slot("auth-submit") as HTMLButtonElement).disabled).toBe(false));
@@ -619,7 +1235,9 @@ describe("remote desktop page", () => {
     expect(commands).toEqual([{ kind: "probe" }]);
     expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("local-draft");
     view.unmount();
-    expect(useRemoteDesktopStore.getState().byProxyId).toEqual({});
+    expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("local-draft");
+    expect(useRemoteDesktopStore.getState().byProxyId.mac?.username).toBe("changed-user");
+    expect(useRemoteDesktopStore.getState().byProxyId.mac?.status).toBe("auth");
   });
   it("cancels an in-flight login on hide and rejects a late grant", async () => {
     page();
@@ -657,7 +1275,7 @@ describe("remote desktop page", () => {
     expect(commands.at(-1)?.kind).toBe("cancel_auth");
     resolve(grant);
     await waitFor(() => expect(commands.at(-1)).toEqual({ kind: "disconnect", leaseId: "one" }));
-    expect(useRemoteDesktopStore.getState().byProxyId).toEqual({});
+    expect(useRemoteDesktopStore.getState().byProxyId.mac?.status).toBe("auth");
   });
   it("does not read local paste data in v2 privacy mode, and never replays cancelled compositions", async () => {
     flags.v2 = true;
@@ -874,7 +1492,7 @@ describe("remote desktop page", () => {
   describe("desktop pointer edges", () => {
     beforeEach(async () => {
       await login();
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       vi.spyOn(slot("canvas"), "getBoundingClientRect").mockReturnValue(
         new DOMRect(100, 30, 640, 400),
       );
@@ -1063,7 +1681,7 @@ describe("remote desktop page", () => {
       expect(screen.queryByRole("alertdialog")).toBeNull();
       const notice = slot("unicode-notice");
       expect(slot("page").contains(notice)).toBe(true);
-      expect(notice).toHaveTextContent("开启 Mac「辅助功能」后可直接输入中文");
+      expect(notice).toHaveTextContent("开启 Mac 辅助功能权限后可直接输入中文");
       expect(commands.some((a) => a.kind === "request_unicode_access")).toBe(false);
       expect(document.activeElement).toBe(proxy);
       expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("待授权");
@@ -1078,10 +1696,16 @@ describe("remote desktop page", () => {
       expect(commands.filter((a) => a.kind === "request_unicode_access")).toEqual([
         { kind: "request_unicode_access", displayGeneration: 1, grantEpoch: 1, leaseId: "one" },
       ]);
+      expect(slot("unicode-notice")).toHaveTextContent(
+        "请在系统设置列表中开启「DEV Anywhere Aux」",
+      );
       emit({ kind: "unicode_input", displayGeneration: 2, unicodeInput: "ready" });
+      expect(toast.info).not.toHaveBeenCalled();
       expect(slot("unicode-notice")).not.toBeNull();
       emit({ kind: "unicode_input", displayGeneration: 1, unicodeInput: "ready" });
       expect(slot("unicode-notice")).toBeNull();
+      emit({ kind: "unicode_input", displayGeneration: 1, unicodeInput: "ready" });
+      expect(toast.info).toHaveBeenCalledExactlyOnceWith("已开启中文输入权限");
       fireEvent.paste(proxy, { clipboardData: { getData } });
       expect(getData).not.toHaveBeenCalled();
       expect(inputs()).toEqual([]);

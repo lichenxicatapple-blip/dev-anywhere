@@ -1441,9 +1441,14 @@ export class RelayClient {
       return Promise.resolve({ kind: "error", code: "disconnected" });
     if (
       !this.desktopVersions.length ||
+      ((action.kind === "select_display" ||
+        action.kind === "background" ||
+        action.kind === "foreground" ||
+        ("quality" in action && action.quality === "balanced")) &&
+        !this.desktopVersions.includes(3)) ||
       ("displayGeneration" in action &&
         action.displayGeneration !== undefined &&
-        !this.desktopVersions.includes(2))
+        !this.desktopVersions.some((v) => v >= 2))
     )
       return Promise.resolve({ kind: "error", code: "unsupported" });
     if (!this.ws.secureDesktopTransport)
@@ -1464,7 +1469,7 @@ export class RelayClient {
             requestId,
             scope,
             action,
-            ...(this.desktopVersions.includes(2)
+            ...(this.desktopVersions.some((v) => v >= 2)
               ? { remoteDesktopVersions: this.desktopVersions }
               : {}),
           }),

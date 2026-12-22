@@ -194,7 +194,7 @@ describe("client_register protocol", () => {
     expect(JSON.parse(await registered)).toEqual({
       type: "client_register_response",
       devicePreviewCapabilities: { frameAck: true, directMaxFps: 60 },
-      remoteDesktopVersions: [1, 2],
+      remoteDesktopVersions: [1, 2, 3],
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "new",
     });

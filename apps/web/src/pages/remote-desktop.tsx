@@ -53,44 +53,54 @@ export function RemoteDesktopPage() {
       if (document.visibilityState === "hidden") client?.suspend();
       else client?.enter();
     }
-    const leave = () => client.leave();
     const release = () => client.release();
     visibility();
     document.addEventListener("visibilitychange", visibility);
-    window.addEventListener("pagehide", leave);
     window.addEventListener("pageshow", visibility);
     window.addEventListener("blur", release);
     return () => {
       document.removeEventListener("visibilitychange", visibility);
-      window.removeEventListener("pagehide", leave);
       window.removeEventListener("pageshow", visibility);
       window.removeEventListener("blur", release);
       client.leave();
     };
   }, [client]);
-  useEffect(() => {
-    if (
-      session?.status === "streaming" &&
-      !isMobileSurface &&
-      document.activeElement === document.body
-    )
+  const canType =
+    !isMobileSurface && session?.status === "streaming" && session.controlMode === "controlling";
+  const restoreKeyboard = useCallback(
+    (event?: Event) => {
+      if (!canType) return;
+      // A closing Radix menu otherwise returns focus to its trigger. Leave
+      // independent local editors and modal dialogs alone.
+      event?.preventDefault();
+      if (
+        document.hidden ||
+        document.activeElement?.closest(
+          'input, textarea, select, [role="textbox"], [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"]',
+        )
+      )
+        return;
       stageRef.current?.focusKeyboard();
-  }, [session?.status, isMobileSurface]);
+    },
+    [canType],
+  );
 
-  // Sync native browser Fullscreen state
+  useEffect(() => {
+    restoreKeyboard();
+  }, [restoreKeyboard, fullscreen]);
+
   useEffect(() => {
     const onFullscreenChange = () => {
-      if (!document.fullscreenElement) {
-        setFullscreen(false);
-      }
+      if (!document.fullscreenElement) setFullscreen(false);
+      else if (document.fullscreenElement === pageRef.current) restoreKeyboard();
     };
     document.addEventListener("fullscreenchange", onFullscreenChange);
     return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
-  }, []);
+  }, [restoreKeyboard]);
 
   const exitFullscreen = useCallback(() => {
     setFullscreen(false);
-    if (document.fullscreenElement) {
+    if (document.fullscreenElement && document.exitFullscreen) {
       void document.exitFullscreen().catch(() => {});
     }
   }, []);
@@ -146,13 +156,13 @@ export function RemoteDesktopPage() {
     void client?.quality(quality);
   }
   function handleScaleModeToggle() {
+    restoreKeyboard();
     if (selectedProxyId && session)
       update(selectedProxyId, { scaleMode: session.scaleMode === "fit" ? "actual" : "fit" });
   }
   async function handleClaimControl() {
     if (await client?.claim()) {
       toast.success("已接管桌面控制权", { duration: 1800 });
-      stageRef.current?.focusKeyboard();
     }
   }
   function handleTouchModeChange(touchMode: RemoteDesktopTouchMode) {
@@ -181,6 +191,7 @@ export function RemoteDesktopPage() {
           onBack={() => navigate("/sessions")}
           onSendShortcut={(shortcut) => stageRef.current?.sendShortcut(shortcut)}
           onQualityChange={handleQualityChange}
+          onRestoreKeyboard={restoreKeyboard}
           onScaleModeToggle={handleScaleModeToggle}
           onToggleFullscreen={toggleFullscreen}
           onDisconnect={handleDisconnect}
@@ -244,6 +255,7 @@ export function RemoteDesktopPage() {
             onRetryConnection={() => client.retry()}
             onDisconnect={handleDisconnect}
             onQualityChange={handleQualityChange}
+            onRestoreKeyboard={restoreKeyboard}
             onScaleModeToggle={handleScaleModeToggle}
             onExitFullscreen={exitFullscreen}
             onShortcutFeedback={(shortcut: DesktopShortcutAction) =>
@@ -262,7 +274,11 @@ export function RemoteDesktopPage() {
           className="absolute left-1/2 top-16 z-50 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-1 rounded-lg border bg-popover py-1.5 pl-3 pr-1.5 text-sm text-popover-foreground shadow-md"
           onPointerDown={(event) => event.preventDefault()}
         >
-          <span>开启 Mac「辅助功能」后可直接输入中文</span>
+          <span>
+            {session.unicodeRequested
+              ? "请在系统设置列表中开启「DEV Anywhere Aux」"
+              : "开启 Mac 辅助功能权限后可直接输入中文"}
+          </span>
           <Button
             size="sm"
             variant="ghost"

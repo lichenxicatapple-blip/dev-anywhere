@@ -3,10 +3,22 @@ import { DevicePreviewH264Player } from "./device-preview-h264-player";
 import type { DevicePreviewHttpH264Packet } from "./device-preview-stream";
 
 type PlaybackHooks = {
-  paint: () => void;
+  paint: (caughtUp?: boolean) => void;
   error: () => void;
   resync: () => void;
 };
+
+// A replacing MediaSource can temporarily expose no seekable live edge.
+// Preserve playback, but require a fresh frame before revealing a parked canvas.
+function atLiveEdge(video: HTMLVideoElement, time: number) {
+  if (video.paused || video.seeking) return false;
+  try {
+    const ranges = video.buffered;
+    return ranges.length > 0 && Math.abs(ranges.end(ranges.length - 1) - time) < 0.15;
+  } catch {
+    return false;
+  }
+}
 
 // Both decoders present on the same canvas. Keep its last good pixels during a
 // transport/decoder handoff. The lease owner clears the canvas on suspension.
@@ -14,6 +26,7 @@ export function desktopPlayback(
   canvas: HTMLCanvasElement,
   useWebCodecs: boolean,
   hooks: PlaybackHooks,
+  mediaHost?: HTMLElement,
 ) {
   if (useWebCodecs) {
     const player = new DevicePreviewWebCodecsPlayer(canvas, {
@@ -57,7 +70,7 @@ export function desktopPlayback(
       try {
         ctx.drawImage(video, 0, 0);
         last = video.currentTime;
-        hooks.paint();
+        hooks.paint(atLiveEdge(video, last));
       } catch {
         hooks.error();
         return;
@@ -66,7 +79,7 @@ export function desktopPlayback(
     if (!closed)
       frame = frameCallback ? video.requestVideoFrameCallback(draw) : requestAnimationFrame(draw);
   };
-  canvas.parentNode?.appendChild(video);
+  (mediaHost ?? canvas.parentNode)?.appendChild(video);
   let player: DevicePreviewH264Player;
   try {
     player = new DevicePreviewH264Player(video, {

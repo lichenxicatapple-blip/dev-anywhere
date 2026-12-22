@@ -46,6 +46,7 @@ function SelectTrigger({
 }
 
 function SelectContent({
+  portalContainer,
   className,
   children,
   position = "item-aligned",
@@ -53,10 +54,12 @@ function SelectContent({
   inert,
   "aria-disabled": ariaDisabled,
   ...props
-}: React.ComponentProps<typeof SelectPrimitive.Content>) {
+}: React.ComponentProps<typeof SelectPrimitive.Content> & {
+  portalContainer?: React.ComponentProps<typeof SelectPrimitive.Portal>["container"];
+}) {
   const relayInteractionBlocked = useRelayInteractionBlocked();
   return (
-    <SelectPrimitive.Portal>
+    <SelectPrimitive.Portal container={portalContainer}>
       <SelectPrimitive.Content
         data-slot="select-content"
         className={cn(

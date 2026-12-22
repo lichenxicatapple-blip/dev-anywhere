@@ -7,6 +7,7 @@ import {
   desktopVersion,
   serializeControl,
   type ControlMessage,
+  type DesktopVersion,
   type PreviewScope,
   type RemoteDesktopAction,
   type RemoteDesktopResult,
@@ -17,9 +18,10 @@ type ClientRequest = ControlMessage<"remote_desktop_request">;
 type Generation = { socket: WebSocket; connectionId: string; versions: number[] };
 type Binding = { client: WebSocket; scope: PreviewScope; clientId: string; generation: Generation };
 type Viewer = Binding & {
-  version: 1 | 2;
+  version: DesktopVersion;
   displayGeneration?: number;
   transition: number;
+  background: boolean;
   controller: boolean;
   grantEpoch: number;
   sync?: { id: number; confirmed: boolean };
@@ -32,7 +34,7 @@ type Viewer = Binding & {
 };
 type Offer = { id: string; ticket: string; failedPeerId?: string; timer: NodeJS.Timeout };
 type Pending = Binding & {
-  version: 1 | 2;
+  version: DesktopVersion;
   transition?: number;
   enablingSyncId?: number;
   requestId: string;
@@ -181,7 +183,16 @@ export class RemoteDesktopBridge {
       (!viewer || viewer.leaseId !== action.leaseId || !this.valid(viewer))
     )
       return reply({ kind: "error", code: "expired" });
-    if ((viewer && viewer.version !== version) || (version === 1 && "displayGeneration" in action))
+    if (
+      (viewer && viewer.version !== version) ||
+      (version === 1 && "displayGeneration" in action) ||
+      (version < 3 &&
+        (action.kind === "select_display" ||
+          action.kind === "background" ||
+          action.kind === "foreground" ||
+          ("quality" in action && action.quality === "balanced"))) ||
+      (version === 3 && (action.kind === "pause" || action.kind === "resume"))
+    )
       return reply({ kind: "error", code: "protocol" });
     if (
       viewer &&
@@ -191,8 +202,9 @@ export class RemoteDesktopBridge {
       return reply({ kind: "error", code: "expired" });
     if (
       viewer &&
-      (action.kind === "request_unicode_access" ||
-        (version === 2 &&
+      (action.kind === "select_display" ||
+        action.kind === "request_unicode_access" ||
+        (version >= 2 &&
           action.kind === "input" &&
           action.input.kind === "text" &&
           action.input.clipboard))
@@ -211,6 +223,15 @@ export class RemoteDesktopBridge {
       )
         return reply({ kind: "error", code: "forbidden" });
     }
+    if (
+      viewer?.background &&
+      (action.kind === "input" ||
+        action.kind === "select_display" ||
+        action.kind === "claim" ||
+        action.kind === "clipboard_sync" ||
+        action.kind === "request_unicode_access")
+    )
+      return reply({ kind: "error", code: "forbidden" });
     if (action.kind === "cancel_auth") {
       // Only cancel the pending proof for this live binding. A response that
       // already won the race is handled by the client's lease-specific close.
@@ -253,6 +274,18 @@ export class RemoteDesktopBridge {
         ))
     )
       return reply({ kind: "error", code: "busy" });
+    if (viewer && (action.kind === "background" || action.kind === "foreground")) {
+      if (action.revision <= viewer.transition) return reply({ kind: "error", code: "expired" });
+      viewer.transition = action.revision;
+      if (action.kind === "background") {
+        viewer.background = true;
+        viewer.sync = undefined;
+        if (action.immediate) {
+          viewer.paused = true;
+          this.detach(viewer);
+        }
+      }
+    }
     if (viewer && (kind === "pause" || kind === "resume")) {
       viewer.transition++;
       if (kind === "pause") {
@@ -296,7 +329,7 @@ export class RemoteDesktopBridge {
         clientId,
         scope,
         action,
-        ...(version === 2 ? { desktopVersion: 2 as const } : {}),
+        ...(version !== 1 ? { desktopVersion: version } : {}),
       }),
     );
   }
@@ -331,8 +364,19 @@ export class RemoteDesktopBridge {
       )
         return;
       const event = msg.event;
-      if (event.kind === "display") {
-        if (viewer.version !== 2 || event.displayGeneration <= (viewer.displayGeneration ?? 0))
+      if (
+        event.kind === "displays" ||
+        (event.kind === "size" && event.displayGeneration !== undefined)
+      ) {
+        if (viewer.version !== 3 || event.displayGeneration !== viewer.displayGeneration) return;
+      } else if (event.kind === "held") {
+        if (viewer.version !== 3 || !viewer.background || viewer.transition !== event.revision)
+          return;
+        viewer.paused = true;
+        viewer.sync = undefined;
+        this.detach(viewer);
+      } else if (event.kind === "display") {
+        if (viewer.version === 1 || event.displayGeneration <= (viewer.displayGeneration ?? 0))
           return;
         viewer.displayGeneration = event.displayGeneration;
         viewer.locked = event.locked;
@@ -340,7 +384,7 @@ export class RemoteDesktopBridge {
         this.detach(viewer);
       } else if (event.kind === "unicode_input") {
         if (
-          viewer.version !== 2 ||
+          viewer.version === 1 ||
           viewer.paused ||
           viewer.locked ||
           viewer.displayGeneration !== event.displayGeneration
@@ -353,7 +397,7 @@ export class RemoteDesktopBridge {
         viewer.grantEpoch = event.grantEpoch;
       } else if (
         event.kind === "clipboard_text" &&
-        (viewer.version !== 2 ||
+        (viewer.version === 1 ||
           viewer.paused ||
           viewer.locked ||
           !viewer.controller ||
@@ -381,7 +425,11 @@ export class RemoteDesktopBridge {
       return this.reply(p.client, p, p.requestId, closeCode);
     if (
       viewer &&
-      (p.kind === "pause" || p.kind === "resume" || p.kind === "claim") &&
+      (p.kind === "pause" ||
+        p.kind === "resume" ||
+        p.kind === "background" ||
+        p.kind === "foreground" ||
+        p.kind === "claim") &&
       viewer.transition !== p.transition
     )
       return this.reply(p.client, p, p.requestId, closeCode);
@@ -396,13 +444,20 @@ export class RemoteDesktopBridge {
       const expected =
         p.kind === "probe"
           ? "probe"
-          : p.kind === "auth" || p.kind === "claim" || p.kind === "resume"
+          : p.kind === "auth" ||
+              p.kind === "claim" ||
+              p.kind === "resume" ||
+              p.kind === "foreground"
             ? "authorized"
             : "ok";
       if (result.kind !== expected)
         return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
       if (result.kind === "authorized") {
-        if ((p.version === 2) !== !!result.display) {
+        if (
+          p.version >= 2 !== !!result.display ||
+          (p.version !== 3 && result.display?.displays !== undefined) ||
+          (p.version === 3) !== (result.desktopVersion === 3)
+        ) {
           if (p.kind === "auth") this.revoke(p, result.leaseId);
           return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
         }
@@ -417,6 +472,7 @@ export class RemoteDesktopBridge {
             paused: false,
             version: p.version,
             transition: 0,
+            background: false,
             lastSyncId: 0,
             controller: result.controller,
             grantEpoch: result.grantEpoch,
@@ -426,7 +482,15 @@ export class RemoteDesktopBridge {
         } else if (!viewer || viewer.leaseId !== result.leaseId)
           return this.reply(p.client, p, p.requestId, closeCode);
         else {
-          if (p.kind === "resume") viewer.paused = false;
+          if (p.kind === "resume" || p.kind === "foreground") {
+            if (
+              result.display &&
+              result.display.displayGeneration < (viewer.displayGeneration ?? 0)
+            )
+              return this.reply(p.client, p, p.requestId, { kind: "error", code: "expired" });
+            viewer.paused = viewer.background = false;
+            if (result.display?.displayGeneration !== viewer.displayGeneration) this.detach(viewer);
+          }
           if (
             result.display &&
             result.display.displayGeneration >= (viewer.displayGeneration ?? 0)

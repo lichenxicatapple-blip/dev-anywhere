@@ -1,15 +1,25 @@
+import { useEffect, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 export function RemoteDesktopConnectionOverlay({
   attempt,
+  delayed,
   onRetry,
   onDisconnect,
 }: {
   attempt: number;
+  delayed: boolean;
   onRetry: () => void;
   onDisconnect: () => void;
 }) {
+  const [elapsed, setElapsed] = useState(false);
+  useEffect(() => {
+    if (!delayed) return;
+    const timer = setTimeout(() => setElapsed(true), 300);
+    return () => clearTimeout(timer);
+  }, [delayed]);
+  if (delayed && !elapsed) return null;
   const reconnecting = attempt > 0;
   return (
     <div

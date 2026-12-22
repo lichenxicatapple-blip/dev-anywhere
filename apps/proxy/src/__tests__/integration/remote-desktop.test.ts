@@ -18,7 +18,7 @@ import {
 } from "@dev-anywhere/shared";
 import { loadFileRtc } from "#src/serve/native-file-channel.js";
 import { RemoteDesktopManager } from "#src/serve/remote-desktop/manager.js";
-import type { DesktopCallbacks } from "#src/serve/remote-desktop/adapter.js";
+import type { DesktopCallbacks, DesktopLayout } from "#src/serve/remote-desktop/adapter.js";
 
 function next<T extends RelayControlMessage["type"]>(ws: WebSocket, type: T) {
   return new Promise<ControlMessage<T>>((resolve, reject) => {
@@ -60,6 +60,8 @@ describe("desktop control and dedicated media via isolated Relay", () => {
   const sockets: WebSocket[] = [];
   let ticket: string | undefined;
   const capture = {
+    layout: undefined as DesktopLayout | undefined,
+    selectDisplay: vi.fn(async (_id: string) => false),
     capture: vi.fn(),
     resync: vi.fn(),
     pause: vi.fn(),
@@ -78,7 +80,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await once(ws, "open");
     return ws;
   }
-  async function register(supported: boolean) {
+  async function register(supported: boolean, versions = [1, 2, 3]) {
     const ws = await connect("/proxy?token=p");
     const registered = next(ws, "proxy_register_response");
     ws.send(
@@ -87,7 +89,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         protocolVersion: 5,
         proxyId,
         proxyVersion: "0.19.5",
-        remoteDesktopVersions: supported ? [1, 2] : undefined,
+        remoteDesktopVersions: supported ? versions : undefined,
       }),
     );
     const { connectionId } = await registered;
@@ -128,7 +130,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         local.handle(msg);
     });
   }
-  async function client(id: string, secure = true, v2 = false) {
+  async function client(id: string, secure = true, version = 1) {
     const ws = await connect("/client?token=c", secure);
     const registration = next(ws, "client_register_response");
     ws.send(
@@ -141,7 +143,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         deviceKind: "desktop",
       }),
     );
-    expect((await registration).remoteDesktopVersions).toEqual([1, 2]);
+    expect((await registration).remoteDesktopVersions).toEqual([1, 2, 3]);
     const select = next(ws, "proxy_select_response");
     ws.send(serializeControl({ type: "proxy_select", proxyId }));
     const response = await select;
@@ -160,7 +162,11 @@ describe("desktop control and dedicated media via isolated Relay", () => {
             scope,
             requestId,
             action,
-            ...(v2 ? { remoteDesktopVersions: [1, 2] } : {}),
+            ...(version === 3
+              ? { remoteDesktopVersions: [1, 2, 3] }
+              : version === 2
+                ? { remoteDesktopVersions: [1, 2] }
+                : {}),
           }),
         );
         const reply = await answer;
@@ -173,6 +179,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     ticket = undefined;
+    capture.layout = undefined;
     dir = mkdtempSync(join(tmpdir(), "da-desktop-"));
     relay = createRelayServer({
       port: 0,
@@ -202,10 +209,116 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await register(false);
     expect(await first.request({ kind: "probe" })).toEqual({ kind: "error", code: "unsupported" });
   });
-  it.each([false, true])(
-    "streams a large IDR and ordered input on native DataChannels, then reopens Relay from a fresh IDR (v2=%s)",
-    async (v2) => {
-      const viewer = await client("native", true, v2);
+  it("negotiates v2 for a v3 browser on a v2 developer machine", async () => {
+    await register(true, [1, 2]);
+    const viewer = await client("legacy", true, 3);
+    const grant = await viewer.request(auth);
+    if (grant.kind !== "authorized") throw new Error("missing grant");
+    expect(grant.desktopVersion).toBeUndefined();
+    expect(grant.display).toBeDefined();
+    const { leaseId } = grant;
+    expect(await viewer.request({ kind: "quality", leaseId, quality: "balanced" })).toMatchObject({
+      code: "protocol",
+    });
+    expect(await viewer.request({ kind: "pause", leaseId })).toEqual({ kind: "ok" });
+  });
+  it("switches a v3 viewport over the Relay and accepts input only after the new stream is painted", async () => {
+    const layout = {
+      activeDisplayId: "first",
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      displays: [
+        { id: "first", label: "显示器 1", width: 1920, height: 1080, primary: true },
+        { id: "second", label: "显示器 2", width: 1920, height: 1080, primary: false },
+      ],
+    };
+    capture.layout = layout;
+    capture.selectDisplay.mockImplementationOnce(async (activeDisplayId) => {
+      events.event({ kind: "displays", layout: { ...layout, activeDisplayId } });
+      return true;
+    });
+    const viewer = await client("monitors", true, 3);
+    const grant = await viewer.request(auth);
+    if (grant.kind !== "authorized") throw new Error("missing grant");
+    const { leaseId, grantEpoch } = grant;
+    expect(grant.display).toMatchObject({ activeDisplayId: "first", displays: layout.displays });
+
+    const openStream = async (displayGeneration: number) => {
+      const offer = await viewer.request({ kind: "relay", leaseId, displayGeneration });
+      if (offer.kind !== "relay") throw new Error("missing ticket");
+      capture.capture.mockClear();
+      const http = fetch(
+        url.replace("ws:", "http:") + "/api/remote-desktop-streams/" + offer.streamId,
+        {
+          headers: { Authorization: "Bearer c", "x-desktop-ticket": offer.ticket },
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      await vi.waitFor(() => expect(capture.capture).toHaveBeenCalled());
+      events.packet(config);
+      events.packet(key);
+      const reader = (await http).body!.getReader();
+      const expected = Buffer.concat([
+        encodeDevicePreviewH264HttpPacket({ ...config, packetSequence: displayGeneration * 2 - 1 }),
+        encodeDevicePreviewH264HttpPacket({ ...key, packetSequence: displayGeneration * 2 }),
+      ]);
+      let received = Buffer.alloc(0);
+      while (received.length < expected.length) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        received = Buffer.concat([received, value]);
+      }
+      expect(received).toEqual(expected);
+      return reader;
+    };
+    const ack = (displayGeneration: number) =>
+      viewer.request({
+        kind: "display_ack",
+        leaseId,
+        source: "relay",
+        sequence: displayGeneration * 2,
+        displayGeneration,
+      });
+    const input = (displayGeneration: number, inputSeq: number) =>
+      viewer.request({
+        kind: "input",
+        leaseId,
+        grantEpoch,
+        displayGeneration,
+        inputSeq,
+        input: { kind: "pointer", x: 1, y: 0, buttons: 1 },
+      });
+    const first = await openStream(1);
+    expect(await ack(1)).toEqual({ kind: "ok" });
+    expect(await input(1, 1)).toEqual({ kind: "ok" });
+    const edge = next(viewer.ws, "remote_desktop_event");
+    expect(
+      await viewer.request({
+        kind: "select_display",
+        displayId: "second",
+        leaseId,
+        grantEpoch,
+        displayGeneration: 1,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect((await edge).event).toMatchObject({ kind: "display", displayGeneration: 2 });
+    expect(capture.input).toHaveBeenLastCalledWith({ kind: "release" });
+    await first.cancel().catch(() => {});
+    expect(await ack(1)).toMatchObject({ code: "expired" });
+    expect(await input(1, 2)).toMatchObject({ code: "expired" });
+    const second = await openStream(2);
+    expect(await input(2, 3)).toMatchObject({ code: "busy" });
+    expect(capture.input).toHaveBeenLastCalledWith({ kind: "release" });
+    expect(await ack(2)).toEqual({ kind: "ok" });
+    expect(await input(2, 4)).toEqual({ kind: "ok" });
+    await second.cancel();
+  });
+  it.each([1, 2, 3])(
+    "streams a large IDR and ordered input on native DataChannels, then reopens Relay from a fresh IDR (v%s)",
+    async (protocol) => {
+      const v2 = protocol >= 2,
+        v3 = protocol === 3;
+      const viewer = await client("native", true, protocol);
       const grant = await viewer.request(auth);
       if (grant.kind !== "authorized") throw new Error("missing grant");
       const { leaseId, grantEpoch } = grant;
@@ -264,7 +377,14 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           () =>
             expect(capture.capture).toHaveBeenCalledWith(
               true,
-              ...(v2 ? [expect.objectContaining({ maxHeight: 1080, bitrate: 8_000_000 })] : []),
+              ...(v2
+                ? [
+                    expect.objectContaining({
+                      maxHeight: v3 ? 1440 : 1080,
+                      bitrate: v3 ? 10_000_000 : 8_000_000,
+                    }),
+                  ]
+                : []),
             ),
           { timeout: 4500 },
         );
@@ -349,9 +469,9 @@ describe("desktop control and dedicated media via isolated Relay", () => {
             expect(capture.capture).toHaveBeenLastCalledWith(
               true,
               expect.objectContaining({
-                maxHeight: 1080,
-                bitrate: 4_500_000,
-                refineBitrate: 10_000_000,
+                maxHeight: v3 ? 1440 : 1080,
+                bitrate: v3 ? 6_000_000 : 4_500_000,
+                refineBitrate: v3 ? 10_800_000 : 10_000_000,
               }),
             );
           else expect(capture.capture).toHaveBeenLastCalledWith(false);
@@ -458,8 +578,55 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           upgradedInput.sendMessage(JSON.stringify({ ...paste, inputSeq: 5 }));
           await vi.waitFor(() => expect(upgradedInput.isOpen()).toBe(false));
           expect(capture.input.mock.calls.filter(([i]) => i.kind === "text")).toHaveLength(1);
-          expect(await viewer.request({ kind: "pause", leaseId })).toEqual({ kind: "ok" });
-          expect(await viewer.request({ kind: "resume", leaseId })).toMatchObject({
+          if (v3) {
+            expect(grant.desktopVersion).toBe(3);
+            const starts = capture.capture.mock.calls.length;
+            expect(await viewer.request({ kind: "background", leaseId, revision: 1 })).toEqual({
+              kind: "ok",
+            });
+            expect(
+              await viewer.request({ kind: "input", leaseId, ...inputEvent, inputSeq: 6 }),
+            ).toMatchObject({ code: "forbidden" });
+            expect(
+              await viewer.request({
+                kind: "foreground",
+                leaseId,
+                revision: 2,
+                continuity: {
+                  source: "p2p",
+                  locked: false,
+                  displayGeneration: 1,
+                  first: 7,
+                  sequence: 7,
+                },
+              }),
+            ).toMatchObject({
+              kind: "authorized",
+              desktopVersion: 3,
+              controller: true,
+              display: { displayGeneration: 1 },
+            });
+            expect(capture.capture).toHaveBeenCalledTimes(starts);
+            expect(await viewer.request({ kind: "quality", leaseId, quality: "balanced" })).toEqual(
+              { kind: "ok" },
+            );
+            expect(capture.capture).toHaveBeenLastCalledWith(
+              true,
+              expect.objectContaining({ maxHeight: 1080 }),
+            );
+          }
+          expect(
+            await viewer.request(
+              v3
+                ? { kind: "background", leaseId, revision: 3, immediate: true }
+                : { kind: "pause", leaseId },
+            ),
+          ).toEqual({ kind: "ok" });
+          expect(
+            await viewer.request(
+              v3 ? { kind: "foreground", leaseId, revision: 4 } : { kind: "resume", leaseId },
+            ),
+          ).toMatchObject({
             kind: "authorized",
             controller: true,
             display: { displayGeneration: 2 },

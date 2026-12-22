@@ -1,8 +1,8 @@
 import {
   useCallback,
-  useEffect,
-  useImperativeHandle,
+  useLayoutEffect,
   useRef,
+  useImperativeHandle,
   type Ref,
   type RefObject,
 } from "react";
@@ -53,59 +53,32 @@ const shortcuts: Record<string, number[]> = {
 const unit = (x: number) => Math.min(1, Math.max(0, x));
 export function useDesktopSurface(
   ref: Ref<RemoteDesktopStageHandle>,
-  canvasRef: RefObject<HTMLCanvasElement | null>,
+  frameRef: RefObject<HTMLDivElement | null>,
+  proxyName: string,
   client: RemoteDesktopClient,
   canControl: boolean,
   onShortcutFeedback: (shortcut: DesktopShortcutAction) => void,
   keyboardRef?: RefObject<HTMLTextAreaElement | null>,
 ) {
-  const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const latest = useRef<(() => void) | undefined>(undefined);
-  const last = useRef(-Infinity);
-  const stopMove = useCallback(() => {
-    clearTimeout(pending.current);
-    pending.current = undefined;
-    latest.current = undefined;
-  }, []);
-  const release = useCallback(() => {
-    stopMove();
-    client.release();
-  }, [client, stopMove]);
-  useEffect(() => {
-    if (canvasRef.current) return client.attach(canvasRef.current);
-  }, [canvasRef, client]);
-  useEffect(() => {
-    if (!canControl) stopMove();
-    window.addEventListener("blur", stopMove);
+  const release = useCallback(() => client.release(), [client]);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  useLayoutEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    canvasRef.current = client.attach(frame);
     return () => {
-      stopMove();
-      window.removeEventListener("blur", stopMove);
+      client.detach(frame);
+      canvasRef.current = null;
     };
-  }, [canControl, stopMove]);
+  }, [frameRef, client]);
+  useLayoutEffect(() => {
+    canvasRef.current?.setAttribute("aria-label", proxyName + " 远程桌面画面");
+  }, [client, proxyName]);
   const pointer = useCallback(
-    (x: number, y: number, buttons: number, move = false, wheel?: 1 | -1) => {
-      if (!canControl) return;
-      const send = () => {
-        last.current = performance.now();
-        void client.send({ kind: "pointer", x: unit(x), y: unit(y), buttons, wheel });
-      };
-      // Coalesce movement only. A click or release carries its own final coordinates.
-      if (move) {
-        latest.current = send;
-        pending.current ??= setTimeout(
-          () => {
-            pending.current = undefined;
-            latest.current?.();
-            latest.current = undefined;
-          },
-          Math.max(0, 16 - (performance.now() - last.current)),
-        );
-      } else {
-        stopMove();
-        send();
-      }
+    (x: number, y: number, buttons: number, wheel?: 1 | -1) => {
+      if (canControl) void client.send({ kind: "pointer", x: unit(x), y: unit(y), buttons, wheel });
     },
-    [client, canControl, stopMove],
+    [client, canControl],
   );
   const triggerShortcut = useCallback(
     (shortcut: DesktopShortcutAction) => {
@@ -125,5 +98,5 @@ export function useDesktopSurface(
     }),
     [keyboardRef, triggerShortcut],
   );
-  return { pointer, release, triggerShortcut };
+  return { pointer, release, triggerShortcut, canvasRef };
 }

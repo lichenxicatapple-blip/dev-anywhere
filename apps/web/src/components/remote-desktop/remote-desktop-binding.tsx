@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { toast } from "@/components/toast";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { RemoteDesktopClient } from "@/services/remote-desktop-client";
@@ -28,8 +28,34 @@ export function RemoteDesktopBinding({
         : null,
     [proxyId, bindingId, relay],
   );
-  useEffect(() => () => client?.disconnect(), [client]);
-  return <Desktop.Provider value={client}>{children}</Desktop.Provider>;
+  const mediaHost = useCallback(
+    (node: HTMLDivElement | null) => client?.setMediaHost(node),
+    [client],
+  );
+  useEffect(() => {
+    if (!client) return;
+    const hide = () => client.pageHide();
+    const freeze = () => client.freeze();
+    window.addEventListener("pagehide", hide);
+    document.addEventListener("freeze", freeze);
+    return () => {
+      window.removeEventListener("pagehide", hide);
+      document.removeEventListener("freeze", freeze);
+      client.dispose();
+    };
+  }, [client]);
+  return (
+    <Desktop.Provider value={client}>
+      {client ? (
+        <div
+          ref={mediaHost}
+          aria-hidden="true"
+          className="pointer-events-none fixed left-0 top-0 size-px overflow-hidden opacity-0"
+        />
+      ) : null}
+      {children}
+    </Desktop.Provider>
+  );
 }
 
 export function useRemoteDesktopClient() {

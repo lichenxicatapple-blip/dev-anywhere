@@ -416,12 +416,16 @@ export {
   type RemoteFileDirectRange,
 } from "./remote-file-range.js";
 export {
+  type DesktopVersion,
   REMOTE_DESKTOP_VERSIONS,
   desktopVersion,
   desktopChannelId,
   validDesktopText,
   validDesktopTyping,
   needsUnicodeInput,
+  RemoteDesktopDisplaysSchema,
+  type RemoteDesktopDisplay,
+  type RemoteDesktopDisplays,
   type RemoteDesktopUnicodeInput,
   REMOTE_DESKTOP_MEDIA_PREFIX,
   REMOTE_DESKTOP_INPUT_PREFIX,

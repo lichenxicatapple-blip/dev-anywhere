@@ -176,11 +176,25 @@ describe("RelayClient request handling", () => {
     advertise([1]);
     expect(await relay.requestDesktop(scope, action)).toMatchObject({ code: "unsupported" });
     expect(ws.sent).toHaveLength(0);
+    advertise([1, 2]);
+    for (const action of [
+      { kind: "quality", leaseId: "one", quality: "balanced" },
+      { kind: "background", leaseId: "one", revision: 1 },
+      {
+        kind: "select_display",
+        leaseId: "one",
+        displayId: "all",
+        displayGeneration: 1,
+        grantEpoch: 1,
+      },
+    ] as const)
+      expect(await relay.requestDesktop(scope, action)).toMatchObject({ code: "unsupported" });
+    expect(ws.sent).toHaveLength(0);
     advertise([1, 2, 3]);
     const pending = relay.requestDesktop(scope, action);
     expect(JSON.parse(String(ws.sent.at(-1)))).toMatchObject({
       action,
-      remoteDesktopVersions: [1, 2],
+      remoteDesktopVersions: [1, 2, 3],
     });
     ws.emit({
       type: "remote_desktop_response",

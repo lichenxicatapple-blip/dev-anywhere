@@ -32,6 +32,8 @@ interface StreamOptions {
   displayGeneration?: number;
   rtt?: () => number;
   canvas: HTMLCanvasElement;
+  mediaHost?: HTMLElement;
+  background?: () => boolean;
   request: (action: RemoteDesktopAction, signal?: AbortSignal) => Promise<RemoteDesktopResult>;
   input: (channel: RTCDataChannel) => void;
   paint: (transport: Source, width: number, height: number) => void;
@@ -62,11 +64,31 @@ export class RemoteDesktopStream {
   private painted = false;
   private feedback?: ReturnType<typeof setInterval>;
   private high = 0;
+  private confirmedFirst = 0;
+  private paintedSequence = 0;
   private retry = 0;
   private fallback?: ReturnType<typeof setTimeout>;
   private decoderTimer?: ReturnType<typeof setTimeout>;
   private resyncTimer?: ReturnType<typeof setTimeout>;
   constructor(private readonly options: StreamOptions) {}
+  continuity() {
+    const path = this.active;
+    if (
+      !path ||
+      path.config ||
+      !this.confirmedFirst ||
+      !this.painted ||
+      !this.player ||
+      // Decoding is asynchronous. Prove only the last presented sequence,
+      // tolerating a small pipeline at both ends of the foreground request.
+      this.paintedSequence <= 0 ||
+      path.lastFrame < this.paintedSequence ||
+      path.lastFrame - this.paintedSequence > 2 ||
+      this.player.queued() > 2
+    )
+      return;
+    return { source: path.source, first: this.confirmedFirst, sequence: this.paintedSequence };
+  }
   start() {
     const { route, leaseId, input } = this.options;
     if (route.ready) this.fallback = setTimeout(() => this.openHttp(), 1500);
@@ -76,6 +98,7 @@ export class RemoteDesktopStream {
       {
         leaseId: desktopChannelId(leaseId, this.options.displayGeneration),
         onInputChannel: input,
+        background: this.options.background,
         onRoute: (id, active) => {
           if (active) this.peer = id;
           else if (id === this.peer) {
@@ -161,6 +184,7 @@ export class RemoteDesktopStream {
         this.http = undefined;
       }
       authorized = true;
+      this.confirmedFirst = first;
       if (displayGeneration !== undefined) this.report(path, displayGeneration);
       this.options.paint(path.source, canvas.width, canvas.height);
     };
@@ -174,40 +198,47 @@ export class RemoteDesktopStream {
       } else this.options.failed("encoder_unavailable");
     };
     try {
-      this.player = desktopPlayback(canvas, this.useWebCodecs, {
-        paint: () => {
-          if (!live()) return;
-          path.paintedFrames = Math.min(path.receivedFrames, path.paintedFrames + 1);
-          if (!this.painted) {
-            this.painted = true;
-            clearTimeout(this.decoderTimer);
-            clearTimeout(this.resyncTimer);
-            this.retry = 0;
-            if (displayGeneration === undefined) return accept();
-            void this.options
-              .request(
-                {
-                  kind: "display_ack",
-                  leaseId,
-                  displayGeneration,
-                  source: path.source,
-                  sequence: first,
-                },
-                this.life.signal,
-              )
-              .then((result) => {
-                if (!live()) return;
-                if (result.kind !== "ok")
-                  return this.options.failed(result.kind === "error" ? result.code : "protocol");
-                accept();
-              });
-          } else if (authorized) this.options.paint(path.source, canvas.width, canvas.height);
+      this.player = desktopPlayback(
+        canvas,
+        this.useWebCodecs,
+        {
+          paint: (caughtUp = true) => {
+            if (!live()) return;
+            // Receiving or handing a packet to the decoder is not presentation.
+            this.paintedSequence = caughtUp ? path.lastFrame : 0;
+            path.paintedFrames = Math.min(path.receivedFrames, path.paintedFrames + 1);
+            if (!this.painted) {
+              this.painted = true;
+              clearTimeout(this.decoderTimer);
+              clearTimeout(this.resyncTimer);
+              this.retry = 0;
+              if (displayGeneration === undefined) return accept();
+              void this.options
+                .request(
+                  {
+                    kind: "display_ack",
+                    leaseId,
+                    displayGeneration,
+                    source: path.source,
+                    sequence: first,
+                  },
+                  this.life.signal,
+                )
+                .then((result) => {
+                  if (!live()) return;
+                  if (result.kind !== "ok")
+                    return this.options.failed(result.kind === "error" ? result.code : "protocol");
+                  accept();
+                });
+            } else if (authorized) this.options.paint(path.source, canvas.width, canvas.height);
+          },
+          resync: () => {
+            if (live()) this.resync();
+          },
+          error: () => queueMicrotask(fail),
         },
-        resync: () => {
-          if (live()) this.resync();
-        },
-        error: () => queueMicrotask(fail),
-      });
+        this.options.mediaHost,
+      );
       // Some decoders buffer the only keyframe of an entirely static screen.
       this.resyncTimer = setTimeout(() => {
         if (!this.painted) this.resync();
@@ -221,7 +252,13 @@ export class RemoteDesktopStream {
     let lastReported = 0,
       pending = false;
     this.feedback = setInterval(() => {
-      if (pending || path !== this.active || path.receivedBytes === lastReported) return;
+      if (
+        this.options.background?.() ||
+        pending ||
+        path !== this.active ||
+        path.receivedBytes === lastReported
+      )
+        return;
       pending = true;
       lastReported = path.receivedBytes;
       void this.options
@@ -257,6 +294,7 @@ export class RemoteDesktopStream {
     clearInterval(this.feedback);
     this.active = undefined;
     this.painted = false;
+    this.confirmedFirst = this.paintedSequence = 0;
     clearTimeout(this.decoderTimer);
     clearTimeout(this.resyncTimer);
     this.player?.close();

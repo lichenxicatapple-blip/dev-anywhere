@@ -1,6 +1,40 @@
 import { useEffect, useRef, type RefObject, type KeyboardEvent } from "react";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
+import { useDesktopKeyboardLock } from "./use-desktop-keyboard-lock";
 import { desktopKeysym } from "./use-desktop-surface";
+
+// A browser IME may report Process/229 (or punctuation from the active
+// layout) even for a command. Resolve those chords from the physical key.
+const modifiers = [
+  ["Meta", "metaKey", 0xffe7],
+  ["Control", "ctrlKey", 0xffe3],
+  ["Alt", "altKey", 0xffe9],
+  ["Shift", "shiftKey", 0xffe1],
+] as const;
+
+const punctuation: Record<string, string> = {
+  Backquote: "\x60~",
+  Minus: "-_",
+  Equal: "=+",
+  BracketLeft: "[{",
+  BracketRight: "]}",
+  Backslash: "\\|",
+  Semicolon: ";:",
+  Quote: "'\"",
+  Comma: ",<",
+  Period: ".>",
+  Slash: "/?",
+  Space: "  ",
+  IntlBackslash: "\\|",
+};
+
+function commandKeysym(code: string, shifted: boolean) {
+  if (/^Key[A-Z]$/u.test(code)) return code.charCodeAt(3) + (shifted ? 0 : 32);
+  if (/^Digit[0-9]$/u.test(code))
+    return shifted ? ")!@#$%^&*(".charCodeAt(Number(code[5])) : code.charCodeAt(5);
+  if (Object.hasOwn(punctuation, code)) return punctuation[code].charCodeAt(shifted ? 1 : 0);
+  return desktopKeysym(code === "NumpadEnter" ? "Enter" : code);
+}
 
 function place(el: HTMLTextAreaElement, x: number, y: number) {
   const vv = window.visualViewport;
@@ -31,6 +65,7 @@ export function RemoteDesktopKeyboard({
   onExitFullscreen: () => void;
   release: () => void;
 }) {
+  const locked = useDesktopKeyboardLock(fullscreen, keyboardRef);
   const pressed = useRef(new Map<string, number>());
   const composing = useRef(false);
   const discardInput = useRef(false);
@@ -68,7 +103,8 @@ export function RemoteDesktopKeyboard({
   }
 
   function key(e: KeyboardEvent<HTMLTextAreaElement>, down: boolean) {
-    const id = e.code || e.key;
+    const id = (e.code || e.key).replace(/^(Shift|Alt|Meta|Control)(Left|Right)$/u, "$1");
+    const modifier = modifiers.find(([name]) => name === id);
     const keys = pressed.current;
     e.stopPropagation();
     if (!down) {
@@ -76,29 +112,32 @@ export function RemoteDesktopKeyboard({
       if (keysym === undefined) return;
       keys.delete(id);
       void client.send({ kind: "key", keysym, down: false });
-      if (e.key === "Meta" && keys.size) {
-        keys.clear();
-        release();
-      }
       return;
     }
     discardInput.current = false;
-    if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process")
+    const command = e.metaKey || e.ctrlKey;
+    if (
+      composing.current ||
+      (!command && (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process"))
+    )
       return;
     echo.current = null;
-    if (e.key === "Dead" || e.key === "AltGraph" || e.getModifierState("AltGraph")) {
+    if ((!command && e.key === "Dead") || e.key === "AltGraph" || e.getModifierState("AltGraph")) {
       releaseModifiers();
       return;
     }
-    if (fullscreen && e.key === "Escape") {
+    if (fullscreen && (e.code === "Escape" || e.key === "Escape")) {
       e.preventDefault();
-      onExitFullscreen();
-      return;
+      if (!locked.current) {
+        onExitFullscreen();
+        return;
+      }
+      if (e.repeat) return;
     }
     const apple = /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
     const plainModifier =
       !e.altKey && !e.shiftKey && (apple ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
-    if (plainModifier && (e.code === "KeyV" || e.key.toLowerCase() === "v")) {
+    if (plainModifier && (e.code === "KeyV" || (!e.code && e.key.toLowerCase() === "v"))) {
       if (client.acceptsLocalPaste) {
         releaseModifiers();
         return; // Let the trusted native paste event deliver text.
@@ -110,27 +149,33 @@ export function RemoteDesktopKeyboard({
         return;
       }
     }
-    // The modifier may have been held before the surface gained focus, or
-    // released above to let a previous native paste use the local clipboard.
-    if (
-      apple &&
-      plainModifier &&
-      (e.code === "KeyV" || e.code === "KeyC") &&
-      ![...keys.values()].some((k) => k === 0xffe7 || k === 0xffe8)
-    ) {
-      e.preventDefault();
-      if (!e.repeat)
-        void client.send({ kind: "shortcut", keys: [0xffe7, e.code === "KeyC" ? 99 : 118] });
-      return;
-    }
-    const keysym = keys.get(id) ?? desktopKeysym(e.key);
-    if (keysym === undefined || (e.key.length === 1 && keysym > 126)) {
+    const keysym =
+      keys.get(id) ??
+      modifier?.[2] ??
+      (command ? commandKeysym(e.code, e.shiftKey) : undefined) ??
+      desktopKeysym(e.key);
+    if (keysym === undefined || (keysym > 126 && keysym < 256)) {
       releaseModifiers();
       return;
     }
     e.preventDefault();
-    keys.set(id, keysym);
+    if (!modifier) {
+      // Native paste releases our modifiers. Reconcile them on the next
+      // chord even if the browser never delivered the initial keydown.
+      for (const [name, flag, symbol] of modifiers) {
+        if (keys.has(name) === e[flag]) continue;
+        if (e[flag]) keys.set(name, symbol);
+        else keys.delete(name);
+        void client.send({ kind: "key", keysym: symbol, down: e[flag] });
+      }
+    }
     void client.send({ kind: "key", keysym, down: true });
+    if (e.metaKey && !modifier) {
+      // macOS frequently suppresses the main keyup under Command. Keep
+      // Command itself held (e.g. for a click), pairing only the main key.
+      keys.delete(id);
+      void client.send({ kind: "key", keysym, down: false });
+    } else keys.set(id, keysym);
   }
   return (
     <textarea

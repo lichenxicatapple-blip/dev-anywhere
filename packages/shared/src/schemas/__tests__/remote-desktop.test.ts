@@ -29,7 +29,80 @@ describe("v5 desktop controls", () => {
       );
     }
   });
+  it("validates v3 revisions and the media proof without opening arbitrary control fields", () => {
+    const cmd = { ...request, type: "remote_desktop_command", clientId: "c", desktopVersion: 3 };
+    const next = {
+      kind: "foreground",
+      leaseId: "one",
+      revision: 2,
+      continuity: { displayGeneration: 1, locked: false, source: "relay", first: 2, sequence: 3 },
+    };
+    for (const action of [
+      next,
+      { kind: "background", leaseId: "one", revision: 1 },
+      { kind: "quality", quality: "balanced", leaseId: "one" },
+    ])
+      expect(RelayControlSchema.parse({ ...cmd, action })).toEqual({ ...cmd, action });
+    for (const action of [
+      { ...next, revision: 0 },
+      { ...next, extra: 1 },
+      { ...next, continuity: { ...next.continuity, first: -1 } },
+    ])
+      expect(RelayControlSchema.safeParse({ ...cmd, action }).success).toBe(false);
+    expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 4, action: next }).success).toBe(
+      false,
+    );
+  });
+  it("requires a current grant for selection and a bounded, unambiguous display list", () => {
+    const panel = { id: "42", label: "显示器 1", width: 1920, height: 1080, primary: true };
+    const secondary = { ...panel, id: "8", primary: false, label: "显示器 2" };
+    const event = {
+      kind: "displays",
+      displayGeneration: 2,
+      displays: [panel, secondary],
+      activeDisplayId: "42",
+    };
+    const msg = { type: "remote_desktop_event", scope, leaseId: "l", event };
+    expect(RelayControlSchema.parse(msg)).toEqual(msg);
+    for (const bad of [
+      { displays: [panel, panel] },
+      { displays: [secondary] },
+      { displays: [panel, { ...secondary, id: "all" }] },
+      { displays: [panel, { ...secondary, width: 1 }] },
+      { activeDisplayId: "missing" },
+      {
+        displays: [
+          panel,
+          ...Array.from({ length: 8 }, (_, i) => ({ ...secondary, id: String(i) })),
+        ],
+      },
+    ])
+      expect(RelayControlSchema.safeParse({ ...msg, event: { ...event, ...bad } }).success).toBe(
+        false,
+      );
+    const action = {
+      kind: "select_display",
+      leaseId: "l",
+      displayId: "all",
+      displayGeneration: 2,
+      grantEpoch: 1,
+    };
+    expect(RelayControlSchema.parse({ ...request, action })).toMatchObject({ action });
+    for (const bad of [
+      { displayId: "" },
+      { displayId: "../" },
+      { grantEpoch: undefined },
+      { displayGeneration: 0 },
+      { x: 10 },
+    ])
+      expect(
+        RelayControlSchema.safeParse({ ...request, action: { ...action, ...bad } }).success,
+      ).toBe(false);
+  });
   it("negotiates a common desktop version without changing legacy wire data", () => {
+    expect(desktopVersion([1, 2, 3], [1, 2, 3, 4])).toBe(3);
+    expect(desktopVersion([1, 2, 3], [1, 2])).toBe(2);
+    expect(desktopVersion([1], [1, 2, 3])).toBe(1);
     expect(desktopVersion([1, 2])).toBe(1);
     expect(desktopVersion([1], [1, 2])).toBe(1);
     expect(desktopVersion([1, 2], [1, 2, 9])).toBe(2);

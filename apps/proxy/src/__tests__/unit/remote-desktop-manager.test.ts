@@ -13,6 +13,7 @@ import { RemoteDesktopManager } from "#src/serve/remote-desktop/manager.js";
 import {
   DesktopError,
   type DesktopCapture,
+  type DesktopLayout,
   type DesktopCallbacks,
   type RemoteDesktopAdapter,
 } from "#src/serve/remote-desktop/adapter.js";
@@ -38,10 +39,12 @@ function channel(open = true) {
 }
 const auth = { kind: "auth", quality: "auto", username: "user", password: "sample" } as const;
 const grants: RemoteDesktopManager[] = [];
-function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2 = false) {
+function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2: boolean | 3 = false) {
   let hooks: DesktopCallbacks;
   const capture = {
     capture: vi.fn(),
+    layout: undefined as DesktopLayout | undefined,
+    selectDisplay: vi.fn(async (_id: string) => true),
     tune: vi.fn(),
     clipboardSync: vi.fn(async (_id: number | null) => true),
     unicodeInput: "ready" as RemoteDesktopUnicodeInput,
@@ -84,7 +87,7 @@ function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2 = false) {
       type: "remote_desktop_command",
       ...identity(id),
       requestId,
-      ...(v2 ? { desktopVersion: 2 as const } : {}),
+      ...(v2 ? { desktopVersion: v2 === 3 ? (3 as const) : (2 as const) } : {}),
       action: { ...action },
     });
     return () => sent.find((m) => m.type === "remote_desktop_result" && m.requestId === requestId);
@@ -141,6 +144,327 @@ describe("desktop authority and capture lifetime", () => {
       annexB: Buffer.from([0, 0, 1, 101, 1]),
     });
   };
+
+  async function liveV3(layout?: DesktopLayout) {
+    const f = fixture({}, 3);
+    f.capture.layout = layout;
+    const grant = await f.login();
+    expect(grant.desktopVersion).toBe(3);
+    const { leaseId } = grant;
+    const connection = f.attach(leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    keyframe(f);
+    const receipt = {
+      kind: "display_ack",
+      source: "p2p",
+      displayGeneration: 1,
+      sequence: 2,
+      leaseId,
+    } as const;
+    expect(await f.send(receipt)).toEqual({ kind: "ok" });
+    const continuity = {
+      source: "p2p",
+      displayGeneration: 1,
+      locked: false,
+      first: 2,
+      sequence: 2,
+    } as const;
+    return { ...f, ...grant, connection, continuity };
+  }
+  it("never forwards balanced or background to legacy captures", async () => {
+    for (const v2 of [false, true]) {
+      const f = fixture({}, v2);
+      expect(await f.send({ ...auth, quality: "balanced" })).toMatchObject({ code: "protocol" });
+      const { leaseId } = await f.login();
+      expect(await f.send({ kind: "quality", leaseId, quality: "balanced" })).toMatchObject({
+        code: "protocol",
+      });
+      expect(
+        await f.send({
+          kind: "select_display",
+          leaseId,
+          displayId: "all",
+          grantEpoch: 1,
+          displayGeneration: 1,
+        }),
+      ).toMatchObject({ code: "protocol" });
+      expect(await f.send({ kind: "background", revision: 1, leaseId })).toMatchObject({
+        code: "protocol",
+      });
+    }
+  });
+  const layout = {
+    displays: [
+      { id: "main", label: "显示器 1", width: 1920, height: 1080, primary: true },
+      { id: "other", label: "显示器 2", width: 1920, height: 1080, primary: false },
+    ],
+    activeDisplayId: "main",
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+  };
+  it("switches same-sized monitors through a release, fresh routes, and a painted-generation barrier", async () => {
+    const f = await liveV3(layout);
+    const { leaseId, grantEpoch } = f;
+    expect(f.display).toMatchObject({ displays: layout.displays, activeDisplayId: "main" });
+    const action = {
+      kind: "select_display",
+      leaseId,
+      grantEpoch,
+      displayGeneration: 1,
+      displayId: "other",
+    } as const;
+    const key = {
+      kind: "input",
+      leaseId,
+      grantEpoch,
+      displayGeneration: 1,
+      inputSeq: 1,
+      input: { kind: "pointer", x: 1, y: 0, buttons: 1 },
+    } as const;
+    expect(await f.send(key)).toEqual({ kind: "ok" });
+    for (const patch of [{ displayId: "bogus" }, { grantEpoch: 99 }, { displayGeneration: 3 }]) {
+      expect(await f.send({ ...action, ...patch })).toMatchObject({ code: "forbidden" });
+    }
+    expect(f.capture.selectDisplay).not.toHaveBeenCalled();
+    f.capture.selectDisplay.mockImplementationOnce(async (activeDisplayId) => {
+      expect(f.capture.input).toHaveBeenLastCalledWith({ kind: "release" });
+      f.hooks().event({ kind: "displays", layout: { ...layout, activeDisplayId } });
+      return true;
+    });
+    expect(await f.send(action)).toEqual({ kind: "ok" });
+    expect(f.capture.selectDisplay).toHaveBeenCalledOnce();
+    expect(f.connection.done).toHaveBeenCalledOnce();
+    expect(f.sent).toContainEqual(
+      expect.objectContaining({
+        event: expect.objectContaining({ kind: "display", displayGeneration: 2, locked: false }),
+      }),
+    );
+    expect(f.sent).toContainEqual(
+      expect.objectContaining({
+        event: {
+          kind: "displays",
+          displayGeneration: 2,
+          displays: layout.displays,
+          activeDisplayId: "other",
+        },
+      }),
+    );
+    expect(await f.send({ ...key, inputSeq: 2 })).toMatchObject({ code: "forbidden" });
+    f.attach(leaseId + ".2");
+    await vi.advanceTimersByTimeAsync(0);
+    f.hooks().event({
+      kind: "size",
+      width: 1920,
+      height: 1080,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+    });
+    expect(f.sent.at(-1)).toMatchObject({
+      event: { kind: "size", displayGeneration: 2, activeDisplayId: "other" },
+    });
+    keyframe(f);
+    expect(await f.send({ ...key, displayGeneration: 2, inputSeq: 2 })).toMatchObject({
+      code: "busy",
+    });
+    expect(
+      await f.send({
+        kind: "display_ack",
+        leaseId,
+        displayGeneration: 2,
+        source: "p2p",
+        sequence: 4,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect(await f.send({ ...key, displayGeneration: 2, inputSeq: 3 })).toEqual({ kind: "ok" });
+    f.hooks().event({
+      kind: "displays",
+      layout: { activeDisplayId: "all", displays: [], sourceWidth: 1280, sourceHeight: 720 },
+    });
+    expect(f.sent.at(-1)).toMatchObject({
+      event: { kind: "displays", displayGeneration: 3, activeDisplayId: "all", displays: [] },
+    });
+  });
+  it("does not switch for a viewer, during a background hold or after a lock races the release barrier", async () => {
+    const f = await liveV3(layout);
+    const { leaseId, grantEpoch } = f;
+    const action = {
+      kind: "select_display",
+      leaseId,
+      grantEpoch,
+      displayGeneration: 1,
+      displayId: "all",
+    } as const;
+    const b = await f.login("b");
+    expect(
+      await f.send({ ...action, leaseId: b.leaseId, grantEpoch: b.grantEpoch }, "b"),
+    ).toMatchObject({ code: "forbidden" });
+    let complete!: () => void;
+    f.capture.input.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          complete = () => resolve(true);
+        }),
+    );
+    const pending = f.command(action);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await f.send(action)).toMatchObject({ code: "busy" });
+    f.hooks().event({ kind: "lock", locked: true });
+    complete();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pending()).toMatchObject({ result: { code: "expired" } });
+    expect(await f.send({ ...action, displayGeneration: 2 })).toMatchObject({ code: "forbidden" });
+    expect(f.capture.selectDisplay).not.toHaveBeenCalled();
+    const warm = await liveV3(layout);
+    await warm.send({ kind: "background", leaseId: warm.leaseId, revision: 1 });
+    expect(
+      await warm.send({ ...action, leaseId: warm.leaseId, grantEpoch: warm.grantEpoch }),
+    ).toMatchObject({ code: "forbidden" });
+    expect(warm.capture.selectDisplay).not.toHaveBeenCalled();
+  });
+  it("v3 keeps one encoder through a same-source size report and a verified hot return", async () => {
+    const f = await liveV3();
+    const { leaseId, grantEpoch, continuity } = f;
+    expect(f.capture.capture).toHaveBeenCalledWith(
+      true,
+      expect.objectContaining({ maxHeight: 1440, bitrate: 10_000_000 }),
+    );
+    f.hooks().event({
+      kind: "size",
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      width: 1920,
+      height: 1080,
+    });
+    expect(
+      await f.send({
+        kind: "clipboard_sync",
+        leaseId,
+        grantEpoch,
+        displayGeneration: 1,
+        enabled: true,
+        syncId: 1,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect(await f.send({ kind: "background", leaseId, revision: 1 })).toEqual({ kind: "ok" });
+    expect(f.capture.input).toHaveBeenLastCalledWith({ kind: "release" });
+    expect(f.capture.clipboardSync).toHaveBeenLastCalledWith(null);
+    expect(
+      await f.send({
+        kind: "input",
+        leaseId,
+        grantEpoch,
+        displayGeneration: 1,
+        inputSeq: 2,
+        input: { kind: "key", keysym: 65, down: true },
+      }),
+    ).toMatchObject({ code: "forbidden" });
+    await vi.advanceTimersByTimeAsync(119_999);
+    const reply = await f.send({ kind: "foreground", leaseId, revision: 2, continuity });
+    expect(reply).toMatchObject({
+      desktopVersion: 3,
+      controller: true,
+      display: { displayGeneration: 1 },
+    });
+    expect(reply).not.toMatchObject({ grantEpoch });
+    expect(await f.send({ kind: "background", leaseId, revision: 1 })).toMatchObject({
+      code: "expired",
+    });
+    expect(f.capture.pause).not.toHaveBeenCalled();
+    expect(f.capture.capture).toHaveBeenCalledOnce();
+    expect(await f.send({ kind: "quality", leaseId, quality: "balanced" })).toEqual({ kind: "ok" });
+    expect(f.capture.capture).toHaveBeenCalledOnce();
+    expect(f.capture.tune).toHaveBeenLastCalledWith(
+      expect.objectContaining({ bitrate: 8_000_000 }),
+    );
+    f.hooks().event({
+      kind: "size",
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      width: 2560,
+      height: 1440,
+    });
+    expect(f.capture.capture).toHaveBeenLastCalledWith(
+      true,
+      expect.objectContaining({ maxHeight: 1080 }),
+    );
+    f.hooks().event({
+      kind: "size",
+      sourceWidth: 3840,
+      sourceHeight: 2160,
+      width: 1920,
+      height: 1080,
+    });
+    expect(f.capture.capture).toHaveBeenCalledTimes(2);
+  });
+  it("v3 holds at exactly 120s and expires at 17 minutes even with repeated background and ping", async () => {
+    const f = await liveV3();
+    const { leaseId } = f;
+    await f.send({ kind: "background", leaseId, revision: 1 });
+    await vi.advanceTimersByTimeAsync(119_999);
+    await f.send({ kind: "ping", leaseId });
+    await f.send({ kind: "background", leaseId, revision: 2 });
+    expect(f.capture.pause).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.capture.pause).toHaveBeenCalledOnce();
+    expect(f.sent).toContainEqual(
+      expect.objectContaining({ leaseId, event: { kind: "held", revision: 2 } }),
+    );
+    await vi.advanceTimersByTimeAsync(899_999);
+    expect(f.capture.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.capture.close).toHaveBeenCalledOnce();
+    expect(await f.send({ kind: "foreground", leaseId, revision: 3 })).toMatchObject({
+      code: "expired",
+    });
+  });
+  it.each(["freeze", "lock", "deadline", "pagehide"] as const)(
+    "v3 fences the prior pixels on %s",
+    async (reason) => {
+      const f = await liveV3();
+      const { leaseId, continuity } = f;
+      await f.send({
+        kind: "background",
+        leaseId,
+        revision: 1,
+        ...(reason === "pagehide" ? { immediate: true as const } : {}),
+      });
+      if (reason === "deadline") vi.setSystemTime(Date.now() + 120_001);
+      if (reason === "lock") f.hooks().event({ kind: "lock", locked: true });
+      const result = await f.send({
+        kind: "foreground",
+        leaseId,
+        revision: 2,
+        continuity: reason === "freeze" ? undefined : continuity,
+      });
+      expect(result).toMatchObject({
+        kind: "authorized",
+        display: { displayGeneration: reason === "lock" ? 3 : 2, locked: reason === "lock" },
+      });
+      expect(f.connection.done).toHaveBeenCalledOnce();
+      if (result.kind !== "authorized") throw new Error("resume failed");
+      expect(
+        await f.send({
+          kind: "input",
+          leaseId,
+          grantEpoch: result.grantEpoch,
+          inputSeq: 1,
+          displayGeneration: result.display?.displayGeneration,
+          input: { kind: "key", keysym: 1, down: true },
+        }),
+      ).toMatchObject({ code: "busy" });
+    },
+  );
+  it("does not take control back from a second viewer on hot return", async () => {
+    const f = await liveV3();
+    const { leaseId, continuity } = f;
+    const b = await f.login("b");
+    await f.send({ kind: "background", leaseId, revision: 1 });
+    await f.send({ kind: "claim", leaseId: b.leaseId }, "b");
+    expect(await f.send({ kind: "foreground", leaseId, revision: 2, continuity })).toMatchObject({
+      controller: false,
+      display: { displayGeneration: 1 },
+    });
+  });
   it("v2 restarts capture only when the active size limit changes, including balanced to HD", async () => {
     const f = fixture({}, true);
     const { leaseId } = await f.login();

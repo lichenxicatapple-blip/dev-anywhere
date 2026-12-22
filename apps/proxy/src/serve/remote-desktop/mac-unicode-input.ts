@@ -1,4 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import type { Socket } from "node:net";
+import { launchUnicodeAux } from "./mac-aux-channel.js";
 import { createInterface } from "node:readline";
 import type { RemoteDesktopUnicodeInput } from "@dev-anywhere/shared";
 import { DesktopError } from "./adapter.js";
@@ -12,7 +13,8 @@ const WINDOW_MS = 30_000;
 // A generation owns just the event-poster. Replacing it never touches RFB,
 // the encoder, or a lease. The only retained request data is an opaque id.
 export class MacUnicodeInput {
-  private process?: ChildProcess;
+  private channel?: Socket;
+  private starting?: AbortController;
   private readonly pending = new Map<number, Pending>();
   private revision = 0;
   private serial = 0;
@@ -49,34 +51,27 @@ export class MacUnicodeInput {
   pause() {
     this.active = false;
     this.restartAt = Infinity;
-    this.stopProcess();
+    this.stopChannel();
     this.state = "unavailable";
   }
 
-  private stopProcess() {
+  private stopChannel() {
     ++this.revision;
     clearTimeout(this.monitor);
-    const proc = this.process;
-    this.process = undefined;
+    this.starting?.abort();
+    this.starting = undefined;
+    this.channel?.destroy();
+    this.channel = undefined;
     for (const item of this.pending.values()) {
       clearTimeout(item.timer);
       item.resolve(false);
     }
     this.pending.clear();
-    if (!proc) return;
-    proc.stdin?.destroy();
-    if (proc.exitCode === null && proc.signalCode === null) {
-      proc.kill("SIGTERM");
-      const force = setTimeout(() => {
-        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
-      }, 500).unref();
-      proc.once("close", () => clearTimeout(force));
-    }
   }
 
-  private failed(proc: ChildProcess) {
-    if (this.process !== proc) return;
-    this.stopProcess();
+  private failed(proc: Socket) {
+    if (this.channel !== proc) return;
+    this.stopChannel();
     // macOS can ask the user to quit and reopen the authorized tool. Only
     // recheck permission, once, inside an explicit request's bounded window.
     if (this.active && Number.isFinite(this.restartAt) && Date.now() < this.until) {
@@ -90,20 +85,19 @@ export class MacUnicodeInput {
     try {
       const file = await this.tool();
       if (revision !== this.revision) return;
-      const proc = spawn(file, [], {
-        env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME },
-        stdio: ["pipe", "pipe", "ignore"],
-      });
-      this.process = proc;
+      this.starting = new AbortController();
+      const proc = await launchUnicodeAux(file, this.starting.signal);
+      if (revision !== this.revision) return void proc.destroy();
+      if (proc.destroyed) throw new Error("Input channel closed");
+      this.starting = undefined;
+      this.channel = proc;
       const failed = () => this.failed(proc);
       proc.once("error", failed);
       proc.once("close", failed);
-      proc.stdin.on("error", failed);
-      proc.stdout.on("error", failed);
-      const lines = createInterface({ input: proc.stdout });
+      const lines = createInterface({ input: proc });
       lines.on("error", failed);
       lines.on("line", (line) => {
-        if (this.process !== proc) return;
+        if (this.channel !== proc) return;
         try {
           const { serial, state, ok } = JSON.parse(line);
           const item = this.pending.get(serial);
@@ -125,14 +119,14 @@ export class MacUnicodeInput {
       if (revision === this.revision) this.schedule();
     } catch {
       if (revision !== this.revision) return;
-      this.stopProcess();
+      this.stopChannel();
       this.setState("unavailable");
     }
   }
 
   private schedule() {
     clearTimeout(this.monitor);
-    if (!this.active || !this.process || Date.now() >= this.until) return;
+    if (!this.active || !this.channel || Date.now() >= this.until) return;
     this.monitor = setTimeout(() => {
       if (Date.now() > this.until) return;
       if (!this.pending.size) {
@@ -140,7 +134,7 @@ export class MacUnicodeInput {
           // A permission decision may remain cached in this process. Check
           // once in a fresh process, without re-posting any text or prompts.
           this.restartAt = Infinity;
-          this.stopProcess();
+          this.stopChannel();
           void this.launch();
           return;
         }
@@ -151,15 +145,15 @@ export class MacUnicodeInput {
   }
 
   private call(op: Operation, text?: string): Promise<boolean> {
-    const proc = this.process;
-    if (!proc?.stdin?.writable || this.pending.size >= 4) return Promise.resolve(false);
+    const proc = this.channel;
+    if (!proc?.writable || this.pending.size >= 4) return Promise.resolve(false);
     const serial = ++this.serial;
     return new Promise((resolve) => {
       const fail = () => this.failed(proc);
       const timer = setTimeout(fail, op === "request" ? 4500 : 2000).unref();
       this.pending.set(serial, { timer, resolve });
       try {
-        proc.stdin!.write(
+        proc.write(
           JSON.stringify({ serial, consoleUUID: this.consoleUUID, op, text }) + "\n",
           (error) => {
             if (error) fail();
@@ -172,7 +166,7 @@ export class MacUnicodeInput {
   }
 
   async requestAccess() {
-    if (!this.active || !this.process) return false;
+    if (!this.active || !this.channel) return false;
     if (this.state === "ready") return true;
     this.until = Date.now() + WINDOW_MS;
     this.restartAt = Date.now() + 9000;

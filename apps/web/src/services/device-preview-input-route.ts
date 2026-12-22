@@ -85,7 +85,7 @@ export class OrderedInputRoute<
     });
   }
 
-  send(event: E, signal: AbortSignal, relay: () => Promise<A>): Promise<A> {
+  send(event: E, signal: AbortSignal, relay: () => Promise<A>, reliable = false): Promise<A> {
     if (this.closed || signal.aborted)
       return Promise.reject(signal.reason ?? new Error("控制连接已关闭"));
     if (this.pending.size + this.waiting.length + this.relaying >= MAX_PENDING)
@@ -96,6 +96,7 @@ export class OrderedInputRoute<
       const request: Request<E, A> = { event, signal, relay, resolve, reject, cleanup: () => {} };
       const channel = this.channel;
       if (
+        reliable ||
         event.input.kind === "text" ||
         !channel ||
         channel.readyState !== "open" ||

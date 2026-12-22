@@ -33,6 +33,7 @@ interface RemoteDesktopStageProps {
   onRetryConnection: () => void;
   onDisconnect: () => void;
   onQualityChange: (quality: RemoteDesktopQuality) => void;
+  onRestoreKeyboard: (event?: Event) => void;
   onScaleModeToggle: () => void;
   onExitFullscreen: () => void;
   onShortcutFeedback: (shortcut: DesktopShortcutAction) => void;
@@ -49,13 +50,14 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
       onRetryConnection,
       onDisconnect,
       onQualityChange,
+      onRestoreKeyboard,
       onScaleModeToggle,
       onExitFullscreen,
       onShortcutFeedback,
     },
     ref,
   ) {
-    const canvasRef = useRef<HTMLCanvasElement>(null);
+    const frameRef = useRef<HTMLDivElement>(null);
     const { width: DESKTOP_LOGICAL_WIDTH, height: DESKTOP_LOGICAL_HEIGHT } = session.resolution;
     const actualSize = session.sourceResolution ?? session.resolution;
     const keyboardRef = useRef<HTMLTextAreaElement>(null);
@@ -110,15 +112,16 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
       };
     }, [fullscreen]);
 
-    const { pointer, triggerShortcut, release } = useDesktopSurface(
+    const { pointer, triggerShortcut, release, canvasRef } = useDesktopSurface(
       ref,
-      canvasRef,
+      frameRef,
+      proxyName,
       client,
       canControl,
       onShortcutFeedback,
       keyboardRef,
     );
-    function sendPointer(event: ReactPointerEvent<HTMLElement>, move = false) {
+    function sendPointer(event: ReactPointerEvent<HTMLElement>) {
       const canvas = canvasRef.current;
       if (!canControl || !canvas) return;
       if (event.type === "pointerdown") {
@@ -132,11 +135,11 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
       const y = (event.clientY - rect.top) / rect.height;
       // Crossing onto a floating control can also fire pointerleave inside the canvas.
       if (event.type === "pointerleave" && x > 0 && x < 1 && y > 0 && y < 1) return;
-      pointer(x, y, rfbButtons(event.buttons), move);
+      pointer(x, y, rfbButtons(event.buttons));
     }
     function moveOverMargin(event: ReactPointerEvent<HTMLDivElement>) {
       // Canvas drags already have pointer capture. Only track hover on the bare viewport.
-      if (event.target === event.currentTarget && !event.buttons) sendPointer(event, true);
+      if (event.target === event.currentTarget && !event.buttons) sendPointer(event);
     }
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -152,7 +155,6 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
             (event.clientX - r.left) / r.width,
             (event.clientY - r.top) / r.height,
             rfbButtons(event.buttons),
-            false,
             event.deltaY > 0 ? 1 : -1,
           );
       };
@@ -160,7 +162,7 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
       return () => {
         canvas.removeEventListener("wheel", wheel);
       };
-    }, [canControl, pointer]);
+    }, [canControl, pointer, canvasRef]);
 
     return (
       <div
@@ -195,7 +197,10 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
                 onPointerEnter={() => scheduleHover(true)}
                 onPointerLeave={cancelHoverTimer}
                 onPointerCancel={cancelHoverTimer}
-                onClick={openFullscreenBar}
+                onClick={() => {
+                  openFullscreenBar();
+                  onRestoreKeyboard();
+                }}
                 data-slot="remote-desktop-fullscreen-handle"
                 className="group pointer-events-auto flex h-2 w-14 items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
@@ -219,6 +224,7 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
                 onPopoverOpenChange={setFullscreenPopoverOpen}
                 onSendShortcut={triggerShortcut}
                 onQualityChange={onQualityChange}
+                onRestoreKeyboard={onRestoreKeyboard}
                 onScaleModeToggle={onScaleModeToggle}
                 onExitFullscreen={onExitFullscreen}
                 onDisconnect={onDisconnect}
@@ -267,6 +273,7 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
           <div
             className={cn(
               "relative shrink-0 overflow-hidden bg-black",
+              canControl ? "cursor-default" : "cursor-not-allowed",
               session.scaleMode === "actual" && "m-auto",
               !fullscreen && "rounded-md ring-1 ring-white/10 shadow-2xl",
             )}
@@ -278,29 +285,21 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
                     width: `min(100cqw, ${(DESKTOP_LOGICAL_WIDTH / DESKTOP_LOGICAL_HEIGHT) * 100}cqh)`,
                   }
             }
-          >
-            <canvas
-              ref={canvasRef}
-              aria-label={`${proxyName} 远程桌面画面`}
-              data-slot="remote-desktop-canvas"
-              onPointerMove={(event) => sendPointer(event, true)}
-              onPointerLeave={(event) => sendPointer(event, true)}
-              onPointerDown={(event) => sendPointer(event)}
-              onPointerUp={(event) => sendPointer(event)}
-              onPointerCancel={release}
-              onContextMenu={(event) => {
-                if (canControl) event.preventDefault();
-              }}
-              className={cn(
-                "block h-full w-full select-none outline-none",
-                canControl ? "cursor-default" : "cursor-not-allowed",
-              )}
-            />
-          </div>
+            ref={frameRef}
+            onPointerMove={(event) => sendPointer(event)}
+            onPointerLeave={(event) => sendPointer(event)}
+            onPointerDown={(event) => sendPointer(event)}
+            onPointerUp={(event) => sendPointer(event)}
+            onPointerCancel={release}
+            onContextMenu={(event) => {
+              if (canControl) event.preventDefault();
+            }}
+          />
 
           {session.status === "reconnecting" ? (
             <RemoteDesktopConnectionOverlay
               attempt={session.reconnectAttempt}
+              delayed={session.resuming}
               onRetry={onRetryConnection}
               onDisconnect={onDisconnect}
             />

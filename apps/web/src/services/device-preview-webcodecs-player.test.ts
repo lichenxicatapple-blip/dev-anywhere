@@ -42,6 +42,7 @@ function createPlayer() {
   const options = {
     onSize: vi.fn(),
     onStart: vi.fn(),
+    onPaint: vi.fn(),
     onError: vi.fn(),
     onResyncRequired: vi.fn(),
   };
@@ -70,6 +71,21 @@ describe("DevicePreviewWebCodecsPlayer", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("distinguishes the latest painted frame from a delayed output without retaining either frame", () => {
+    const { player, options } = createPlayer();
+    player.feed(configuration());
+    player.feed(frame(true));
+    player.feed(frame(false));
+    const decoder = MockDecoder.instances[0]!;
+    for (const [chunk] of decoder.decode.mock.calls) {
+      const { frame, close } = decodedFrame();
+      decoder.init.output(Object.assign(frame, { timestamp: chunk.timestamp }));
+      expect(close).toHaveBeenCalledOnce();
+    }
+    expect(options.onPaint.mock.calls).toEqual([[false], [true]]);
+    player.destroy();
   });
 
   it("starts each decoder at an Annex B key chunk and paints decoded frames immediately", () => {

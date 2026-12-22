@@ -1,6 +1,6 @@
 import { createDecipheriv, createHash, getDiffieHellman } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
+import { Duplex, PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MacUnicodeInput } from "#src/serve/remote-desktop/mac-unicode-input.js";
 import { ardResponse, MacOsScreenSharingAdapter } from "#src/serve/remote-desktop/mac-helper.js";
@@ -11,11 +11,13 @@ const native = vi.hoisted(() => ({
   execute: vi.fn(),
   spawn: vi.fn(),
   warn: vi.fn(),
-  mkdtemp: vi.fn(),
-  link: vi.fn(),
-  rm: vi.fn(),
-  unicodeCache: new Set<string>(),
+  launch: vi.fn(),
+  install: vi.fn(),
   bridge: "fixture",
+}));
+vi.mock("#src/serve/remote-desktop/mac-aux-app.js", () => ({ installUnicodeAux: native.install }));
+vi.mock("#src/serve/remote-desktop/mac-aux-channel.js", () => ({
+  launchUnicodeAux: native.launch,
 }));
 vi.mock("#src/common/logger.js", () => ({ serviceLogger: { warn: native.warn } }));
 vi.mock("node:child_process", async (original) => {
@@ -30,18 +32,12 @@ vi.mock("node:fs/promises", async (original) => ({
   ...(await original<typeof import("node:fs/promises")>()),
   readFile: async (file: string) =>
     Buffer.from(file.endsWith("rfb-vt-bridge.swift") ? native.bridge : "input source"),
-  mkdtemp: native.mkdtemp,
-  link: native.link,
-  rm: native.rm,
   mkdir: vi.fn(),
   chmod: vi.fn(),
   lstat: async (path: string) => {
-    const input = path.endsWith("desktop-unicode-input");
-    if (input && !native.unicodeCache.has(path))
-      throw Object.assign(new Error(), { code: "ENOENT" });
     return {
-      isDirectory: () => path.endsWith("remote-desktop") || /unicode-[a-f0-9]{64}$/u.test(path),
-      isFile: () => input || /[a-f0-9]{64}$/u.test(path),
+      isDirectory: () => path.endsWith("remote-desktop"),
+      isFile: () => /[a-f0-9]{64}$/u.test(path),
       uid: process.getuid?.(),
       mode: 0o700,
       size: 10,
@@ -51,23 +47,15 @@ vi.mock("node:fs/promises", async (original) => ({
 
 type Command = { serial: number; op: string; consoleUUID: string; text?: string };
 function inputProcess(onCommand: (command: Command) => { ok: boolean; state: string } | undefined) {
-  const proc = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    kill: vi.fn(),
-    exitCode: null,
-    signalCode: null,
+  return new Duplex({
+    read() {},
+    write(chunk, _encoding, done) {
+      const message: Command = JSON.parse(chunk.toString());
+      const reply = onCommand(message);
+      if (reply) this.push(JSON.stringify({ serial: message.serial, ...reply }) + "\n");
+      done();
+    },
   });
-  proc.kill.mockImplementation(() => {
-    queueMicrotask(() => proc.emit("close"));
-    return true;
-  });
-  proc.stdin.on("data", (chunk: Buffer) => {
-    const message: Command = JSON.parse(chunk.toString());
-    const reply = onCommand(message);
-    if (reply) proc.stdout.write(JSON.stringify({ serial: message.serial, ...reply }) + "\n");
-  });
-  return proc;
 }
 
 describe("private Unicode input process", () => {
@@ -88,7 +76,7 @@ describe("private Unicode input process", () => {
       calls.push(c);
       return { state: "ready", ok: true };
     });
-    native.spawn.mockReturnValueOnce(refused).mockReturnValueOnce(granted);
+    native.launch.mockReturnValueOnce(refused).mockReturnValueOnce(granted);
     const input = new MacUnicodeInput(tool, "fixture-uuid", changed);
     input.resume();
     input.resume();
@@ -98,28 +86,24 @@ describe("private Unicode input process", () => {
     await expect(input.type("未发送")).rejects.toThrow("permission_required");
     await expect(input.requestAccess()).resolves.toBe(true);
     await vi.advanceTimersByTimeAsync(8999);
-    expect(native.spawn).toHaveBeenCalledOnce();
+    expect(native.launch).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);
-    expect(refused.kill).toHaveBeenCalledWith("SIGTERM");
-    expect(native.spawn).toHaveBeenCalledTimes(2);
+    expect(refused.destroyed).toBe(true);
+    expect(native.launch).toHaveBeenCalledTimes(2);
     expect(input.availability).toBe("ready");
     expect(changed.mock.calls).toEqual([["permission_required"], ["ready"]]);
     expect(calls.filter((c) => c.op === "request")).toHaveLength(1);
     expect(calls.some((c) => c.text)).toBe(false);
-    refused.stdout.write("stale\n");
+    refused.emit("data", "stale\n");
     await expect(input.type("当前🙂")).resolves.toBe(true);
     expect(calls.at(-1)).toMatchObject({ op: "type", consoleUUID: "fixture-uuid", text: "当前🙂" });
-    expect(native.spawn).toHaveBeenLastCalledWith(
-      "/fixture/input",
-      [],
-      expect.objectContaining({ stdio: ["pipe", "pipe", "ignore"] }),
-    );
+    expect(native.launch).toHaveBeenLastCalledWith("/fixture/input", expect.any(AbortSignal));
     await vi.advanceTimersByTimeAsync(22000);
     const count = calls.length;
     await vi.advanceTimersByTimeAsync(90000);
     expect(calls).toHaveLength(count);
     input.pause();
-    expect(granted.kill).toHaveBeenCalledOnce();
+    expect(granted.destroyed).toBe(true);
   });
   it("blocks after revocation or a timed out input and never replays it after resume", async () => {
     const commands: Command[] = [];
@@ -136,7 +120,7 @@ describe("private Unicode input process", () => {
       commands.push(c);
       return { state: "ready", ok: true };
     });
-    native.spawn.mockReturnValueOnce(fake).mockReturnValueOnce(stalled).mockReturnValueOnce(next);
+    native.launch.mockReturnValueOnce(fake).mockReturnValueOnce(stalled).mockReturnValueOnce(next);
     const input = new MacUnicodeInput(async () => "/fixture", "uuid", vi.fn());
     input.resume();
     await vi.advanceTimersByTimeAsync(0);
@@ -148,7 +132,7 @@ describe("private Unicode input process", () => {
     const attempt = expect(input.type("未确认")).rejects.toThrow("text_unsupported");
     await vi.advanceTimersByTimeAsync(2000);
     await attempt;
-    expect(stalled.kill).toHaveBeenCalledOnce();
+    expect(stalled.destroyed).toBe(true);
     input.pause();
     input.resume();
     await vi.advanceTimersByTimeAsync(30500);
@@ -166,7 +150,7 @@ describe("private Unicode input process", () => {
       calls.push(c.op);
       return { state: "ready", ok: true };
     });
-    native.spawn.mockReturnValueOnce(first).mockReturnValueOnce(next);
+    native.launch.mockReturnValueOnce(first).mockReturnValueOnce(next);
     const input = new MacUnicodeInput(async () => "/fixture", "uuid", vi.fn());
     input.resume();
     await vi.advanceTimersByTimeAsync(0);
@@ -178,7 +162,7 @@ describe("private Unicode input process", () => {
     next.emit("close");
     await vi.advanceTimersByTimeAsync(31000);
     expect(input.availability).toBe("unavailable");
-    expect(native.spawn).toHaveBeenCalledTimes(2);
+    expect(native.launch).toHaveBeenCalledTimes(2);
     input.pause();
   });
   it("never starts from a late compile after pause and never auto-prompts on preflight", async () => {
@@ -191,9 +175,9 @@ describe("private Unicode input process", () => {
     input.pause();
     resolve("/fixture");
     await vi.advanceTimersByTimeAsync(100);
-    expect(native.spawn).not.toHaveBeenCalled();
+    expect(native.launch).not.toHaveBeenCalled();
     const calls: string[] = [];
-    native.spawn.mockReturnValue(
+    native.launch.mockReturnValue(
       inputProcess((c) => {
         calls.push(c.op);
         return { state: "permission_required", ok: true };
@@ -219,11 +203,7 @@ describe("desktop tool initialization", () => {
   beforeEach(() => {
     Object.defineProperty(process, "platform", { value: "darwin" });
     native.bridge = "fixture";
-    native.unicodeCache.clear();
-    native.mkdtemp.mockImplementation(async (prefix: string) => prefix + "unique");
-    native.link.mockImplementation(async (_temp: string, path: string) => {
-      native.unicodeCache.add(path);
-    });
+    native.install.mockResolvedValue("/fixture/DEV Anywhere Aux.app");
     native.execute.mockImplementation(async (_file: string, args: string[]) => ({
       stdout: args[0] === "--probe" ? '{"type":"probe"}' : "fixture",
     }));
@@ -252,32 +232,33 @@ describe("desktop tool initialization", () => {
     expect(native.execute.mock.calls[2]![1]).toEqual(["--version"]);
     adapter.dispose();
   });
-  it("isolates v2 capture and clipboard records across helper lock edges", async () => {
-    const proc = Object.assign(new EventEmitter(), {
-      stdin: new PassThrough(),
-      stdout: new PassThrough(),
-      stdio: [null, null, null, new PassThrough()],
-      kill: vi.fn(),
-      exitCode: null,
-      signalCode: null,
-    });
-    const record = (header: object, bytes: Buffer = Buffer.alloc(0)) => {
-      proc.stdout.write(JSON.stringify({ ...header, bytes: bytes.length }) + "\n");
-      if (bytes.length) {
-        proc.stdout.write(bytes.subarray(0, 1));
-        proc.stdout.write(bytes.subarray(1));
-      }
-    };
-    const typed: Command[] = [];
-    const typingProc = inputProcess((c) => {
-      typed.push(c);
-      return { ok: true, state: "ready" };
-    });
-    const adapter = new MacOsScreenSharingAdapter();
-    const packet = vi.fn(),
-      event = vi.fn();
-    native.spawn
-      .mockImplementationOnce(() => {
+  it.each([2, 3] as const)(
+    "isolates v%s capture and clipboard records across helper lock edges",
+    async (version) => {
+      const proc = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stdio: [null, null, null, new PassThrough()],
+        kill: vi.fn(),
+        exitCode: null,
+        signalCode: null,
+      });
+      const record = (header: object, bytes: Buffer = Buffer.alloc(0)) => {
+        proc.stdout.write(JSON.stringify({ ...header, bytes: bytes.length }) + "\n");
+        if (bytes.length) {
+          proc.stdout.write(bytes.subarray(0, 1));
+          proc.stdout.write(bytes.subarray(1));
+        }
+      };
+      const typed: Command[] = [];
+      const typingProc = inputProcess((c) => {
+        typed.push(c);
+        return { ok: true, state: "ready" };
+      });
+      const adapter = new MacOsScreenSharingAdapter();
+      const packet = vi.fn(),
+        event = vi.fn();
+      native.spawn.mockImplementationOnce(() => {
         queueMicrotask(() => {
           const peer = getDiffieHellman("modp14");
           record(
@@ -290,168 +271,158 @@ describe("desktop tool initialization", () => {
             locked: false,
             utf8: true,
             consoleUUID: "same-console",
+            ...(version === 3
+              ? { displays: [], activeDisplayId: "all", sourceWidth: 1280, sourceHeight: 800 }
+              : {}),
           });
         });
         return proc;
-      })
-      .mockReturnValueOnce(typingProc);
-    try {
-      const capture = await adapter.open(
-        { username: "fixture", password: "sample" },
-        { packet, event },
-        new AbortController().signal,
-        2,
-      );
-      expect(native.spawn.mock.calls[0]?.[1]).toEqual(["--desktop-v2"]);
-      expect(capture).toMatchObject({ locked: false, utf8: true });
-      capture.capture(true, {
-        maxHeight: 1440,
-        bitrate: 8_000_000,
-        fps: 60,
-        refineBitrate: 14_400_000,
       });
-      const enabled = capture.clipboardSync!(1);
-      const commands = proc.stdin
-        .read()
-        .toString()
-        .trim()
-        .split("\n")
-        .map((s: string) => JSON.parse(s));
-      expect(commands).toMatchObject([
-        { type: "capture", generation: 1, edge: 0, hd: true, maxHeight: 1440, bitrate: 8_000_000 },
-        { type: "clipboard_sync", syncId: 1, edge: 0, serial: 1 },
-      ]);
-      record({ type: "ack", serial: 1, ok: true });
-      await expect(enabled).resolves.toBe(true);
-      await vi.waitFor(() => expect(capture.unicodeInput).toBe("ready"));
-      expect(native.spawn.mock.calls[1]?.[0]).toMatch(
-        /unicode-[a-f0-9]{64}[/\\]desktop-unicode-input$/u,
-      );
-      const edit = capture.typeUnicode!("中文🙂", () => true);
-      expect(JSON.parse(proc.stdin.read().toString())).toEqual({
-        type: "prepare_unicode",
-        edge: 0,
-        serial: 2,
-      });
-      expect(typed.map((c) => c.op)).toEqual(["preflight"]);
-      record({ type: "ack", serial: 2, ok: true });
-      await expect(edit).resolves.toBe(true);
-      expect(typed.at(-1)).toMatchObject({
-        op: "type",
-        text: "中文🙂",
-        consoleUUID: "same-console",
-      });
-      const cancelled = capture.typeUnicode!("控制权已过期", () => false);
-      expect(JSON.parse(proc.stdin.read().toString())).toEqual({
-        type: "prepare_unicode",
-        edge: 0,
-        serial: 3,
-      });
-      record({ type: "ack", serial: 3, ok: true });
-      await expect(cancelled).resolves.toBe(false);
-      expect(typed).toHaveLength(2);
-      const clip = { type: "clipboard_text", edge: 0, syncId: 1 };
-      record(clip, Buffer.from("样例"));
-      record({ type: "lock", edge: 1, locked: true });
-      expect(capture.locked).toBe(true);
-      expect(typingProc.kill).toHaveBeenCalledWith("SIGTERM");
-      expect(capture.unicodeInput).toBe("unavailable");
-      await expect(capture.typeUnicode!("lock", () => true)).resolves.toBe(false);
-      expect(proc.kill).not.toHaveBeenCalled();
-      const frame = { type: "frame", keyframe: true, durationMs: 16, generation: 1 };
-      record(frame, Buffer.from([0, 0, 1, 101]));
-      record(clip, Buffer.from("discard"));
-      record({ ...clip, edge: 1 }, Buffer.from("discard"));
-      record({ type: "lock", edge: 2, locked: false });
-      record(clip, Buffer.from("discard"));
-      expect(packet).not.toHaveBeenCalled();
-      expect(event.mock.calls).toEqual([
-        [{ kind: "unicode_input", unicodeInput: "ready" }],
-        [{ kind: "clipboard_text", syncId: 1, text: "样例" }],
-        [{ kind: "lock", locked: true }],
-        [{ kind: "lock", locked: false }],
-      ]);
-      capture.capture(false);
-      expect(JSON.parse(proc.stdin.read().toString())).toMatchObject({
-        type: "capture",
-        edge: 2,
-        generation: 4,
-      });
-      record({ ...frame, generation: 4 }, Buffer.from([0, 0, 1, 101]));
-      expect(packet).toHaveBeenCalledOnce();
-      expect(native.warn).not.toHaveBeenCalled();
-      capture.close();
-    } finally {
-      proc.emit("close");
-      adapter.dispose();
-    }
-  });
-  it("publishes a stable input binary once and reuses it across RFB source changes", async () => {
-    async function run() {
-      const adapter = new MacOsScreenSharingAdapter();
-      const proc = Object.assign(new EventEmitter(), {
-        stdin: new PassThrough(),
-        stdout: new PassThrough(),
-        stdio: [null, null, null, new PassThrough()],
-        kill: vi.fn(),
-        exitCode: null,
-        signalCode: null,
-      });
-      native.spawn
-        .mockImplementationOnce(() => {
-          queueMicrotask(() => {
-            const peer = getDiffieHellman("modp14");
-            const payload = Buffer.concat([peer.getPrime(), peer.generateKeys()]);
-            proc.stdout.write(
-              JSON.stringify({
-                type: "challenge",
-                generator: peer.getGenerator()[0],
-                bytes: payload.length,
-              }) + "\n",
-            );
-            proc.stdout.write(payload);
-            proc.stdout.write(
-              JSON.stringify({
-                type: "ready",
-                edge: 0,
-                locked: false,
-                utf8: true,
-                consoleUUID: "fixture-uuid",
-                bytes: 0,
-              }) + "\n",
-            );
-          });
-          return proc;
-        })
-        .mockReturnValueOnce(inputProcess(() => ({ state: "ready", ok: true })));
+      native.launch.mockResolvedValueOnce(typingProc);
       try {
         const capture = await adapter.open(
           { username: "fixture", password: "sample" },
-          { packet: vi.fn(), event: vi.fn() },
+          { packet, event },
           new AbortController().signal,
-          2,
+          version,
         );
+        expect(native.spawn.mock.calls[0]?.[1]).toEqual(
+          version === 3 ? ["--desktop-v2", "--desktop-v3"] : ["--desktop-v2"],
+        );
+        expect(capture.layout?.activeDisplayId).toBe(version === 3 ? "all" : undefined);
+        expect(capture).toMatchObject({ locked: false, utf8: true });
+        capture.capture(true, {
+          maxHeight: 1440,
+          bitrate: 8_000_000,
+          fps: 60,
+          refineBitrate: 14_400_000,
+        });
+        const enabled = capture.clipboardSync!(1);
+        const commands = proc.stdin
+          .read()
+          .toString()
+          .trim()
+          .split("\n")
+          .map((s: string) => JSON.parse(s));
+        expect(commands).toMatchObject([
+          {
+            type: "capture",
+            generation: 1,
+            edge: 0,
+            hd: true,
+            maxHeight: 1440,
+            bitrate: 8_000_000,
+          },
+          { type: "clipboard_sync", syncId: 1, edge: 0, serial: 1 },
+        ]);
+        record({ type: "ack", serial: 1, ok: true });
+        await expect(enabled).resolves.toBe(true);
         await vi.waitFor(() => expect(capture.unicodeInput).toBe("ready"));
+        expect(native.launch.mock.calls[0]?.[0]).toBe("/fixture/DEV Anywhere Aux.app");
+        const edit = capture.typeUnicode!("中文🙂", () => true);
+        expect(JSON.parse(proc.stdin.read().toString())).toEqual({
+          type: "prepare_unicode",
+          edge: 0,
+          serial: 2,
+        });
+        expect(typed.map((c) => c.op)).toEqual(["preflight"]);
+        record({ type: "ack", serial: 2, ok: true });
+        await expect(edit).resolves.toBe(true);
+        expect(typed.at(-1)).toMatchObject({
+          op: "type",
+          text: "中文🙂",
+          consoleUUID: "same-console",
+        });
+        const cancelled = capture.typeUnicode!("控制权已过期", () => false);
+        expect(JSON.parse(proc.stdin.read().toString())).toEqual({
+          type: "prepare_unicode",
+          edge: 0,
+          serial: 3,
+        });
+        record({ type: "ack", serial: 3, ok: true });
+        await expect(cancelled).resolves.toBe(false);
+        expect(typed).toHaveLength(2);
+        const clip = { type: "clipboard_text", edge: 0, syncId: 1 };
+        record(clip, Buffer.from("样例"));
+        record({ type: "lock", edge: 1, locked: true });
+        expect(capture.locked).toBe(true);
+        expect(typingProc.destroyed).toBe(true);
+        expect(capture.unicodeInput).toBe("unavailable");
+        await expect(capture.typeUnicode!("lock", () => true)).resolves.toBe(false);
+        expect(proc.kill).not.toHaveBeenCalled();
+        const frame = { type: "frame", keyframe: true, durationMs: 16, generation: 1 };
+        record(frame, Buffer.from([0, 0, 1, 101]));
+        record(clip, Buffer.from("discard"));
+        record({ ...clip, edge: 1 }, Buffer.from("discard"));
+        record({ type: "lock", edge: 2, locked: false });
+        record(clip, Buffer.from("discard"));
+        expect(packet).not.toHaveBeenCalled();
+        expect(event.mock.calls).toEqual([
+          [{ kind: "unicode_input", unicodeInput: "ready" }],
+          [{ kind: "clipboard_text", syncId: 1, text: "样例" }],
+          [{ kind: "lock", locked: true }],
+          [{ kind: "lock", locked: false }],
+        ]);
+        capture.capture(false);
+        expect(JSON.parse(proc.stdin.read().toString())).toMatchObject({
+          type: "capture",
+          edge: 2,
+          generation: 4,
+        });
+        record({ ...frame, generation: 4 }, Buffer.from([0, 0, 1, 101]));
+        expect(packet).toHaveBeenCalledOnce();
+        if (version === 3) {
+          const displays = [
+            { id: "42", label: "显示器 1", primary: true, width: 640, height: 800 },
+            { id: "7", label: "显示器 2", primary: false, width: 640, height: 800 },
+          ];
+          const next = { displays, sourceWidth: 640, sourceHeight: 800, activeDisplayId: "42" };
+          record({ type: "displays", edge: 3, ...next });
+          expect(capture.layout).toEqual(next);
+          expect(event).toHaveBeenLastCalledWith({ kind: "displays", layout: next });
+          record({ ...frame, generation: 4 }, Buffer.from([0, 0, 1, 101]));
+          expect(packet).toHaveBeenCalledOnce();
+          const selection = capture.selectDisplay!("7");
+          const command = JSON.parse(proc.stdin.read().toString());
+          expect(command).toMatchObject({ type: "select_display", displayId: "7", edge: 3 });
+          record({ type: "displays", edge: 4, ...next, activeDisplayId: "7" });
+          record({ type: "ack", serial: command.serial, ok: true });
+          expect(await selection).toBe(true);
+          expect(capture.layout?.activeDisplayId).toBe("7");
+        }
+        expect(native.warn).not.toHaveBeenCalled();
+        const now = vi.spyOn(performance, "now").mockReturnValue(10_000);
+        try {
+          const reject = async (reason: string, op: "input" | "clipboard_sync") => {
+            const writing =
+              op === "input"
+                ? capture.input({ kind: "key", down: true, keysym: 65 })
+                : capture.clipboardSync!(null);
+            const { serial } = JSON.parse(proc.stdin.read().toString());
+            record({ type: "ack", serial, ok: false, reason, op: "untrusted" });
+            if (version === 3 && op === "input") await expect(writing).rejects.toThrow("busy");
+            else await expect(writing).resolves.toBe(false);
+          };
+          await reject("deadline", "input");
+          now.mockReturnValue(11_999);
+          await reject("edge", "input");
+          expect(native.warn).toHaveBeenCalledOnce();
+          now.mockReturnValue(12_000);
+          await reject("arbitrary content", "clipboard_sync");
+          expect(native.warn.mock.calls).toEqual([
+            [{ reason: "deadline", op: "input" }, "Remote desktop helper rejected input"],
+            [{ reason: "invalid", op: "clipboard_sync" }, "Remote desktop helper rejected input"],
+          ]);
+        } finally {
+          now.mockRestore();
+        }
         capture.close();
       } finally {
         proc.emit("close");
         adapter.dispose();
       }
-    }
-    await run();
-    native.bridge = "changed source";
-    await run();
-    const paths = native.spawn.mock.calls.map(([path]) => path);
-    expect(paths[0]).not.toEqual(paths[2]);
-    expect(paths[1]).toEqual(paths[3]);
-    expect(native.link).toHaveBeenCalledOnce();
-    expect(native.link.mock.calls[0]?.[1]).toBe(paths[1]);
-    const staging = native.mkdtemp.mock.calls[0]![0] + "unique";
-    const compiles = native.execute.mock.calls.filter(([, args]) => args.includes("-o"));
-    expect(compiles).toHaveLength(1);
-    expect(compiles[0]![1].at(-1)).toMatch(/\.compile-unique[/\\]desktop-unicode-input$/u);
-    expect(native.rm).toHaveBeenCalledWith(staging, { force: true, recursive: true });
-  });
+    },
+  );
   it("reports a real toolchain failure and retries a new lookup after installation", async () => {
     const adapter = new MacOsScreenSharingAdapter();
     native.execute.mockRejectedValueOnce(new Error("missing tools"));

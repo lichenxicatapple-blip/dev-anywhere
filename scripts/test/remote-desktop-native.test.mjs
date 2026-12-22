@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,7 +50,7 @@ function records(stream) {
       if (c === 10) break;
       text += String.fromCharCode(c);
     }
-    const header = JSON.parse(text);
+    const header = JSON.parse(Buffer.from(text, "latin1").toString("utf8"));
     const { type } = header;
     if (expected) assert.equal(type, expected, JSON.stringify(header));
     assert(header.bytes <= max);
@@ -106,12 +118,37 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   after(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
-  function inputFixture(t) {
-    const { child, exit } = launch(t, unicodeFixture);
-    const read = readFrom(child.stdout);
+  function rendezvous(t) {
+    const folder = mkdtempSync(join(realpathSync("/tmp"), "da-native-"));
+    t.after(() => rmSync(folder, { recursive: true, force: true }));
+    const socketPath = join(folder, "input.sock");
+    const boot = join(folder, "bootstrap.json");
+    const nonce = "ba".repeat(32);
+    const prepare = (parentPid = process.pid) =>
+      writeFileSync(boot, JSON.stringify({ nonce, parentPid, socketPath }), { mode: 0o600 });
+    return { folder, socketPath, boot, nonce, prepare };
+  }
+  async function inputFixture(t, flags = []) {
+    const { socketPath, boot, nonce, prepare } = rendezvous(t);
+    const server = createServer();
+    t.after(() => server.close());
+    server.listen(socketPath);
+    await once(server, "listening");
+    chmodSync(socketPath, 0o600);
+    prepare();
+    const connected = once(server, "connection");
+    const { child, exit } = launch(t, unicodeFixture, [...flags, "--bootstrap", boot]);
+    const [socket] = await Promise.race([connected, exit.then(([code]) => [code])]);
+    assert.equal(typeof socket, "object", "Aux failed to connect: " + socket);
+    t.after(() => socket.destroy());
+    const read = readFrom(socket);
+    assert.equal((await read(65)).toString(), nonce + "\n");
+    assert(!existsSync(boot));
+    server.close();
+    socket.write("ready\n");
     let serial = 0;
     const send = async (fields) => {
-      child.stdin.write(
+      socket.write(
         JSON.stringify({
           serial: ++serial,
           consoleUUID: "fixture",
@@ -134,26 +171,155 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     };
     return {
       send,
+      socket,
+      child,
+      exit,
       close: async () => {
-        child.stdin.end();
+        socket.end();
         assert.equal((await exit)[0], 0);
       },
     };
   }
-  it("refuses non-pipe standard input and never echoes malformed commands", async (t) => {
-    const detached = spawn(unicodeFixture, [], { stdio: ["ignore", "pipe", "ignore"] });
-    assert.equal((await once(detached, "exit"))[0], 1);
-    const { child, exit } = launch(t, unicodeFixture);
+  it("builds an isolated universal LSUIElement app, verifies its signature and seals the final zip", () => {
+    const build = fileURLToPath(new URL("../macos/build-unicode-aux-app.sh", import.meta.url));
+    execFileSync("/bin/bash", [build, "--output-dir", dir], { timeout: 180000 });
+    const archive = join(dir, "DEV-Anywhere-Aux.app.zip");
+    const manifest = readFileSync(join(dir, "DEV-Anywhere-Aux.manifest.json"), "utf8");
+    const spec = JSON.parse(manifest);
+    assert.equal(manifest, JSON.stringify(spec, null, 2) + "\n");
+    assert(!spec.signed);
+    assert.equal(createHash("sha256").update(readFileSync(archive)).digest("hex"), spec.sha256);
+    execFileSync("/usr/bin/ditto", ["-x", "-k", archive, dir]);
+    const app = join(dir, "DEV Anywhere Aux.app");
+    const plist = JSON.parse(
+      execFileSync("/usr/bin/plutil", [
+        "-convert",
+        "json",
+        "-o",
+        "-",
+        join(app, "Contents/Info.plist"),
+      ]),
+    );
+    assert.equal(plist.CFBundleName, "DEV Anywhere Aux");
+    assert.equal(plist.CFBundleDisplayName, plist.CFBundleName);
+    assert.equal(plist.CFBundleIdentifier, "top.vita-tools.dev-anywhere.aux");
+    assert.equal(plist.LSUIElement, true);
+    assert.equal(plist.CFBundleVersion, String(spec.build));
+    const signature = spawnSync("/usr/bin/codesign", ["-d", "--verbose=4", app], {
+      encoding: "utf8",
+    });
+    assert.equal(signature.status, 0);
+    assert.match(signature.stderr, /^Signature=adhoc$/mu);
+    execFileSync("/usr/bin/codesign", [
+      "--verify",
+      "--deep",
+      "--strict",
+      '-R=identifier "top.vita-tools.dev-anywhere.aux"',
+      app,
+    ]);
+    assert.deepEqual(
+      execFileSync("/usr/bin/lipo", ["-archs", join(app, "Contents/MacOS/desktop-unicode-input")], {
+        encoding: "utf8",
+      })
+        .trim()
+        .split(/\s+/u)
+        .sort(),
+      ["arm64", "x86_64"],
+    );
+  });
+  it("accepts a single named bootstrap alongside LaunchServices arguments", async (t) => {
+    const { send, close } = await inputFixture(t, [
+      "-psn_0_12345",
+      "-ApplePersistenceIgnoreState",
+      "YES",
+      "-NSDocumentRevisionsDebugMode",
+      "NO",
+    ]);
+    assert.equal((await send({ op: "preflight" })).state, "ready");
+    await close();
+  });
+  it("rejects ambiguous launch arguments before consuming the bootstrap file", async (t) => {
+    const { boot, prepare } = rendezvous(t);
+    prepare();
+    for (const args of [
+      [],
+      [boot],
+      ["--bootstrap"],
+      ["--bootstrap", "relative/bootstrap.json"],
+      ["--bootstrap", boot, "--bootstrap", boot],
+      ["-psn_0_12345", boot, "--bootstrap", boot],
+      ["--bootstrap", boot, "unexpected"],
+      ["--unknown", "--bootstrap", boot],
+    ]) {
+      assert.equal((await launch(t, unicodeFixture, args).exit)[0], 1);
+      assert(existsSync(boot));
+    }
+  });
+  it("rejects public, symlinked and mismatched launch records", async (t) => {
+    for (const mode of ["dir", "file", "link", "pid", "socket"]) {
+      const { folder, socketPath, boot, prepare } = rendezvous(t);
+      const server = createServer((socket) => socket.destroy());
+      t.after(() => server.close());
+      server.listen(socketPath);
+      await once(server, "listening");
+      chmodSync(socketPath, mode === "socket" ? 0o666 : 0o600);
+      prepare(mode === "pid" ? process.ppid : process.pid);
+      if (mode === "dir") chmodSync(folder, 0o755);
+      if (mode === "file") chmodSync(boot, 0o644);
+      if (mode === "link") {
+        renameSync(boot, boot + ".target");
+        symlinkSync(boot + ".target", boot);
+      }
+      assert.equal((await launch(t, unicodeFixture, ["--bootstrap", boot]).exit)[0], 1, mode);
+    }
+  });
+  it("never echoes malformed requests", async (t) => {
+    const { socket, exit, child } = await inputFixture(t);
     let output = "";
     child.stdout.on("data", (chunk) => {
       output += chunk.toString();
     });
-    child.stdin.end('{"op":"type","text":"do not echo"}\n');
+    socket.write('{"op":"type","text":"do not echo"}\n');
     assert.equal((await exit)[0], 1);
     assert.equal(output, "");
   });
+  it("exits on NOTE_EXIT even if a copy of the authenticated socket is still open", async (t) => {
+    const { socketPath, boot, nonce, prepare } = rendezvous(t);
+    const proxy = spawn(
+      process.execPath,
+      [
+        "-e",
+        `
+      const server=require("node:net").createServer(socket=>{
+        socket.once("data",chunk=>{
+          socket.write("ready\\n");
+          process.send(chunk.toString(),socket,{keepOpen:true});
+        });
+      });
+      server.listen(process.argv[1],()=>{
+        require("node:fs").chmodSync(process.argv[1],0o600);
+        process.send("listening");
+      });
+    `,
+        socketPath,
+      ],
+      { stdio: ["ignore", "ignore", "inherit", "ipc"] },
+    );
+    t.after(() => {
+      if (proxy.exitCode === null && !proxy.signalCode) proxy.kill();
+    });
+    assert.equal((await once(proxy, "message"))[0], "listening");
+    prepare(proxy.pid);
+    const connected = once(proxy, "message");
+    const { exit } = launch(t, unicodeFixture, ["--bootstrap", boot]);
+    const [hello, socket] = await Promise.race([connected, exit]);
+    assert.equal(hello, nonce + "\n");
+    t.after(() => socket.destroy());
+    proxy.kill("SIGTERM");
+    assert.equal((await exit)[0], 0);
+  });
   it("splits Unicode only between complete graphemes and preflights the whole edit", async (t) => {
-    const { send, close } = inputFixture(t);
+    const { send, close } = await inputFixture(t);
     for (const glyph of ["🙂", "e\u0301", "👩‍👩‍👧‍👦", "🇨🇳", "👍🏽"]) {
       const edit = await send({ text: "a".repeat(19) + glyph + "x" });
       assert.equal(edit.ok, true);
@@ -181,7 +347,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await close();
   });
   it("separates permission requests from preflight and stops before any stale console or revoked fragment", async (t) => {
-    const { send, close } = inputFixture(t);
+    const { send, close } = await inputFixture(t);
     for (const op of ["preflight", "request", "type"]) {
       const denied = await send({ op, text: "中文", granted: false });
       assert.equal(denied.state, "permission_required");
@@ -311,10 +477,162 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     const ready = (await record("ready")).header;
     if (child.spawnargs.includes("--desktop-v2")) assert.equal(ready.consoleUUID, "console-A");
     else assert.equal(ready.consoleUUID, undefined);
-    return { socket, read, command };
+    return { socket, read, command, ready };
   }
   const fullImage = (value = 73) =>
     Buffer.concat([rect(640, 480), Buffer.alloc(640 * 480 * 4, value)]);
+  const main = { id: 42, primary: true, x: 0, y: 0, w: 320, h: 240 };
+  const left = { id: 7, x: -320, y: 0, w: 320, h: 240 };
+  const v3 = ["--desktop-v2", "--desktop-v3"];
+  const updateRequest = (x, y, w, h, incremental = false) =>
+    Buffer.concat([Buffer.from([3, Number(incremental)]), dimensions(x, y), dimensions(w, h)]);
+  it("v3 crops a Retina framebuffer, seals the old view and maps clicks to both edges and all screens", async (t) => {
+    const ctx = consoleFixture(
+      t,
+      { displays: [left, { ...main, id: 81, primary: false, mirrored: true }, main] },
+      [...v3, "--trace-viewport"],
+    );
+    const { ready, command, socket, read } = await handshake(ctx, 0, dimensions(1280, 480));
+    const { record } = ctx;
+    assert.equal(ready.activeDisplayId, "42");
+    assert.deepEqual(ready.displays, [
+      { id: "42", primary: true, width: 640, height: 480, label: "显示器 1" },
+      { id: "7", primary: false, width: 640, height: 480, label: "显示器 2" },
+    ]);
+    const capture = (edge) => command({ type: "capture", hd: true, generation: edge + 1, edge });
+    const select = (edge, displayId) =>
+      command({ type: "select_display", edge, displayId, serial: 14 });
+    const pointer = (edge, x, y, buttons = 0) =>
+      command({ type: "input", edge, serial: 15, input: { kind: "pointer", x, y, buttons } });
+    const expectPixels = async (first, last) => {
+      const sample = (await record("fixturePixels")).header;
+      assert.deepEqual([sample.first, sample.last], [first, last]);
+      await record("configuration");
+      assert.equal((await record("frame")).header.keyframe, true);
+    };
+    const both = Buffer.alloc(1280 * 480 * 4, 41);
+    for (let row = 0; row < 480; row++) both.fill(82, (row * 1280 + 640) * 4, (row + 1) * 1280 * 4);
+    capture(0);
+    assert.equal((await record("size")).header.sourceWidth, 640);
+    assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480));
+    // Even if the server sends overscan, pixels from the other display
+    // never reach either edge of the encoder's surface.
+    socket.write(Buffer.concat([rect(1280, 480), both]));
+    await expectPixels(82, 82);
+    assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480, true));
+    pointer(0, 0, 0, 1);
+    assert((await record("ack")).header.ok);
+    assert.deepEqual(await read(6), Buffer.from([5, 1, 2, 128, 0, 0]));
+    select(0, "7");
+    assert.deepEqual(await read(6), Buffer.from([5, 0, 2, 128, 0, 0]));
+    const second = (await record("displays")).header;
+    assert.equal(second.edge, 1);
+    assert.equal(second.activeDisplayId, "7");
+    assert((await record("ack")).header.ok);
+    capture(1);
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(Buffer.concat([rect(1280, 480), both]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
+    pointer(0, 1, 1);
+    assert.equal((await record("ack")).header.reason, "edge");
+    socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
+    pointer(1, 1, 1);
+    assert.equal((await record("ack")).header.reason, "deadline");
+    socket.write(Buffer.concat([rect(1280, 480), both]));
+    await expectPixels(41, 41);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480, true));
+    pointer(1, 1, 1);
+    assert((await record("ack")).header.ok);
+    assert.deepEqual(await read(6), Buffer.concat([Buffer.from([5, 0]), dimensions(639, 479)]));
+    select(1, "missing");
+    assert(!(await record("ack")).header.ok);
+    select(1, "all");
+    assert.equal((await record("displays")).header.activeDisplayId, "all");
+    assert((await record("ack")).header.ok);
+    capture(2);
+    assert.equal((await record("size")).header.sourceWidth, 1280);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(fullImage());
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1280, 480));
+    socket.write(Buffer.concat([rect(1280, 480), both]));
+    await expectPixels(41, 82);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1280, 480, true));
+    pointer(2, 1, 1);
+    assert((await record("ack")).header.ok);
+    assert.deepEqual(await read(6), Buffer.concat([Buffer.from([5, 0]), dimensions(1279, 479)]));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+  it("v3 handles a monitor above the main screen, rejects a locked switch and falls back on hotplug", async (t) => {
+    const above = { ...left, x: 0, y: -240 };
+    const ctx = consoleFixture(t, { displays: [above, main] }, v3);
+    const { ready, read, socket, command } = await handshake(ctx, 0, dimensions(320, 480));
+    assert.equal(ready.activeDisplayId, "42");
+    command({ type: "capture", edge: 0, generation: 1 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 240, 320, 240));
+    // Vertical overscan exercises clipped leading rows.
+    socket.write(Buffer.concat([rect(320, 480), Buffer.alloc(320 * 480 * 4, 96)]));
+    await ctx.record("configuration");
+    await ctx.record("frame");
+    await read(10);
+    command({ type: "select_display", displayId: "7", edge: 0, serial: 1 });
+    assert.equal((await ctx.record("displays")).header.activeDisplayId, "7");
+    assert((await ctx.record("ack")).header.ok);
+    command({ type: "capture", edge: 1, generation: 2 });
+    await ctx.record("size");
+    await read(10);
+    socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 320, 240));
+    socket.write(Buffer.concat([rect(320, 480), Buffer.alloc(320 * 480 * 4, 96)]));
+    await ctx.record("configuration");
+    await ctx.record("frame");
+    await read(10);
+    ctx.set({ displays: [main, { ...above, id: 8 }] });
+    const changed = (await ctx.record("displays")).header;
+    assert.equal(changed.activeDisplayId, "42");
+    assert.equal(changed.edge, 2);
+    ctx.set({ displays: [main], CGSSessionScreenIsLocked: true });
+    assert.equal((await ctx.record("lock")).header.edge, 3);
+    command({ type: "select_display", displayId: "all", edge: 3, serial: 2 });
+    assert.deepEqual((await ctx.record("displays")).header.displays, []);
+    assert(!(await ctx.record("ack")).header.ok);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+  for (const [label, panels] of [
+    ["mirrored", [main, { ...left, mirrored: true }]],
+    ["overlap", [main, { ...left, x: -319 }]],
+    ["aspect mismatch", [main, { ...left, w: 150, x: -150 }]],
+    ["no primary", [{ ...main, primary: false }, left]],
+    ["ambiguous primary", [main, { ...left, primary: true }]],
+    ["duplicate IDs", [main, { ...left, id: 42 }]],
+    [
+      "too many screens",
+      [main, ...Array.from({ length: 8 }, (_, i) => ({ ...left, id: i + 1, x: -320 * (i + 1) }))],
+    ],
+  ]) {
+    it("v3 stays on the full desktop for " + label, async (t) => {
+      const ctx = consoleFixture(t, { displays: panels }, v3);
+      const { ready, read, command } = await handshake(ctx, 0, dimensions(640, 240));
+      assert.deepEqual(ready.displays, []);
+      assert.equal(ready.activeDisplayId, "all");
+      command({ type: "capture", edge: 0, generation: 1 });
+      assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+      ctx.child.stdin.end();
+      assert.equal((await ctx.exit)[0], 0);
+    });
+  }
+  it("v2 stays on the full framebuffer even with two valid physical screens", async (t) => {
+    const ctx = consoleFixture(t, { displays: [main, left] }, ["--desktop-v2"]);
+    const { ready, command, read } = await handshake(ctx, 0, dimensions(640, 240));
+    assert.equal(ready.displays, undefined);
+    command({ type: "capture", edge: 0, generation: 1 });
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
   async function startDesktopV2(t) {
     const ctx = consoleFixture(t, {}, ["--desktop-v2"]);
     const io = await handshake(ctx);
@@ -449,6 +767,30 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await ack(9, false);
     request("input", { input: { kind: "text", text: "不能回退到剪贴板", clipboard: false } });
     await ack(10, false);
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+  it("v2 expires a paste without a server Request or any new screen data", async (t) => {
+    const { command, record, socket, read, child, exit } = await startDesktopV2(t);
+    command({ type: "clipboard_sync", syncId: 99, serial: 1, edge: 0 });
+    assert.equal((await record("ack")).header.ok, true);
+    socket.write(Buffer.concat([be(0x03000000), be(-8), be(0x19000001), be(0)]));
+    await record("clipboard");
+    await read(16);
+    command({
+      type: "input",
+      input: { kind: "text", clipboard: true, text: "fixture", syncId: 99 },
+      serial: 2,
+      edge: 0,
+    });
+    assert.equal((await read(12)).readUInt32BE(8), 0x08000001);
+    const start = performance.now();
+    const { header } = await record("ack");
+    assert.deepEqual(header, { type: "ack", serial: 2, ok: false, reason: "deadline", bytes: 0 });
+    assert(performance.now() - start < 2500);
+    command({ type: "input", input: { kind: "key", keysym: 97, down: true }, serial: 3, edge: 0 });
+    assert.equal((await record("ack")).header.ok, true);
+    assert.equal((await read(8)).readUInt32BE(4), 97);
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   });

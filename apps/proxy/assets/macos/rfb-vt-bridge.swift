@@ -9,7 +9,8 @@ import Foundation
 import VideoToolbox
 import zlib
 
-private let desktopV2 = CommandLine.arguments.contains("--desktop-v2")
+private let desktopV3 = CommandLine.arguments.contains("--desktop-v3")
+private let desktopV2 = desktopV3 || CommandLine.arguments.contains("--desktop-v2")
 private let maxPacket = 2 * 1024 * 1024
 private let outputLock = NSLock()
 private let commandLock = NSLock()
@@ -454,9 +455,123 @@ private struct Rate {
     }
 }
 
+// RFB coordinates are absolute framebuffer pixels. CG coordinates may
+// start to the left or above the main display and use logical points.
+private struct PixelRect: Equatable {
+    let x, y, w, h: Int
+}
+
+private struct DisplayLayout: Equatable {
+    struct Display: Equatable {
+        let id: String
+        let rect: PixelRect
+    }
+    let full: PixelRect
+    let displays: [Display] // primary first
+    private struct Bounds {
+        let id: UInt32
+        let rect: CGRect
+        let primary: Bool
+    }
+
+#if RFB_SOCKETPAIR_TEST
+    private struct Fixture: Decodable {
+        struct Panel: Decodable {
+            let id: UInt32
+            let x, y, w, h: Double
+            let primary, mirrored: Bool?
+        }
+        let displays: [Panel]
+    }
+#endif
+
+    private static func active() -> [Bounds] {
+#if RFB_SOCKETPAIR_TEST
+        guard let path = CommandLine.arguments.dropFirst().first,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let fixture = try? JSONDecoder().decode(Fixture.self, from: data) else { return [] }
+        return fixture.displays.filter { $0.mirrored != true }.map {
+            Bounds(id: $0.id, rect: CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h), primary: $0.primary == true)
+        }
+#else
+        // Never publish a truncated list: it would give us the wrong origin.
+        var ids = [CGDirectDisplayID](repeating: 0, count: 65)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(65, &ids, &count) == .success, count < 65 else { return [] }
+        let main = CGMainDisplayID()
+        return ids.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.map {
+            Bounds(id: $0, rect: CGDisplayBounds($0), primary: $0 == main)
+        }
+#endif
+    }
+
+    static func resolve(_ width: Int, _ height: Int) -> DisplayLayout {
+        let full = PixelRect(x: 0, y: 0, w: width, h: height)
+        let single = DisplayLayout(full: full, displays: [])
+        guard desktopV3 else { return single }
+        let panels = active()
+        guard (2...8).contains(panels.count), panels.filter({ $0.primary }).count == 1,
+              Set(panels.map(\.id)).count == panels.count else { return single }
+        var union = CGRect.null
+        for (index, panel) in panels.enumerated() {
+            let r = panel.rect
+            guard panel.id != 0, r.minX.isFinite, r.minY.isFinite, r.width.isFinite, r.height.isFinite,
+                  r.width > 0, r.height > 0, !panels.prefix(index).contains(where: {
+                      let overlap = $0.rect.intersection(r)
+                      return !overlap.isEmpty && !overlap.isNull
+                  })
+            else { return single }
+            union = union.union(r)
+        }
+        let sx = CGFloat(width) / union.width, sy = CGFloat(height) / union.height
+        guard (0.4...3.5).contains(sx), (0.4...3.5).contains(sy),
+              abs(sx - sy) <= 0.02 * max(sx, sy) else { return single }
+
+        // Round boundaries, not widths: adjoining screens must share the
+        // same pixel boundary even with a fractional scale.
+        let ordered = panels.sorted {
+            if $0.primary != $1.primary { return $0.primary }
+            return ($0.rect.minX, $0.rect.minY, $0.id) < ($1.rect.minX, $1.rect.minY, $1.id)
+        }
+        var displays: [Display] = []
+        for panel in ordered {
+            let r = panel.rect
+            let x = Int(((r.minX - union.minX) * sx).rounded())
+            let y = Int(((r.minY - union.minY) * sy).rounded())
+            let right = Int(((r.maxX - union.minX) * sx).rounded())
+            let bottom = Int(((r.maxY - union.minY) * sy).rounded())
+            guard x >= 0, y >= 0, right <= width, bottom <= height,
+                  right - x >= 2, bottom - y >= 2 else { return single }
+            displays.append(Display(id: String(panel.id), rect: PixelRect(x: x, y: y, w: right-x, h: bottom-y)))
+        }
+        return DisplayLayout(full: full, displays: displays)
+    }
+
+    func viewport(_ id: String) -> PixelRect {
+        displays.first { $0.id == id }?.rect ?? full
+    }
+
+    func describe(_ id: String, in header: inout [String: Any]) {
+        let view = viewport(id)
+        header["activeDisplayId"] = id
+        header["sourceWidth"] = view.w
+        header["sourceHeight"] = view.h
+        header["displays"] = displays.enumerated().map { i, panel -> [String: Any] in
+            ["id": panel.id, "label": "显示器 \(i+1)", "primary": i == 0,
+             "width": panel.rect.w, "height": panel.rect.h]
+        }
+    }
+}
+
 private final class Screen {
     private let fd: Int32
     private var width = 0, height = 0
+    private var layout: DisplayLayout!
+    private var selected: String?
+    private var activeID: String { selected ?? layout.displays.first?.id ?? "all" }
+    private var nextLayoutCheck = 0.0
+    // Only the RFB reader accesses or replaces the viewport buffer. Other
+    // threads retire its epoch, never mutate it under a blocked socket read.
     private var surface: CVPixelBuffer!
     private var captureLimit = CaptureLimit.smooth
     private var paused = true, reset = false
@@ -542,14 +657,19 @@ private final class Screen {
     // the old grant, release keys and stop clipboard observation independently.
     private func observeConsole() {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(150))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(desktopV2 ? 150 : 500))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             autoreleasepool {
                 commandLock.withLock {
                     self.checkConsole()
+                    if desktopV3 && !self.paused && now() >= self.nextLayoutCheck {
+                        self.refreshLayout()
+                    }
+                    // No RFB data is guaranteed to arrive after Notify.
+                    if let paste = self.pendingPaste, now() >= paste.deadline { self.cancelPaste(.deadline) }
                     if let deadline = self.fullDeadline, now() >= deadline { fail("timeout") }
-                    self.pollClipboard()
+                    if desktopV2 { self.pollClipboard() }
                 }
             }
         }
@@ -611,9 +731,10 @@ private final class Screen {
             ready = true
             var header: [String: Any] = ["type": "ready", "edge": edge, "locked": locked, "utf8": desktopV2]
             if desktopV2 { header["consoleUUID"] = initialUUID }
+            if desktopV3 { layout.describe(activeID, in: &header) }
             emit(header)
         }
-        if desktopV2 { observeConsole() }
+        observeConsole()
     }
 
     private func resize(_ w: Int, _ h: Int) {
@@ -622,12 +743,29 @@ private final class Screen {
         release()
         width = w
         height = h
-        surface = buffer(w, h, kCVPixelFormatType_32BGRA)
-        // An incremental rectangle must never reveal uninitialised surface bytes.
-        checked(CVPixelBufferLockBaseAddress(surface, []))
-        memset(CVPixelBufferGetBaseAddress(surface), 0, CVPixelBufferGetBytesPerRow(surface) * h)
-        checked(CVPixelBufferUnlockBaseAddress(surface, []))
+        refreshLayout()
         commandLock.unlock()
+    }
+
+    // Called under commandLock. A geometry-only rearrangement can change
+    // the click target without changing the size of the encoded image.
+    private func refreshLayout() {
+        nextLayoutCheck = now() + 0.6
+        let next = DisplayLayout.resolve(width, height)
+        guard layout != next else { return }
+        layout = next
+        if next.displays.isEmpty || (selected != "all" && !next.displays.contains { $0.id == selected }) {
+            selected = nil
+        }
+        if ready && desktopV3 { changeViewport() }
+    }
+
+    private func changeViewport() {
+        edge += 1
+        suspend()
+        var header: [String: Any] = ["type": "displays", "edge": edge]
+        layout.describe(activeID, in: &header)
+        emit(header)
     }
 
     private func key(_ symbol: Int, down: Bool) {
@@ -651,11 +789,15 @@ private final class Screen {
         cancelPaste()
     }
 
-    private func cancelPaste() {
+    private enum Rejection: String {
+        case edge, paused, deadline, paste, locked, invalid
+    }
+
+    private func cancelPaste(_ reason: Rejection = .paste) {
         guard let paste = pendingPaste else { return }
         if desktopV2 { abandonedNotify = true }
         pendingPaste = nil
-        ack(paste.serial, false)
+        ack(paste.serial, false, reason)
     }
 
     // Never wait on a stalled framebuffer read, output pipe or RFB server
@@ -669,8 +811,19 @@ private final class Screen {
         _exit(0)
     }
 
-    private func ack(_ id: Int, _ ok: Bool) {
-        emit(["type":"ack", "serial":id, "ok":ok])
+    private func ack(_ id: Int, _ ok: Bool, _ reason: Rejection = .invalid) {
+        var header: [String: Any] = ["type":"ack", "serial":id, "ok":ok]
+        if !ok { header["reason"] = reason.rawValue }
+        emit(header)
+    }
+
+    private func rejection(current: Bool) -> Rejection {
+        if !current { return .edge }
+        if locked { return .locked }
+        if paused { return .paused }
+        if fullDeadline != nil { return .deadline }
+        if pendingPaste != nil { return .paste }
+        return .invalid
     }
 
     private func cut(_ bytes: [UInt8], extended: Bool) {
@@ -719,7 +872,7 @@ private final class Screen {
         } else if flags == 0x02000001, signed == -4, let paste = pendingPaste {
             guard now() < paste.deadline, !paused, !locked,
                   !desktopV2 || (paste.syncID != nil && paste.syncID == clipboard.syncID)
-            else { cancelPaste(); return }
+            else { cancelPaste(now() >= paste.deadline ? .deadline : .paste); return }
             pendingPaste = nil
             clipboard.expectEcho(paste.hash)
             cut(paste.data, extended: true)
@@ -729,7 +882,7 @@ private final class Screen {
 
     private func submitPaste(_ serial: Int) {
         checkConsole()
-        guard !paused, !locked else { ack(serial, false); return }
+        guard !paused, !locked else { ack(serial, false, locked ? .locked : .paused); return }
         chord([0xffe7, 0x76])
         // Keep subsequent input behind the paste. This is never a retry and
         // we don't read, back up or restore the previous clipboard.
@@ -742,28 +895,28 @@ private final class Screen {
 
     private func paste(_ text: String, serial: Int) {
         guard !locked, !text.isEmpty, !text.utf8.contains(0),
-              !desktopV2 || text.utf8.count <= 16384 else { ack(serial, false); return }
+              !desktopV2 || text.utf8.count <= 16384 else { ack(serial, false, locked ? .locked : .invalid); return }
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of:"\r",with:"\n")
         if let limit = textLimit, (canNotify && !abandonedNotify) || normalized.utf8.count + normalized.utf8.filter({ $0 == 10 }).count + 1 <= limit {
             let utf8 = Array(normalized.replacingOccurrences(of: "\n", with: "\r\n").utf8) + [UInt8(0)]
             let payload = long(utf8.count) + utf8
             var size = compressBound(uLong(payload.count))
             var compressed = [UInt8](repeating: 0, count: Int(size))
-            guard compress2(&compressed, &size, payload, uLong(payload.count), Z_BEST_SPEED) == Z_OK else { ack(serial, false); return }
+            guard compress2(&compressed, &size, payload, uLong(payload.count), Z_BEST_SPEED) == Z_OK else { ack(serial, false, .paste); return }
             let body = long(0x10000001) + Array(compressed.prefix(Int(size)))
             if utf8.count > limit {
-                guard canNotify && pendingPaste == nil else { ack(serial, false); return }
+                guard canNotify && pendingPaste == nil else { ack(serial, false, .paste); return }
                 pendingPaste = (serial, body, now() + 1.0, normalized.hashValue, clipboard.syncID)
                 cut(long(0x08000001), extended: true)
                 return
             }
             checkConsole()
-            guard !paused && !locked else { ack(serial, false); return }
+            guard !paused && !locked else { ack(serial, false, locked ? .locked : .paused); return }
             clipboard.expectEcho(normalized.hashValue)
             cut(body, extended: true)
         } else if desktopV2 {
             checkConsole()
-            guard !paused && !locked && clipboard.write(normalized) else { ack(serial, false); return }
+            guard !paused && !locked && clipboard.write(normalized) else { ack(serial, false, locked ? .locked : .paste); return }
         } else {
             guard let latin = normalized.data(using: .isoLatin1) else { ack(serial, false); return }
             cut(Array(latin), extended: false)
@@ -783,6 +936,10 @@ private final class Screen {
         commandLock.lock()
         defer { commandLock.unlock() }
         checkConsole()
+        if ready && desktopV3 && (command["type"] as? String == "select_display" ||
+                                  (paused && command["type"] as? String == "capture")) {
+            refreshLayout()
+        }
         let current = !desktopV2 || command["edge"] as? Int == edge
         switch command["type"] as? String {
 #if RFB_SOCKETPAIR_TEST
@@ -791,10 +948,21 @@ private final class Screen {
             pollClipboard()
             if let serial = command["serial"] as? Int { ack(serial, true) }
 #endif
+        case "select_display":
+            guard let serial = command["serial"] as? Int else { return }
+            guard desktopV3, ready, current, !locked, !paused, fullDeadline == nil,
+                  let id = command["displayId"] as? String, layout.displays.count > 1,
+                  id == "all" || layout.displays.contains(where: { $0.id == id })
+            else { ack(serial, false, rejection(current: current)); return }
+            if id != activeID {
+                selected = id
+                changeViewport()
+            }
+            ack(serial, true)
         case "prepare_unicode":
             guard desktopV2, let serial = command["serial"] as? Int else { return }
             guard ready, current, !locked, !paused, fullDeadline == nil, pendingPaste == nil else {
-                ack(serial, false)
+                ack(serial, false, rejection(current: current))
                 return
             }
             for symbol in keys.filter({ (0xffe1...0xffee).contains($0) }) {
@@ -810,7 +978,7 @@ private final class Screen {
                 ack(serial, true)
                 return
             }
-            guard current, id > 0, ready, !paused && !locked else { ack(serial, false); return }
+            guard current, id > 0, ready, !paused && !locked else { ack(serial, false, rejection(current: current)); return }
             cancelPaste()
             clipboard.observe(id)
             ack(serial, true)
@@ -831,31 +999,32 @@ private final class Screen {
         case "input":
             guard let input = command["input"] as? [String: Any], let serial = command["serial"] as? Int else { return }
             if input["kind"] as? String == "release" { release(); ack(serial, true); return }
-            guard current, !paused, fullDeadline == nil, width > 0, pendingPaste == nil else { ack(serial, false); return }
+            guard current, !paused, fullDeadline == nil, width > 0, pendingPaste == nil else { ack(serial, false, rejection(current: current)); return }
             activity += 1
             switch input["kind"] as? String {
             case "pointer":
                 let x = input["x"] as? Double ?? 0, y = input["y"] as? Double ?? 0
-                mouseX = Int((min(1, max(0,x)) * Double(width - 1)).rounded())
-                mouseY = Int((min(1, max(0,y)) * Double(height - 1)).rounded())
+                let view = layout.viewport(activeID)
+                mouseX = view.x + Int((min(1, max(0,x)) * Double(view.w - 1)).rounded())
+                mouseY = view.y + Int((min(1, max(0,y)) * Double(view.h - 1)).rounded())
                 buttons = (input["buttons"] as? Int ?? 0) & 7
                 if let wheel = input["wheel"] as? Int, wheel != 0 { point(buttons | (wheel < 0 ? 8 : 16)) }
                 point(buttons)
             case "key":
                 guard let symbol = input["keysym"] as? Int else { ack(serial, false); return }
                 let down = input["down"] as? Bool == true
-                if locked && down && blocksPaste([symbol]) { ack(serial, false); return }
+                if locked && down && blocksPaste([symbol]) { ack(serial, false, .locked); return }
                 key(symbol, down: down)
             case "shortcut":
                 guard let chordKeys = input["keys"] as? [Int] else { ack(serial, false); return }
-                if locked && blocksPaste(chordKeys) { ack(serial, false); return }
+                if locked && blocksPaste(chordKeys) { ack(serial, false, .locked); return }
                 chord(chordKeys)
             case "text":
                 guard let text = input["text"] as? String else { ack(serial, false); return }
                 if input["clipboard"] as? Bool == true {
                     if desktopV2 {
                         guard let id = input["syncId"] as? Int, id == clipboard.syncID else {
-                            ack(serial, false)
+                            ack(serial, false, locked ? .locked : .paste)
                             return
                         }
                     }
@@ -866,7 +1035,7 @@ private final class Screen {
                     (32...126).contains($0.value) || (!desktopV2 && (160...255).contains($0.value))
                 }) else { ack(serial, false); return }
                 if locked && text.unicodeScalars.contains(where: { blocksPaste([Int($0.value)]) }) {
-                    ack(serial, false)
+                    ack(serial, false, .locked)
                     return
                 }
                 for scalar in text.unicodeScalars { chord([Int(scalar.value)]) }
@@ -888,12 +1057,26 @@ private final class Screen {
     }
 
     private func clearSurface() {
+        guard let surface else { return }
         checked(CVPixelBufferLockBaseAddress(surface, []))
-        memset(CVPixelBufferGetBaseAddress(surface), 0, CVPixelBufferGetBytesPerRow(surface) * height)
+        memset(CVPixelBufferGetBaseAddress(surface), 0,
+               CVPixelBufferGetBytesPerRow(surface) * CVPixelBufferGetHeight(surface))
         checked(CVPixelBufferUnlockBaseAddress(surface, []))
     }
 
-    private func readUpdate(full: Bool) -> (dirty: Bool, resized: Bool, complete: Bool) {
+    private func discardPixels(_ bytes: Int) {
+        var left = bytes
+        var scratch = Data(count: min(bytes, 64 * 1024))
+        scratch.withUnsafeMutableBytes { raw in
+            while left > 0 {
+                let n = min(raw.count, left)
+                readExact(fd, raw.baseAddress!, n)
+                left -= n
+            }
+        }
+    }
+
+    private func readUpdate(full: Bool, view: PixelRect?) -> (dirty: Bool, resized: Bool, complete: Bool) {
         _ = uint(1)
         var dirty = false
         // A single FramebufferUpdate may contain overlapping or tiled raw
@@ -908,26 +1091,45 @@ private final class Screen {
             if encoding == -223 { resize(w,h); return (false, true, false) }
             guard encoding == 0, x+w <= width, y+h <= height else { fail("protocol") }
             if w == 0 || h == 0 { continue }
+            guard let view, let surface else { discardPixels(w*h*4); continue }
+            let left = max(x, view.x), top = max(y, view.y)
+            let columns = min(x+w, view.x+view.w) - left
+            let rows = min(y+h, view.y+view.h) - top
+            guard columns > 0, rows > 0 else { discardPixels(w*h*4); continue }
+            let dx = left - view.x, dy = top - view.y
             checked(CVPixelBufferLockBaseAddress(surface, []))
             let stride = CVPixelBufferGetBytesPerRow(surface)
-            let base = CVPixelBufferGetBaseAddress(surface)!.advanced(by: y*stride + x*4)
-            if w*4 == stride { readExact(fd, base, stride*h) }
-            else {
-                for row in 0..<h { readExact(fd, base.advanced(by: row*stride), w*4) }
+            let base = CVPixelBufferGetBaseAddress(surface)!.advanced(by: dy*stride + dx*4)
+            // Most replies are entirely inside the requested viewport. Read
+            // directly into its buffer, clipping unsolicited overscan by row.
+            if y < top { discardPixels((top-y)*w*4) }
+            if columns == w {
+                if w*4 == stride { readExact(fd, base, stride*rows) }
+                else { for row in 0..<rows { readExact(fd, base.advanced(by: row*stride), w*4) } }
+            } else {
+                var scratch = Data(count: w*4)
+                scratch.withUnsafeMutableBytes { raw in
+                    for row in 0..<rows {
+                        readExact(fd, raw.baseAddress!, w*4)
+                        memcpy(base.advanced(by: row*stride), raw.baseAddress!.advanced(by: (left-x)*4), columns*4)
+                    }
+                }
             }
             checked(CVPixelBufferUnlockBaseAddress(surface, []))
+            if top+rows < y+h { discardPixels((y+h-top-rows)*w*4) }
             if full {
-                if w == width { coverage.insert(integersIn: y*width..<(y+h)*width) }
+                if columns == view.w { coverage.insert(integersIn: dy*view.w..<(dy+rows)*view.w) }
                 else {
-                    for row in y..<(y+h) {
-                        let start = row*width + x
-                        coverage.insert(integersIn: start..<(start+w))
+                    for row in dy..<(dy+rows) {
+                        let start = row*view.w + dx
+                        coverage.insert(integersIn: start..<(start+columns))
                     }
                 }
             }
             dirty = true
         }
-        return (dirty, false, coverage.count == width*height)
+        guard let view else { return (false, false, false) }
+        return (dirty, false, coverage.count == view.w*view.h)
     }
 
     func run() -> Never {
@@ -935,20 +1137,17 @@ private final class Screen {
         var pending: Request?
         var epoch = 0, inputRevision = 0
         var dirty = false, force = false, hasSurface = false
-        var lastConsole = 0.0, nextFrame = 0.0
+        var nextFrame = 0.0
         var refineAfter = 0.0, remaining = 0
 
         while true {
             let time = now()
             commandLock.lock()
-            if !desktopV2 && time - lastConsole >= 0.5 {
-                checkConsole()
-                lastConsole = time
-            }
             let stopped = paused, limit = captureLimit, refresh = reset, generation = captureGeneration
             let current = refreshEpoch, revision = activity, budget = rate
+            let view = layout.viewport(activeID)
             reset = false
-            if let paste = pendingPaste, time >= paste.deadline { cancelPaste() }
+            if let paste = pendingPaste, time >= paste.deadline { cancelPaste(.deadline) }
             commandLock.unlock()
 
             if epoch != current {
@@ -958,7 +1157,7 @@ private final class Screen {
                 dirty = false
                 force = false
                 remaining = 0
-                clearSurface()
+                surface = nil
             }
             if inputRevision != revision || refresh {
                 inputRevision = revision
@@ -971,7 +1170,8 @@ private final class Screen {
 #else
                     let smoke = false
 #endif
-                    encoder = Encoder(width, height, limit: limit, generation: generation, bitrate: budget.bitrate, smoke: smoke)
+                    if surface == nil { surface = buffer(view.w, view.h, kCVPixelFormatType_32BGRA) }
+                    encoder = Encoder(view.w, view.h, limit: limit, generation: generation, bitrate: budget.bitrate, smoke: smoke)
                     encoder!.permitsOutput = { [weak self] in
                         guard let self else { return false }
                         return commandLock.withLock {
@@ -992,13 +1192,14 @@ private final class Screen {
                             dirty = false
                             nextFrame = time
                         }
-                        send([3, hasSurface ? 1 : 0, 0,0,0,0] + word(width) + word(height))
+                        let origin = word(view.x) + word(view.y)
+                        send([3, hasSurface ? 1 : 0] + origin + word(view.w) + word(view.h))
                         pending = Request(epoch: current, full: !hasSurface)
                     }
                 } else if let old = pending, old.epoch != current, !old.full && !old.draining {
                     commandLock.withLock {
                         guard !paused && refreshEpoch == current else { return }
-                        send([3,0,0,0,0,0,0,1,0,1])
+                        send([3,0] + word(view.x) + word(view.y) + [0,1,0,1])
                         pending?.draining = true
                     }
                 }
@@ -1024,6 +1225,15 @@ private final class Screen {
                             refineAfter = time + 0.14
                             if !enc.tune(budget.refinement) { remaining = 0; continue }
                         }
+#if RFB_SOCKETPAIR_TEST
+                        if CommandLine.arguments.contains("--trace-viewport") {
+                            checked(CVPixelBufferLockBaseAddress(surface, .readOnly))
+                            let base = CVPixelBufferGetBaseAddress(surface)!.assumingMemoryBound(to: UInt8.self)
+                            let last = (view.h - 1) * CVPixelBufferGetBytesPerRow(surface) + (view.w - 1) * 4
+                            emit(["type": "fixturePixels", "first": Int(base[0]), "last": Int(base[last])])
+                            checked(CVPixelBufferUnlockBaseAddress(surface, .readOnly))
+                        }
+#endif
                         let result = enc.encode(surface, force: force)
                         if refine { enc.tune(budget.bitrate) }
                         // Normal rate-control drops retain a dirty final frame.
@@ -1043,7 +1253,8 @@ private final class Screen {
             switch uint(1) {
             case 0:
                 let request = pending
-                let update = readUpdate(full: request?.full == true)
+                let update = readUpdate(full: request?.full == true,
+                                        view: !stopped && request?.epoch == current ? view : nil)
                 let fresh = commandLock.withLock { () -> Bool in
                     if desktopV2 { checkConsole() }
                     if update.resized && desktopV2 && !paused && fullDeadline == nil { fullDeadline = now() + 5 }
@@ -1052,12 +1263,13 @@ private final class Screen {
                     return true
                 }
                 if update.resized {
+                    surface = nil
                     encoder = nil
                     pending = nil
                     hasSurface = false
                     dirty = false
                     remaining = 0
-                } else if desktopV2 && request?.full == true && !update.complete {
+                } else if fresh && desktopV2 && request?.full == true && !update.complete {
                     // A coalesced drain can also produce a separate tiny update.
                     // Retain the outstanding full request; never stitch partial
                     // replies into a "new" framebuffer. The monitor bounds this wait.

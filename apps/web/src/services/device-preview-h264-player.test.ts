@@ -23,6 +23,7 @@ vi.mock("jmuxer", () => ({
 }));
 
 import { DevicePreviewH264Player } from "./device-preview-h264-player";
+import { desktopPlayback } from "./remote-desktop-playback";
 
 async function latestMuxer(): Promise<MockJMuxerInstance> {
   await vi.waitFor(() => expect(jmuxerMock.instances).toHaveLength(1));
@@ -76,6 +77,73 @@ describe("DevicePreviewH264Player", () => {
     expect(video.disableRemotePlayback).toBe(true);
 
     player.destroy();
+  });
+
+  it("keeps the muted desktop source in the binding while the stage is unmounted", async () => {
+    const host = document.createElement("div");
+    const stage = document.createElement("div");
+    const canvas = document.createElement("canvas");
+    const drawImage = vi.fn();
+    Object.defineProperty(canvas, "getContext", { value: () => ({ drawImage }) });
+    const hooks = { paint: vi.fn(), error: vi.fn(), resync: vi.fn() };
+    stage.append(canvas);
+    document.body.append(host, stage);
+    const { video } = createVideo();
+    const cancel = vi.fn();
+    let next!: () => void;
+    let time = 0.3;
+    Object.defineProperties(video, {
+      videoWidth: { value: 1280 },
+      videoHeight: { value: 720 },
+      currentTime: { get: () => time },
+      paused: { value: false },
+      readyState: { value: 2 },
+      buffered: {
+        get() {
+          if (time === 0.9) throw new DOMException("MediaSource is changing");
+          return { length: 1, end: () => 1 };
+        },
+      },
+      requestVideoFrameCallback: {
+        value: (draw: () => void) => {
+          next = draw;
+          return 8;
+        },
+      },
+      cancelVideoFrameCallback: { value: cancel },
+    });
+    const create = vi.spyOn(document, "createElement").mockReturnValueOnce(video);
+    const player = desktopPlayback(canvas, false, hooks, host);
+    create.mockRestore();
+    try {
+      expect((await latestMuxer()).options.node).toBe(video);
+      expect(video.muted && video.playsInline).toBe(true);
+      host.append(canvas);
+      stage.remove();
+      expect(video.isConnected).toBe(true);
+      video.dispatchEvent(new Event("playing"));
+      expect(hooks.paint).toHaveBeenLastCalledWith(false);
+      time = 0.9;
+      next();
+      expect(hooks.paint).toHaveBeenLastCalledWith(false);
+      time = 0.98;
+      next();
+      expect(hooks.paint).toHaveBeenLastCalledWith(true);
+      expect(hooks.error).not.toHaveBeenCalled();
+      stage.append(canvas);
+      document.body.append(stage);
+      expect(host.querySelector("video")).toBe(video);
+      expect(canvas.width).toBe(1280);
+    } finally {
+      player.close();
+      host.remove();
+      stage.remove();
+    }
+    expect(cancel).toHaveBeenCalledWith(8);
+    expect(host.querySelector("video")).toBeNull();
+    time = 1;
+    next();
+    expect(drawImage).toHaveBeenCalledTimes(3);
   });
 
   it("bounds live playback delay without waiting for JMuxer's one-second fallback", async () => {

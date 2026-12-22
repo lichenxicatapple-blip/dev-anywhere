@@ -8,7 +8,7 @@ const DEFAULT_FRAME_DURATION_MS = 1000 / 30;
 interface PlayerOptions {
   onSize: (size: { width: number; height: number }) => void;
   onStart: () => void;
-  onPaint?: () => void;
+  onPaint?: (caughtUp: boolean) => void;
   keepPictureOnError?: boolean;
   onError: (error: Error) => void;
   onResyncRequired?: (error: Error) => void;
@@ -40,6 +40,7 @@ export class DevicePreviewWebCodecsPlayer {
   private parameterSets: Uint8Array | null = null;
   private decoder: VideoDecoder | null = null;
   private nextTimestamp = 0;
+  private submittedTimestamp = -1;
   private readonly queued: { bytes: number; at: number }[] = [];
   private started = false;
   private destroyed = false;
@@ -101,6 +102,7 @@ export class DevicePreviewWebCodecsPlayer {
         data.set(packet.data, this.parameterSets.byteLength);
       }
       const duration = Math.round((packet.durationMs || DEFAULT_FRAME_DURATION_MS) * 1000);
+      this.submittedTimestamp = this.nextTimestamp;
       decoder.decode(
         new EncodedVideoChunk({
           type: packet.keyframe ? "key" : "delta",
@@ -155,7 +157,7 @@ export class DevicePreviewWebCodecsPlayer {
         this.canvas.height = height;
       }
       this.context.drawImage(frame, 0, 0, width, height);
-      this.options.onPaint?.();
+      this.options.onPaint?.(frame.timestamp === this.submittedTimestamp);
       if (resized || !this.started) this.options.onSize({ width, height });
       if (!this.started) {
         this.started = true;

@@ -66,6 +66,16 @@ const directIdentity = {
   scope: PreviewScopeSchema,
   peerId: IdSchema,
 };
+// Keep the complete relay union out of the generated IPC schema declaration.
+// Both directions still run the shared validator and their original filters.
+const requestMessage: z.ZodType<PreviewControlRequest> =
+  RelayControlSchema.refine(isPreviewControlRequest);
+const eventMessage: z.ZodType<RelayControlMessage> = RelayControlSchema.refine(
+  (message) =>
+    !isPreviewControlRequest(message) &&
+    (message.type.startsWith("preview_") || message.type.startsWith("device_preview_")),
+);
+
 export const PreviewWorkerMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("serve_preview_media_ack"),
@@ -106,15 +116,11 @@ export const PreviewWorkerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("preview_worker_configure"), relay: PreviewWorkerRelaySchema }),
   z.object({
     type: z.literal("preview_worker_request"),
-    message: RelayControlSchema.refine(isPreviewControlRequest),
+    message: requestMessage,
   }),
   z.object({
     type: z.literal("preview_worker_event"),
-    message: RelayControlSchema.refine(
-      (message) =>
-        !isPreviewControlRequest(message) &&
-        (message.type.startsWith("preview_") || message.type.startsWith("device_preview_")),
-    ),
+    message: eventMessage,
   }),
   z.object({ type: z.literal("preview_worker_error"), error: z.string() }),
 ]);

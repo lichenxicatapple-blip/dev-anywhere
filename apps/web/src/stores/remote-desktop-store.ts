@@ -1,3 +1,8 @@
+import type {
+  DesktopVersion,
+  RemoteDesktopDisplay,
+  RemoteDesktopQuality,
+} from "@dev-anywhere/shared";
 import { create } from "zustand";
 
 export type RemoteDesktopStatus =
@@ -11,7 +16,7 @@ export type RemoteDesktopStatus =
   | "error";
 
 export type RemoteDesktopTransport = "p2p" | "relay";
-export type RemoteDesktopQuality = "auto" | "hd" | "smooth";
+export type { RemoteDesktopQuality };
 export type RemoteDesktopScaleMode = "fit" | "actual";
 export type RemoteDesktopControlMode = "controlling" | "view_only";
 export type RemoteDesktopTouchMode = "trackpad" | "direct";
@@ -31,6 +36,11 @@ export interface RemoteDesktopSession {
   setupReason: DesktopSetupReason | null;
   transport: RemoteDesktopTransport;
   quality: RemoteDesktopQuality;
+  desktopVersion: DesktopVersion;
+  displays: RemoteDesktopDisplay[];
+  activeDisplayId: string;
+  resuming: boolean;
+  unicodeRequested: boolean;
   scaleMode: RemoteDesktopScaleMode;
   controlMode: RemoteDesktopControlMode;
   supportsClipboardSync: boolean;
@@ -54,6 +64,11 @@ function createSession(): RemoteDesktopSession {
     setupReason: null,
     transport: "relay",
     quality: "auto",
+    desktopVersion: 1,
+    displays: [],
+    activeDisplayId: "all",
+    resuming: false,
+    unicodeRequested: false,
     scaleMode: "fit",
     controlMode: "view_only",
     supportsClipboardSync: false,
@@ -76,6 +91,7 @@ interface RemoteDesktopStoreState {
   byProxyId: Record<string, RemoteDesktopSession>;
   open: (proxyId: string) => void;
   update: (proxyId: string, patch: Partial<RemoteDesktopSession>) => void;
+  returnToAuth: (proxyId: string, error?: string) => void;
   disconnect: (proxyId: string) => void;
 }
 
@@ -84,7 +100,9 @@ export const useRemoteDesktopStore = create<RemoteDesktopStoreState>((set) => ({
   byProxyId: {},
   open: (id) =>
     set((state) =>
-      Object.hasOwn(state.byProxyId, id) ? state : { byProxyId: { [id]: createSession() } },
+      selectRemoteDesktopSession(state, id)
+        ? state
+        : { byProxyId: { ...state.byProxyId, [id]: createSession() } },
     ),
   update: (id, patch) =>
     set((state) => {
@@ -92,6 +110,19 @@ export const useRemoteDesktopStore = create<RemoteDesktopStoreState>((set) => ({
       return current
         ? { byProxyId: { ...state.byProxyId, [id]: { ...current, ...patch } } }
         : state;
+    }),
+  returnToAuth: (id, error) =>
+    set((state) => {
+      const current = selectRemoteDesktopSession(state, id);
+      if (!current) return state;
+      // Preserve only presentation preferences and the sign-in identity.
+      const next = createSession();
+      next.status = "auth";
+      next.username = current.username;
+      next.scaleMode = current.scaleMode;
+      next.touchMode = current.touchMode;
+      next.authError = error ?? current.authError;
+      return { byProxyId: { ...state.byProxyId, [id]: next } };
     }),
   disconnect: (id) =>
     set((state) => {

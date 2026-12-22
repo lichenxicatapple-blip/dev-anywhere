@@ -1,18 +1,26 @@
 import { useState } from "react";
-import { ArrowLeft, Loader2, MonitorOff, RefreshCw } from "lucide-react";
+import { ArrowLeft, ChevronRight, Loader2, MonitorOff, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/toast";
-
 import type { DesktopSetupReason } from "@/stores/remote-desktop-store";
+
 const guides = {
-  missing_tools: ["缺少编译工具", "请在开发机终端执行", "xcode-select --install"],
-  platform_unsupported: ["暂不支持这台开发机", "远程桌面目前仅支持 macOS", "请切换到 Mac 开发机"],
-  unsupported: ["远程桌面不可用", "Relay 或开发机尚未支持远程桌面", "请先升级两端服务"],
-  insecure: ["需要安全连接", "请使用 HTTPS 打开已鉴权的 Relay", "并确认开发机通过 WSS 连接"],
-  unsupported_server: ["屏幕共享协议不兼容", "请在开发机开启 macOS 屏幕共享", "并使用系统账户验证"],
-  compile_failed: ["远程桌面组件编译失败", "请检查开发机的 Command Line Tools", "更新后重新检测"],
-  transport: ["无法连接开发机", "请检查网络及 Relay 部署", "连接恢复后重新检测"],
+  missing_tools: ["缺少编译工具", "请在开发机终端执行："],
+  platform_unsupported: ["暂不支持这台开发机", "远程桌面目前仅支持 macOS，请切换到 Mac 开发机。"],
+  unsupported: ["远程桌面不可用", "Relay 或开发机尚未支持远程桌面，请先升级两端服务。"],
+  insecure: ["需要安全连接", "请使用 HTTPS 打开已鉴权的 Relay，并确认开发机通过 WSS 连接。"],
+  unsupported_server: [
+    "屏幕共享协议不兼容",
+    "请在开发机上开启 macOS 屏幕共享，并使用系统账户验证。",
+  ],
+  compile_failed: ["远程桌面组件编译失败", "请检查开发机上的 Command Line Tools，更新后重新检测。"],
+  transport: ["无法连接开发机", "请检查网络和 Relay 部署，连接恢复后重新检测。"],
 };
+
+const stepNumberClass =
+  "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-foreground/[0.08] text-[11px] font-medium tabular-nums text-foreground/75";
+const chevronClass = "mx-0.5 inline size-3.5 align-[-2px] text-muted-foreground/80";
+
 interface RemoteDesktopSetupCardProps {
   username: string;
   reason: DesktopSetupReason | null;
@@ -43,51 +51,79 @@ export function RemoteDesktopSetupCard({
       className="flex h-full min-h-0 flex-1 items-center justify-center overflow-y-auto p-6"
       data-slot="remote-desktop-setup"
     >
-      <div className="flex w-full max-w-[360px] flex-col items-center text-center">
-        <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-card text-muted-foreground">
-          <MonitorOff className="size-8 stroke-[1.6]" aria-hidden="true" />
-        </div>
+      <div className="w-full max-w-[380px] space-y-4">
+        <div className="rounded-xl border border-border bg-card p-6">
+          <div className="flex items-center gap-3">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border bg-background text-muted-foreground">
+              <MonitorOff className="size-5 stroke-[1.75]" aria-hidden="true" />
+            </div>
+            <h1 className="text-base font-semibold leading-snug tracking-tight text-foreground">
+              {guide?.[0] ?? "开发机未开启屏幕共享"}
+            </h1>
+          </div>
 
-        <h1 className="mt-5 text-base font-semibold tracking-tight text-foreground">
-          {guide?.[0] ?? "开发机未开启屏幕共享"}
-        </h1>
-
-        <p className="mt-2.5 text-sm leading-6 text-muted-foreground">
           {guide ? (
-            <>
-              <span className="block">{guide[1]}</span>
-              <span className="block">{guide[2]}</span>
-            </>
+            <div className="mt-5 text-sm leading-6 text-foreground/75">
+              <p>{guide[1]}</p>
+              {reason === "missing_tools" && (
+                <pre className="mt-2.5 overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[12.5px] leading-5 text-foreground select-all">
+                  xcode-select --install
+                </pre>
+              )}
+            </div>
           ) : (
-            <>
-              <span className="block">
-                前往 <span className="text-foreground">系统设置 → 通用 → 共享</span>
-              </span>
-              <span className="block">
-                开启 <span className="text-foreground">屏幕共享</span>，并允许账户{" "}
-                <span className="font-mono text-foreground">{username}</span> 访问
-              </span>
-              <span className="mt-2 block text-balance text-xs leading-5">
-                如需直接输入中文，连入后按提示开启 隐私与安全性 → 辅助功能
-              </span>
-            </>
+            <div className="mt-5">
+              <ol className="space-y-3 text-sm leading-6 text-foreground/75">
+                <li className="flex items-start gap-2.5">
+                  <span className={stepNumberClass} aria-hidden="true">
+                    1
+                  </span>
+                  <span>
+                    打开 <span className="font-medium text-foreground">系统设置</span>
+                    <ChevronRight className={chevronClass} aria-hidden="true" />
+                    <span className="font-medium text-foreground">通用</span>
+                    <ChevronRight className={chevronClass} aria-hidden="true" />
+                    <span className="font-medium text-foreground">共享</span>
+                  </span>
+                </li>
+                <li className="flex items-start gap-2.5">
+                  <span className={stepNumberClass} aria-hidden="true">
+                    2
+                  </span>
+                  <span className="min-w-0 [overflow-wrap:anywhere]">
+                    开启 <span className="font-medium text-foreground">屏幕共享</span>，并允许
+                    {username ? (
+                      <>
+                        账户{" "}
+                        <code className="mx-0.5 inline-block rounded bg-foreground/[0.08] px-1.5 py-0.5 font-mono text-[12.5px] leading-5 text-foreground">
+                          {username}
+                        </code>{" "}
+                      </>
+                    ) : (
+                      "当前账户"
+                    )}
+                    访问
+                  </span>
+                </li>
+              </ol>
+            </div>
           )}
-        </p>
 
-        <Button
-          type="button"
-          className="mt-6"
-          onClick={handleRecheck}
-          disabled={checking}
-          data-slot="remote-desktop-recheck"
-        >
-          {checking ? (
-            <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <RefreshCw className="size-4" aria-hidden="true" />
-          )}
-          {checking ? "正在检测..." : "重新检测"}
-        </Button>
+          <Button
+            type="button"
+            className="mt-6 w-full"
+            onClick={handleRecheck}
+            disabled={checking}
+            data-slot="remote-desktop-recheck"
+          >
+            {checking ? (
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="size-4" aria-hidden="true" />
+            )}
+            {checking ? "正在检测..." : "重新检测"}
+          </Button>
+        </div>
 
         {onBackToAuth ? (
           <button
@@ -95,7 +131,7 @@ export function RemoteDesktopSetupCard({
             onClick={onBackToAuth}
             disabled={checking}
             data-slot="remote-desktop-setup-back"
-            className="mt-2 inline-flex min-h-9 items-center gap-1 rounded-md px-3 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-none"
+            className="mx-auto flex min-h-9 w-fit items-center gap-1 rounded-md px-3 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-none"
           >
             <ArrowLeft className="size-3.5" aria-hidden="true" />
             <span>返回登录</span>

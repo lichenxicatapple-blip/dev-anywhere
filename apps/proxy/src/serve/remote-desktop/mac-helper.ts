@@ -8,11 +8,14 @@ import { userInfo } from "node:os";
 import {
   DEVICE_PREVIEW_FRAME_MAX_BYTES,
   RemoteDesktopFailure,
+  RemoteDesktopDisplaysSchema,
   validDesktopText,
   type RemoteDesktopInput,
+  type DesktopVersion,
 } from "@dev-anywhere/shared";
 import { z } from "zod";
 import { PROXY_PACKAGE_ROOT } from "../../version.js";
+import { installUnicodeAux } from "./mac-aux-app.js";
 import { MacUnicodeInput } from "./mac-unicode-input.js";
 import { serviceLogger } from "../../common/logger.js";
 import { APP_DIR } from "../../common/paths.js";
@@ -23,14 +26,15 @@ import {
   type DesktopCallbacks,
   type DesktopCredentials,
   type DesktopProbe,
+  type DesktopLayout,
 } from "./adapter.js";
 
 const execute = promisify(execFile);
 const compiler = "/usr/bin/swiftc";
 const flags = ["-O", "-swift-version", "5"];
 const toolEnv = { PATH: "/usr/bin:/bin", HOME: process.env.HOME };
-async function compile(signal: AbortSignal, name: "rfb-vt-bridge" | "desktop-unicode-input") {
-  const unicode = name === "desktop-unicode-input";
+async function compile(signal: AbortSignal) {
+  const name = "rfb-vt-bridge";
   const source = join(PROXY_PACKAGE_ROOT, "assets", "macos", name + ".swift");
   const opts = { env: toolEnv, timeout: 5000, signal, maxBuffer: 128 * 1024 };
   const version = await (async () => {
@@ -42,20 +46,15 @@ async function compile(signal: AbortSignal, name: "rfb-vt-bridge" | "desktop-uni
   });
   const hash = createHash("sha256")
     .update(await readFile(source))
-    .update(JSON.stringify({ arch: process.arch, flags, version: unicode ? undefined : version }))
+    .update(JSON.stringify({ arch: process.arch, flags, version }))
     .digest("hex");
-  // Reuse the exact input binary across bridge and toolchain updates. The
-  // linker derives its default Mach-O identifier from the output basename.
-  const root = join(APP_DIR, "cache", "remote-desktop");
-  const dir = unicode ? join(root, "unicode-" + hash) : root;
-  for (const path of unicode ? [root, dir] : [root]) {
-    await mkdir(path, { recursive: true, mode: 0o700 });
-    const info = await lstat(path);
-    if (!info.isDirectory() || info.uid !== process.getuid?.())
-      throw new DesktopError("compile_failed");
-    await chmod(path, 0o700);
-  }
-  const file = join(dir, unicode ? name : hash);
+  const dir = join(APP_DIR, "cache", "remote-desktop");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const info = await lstat(dir);
+  if (!info.isDirectory() || info.uid !== process.getuid?.())
+    throw new DesktopError("compile_failed");
+  await chmod(dir, 0o700);
+  const file = join(dir, hash);
   async function cached() {
     const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
@@ -142,7 +141,16 @@ const helperFailure = z.object({
   osStatus: z.int32().optional().catch(undefined),
 });
 
+const rejection = z
+  .enum(["edge", "paused", "deadline", "paste", "locked", "invalid"])
+  .catch("invalid");
+type Rejection = z.infer<typeof rejection>;
+type InputOp = "input" | "prepare_unicode" | "clipboard_sync" | "select_display";
+
 type Header = {
+  displays?: unknown;
+  activeDisplayId?: unknown;
+  reason?: unknown;
   type: string;
   consoleUUID?: string;
   bytes: number;
@@ -161,6 +169,19 @@ type Header = {
   width: number;
   height: number;
 };
+function readLayout(header: Header): DesktopLayout | undefined {
+  const { displays, activeDisplayId, sourceWidth, sourceHeight } = header;
+  const layout = RemoteDesktopDisplaysSchema.safeParse({ displays, activeDisplayId });
+  if (
+    !layout.success ||
+    ![sourceWidth, sourceHeight].every((n) => Number.isInteger(n) && n >= 2 && n <= 65535) ||
+    sourceWidth * sourceHeight > 36_000_000
+  )
+    return;
+  const active = layout.data.displays.find((d) => d.id === activeDisplayId);
+  if (active && (active.width !== sourceWidth || active.height !== sourceHeight)) return;
+  return { ...layout.data, sourceWidth, sourceHeight };
+}
 class NativeReader {
   private line = Buffer.alloc(0);
   private header?: Header;
@@ -207,7 +228,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
   private unicodeTool?: Promise<string>;
   private readonly inputs = new Set<MacUnicodeInput>();
   private ensureUnicodeTool() {
-    this.unicodeTool ??= compile(this.stop.signal, "desktop-unicode-input").catch((error) => {
+    this.unicodeTool ??= installUnicodeAux(this.stop.signal).catch((error) => {
       this.unicodeTool = undefined;
       throw error;
     });
@@ -218,7 +239,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
   private ensureTool() {
     if (this.stop.signal.aborted) throw new DesktopError("disconnected");
     if (process.platform !== "darwin") throw new DesktopError("platform_unsupported");
-    this.tool ??= compile(this.stop.signal, "rfb-vt-bridge").catch((error) => {
+    this.tool ??= compile(this.stop.signal).catch((error) => {
       this.tool = undefined;
       throw error instanceof DesktopError ? error : new DesktopError("compile_failed");
     });
@@ -254,13 +275,15 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     credentials: DesktopCredentials,
     callbacks: DesktopCallbacks,
     signal: AbortSignal,
-    version: 1 | 2 = 1,
+    version: DesktopVersion = 1,
   ): Promise<DesktopCapture> {
     if (signal.aborted) throw new DesktopError("disconnected");
     const path = await this.ensureTool();
     if (signal.aborted || this.stop.signal.aborted) throw new DesktopError("disconnected");
     return new Promise((resolve, reject) => {
-      const proc = spawn(path, version === 2 ? ["--desktop-v2"] : [], {
+      const args = version >= 2 ? ["--desktop-v2"] : [];
+      if (version === 3) args.push("--desktop-v3");
+      const proc = spawn(path, args, {
         env: toolEnv,
         stdio: ["pipe", "pipe", "ignore", "pipe"],
       });
@@ -269,7 +292,11 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
       const stdin = proc.stdin,
         stdout = proc.stdout;
       const reader = new NativeReader();
-      const pending = new Map<number, { done: (ok: boolean) => void; timer: NodeJS.Timeout }>();
+      let lastRejection = -Infinity;
+      const pending = new Map<
+        number,
+        { op: InputOp; done: (ok: boolean, reason?: Rejection) => void; timer: NodeJS.Timeout }
+      >();
       let ready = false,
         closed = false,
         locked = false,
@@ -279,6 +306,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         generation = 0,
         answered = false;
       let unicode: MacUnicodeInput | undefined;
+      let layout: DesktopLayout | undefined;
       const authTimer = setTimeout(() => finish("timeout"), 15_000).unref();
       const abort = () => finish("disconnected");
       const finish = (code: DesktopError["code"], notify = true) => {
@@ -317,15 +345,49 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         }
         stdin.write(JSON.stringify(command) + "\n");
       };
-      const acknowledged = (command: object) =>
-        new Promise<boolean>((done) => {
+      const acknowledged = (command: {
+        type: InputOp;
+        input?: RemoteDesktopInput;
+        displayId?: string;
+        syncId?: number | null;
+      }) =>
+        new Promise<boolean>((done, reject) => {
           if (closed || pending.size >= 32) return done(false);
           const id = ++serial;
           const timer = setTimeout(() => finish("timeout"), 3000).unref();
-          pending.set(id, { done, timer });
+          // A missing Extended Clipboard Request is an actual paste failure.
+          // Other operations can hit a transient barrier during capture or paste.
+          const transient =
+            version === 3 &&
+            (command.type === "prepare_unicode" ||
+              (command.type === "input" &&
+                command.input?.kind !== "text" &&
+                command.input?.kind !== "release"));
+          pending.set(id, {
+            timer,
+            op: command.type,
+            done: (ok, reason) => {
+              if (
+                transient &&
+                (reason === "edge" ||
+                  reason === "paused" ||
+                  reason === "deadline" ||
+                  reason === "paste")
+              )
+                reject(new DesktopError("busy"));
+              else done(ok);
+            },
+          });
           write({ ...command, edge, serial: id });
         });
       const capture: DesktopCapture = {
+        get layout() {
+          return layout;
+        },
+        selectDisplay: (displayId) =>
+          version === 3
+            ? acknowledged({ type: "select_display", displayId })
+            : Promise.resolve(false),
         get locked() {
           return locked;
         },
@@ -350,7 +412,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
             hd,
             generation: ++generation,
             edge,
-            ...(version === 2 ? settings : undefined),
+            ...(version >= 2 ? settings : undefined),
           });
         },
         tune: (rate) => write({ type: "bitrate", generation, ...rate }),
@@ -380,7 +442,11 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           return;
         }
         if (h.type === "ready" && answered && !ready) {
-          if (version === 2) {
+          if (version === 3) {
+            layout = readLayout(h);
+            if (!layout) return finish("protocol");
+          }
+          if (version >= 2) {
             if (typeof h.locked !== "boolean" || h.edge !== 0 || typeof h.utf8 !== "boolean")
               return finish("protocol");
             locked = h.locked;
@@ -430,9 +496,19 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
               sourceHeight: h.sourceHeight,
             });
             break;
+          case "displays": {
+            const next = readLayout(h);
+            if (version !== 3 || !next || h.edge !== edge + 1) return finish("protocol");
+            ++generation;
+            edge = h.edge;
+            layout = next;
+            unicode?.pause();
+            callbacks.event({ kind: "displays", layout });
+            break;
+          }
           case "lock":
             if (
-              version !== 2 ||
+              version === 1 ||
               typeof h.locked !== "boolean" ||
               h.locked === locked ||
               h.edge !== edge + 1
@@ -447,7 +523,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           case "clipboard_text": {
             try {
               if (
-                version !== 2 ||
+                version === 1 ||
                 locked ||
                 h.edge !== edge ||
                 !Number.isSafeInteger(h.syncId) ||
@@ -471,7 +547,12 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
             if (p) {
               pending.delete(h.serial);
               clearTimeout(p.timer);
-              p.done(h.ok);
+              const reason = h.ok === false ? rejection.parse(h.reason) : undefined;
+              if (reason && performance.now() - lastRejection >= 2000) {
+                lastRejection = performance.now();
+                serviceLogger.warn({ reason, op: p.op }, "Remote desktop helper rejected input");
+              }
+              p.done(h.ok === true, reason);
             }
             break;
           }

@@ -13,6 +13,7 @@ export interface DirectDevicePreview {
   peerId?: string;
   onRoute?: (peerId: string, active: boolean) => boolean;
   onInputChannel?: (channel: RTCDataChannel) => void;
+  background?: () => boolean;
   route: Pick<DirectFileRoute, "watchDevicePreview">;
   onTransport?: (transport: DevicePreviewTransport) => void;
 }
@@ -70,7 +71,7 @@ export function watchDirectMedia(
       if (!signal.aborted && previous === channel) direct.onRoute?.(peerId, false);
     };
     const unreachable = () => {
-      markUnreachable();
+      if (!direct.background?.()) markUnreachable();
       stop();
     };
     const send = (message: string): boolean => {
@@ -99,8 +100,19 @@ export function watchDirectMedia(
       lastActivity = performance.now();
       // A capture can legitimately spend minutes installing its tool.
       // Probe an idle transport independently from the Relay capture timer.
+      let tick = performance.now();
       heartbeat = setInterval(() => {
-        const silent = performance.now() - lastActivity;
+        const now = performance.now();
+        const delayed = now - tick > 4000;
+        tick = now;
+        if (direct.background?.() || (direct.background && delayed)) {
+          // A frozen renderer cannot process a pong. Give it a fresh probe
+          // before judging a peer or marking the shared route unreachable.
+          lastActivity = now;
+          if (channel.readyState === "open") send(DEVICE_PREVIEW_DIRECT_PING);
+          return;
+        }
+        const silent = now - lastActivity;
         if (channel.readyState !== "open" || silent >= 6_000) unreachable();
         else if (silent >= 2_000) send(DEVICE_PREVIEW_DIRECT_PING);
       }, 2_000);

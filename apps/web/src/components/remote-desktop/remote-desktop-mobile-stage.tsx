@@ -43,8 +43,9 @@ import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
 import { desktopKeysym, useDesktopSurface } from "./use-desktop-surface";
 import {
   DESKTOP_SHORTCUTS,
-  QUALITY_OPTIONS,
+  desktopQualityOptions,
   DesktopClipboardSwitch,
+  DesktopDisplaySelector,
   type DesktopShortcutAction,
 } from "./remote-desktop-toolbar";
 import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
@@ -126,7 +127,6 @@ export const RemoteDesktopMobileStage = forwardRef<
   },
   ref,
 ) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
@@ -153,9 +153,10 @@ export const RemoteDesktopMobileStage = forwardRef<
   const connecting = session.status === "reconnecting" && !session.reconnectAttempt;
   const isTrackpad = session.touchMode === "trackpad";
 
-  const { pointer, triggerShortcut, release } = useDesktopSurface(
+  const { pointer, triggerShortcut, release, canvasRef } = useDesktopSurface(
     ref,
-    canvasRef,
+    frameRef,
+    proxyName,
     client,
     canControl,
     onShortcutFeedback,
@@ -262,7 +263,7 @@ export const RemoteDesktopMobileStage = forwardRef<
       cursor.x = nextX;
       cursor.y = nextY;
       showCursor();
-      pointer(nextX, nextY, cursor.pressed ? 1 : 0, true);
+      pointer(nextX, nextY, cursor.pressed ? 1 : 0);
       followCursorInViewport(nextX, nextY);
     },
     [followCursorInViewport, showCursor, pointer, DESKTOP_LOGICAL_WIDTH, DESKTOP_LOGICAL_HEIGHT],
@@ -444,7 +445,7 @@ export const RemoteDesktopMobileStage = forwardRef<
       } else if (g.twoFingerKind === "scroll") {
         g.scrollAccum += dy;
         if (Math.abs(g.scrollAccum) > 36) {
-          pointer(cursorRef.current.x, cursorRef.current.y, 0, false, g.scrollAccum > 0 ? 1 : -1);
+          pointer(cursorRef.current.x, cursorRef.current.y, 0, g.scrollAccum > 0 ? 1 : -1);
           g.scrollAccum = 0;
         }
       }
@@ -780,12 +781,6 @@ export const RemoteDesktopMobileStage = forwardRef<
               height: `min(100cqh, calc(100cqw * ${DESKTOP_LOGICAL_HEIGHT} / ${DESKTOP_LOGICAL_WIDTH}))`,
             }}
           >
-            <canvas
-              ref={canvasRef}
-              aria-label={`${proxyName} 远程桌面画面`}
-              data-slot="remote-desktop-canvas"
-              className="block h-full w-full"
-            />
             {isTrackpad && canControl ? (
               <svg
                 ref={cursorElement}
@@ -939,6 +934,7 @@ export const RemoteDesktopMobileStage = forwardRef<
         {session.status === "reconnecting" ? (
           <RemoteDesktopConnectionOverlay
             attempt={session.reconnectAttempt}
+            delayed={session.resuming}
             onRetry={onRetryConnection}
             onDisconnect={onDisconnect}
           />
@@ -1154,10 +1150,13 @@ export const RemoteDesktopMobileStage = forwardRef<
                 <fieldset className="min-w-0">
                   <legend className="mb-1.5 text-xs font-medium text-muted-foreground">画质</legend>
                   <div
-                    className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1"
+                    className={cn(
+                      "grid gap-1 rounded-lg bg-muted p-1",
+                      session.desktopVersion === 3 ? "grid-cols-4" : "grid-cols-3",
+                    )}
                     data-slot="remote-desktop-mobile-quality"
                   >
-                    {QUALITY_OPTIONS.map(({ value, label }) => {
+                    {desktopQualityOptions(session).map(({ value, label }) => {
                       const selected = session.quality === value;
                       return (
                         <button
@@ -1181,6 +1180,10 @@ export const RemoteDesktopMobileStage = forwardRef<
                     })}
                   </div>
                 </fieldset>
+                <DesktopDisplaySelector
+                  session={session}
+                  onMobileSelect={() => onMoreSheetOpenChange(false)}
+                />
                 <DesktopClipboardSwitch session={session} mobile />
 
                 <button
