@@ -5,7 +5,7 @@ import {
   forwardRef,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { AlertTriangle, Eye, Keyboard, RefreshCw } from "lucide-react";
+import { AlertTriangle, Eye, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
@@ -57,13 +57,13 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
   ) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const { width: DESKTOP_LOGICAL_WIDTH, height: DESKTOP_LOGICAL_HEIGHT } = session.resolution;
+    const actualSize = session.sourceResolution ?? session.resolution;
     const keyboardRef = useRef<HTMLTextAreaElement>(null);
-    const [focused, setFocused] = useState(false);
     const [fullscreenBarHovered, setFullscreenBarHovered] = useState(false);
     const [fullscreenBarPinned, setFullscreenBarPinned] = useState(false);
     const [fullscreenPopoverOpen, setFullscreenPopoverOpen] = useState(false);
     const [fullscreenIntroVisible, setFullscreenIntroVisible] = useState(false);
-    const hideTimerRef = useRef<number | null>(null);
+    const hoverTimerRef = useRef<number | undefined>(undefined);
 
     const canControl = session.status === "streaming" && session.controlMode === "controlling";
     const fullscreenBarVisible =
@@ -73,15 +73,41 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
         fullscreenBarPinned ||
         fullscreenPopoverOpen);
 
-    // Briefly reveal the floating capsule when entering fullscreen so users immediately see where controls live
+    function cancelHoverTimer() {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = undefined;
+    }
+
+    function scheduleHover(hovered: boolean) {
+      cancelHoverTimer();
+      hoverTimerRef.current = window.setTimeout(
+        () => {
+          hoverTimerRef.current = undefined;
+          setFullscreenBarHovered(hovered);
+        },
+        hovered ? 300 : 260,
+      );
+    }
+
+    function openFullscreenBar() {
+      cancelHoverTimer();
+      setFullscreenBarHovered(true);
+    }
+
+    // Keep the introductory reveal independent of pointer movement.
     useEffect(() => {
       if (!fullscreen) {
         setFullscreenIntroVisible(false);
+        setFullscreenBarHovered(false);
+        setFullscreenPopoverOpen(false);
         return;
       }
       setFullscreenIntroVisible(true);
       const timer = window.setTimeout(() => setFullscreenIntroVisible(false), 2200);
-      return () => window.clearTimeout(timer);
+      return () => {
+        window.clearTimeout(timer);
+        cancelHoverTimer();
+      };
     }, [fullscreen]);
 
     const { pointer, triggerShortcut, release } = useDesktopSurface(
@@ -92,21 +118,25 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
       onShortcutFeedback,
       keyboardRef,
     );
-    function sendPointer(event: ReactPointerEvent<HTMLCanvasElement>, move = false) {
-      if (!canControl) return;
+    function sendPointer(event: ReactPointerEvent<HTMLElement>, move = false) {
+      const canvas = canvasRef.current;
+      if (!canControl || !canvas) return;
       if (event.type === "pointerdown") {
         event.preventDefault();
         focusDesktopKeyboard(keyboardRef.current, event.clientX, event.clientY);
-        event.currentTarget.setPointerCapture?.(event.pointerId);
+        canvas.setPointerCapture?.(event.pointerId);
       }
-      const rect = event.currentTarget.getBoundingClientRect();
-      if (rect.width && rect.height)
-        pointer(
-          (event.clientX - rect.left) / rect.width,
-          (event.clientY - rect.top) / rect.height,
-          rfbButtons(event.buttons),
-          move,
-        );
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const x = (event.clientX - rect.left) / rect.width;
+      const y = (event.clientY - rect.top) / rect.height;
+      // Crossing onto a floating control can also fire pointerleave inside the canvas.
+      if (event.type === "pointerleave" && x > 0 && x < 1 && y > 0 && y < 1) return;
+      pointer(x, y, rfbButtons(event.buttons), move);
+    }
+    function moveOverMargin(event: ReactPointerEvent<HTMLDivElement>) {
+      // Canvas drags already have pointer capture. Only track hover on the bare viewport.
+      if (event.target === event.currentTarget && !event.buttons) sendPointer(event, true);
     }
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -131,31 +161,6 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
         canvas.removeEventListener("wheel", wheel);
       };
     }, [canControl, pointer]);
-    function openFullscreenBar() {
-      if (hideTimerRef.current !== null) {
-        window.clearTimeout(hideTimerRef.current);
-        hideTimerRef.current = null;
-      }
-      setFullscreenBarHovered(true);
-    }
-
-    function scheduleHideFullscreenBar() {
-      if (hideTimerRef.current !== null) {
-        window.clearTimeout(hideTimerRef.current);
-      }
-      hideTimerRef.current = window.setTimeout(() => {
-        setFullscreenBarHovered(false);
-        hideTimerRef.current = null;
-      }, 260);
-    }
-
-    useEffect(() => {
-      return () => {
-        if (hideTimerRef.current !== null) {
-          window.clearTimeout(hideTimerRef.current);
-        }
-      };
-    }, []);
 
     return (
       <div
@@ -174,30 +179,38 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
             client={client}
             fullscreen={fullscreen}
             onExitFullscreen={onExitFullscreen}
-            onFocusChange={setFocused}
             release={release}
           />
         )}
-        {/* Fullscreen top-center hover hotzone — intentionally centered and narrow so macOS top-left Apple menu and top-right status icons are never obstructed */}
+        {/* Only the handle may intercept menu-bar input while the toolbar is hidden. */}
         {fullscreen ? (
           <div
             className="pointer-events-none absolute inset-x-0 top-0 z-40 flex justify-center"
             data-slot="remote-desktop-fullscreen-zone"
           >
+            {!fullscreenBarVisible ? (
+              <button
+                type="button"
+                aria-label="展开全屏工具栏"
+                onPointerEnter={() => scheduleHover(true)}
+                onPointerLeave={cancelHoverTimer}
+                onPointerCancel={cancelHoverTimer}
+                onClick={openFullscreenBar}
+                data-slot="remote-desktop-fullscreen-handle"
+                className="group pointer-events-auto flex h-2 w-14 items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="pointer-events-none h-1 w-full rounded-full bg-white/35 transition-colors group-hover:bg-white/65" />
+              </button>
+            ) : null}
             <div
-              className="pointer-events-auto flex min-w-[220px] flex-col items-center pt-1.5"
-              onPointerEnter={openFullscreenBar}
-              onPointerLeave={scheduleHideFullscreenBar}
+              className={cn(
+                "absolute left-1/2 top-0 w-max -translate-x-1/2 pt-1.5",
+                fullscreenBarVisible ? "pointer-events-auto" : "pointer-events-none",
+              )}
+              inert={!fullscreenBarVisible}
+              onPointerEnter={fullscreenBarVisible ? openFullscreenBar : undefined}
+              onPointerLeave={fullscreenBarVisible ? () => scheduleHover(false) : undefined}
             >
-              {!fullscreenBarVisible ? (
-                <button
-                  type="button"
-                  aria-label="展开全屏工具栏"
-                  onClick={openFullscreenBar}
-                  data-slot="remote-desktop-fullscreen-handle"
-                  className="h-1.5 w-14 rounded-full bg-white/35 backdrop-blur-sm transition-all hover:w-16 hover:bg-white/65 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                />
-              ) : null}
               <RemoteDesktopFullscreenBar
                 session={session}
                 visible={fullscreenBarVisible}
@@ -249,18 +262,17 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
             fullscreen && session.scaleMode === "fit" && "p-0 sm:p-0",
           )}
           data-slot="remote-desktop-viewport"
+          onPointerMove={session.scaleMode === "fit" ? moveOverMargin : undefined}
         >
           <div
             className={cn(
               "relative shrink-0 overflow-hidden bg-black",
+              session.scaleMode === "actual" && "m-auto",
               !fullscreen && "rounded-md ring-1 ring-white/10 shadow-2xl",
             )}
             style={
               session.scaleMode === "actual"
-                ? {
-                    width: `${session.resolution.width}px`,
-                    height: `${session.resolution.height}px`,
-                  }
+                ? actualSize
                 : {
                     aspectRatio: `${DESKTOP_LOGICAL_WIDTH} / ${DESKTOP_LOGICAL_HEIGHT}`,
                     width: `min(100cqw, ${(DESKTOP_LOGICAL_WIDTH / DESKTOP_LOGICAL_HEIGHT) * 100}cqh)`,
@@ -272,6 +284,7 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
               aria-label={`${proxyName} 远程桌面画面`}
               data-slot="remote-desktop-canvas"
               onPointerMove={(event) => sendPointer(event, true)}
+              onPointerLeave={(event) => sendPointer(event, true)}
               onPointerDown={(event) => sendPointer(event)}
               onPointerUp={(event) => sendPointer(event)}
               onPointerCancel={release}
@@ -284,17 +297,6 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
               )}
             />
           </div>
-
-          {/* Unobtrusive keyboard capture hint when streaming & unfocused outside fullscreen */}
-          {canControl && !focused && !fullscreen ? (
-            <div
-              className="pointer-events-none absolute bottom-3 right-4 hidden items-center gap-1.5 rounded-full border border-white/10 bg-black/45 px-2.5 py-1 text-[11px] text-white/65 backdrop-blur-md md:inline-flex"
-              data-slot="remote-desktop-focus-hint"
-            >
-              <Keyboard className="size-3" aria-hidden="true" />
-              <span>点击画面启用键盘输入</span>
-            </div>
-          ) : null}
 
           {session.status === "reconnecting" ? (
             <RemoteDesktopConnectionOverlay

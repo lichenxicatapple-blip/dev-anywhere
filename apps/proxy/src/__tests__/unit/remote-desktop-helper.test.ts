@@ -304,7 +304,12 @@ describe("desktop tool initialization", () => {
       );
       expect(native.spawn.mock.calls[0]?.[1]).toEqual(["--desktop-v2"]);
       expect(capture).toMatchObject({ locked: false, utf8: true });
-      capture.capture(true, { bitrate: 2200000, fps: 60, refineBitrate: 0 });
+      capture.capture(true, {
+        maxHeight: 1440,
+        bitrate: 8_000_000,
+        fps: 60,
+        refineBitrate: 14_400_000,
+      });
       const enabled = capture.clipboardSync!(1);
       const commands = proc.stdin
         .read()
@@ -313,7 +318,7 @@ describe("desktop tool initialization", () => {
         .split("\n")
         .map((s: string) => JSON.parse(s));
       expect(commands).toMatchObject([
-        { type: "capture", generation: 1, edge: 0, hd: true, bitrate: 2200000 },
+        { type: "capture", generation: 1, edge: 0, hd: true, maxHeight: 1440, bitrate: 8_000_000 },
         { type: "clipboard_sync", syncId: 1, edge: 0, serial: 1 },
       ]);
       record({ type: "ack", serial: 1, ok: true });

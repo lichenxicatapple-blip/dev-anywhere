@@ -264,7 +264,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           () =>
             expect(capture.capture).toHaveBeenCalledWith(
               true,
-              ...(v2 ? [expect.objectContaining({ bitrate: 6_000_000 })] : []),
+              ...(v2 ? [expect.objectContaining({ maxHeight: 1080, bitrate: 8_000_000 })] : []),
             ),
           { timeout: 4500 },
         );
@@ -348,7 +348,11 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           if (v2)
             expect(capture.capture).toHaveBeenLastCalledWith(
               true,
-              expect.objectContaining({ bitrate: 2_200_000 }),
+              expect.objectContaining({
+                maxHeight: 1080,
+                bitrate: 4_500_000,
+                refineBitrate: 10_000_000,
+              }),
             );
           else expect(capture.capture).toHaveBeenLastCalledWith(false);
         });

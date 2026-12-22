@@ -70,7 +70,6 @@ export type DropTarget =
   | { kind: "pinned"; sessionId: string }
   | { kind: "member"; sessionId: string; groupId: string; pinned?: boolean }
   | { kind: "gap"; groupId: string; pinned?: boolean }
-  | { kind: "pin" }
   | { kind: "divider" }
   | { kind: "end" };
 
@@ -89,27 +88,22 @@ export function sessionDrop(
   action: DropAction;
 } | null {
   const side = fraction < 0.5 ? "before" : "after";
-  if (target.kind === "pin") {
-    const destination = { kind: "pinned", side: "before" } as const;
-    return {
-      indicator: "merge",
-      action:
-        source.kind === "group"
-          ? { kind: "move_group", groupId: source.groupId, destination }
-          : { kind: "move_session", sessionId: source.sessionId, destination },
-    };
-  }
-
   if (source.kind === "group") {
     const { groupId } = source;
     if (!("groupId" in target)) {
-      // Every point below the group zone snaps to its end, even a pinned session.
+      if (source.pinned) return null;
       return {
         indicator: "after",
         action: { kind: "move_group", groupId, destination: { kind: "top", side: "after" } },
       };
     }
-    if (groupId === target.groupId) return null;
+    if (groupId === target.groupId || (source.pinned && !target.pinned)) return null;
+    if (!source.pinned && target.pinned) {
+      return {
+        indicator: "before",
+        action: { kind: "move_group", groupId, destination: { kind: "top", side: "before" } },
+      };
+    }
     const anchor = { kind: "group", groupId: target.groupId } as const;
     const placement = target.kind === "gap" ? "after" : side;
     return {
@@ -117,12 +111,19 @@ export function sessionDrop(
       action: {
         kind: "move_group",
         groupId,
-        destination: { kind: target.pinned ? "pinned" : "top", anchor, side: placement },
+        destination: { kind: source.pinned ? "pinned" : "top", anchor, side: placement },
       },
     };
   }
 
   const { sessionId } = source;
+  if (source.kind === "pinned" && target.kind !== "pinned") return null;
+  if (source.kind !== "pinned" && target.kind === "pinned") {
+    return {
+      indicator: "before",
+      action: { kind: "move_session", sessionId, destination: { kind: "top", side: "before" } },
+    };
+  }
   if (target.kind === "group" || target.kind === "gap") {
     return {
       indicator: "merge",

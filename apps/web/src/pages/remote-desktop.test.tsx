@@ -29,7 +29,7 @@ const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = 
     utf8: true,
     resumable: false,
   },
-  paint: vi.fn<(source?: "p2p" | "relay") => void>(),
+  paint: vi.fn<(source?: "p2p" | "relay", width?: number, height?: number) => void>(),
   reconnecting: vi.fn<() => void>(),
   stop: vi.fn(),
   warn: vi.fn(),
@@ -53,7 +53,9 @@ vi.mock("@/services/remote-desktop-stream", () => ({
       paint: (path: string, w: number, h: number) => void;
       reconnecting: () => void;
     }) {
-      paint.mockImplementation((source = "p2p") => options.paint(source, 1280, 800));
+      paint.mockImplementation((source = "p2p", width = 1280, height = 800) =>
+        options.paint(source, width, height),
+      );
       reconnecting.mockImplementation(options.reconnecting);
     }
     start() {}
@@ -228,13 +230,190 @@ describe("remote desktop page", () => {
     expect(bar.firstElementChild).toBe(slot("shortcuts-trigger"));
     expect(bar.textContent).not.toMatch(/直连|中继|Mbps|fps| ms|·/u);
     fireEvent.click(slot("exit-fullscreen"));
+    expect(slot("quality-select")).toHaveTextContent("均衡");
     fireEvent.click(slot("quality-select"));
     const options = await screen.findAllByRole("option");
     expect(options.map((o) => o.textContent)).toEqual([
-      "自动随网络调节",
-      "高清画面更清晰",
+      "高清画面最清晰",
+      "均衡画质与流畅平衡",
       "流畅更省流量",
     ]);
+  });
+
+  it.each([false, true])(
+    "keeps 1:1 at the source dimensions across quality changes (v2=%s)",
+    async (v2) => {
+      flags.v2 = v2;
+      await login();
+      const desktop = () => useRemoteDesktopStore.getState().byProxyId.mac!;
+      const canvas = slot("canvas");
+      const frame = canvas.parentElement!;
+      fireEvent.blur(slot("keyboard-proxy"));
+      expect(slot("focus-hint")).toBeNull();
+      expect(desktop().sourceResolution).toBeNull();
+      fireEvent.click(slot("scale-toggle"));
+      expect(frame).toHaveClass("m-auto", "shrink-0");
+      expect(frame).toHaveStyle({ width: "1280px", height: "800px" });
+      expect(slot("viewport")).toHaveClass("overflow-auto");
+      const source = { sourceWidth: 2560, sourceHeight: 1440 };
+      emit({ kind: "size", ...source, width: 1920, height: 1080 });
+      act(() => paint("relay", 1920, 1080));
+      expect(frame).toHaveStyle({ width: "2560px", height: "1440px" });
+      fireEvent.click(slot("quality-select"));
+      fireEvent.click(await screen.findByRole("option", { name: /流畅/ }));
+      await waitFor(() => expect(desktop().quality).toBe("smooth"));
+      emit({ kind: "size", ...source, width: 1280, height: 720 });
+      expect(desktop().resolution).toEqual({ width: 1920, height: 1080 });
+      act(() => paint("relay", 1280, 720));
+      expect(desktop().resolution).toEqual({ width: 1280, height: 720 });
+      expect(slot("canvas")).toBe(canvas);
+      expect(frame).toHaveStyle({ width: "2560px", height: "1440px" });
+      emit({ kind: "size", width: 720, height: 1280, sourceWidth: 1080, sourceHeight: 1920 });
+      expect(frame).toHaveStyle({ width: "1080px", height: "1920px" });
+      fireEvent.click(slot("scale-toggle"));
+      expect(frame).not.toHaveClass("m-auto");
+      expect(frame.style.height).toBe("");
+      emit({ kind: "closed", code: "disconnected" });
+      expect(desktop().sourceResolution).toBeNull();
+    },
+  );
+
+  it("keeps the sidebar connected while the desktop is paused in the background", async () => {
+    flags.v2 = flags.resumable = true;
+    page(true);
+    await submitLogin();
+    visibilityChange("hidden");
+    expect(slot("row")).toHaveAttribute("data-status", "paused");
+    expect(slot("row-select").textContent).toBe("Mac屏幕共享已连接");
+    expect(within(slot("row")).getByRole("status")).toHaveAccessibleName("远程桌面状态：已连接");
+  });
+
+  it("keeps the clipboard switch accessible in both desktop toolbars", async () => {
+    flags.v2 = true;
+    await login();
+    const toggle = screen.getByRole("switch", { name: "剪贴板同步" });
+    expect(toggle).toBe(slot("clipboard-sync"));
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(toggle).toHaveAttribute("aria-busy", "false");
+    expect(toggle).toHaveClass("h-8", "rounded-md", "text-muted-foreground", "font-normal");
+    expect(toggle.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(slot("quality-select")).toHaveClass(
+      "border-transparent",
+      "bg-transparent",
+      "shadow-none",
+    );
+    await act(async () => fireEvent.click(toggle));
+    fireEvent.click(slot("fullscreen-trigger"));
+    const compact = within(slot("fullscreen-bar")).getByRole("switch", { name: "剪贴板同步" });
+    expect(compact).toHaveAttribute("aria-checked", "true");
+    expect(compact).toHaveAttribute("aria-busy", "false");
+    expect(compact).toHaveClass("h-7", "rounded-full", "bg-accent", "text-foreground");
+    expect(compact.querySelector("svg")).toHaveClass("text-primary");
+    await act(async () => fireEvent.click(compact));
+    expect(compact).toHaveAttribute("aria-checked", "false");
+    expect(compact).not.toHaveClass("bg-accent");
+  });
+
+  describe("fullscreen toolbar", () => {
+    function advance(ms: number) {
+      act(() => {
+        vi.advanceTimersByTime(ms);
+      });
+    }
+
+    beforeEach(async () => {
+      await login();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      fireEvent.click(slot("fullscreen-trigger"));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("leaves the Mac menu bar outside the narrow handle interactive after the intro", () => {
+      advance(2199);
+      expect(slot("fullscreen-bar")).toHaveAttribute("data-visible", "true");
+      advance(1);
+      const zone = slot("fullscreen-zone");
+      const bar = slot("fullscreen-bar");
+      expect(zone).toHaveClass("pointer-events-none", "top-0");
+      expect(slot("fullscreen-handle")).toHaveClass("pointer-events-auto", "w-14", "h-2");
+      expect(bar.parentElement).toHaveClass("absolute", "pointer-events-none");
+      expect(bar.parentElement).toHaveAttribute("inert");
+      expect(bar).toHaveClass("pointer-events-none");
+      fireEvent.pointerEnter(zone);
+      fireEvent.pointerEnter(bar);
+      const canvas = slot("canvas");
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1280, 800));
+      fireEvent.pointerEnter(canvas);
+      fireEvent(
+        canvas,
+        new MouseEvent("pointerdown", { bubbles: true, buttons: 1, clientX: 540, clientY: 5 }),
+      );
+      expect(inputs().at(-1)).toMatchObject({ kind: "pointer", x: 540 / 1280, y: 5 / 800 });
+      advance(500);
+      expect(bar).toHaveAttribute("data-visible", "false");
+    });
+
+    it("requires 300 ms of continuous hover and cancels a pending hide on re-entry", () => {
+      advance(2200);
+      const handle = slot("fullscreen-handle");
+      const bar = slot("fullscreen-bar");
+      fireEvent.pointerEnter(handle);
+      advance(299);
+      expect(bar).toHaveAttribute("data-visible", "false");
+      fireEvent.pointerLeave(handle);
+      advance(300);
+      expect(bar).toHaveAttribute("data-visible", "false");
+      fireEvent.pointerEnter(handle);
+      advance(300);
+      expect(bar).toHaveAttribute("data-visible", "true");
+      expect(bar.parentElement).not.toHaveAttribute("inert");
+      fireEvent.pointerLeave(bar);
+      advance(259);
+      expect(bar).toHaveAttribute("data-visible", "true");
+      fireEvent.pointerEnter(bar);
+      advance(300);
+      expect(bar).toHaveAttribute("data-visible", "true");
+      fireEvent.pointerLeave(bar);
+      advance(260);
+      expect(bar).toHaveAttribute("data-visible", "false");
+    });
+
+    it("opens on click immediately and stays open while pinned or using a popover", () => {
+      advance(2200);
+      const bar = slot("fullscreen-bar");
+      fireEvent.pointerEnter(slot("fullscreen-handle"));
+      fireEvent.click(slot("fullscreen-handle"));
+      expect(bar).toHaveAttribute("data-visible", "true");
+      fireEvent.click(slot("fullscreen-pin"));
+      fireEvent.pointerLeave(bar);
+      advance(500);
+      expect(bar).toHaveAttribute("data-visible", "true");
+      fireEvent.pointerEnter(bar);
+      fireEvent.click(slot("fullscreen-pin"));
+      fireEvent.click(slot("shortcuts-trigger"));
+      fireEvent.pointerLeave(bar);
+      advance(500);
+      expect(slot("shortcuts-popover")).toBeTruthy();
+      expect(bar).toHaveAttribute("data-visible", "true");
+      fireEvent.click(slot("shortcuts-trigger"));
+      expect(bar).toHaveAttribute("data-visible", "false");
+    });
+
+    it("discards pending reveals on fullscreen exit and unmount", () => {
+      advance(2200);
+      fireEvent.pointerEnter(slot("fullscreen-handle"));
+      advance(100);
+      fireEvent(document, new Event("fullscreenchange"));
+      expect(slot("fullscreen-zone")).toBeNull();
+      fireEvent.click(slot("fullscreen-trigger"));
+      advance(2200);
+      expect(slot("fullscreen-bar")).toHaveAttribute("data-visible", "false");
+      fireEvent.pointerEnter(slot("fullscreen-handle"));
+      cleanup();
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 
   it("offers opt-in in the mobile sheet and closes it when the grant is lost", async () => {
@@ -244,6 +423,7 @@ describe("remote desktop page", () => {
     fireEvent.click(slot("mobile-more-trigger"));
     const toggle = within(slot("mobile-more-sheet")).getByRole("switch", { name: "剪贴板同步" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(toggle.querySelector('[aria-hidden="true"]')).toHaveClass("h-4", "w-7");
     await act(async () => fireEvent.click(toggle));
     expect(toggle).toHaveAttribute("aria-checked", "true");
     act(() =>
@@ -369,8 +549,8 @@ describe("remote desktop page", () => {
     const quality = slot("mobile-quality");
     expect(quality).toHaveClass("grid-cols-3");
     const choices = within(quality).getAllByRole("button");
-    expect(choices.map((b) => b.textContent)).toEqual(["自动", "高清", "流畅"]);
-    expect(choices[0]).toHaveAttribute("aria-pressed", "true");
+    expect(choices.map((b) => b.textContent)).toEqual(["高清", "均衡", "流畅"]);
+    expect(choices[1]).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(within(quality).getByRole("button", { name: "流畅" }));
     expect(commands.at(-1)).toEqual({ kind: "quality", leaseId: "one", quality: "smooth" });
     await waitFor(() => expect(slot("mobile-more-sheet")).toBeNull());
@@ -691,6 +871,78 @@ describe("remote desktop page", () => {
     expect(commands.some((a) => a.kind === "pause")).toBe(false);
     expect(inputs().filter((i) => i.kind === "text")).toHaveLength(0);
   });
+  describe("desktop pointer edges", () => {
+    beforeEach(async () => {
+      await login();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.spyOn(slot("canvas"), "getBoundingClientRect").mockReturnValue(
+        new DOMRect(100, 30, 640, 400),
+      );
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function move(
+      target: HTMLElement,
+      clientX: number,
+      clientY: number,
+      leaveTo?: HTMLElement,
+    ) {
+      fireEvent(
+        target,
+        new MouseEvent(leaveTo ? "pointerout" : "pointermove", {
+          bubbles: true,
+          clientX,
+          clientY,
+          relatedTarget: leaveTo,
+        }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(17);
+      });
+    }
+
+    it.each([false, true])(
+      "tracks all four edges and corners in fit mode (fullscreen=%s)",
+      async (fullscreen) => {
+        if (fullscreen) fireEvent.click(slot("fullscreen-trigger"));
+        const viewport = slot("viewport");
+        const focus = document.activeElement;
+        await move(slot("canvas"), 420, 431, viewport);
+        await move(viewport, 580, 460);
+        await move(viewport, 90, 130);
+        await move(viewport, 741, 330);
+        await move(viewport, 260, 12);
+        await move(viewport, 790, 470);
+        expect(inputs()).toEqual([
+          { kind: "pointer", x: 0.5, y: 1, buttons: 0 },
+          { kind: "pointer", x: 0.75, y: 1, buttons: 0 },
+          { kind: "pointer", x: 0, y: 0.25, buttons: 0 },
+          { kind: "pointer", x: 1, y: 0.75, buttons: 0 },
+          { kind: "pointer", x: 0.25, y: 0, buttons: 0 },
+          { kind: "pointer", x: 1, y: 1, buttons: 0 },
+        ]);
+        expect(document.activeElement).toBe(focus);
+      },
+    );
+
+    it("ignores overlay targets, repeated canvas events and actual-size margins", async () => {
+      const canvas = slot("canvas");
+      await move(canvas, 420, 230);
+      expect(canvas.getBoundingClientRect).toHaveBeenCalledOnce();
+      const viewport = slot("viewport");
+      const overlay = viewport.appendChild(document.createElement("button"));
+      await move(canvas, 420, 38, overlay);
+      await move(overlay, 80, 430);
+      fireEvent.pointerDown(viewport);
+      fireEvent.click(slot("scale-toggle"));
+      expect(slot("stage")).toHaveAttribute("data-scale-mode", "actual");
+      await move(viewport, 420, 431);
+      expect(inputs()).toEqual([{ kind: "pointer", x: 0.5, y: 0.5, buttons: 0 }]);
+    });
+  });
+
   it("maps pointer coordinates and releases keyboard control on blur, revoke and lock", async () => {
     await login();
     const canvas = slot("canvas");
@@ -977,6 +1229,7 @@ describe("remote desktop page", () => {
     );
     fireEvent.click(slot("clipboard-sync"));
     expect(slot("clipboard-sync")).toBeDisabled();
+    expect(slot("clipboard-sync")).toHaveAttribute("aria-busy", "true");
     const getData = vi.fn(() => "late");
     fireEvent.paste(slot("keyboard-proxy"), { clipboardData: { getData } });
     expect(getData).not.toHaveBeenCalled();

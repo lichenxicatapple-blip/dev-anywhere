@@ -11,7 +11,6 @@ function readTarget(row: HTMLElement): DropTarget | null {
   const pinned = layoutPinned === "true";
   if (layoutRow === "end") return { kind: "end" };
   if (layoutRow === "divider") return { kind: "divider" };
-  if (row.dataset.slot === "active-section-header") return { kind: "pin" };
   if ((layoutRow === "group" || layoutRow === "gap") && groupId)
     return { kind: layoutRow, groupId, pinned };
   if (!sessionId) return null;
@@ -22,9 +21,7 @@ function readTarget(row: HTMLElement): DropTarget | null {
 }
 
 function hitTest(root: HTMLElement, source: DragSource, x: number, y: number) {
-  const row = document
-    .elementFromPoint(x, y)
-    ?.closest<HTMLElement>('[data-layout-row],[data-slot="active-section-header"]');
+  const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-layout-row]");
   if (!row || !root.contains(row)) return null;
   const target = readTarget(row);
   if (!target) return null;
@@ -35,13 +32,23 @@ function hitTest(root: HTMLElement, source: DragSource, x: number, y: number) {
   if (!result) return null;
   // Preview the actual insertion point, including drops across the boundary.
   let marker = row;
-  if (source.kind === "group" && target.kind !== "pin") {
-    if (block) marker = block;
+  if (source.kind === "group") {
+    if (!source.pinned && block?.dataset.layoutPinned === "true") {
+      const first = root.querySelector<HTMLElement>(
+        '[data-layout-block]:not([data-layout-pinned="true"])',
+      );
+      if (!first) return null;
+      marker = first;
+    } else if (block) marker = block;
     else {
       const groups = root.querySelectorAll<HTMLElement>("[data-layout-block]");
       if (!groups.length) return null;
       marker = groups[groups.length - 1];
     }
+  } else if (target.kind === "pinned" && source.kind !== "pinned") {
+    const first = root.querySelector<HTMLElement>('[data-layout-row="session"]');
+    if (!first) return null;
+    marker = first;
   } else if (target.kind === "divider") {
     marker =
       root.querySelector<HTMLElement>('[data-layout-row="session"],[data-layout-row="end"]') ?? row;
@@ -277,8 +284,12 @@ export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
       root.addEventListener("pointerdown", cleanupClickGuard, true);
       clickGuardTimer = window.setTimeout(cleanupClickGuard, isTouch ? 350 : 0);
     }
+    const groupPin = row.dataset.layoutPinned;
     drag.current = {
-      valid: () => root.contains(row) && row.dataset.layoutRow === source.kind,
+      valid: () =>
+        root.contains(row) &&
+        row.dataset.layoutRow === source.kind &&
+        row.dataset.layoutPinned === groupPin,
       stop,
     };
     if (isTouch) {

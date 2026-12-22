@@ -141,6 +141,22 @@ describe("desktop authority and capture lifetime", () => {
       annexB: Buffer.from([0, 0, 1, 101, 1]),
     });
   };
+  it("v2 restarts capture only when the active size limit changes, including balanced to HD", async () => {
+    const f = fixture({}, true);
+    const { leaseId } = await f.login();
+    f.attach(leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    for (const quality of ["hd", "hd", "smooth", "auto"] as const) {
+      expect(await f.send({ kind: "quality", leaseId, quality })).toEqual({ kind: "ok" });
+    }
+    expect(f.capture.capture.mock.calls).toEqual([
+      [true, { maxHeight: 1080, bitrate: 8_000_000, refineBitrate: 12_000_000, fps: 60 }],
+      [true, { maxHeight: 1440, bitrate: 12_000_000, refineBitrate: 16_000_000, fps: 60 }],
+      [false, { maxHeight: 720, bitrate: 3_500_000, refineBitrate: 4_500_000, fps: 60 }],
+      [true, { maxHeight: 1080, bitrate: 8_000_000, refineBitrate: 12_000_000, fps: 60 }],
+    ]);
+    expect(f.capture.tune).not.toHaveBeenCalled();
+  });
   it("v2 requires the painted display and a live, opted-in controller for any clipboard event", async () => {
     const f = fixture({}, true);
     const { leaseId, grantEpoch, display } = await f.login();
@@ -149,8 +165,9 @@ describe("desktop authority and capture lifetime", () => {
     f.attach(leaseId + ".1");
     await vi.advanceTimersByTimeAsync(0);
     expect(f.capture.capture).toHaveBeenCalledWith(true, {
-      bitrate: 6_000_000,
-      refineBitrate: 0,
+      maxHeight: 1080,
+      bitrate: 8_000_000,
+      refineBitrate: 12_000_000,
       fps: 60,
     });
     const receipt = {
@@ -396,6 +413,12 @@ describe("desktop authority and capture lifetime", () => {
       displayGeneration: 1,
     } as const;
     expect(await f.send(receipt)).toEqual({ kind: "ok" });
+    f.hooks().packet({
+      configuration: false,
+      keyframe: false,
+      durationMs: 16,
+      annexB: Buffer.from([0, 0, 1, 65, 1]),
+    });
     const receivedBytes = path.data.sendMessageBinary.mock.calls.reduce(
       (n, [bytes]) => n + bytes.byteLength,
       0,
@@ -404,19 +427,20 @@ describe("desktop authority and capture lifetime", () => {
       ...receipt,
       kind: "feedback",
       receivedBytes,
-      receivedFrames: 1,
-      paintedFrames: 1,
+      sequence: 3,
+      receivedFrames: 2,
+      paintedFrames: 2,
       rttMs: 20,
       queuedFrames: 0,
     } as const;
     await vi.advanceTimersByTimeAsync(750);
     await f.send({ ...report, receivedBytes: receivedBytes + 1 });
-    await f.send({ ...report, paintedFrames: 2 });
-    await f.send({ ...report, sequence: 3 });
+    await f.send({ ...report, paintedFrames: 3 });
+    await f.send({ ...report, sequence: 4 });
     expect(f.capture.tune).not.toHaveBeenCalled();
     await f.send(report);
     expect(f.capture.tune).toHaveBeenCalledWith(
-      expect.objectContaining({ bitrate: 6000000, refineBitrate: 8400000 }),
+      expect.objectContaining({ bitrate: 10_000_000, refineBitrate: 12_000_000 }),
     );
     await f.send({ kind: "pause", leaseId });
     const result = await f.send({ kind: "resume", leaseId });
@@ -487,8 +511,8 @@ describe("desktop authority and capture lifetime", () => {
     expect(f.capture.tune).toHaveBeenLastCalledWith(expect.objectContaining({ blocked: true }));
     route.events.emit("message", "rx:262144");
     expect(f.capture.tune).toHaveBeenLastCalledWith({
-      bitrate: 6000000,
-      refineBitrate: 0,
+      bitrate: 8_000_000,
+      refineBitrate: 12_000_000,
       fps: 60,
     });
     await vi.advanceTimersByTimeAsync(600);

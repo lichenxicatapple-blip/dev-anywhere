@@ -45,7 +45,7 @@ const STATUS_STYLE: Record<
   paused: {
     dot: "bg-[var(--color-status-success)]/55 ring-1 ring-[var(--color-status-success)]/60",
     text: "text-muted-foreground",
-    label: "后台保活",
+    label: "已连接",
   },
   reconnecting: {
     dot: "bg-[var(--color-status-warning)] animate-pulse",

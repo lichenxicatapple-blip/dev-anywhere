@@ -23,14 +23,12 @@ export function RemoteDesktopKeyboard({
   client,
   fullscreen,
   onExitFullscreen,
-  onFocusChange,
   release,
 }: {
   keyboardRef: RefObject<HTMLTextAreaElement | null>;
   client: RemoteDesktopClient;
   fullscreen: boolean;
   onExitFullscreen: () => void;
-  onFocusChange: (value: boolean) => void;
   release: () => void;
 }) {
   const pressed = useRef(new Map<string, number>());
@@ -57,9 +55,8 @@ export function RemoteDesktopKeyboard({
       window.removeEventListener("resize", fit);
       window.visualViewport?.removeEventListener("resize", fit);
       clear();
-      onFocusChange(false);
     };
-  }, [keyboardRef, onFocusChange]);
+  }, [keyboardRef]);
 
   function releaseModifiers() {
     for (const [code, keysym] of pressed.current) {
@@ -147,7 +144,6 @@ export function RemoteDesktopKeyboard({
       className="pointer-events-none fixed left-0 top-0 h-5 w-px resize-none overflow-hidden border-0 p-0 text-base opacity-0"
       onFocus={() => {
         discardInput.current = false;
-        onFocusChange(true);
       }}
       onBlur={(e) => {
         discardInput.current = true;
@@ -155,7 +151,6 @@ export function RemoteDesktopKeyboard({
         composing.current = false;
         echo.current = null;
         e.currentTarget.value = "";
-        onFocusChange(false);
         release();
       }}
       onKeyDown={(e) => key(e, true)}

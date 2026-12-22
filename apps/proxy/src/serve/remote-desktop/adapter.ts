@@ -14,6 +14,7 @@ export type DesktopPacket = {
 };
 export type DesktopProbe = Extract<RemoteDesktopResult, { kind: "probe" }>;
 export type DesktopCredentials = { username: string; password: string };
+export type DesktopHeight = 720 | 1080 | 1440;
 export type DesktopRate = {
   bitrate: number;
   fps: number;
@@ -36,7 +37,7 @@ export interface DesktopCapture {
   readonly unicodeInput?: RemoteDesktopUnicodeInput;
   requestUnicodeAccess?(): Promise<boolean>;
   typeUnicode?(text: string, valid: () => boolean): Promise<boolean>;
-  capture(hd: boolean, rate?: DesktopRate): void;
+  capture(hd: boolean, settings?: DesktopRate & { maxHeight: DesktopHeight }): void;
   tune?(rate: DesktopRate): void;
   clipboardSync?(syncId: number | null): Promise<boolean>;
   pause(): void;

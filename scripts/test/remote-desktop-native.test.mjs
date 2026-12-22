@@ -500,6 +500,46 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   });
+  it("v2 switches capture limits on the same source and starts each size with a fresh GOP", async (t) => {
+    const ctx = consoleFixture(t, {}, ["--desktop-v2"]);
+    const { command, socket, read } = await handshake(ctx, 0, dimensions(3200, 1800));
+    for (const [generation, width, maxHeight, bitrate] of [
+      [1, 1920, 1080, 4_500_000],
+      [2, 2560, 1440, 8_000_000],
+      [3, 1280, 720, 2_200_000],
+    ]) {
+      command({ type: "capture", generation, edge: 0, hd: maxHeight !== 720, maxHeight, bitrate });
+      const size = (await ctx.record("size")).header;
+      assert.deepEqual([size.sourceWidth, size.sourceHeight], [3200, 1800]);
+      assert.deepEqual([size.generation, size.width, size.height], [generation, width, maxHeight]);
+      if (generation === 1) {
+        assert.equal((await read(10))[1], 0);
+        socket.write(rect(3200, 1800));
+        socket.write(Buffer.alloc(3200 * 1800 * 4, 73));
+      }
+      assert.equal((await ctx.record("configuration")).header.generation, generation);
+      const frame = (await ctx.record("frame")).header;
+      assert.equal(frame.generation, generation);
+      assert.equal(frame.keyframe, true);
+    }
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+  for (const [label, args, sourceSize, expected] of [
+    ["v2 never upscales 1080p", ["--desktop-v2"], [1920, 1080], [1920, 1080]],
+    ["v2 fits a portrait display", ["--desktop-v2"], [1800, 3200], [1440, 2560]],
+    ["v1 retains its HD limit", [], [2560, 1440], [1920, 1080]],
+  ]) {
+    it(label, async (t) => {
+      const ctx = consoleFixture(t, {}, args);
+      const { command } = await handshake(ctx, 0, dimensions(...sourceSize));
+      command({ type: "capture", generation: 1, edge: 0, hd: true, maxHeight: 1440 });
+      const size = (await ctx.record("size")).header;
+      assert.deepEqual([size.width, size.height], expected);
+      ctx.child.stdin.end();
+      assert.equal((await ctx.exit)[0], 0);
+    });
+  }
   it("v2 hot-tunes without another configuration or forced IDR and bounds static refinements", async (t) => {
     const ctx = consoleFixture(t, {}, ["--desktop-v2", "--trace-encoder"]);
     const { command, socket, read } = await handshake(ctx);

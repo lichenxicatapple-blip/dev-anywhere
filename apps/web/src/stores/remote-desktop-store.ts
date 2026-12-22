@@ -45,6 +45,7 @@ export interface RemoteDesktopSession {
   errorMessage: string | null;
   reconnectAttempt: number;
   resolution: { width: number; height: number };
+  sourceResolution: { width: number; height: number } | null;
 }
 
 function createSession(): RemoteDesktopSession {
@@ -67,6 +68,7 @@ function createSession(): RemoteDesktopSession {
     errorMessage: null,
     reconnectAttempt: 0,
     resolution: { width: 1, height: 1 },
+    sourceResolution: null,
   };
 }
 

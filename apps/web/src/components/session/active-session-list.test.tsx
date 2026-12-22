@@ -294,14 +294,57 @@ describe("active agent list", () => {
     const ghost = document.querySelector('[data-drag-overlay="true"]')!;
     expect(ghost.textContent).toContain("首组");
     expect(ghost.querySelector("ul")?.className).toContain("border-t");
-    expect(last.dataset.dropIndicator).toBe("after");
+    expect(last.dataset.dropIndicator).toBeUndefined();
     expect(row("c").dataset.dropIndicator).toBeUndefined();
     await act(async () => pointer(window, "pointerup", 10));
-    expect(rows()).toEqual(["b", "a", "c"]);
-    expect(update.mock.calls[0][1]).toMatchObject({
+    expect(rows()).toEqual(["a", "b", "c"]);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("snaps ordinary groups below pinned groups and allows reordering only within the pinned block", async () => {
+    const ids = ["a", "b", "c", "d"];
+    mount(
+      {
+        pinnedSessionIds: [],
+        pinnedOrder: [
+          { kind: "group", groupId: "a" },
+          { kind: "group", groupId: "b" },
+        ],
+        groups: ids.map((id) => ({ groupId: id, name: "组 " + id, sessionIds: [id] })),
+        order: [
+          { kind: "group", groupId: "c" },
+          { kind: "group", groupId: "d" },
+        ],
+      },
+      ids.map((id) => agent(id)),
+    );
+    const block = (id: string) => row(id).closest<HTMLElement>("[data-layout-block]")!;
+    target(block("a"));
+    pointer(screen.getByText("组 d"), "pointerdown", 100);
+    pointer(window, "pointermove", 10);
+    expect(block("a").dataset.dropIndicator).toBeUndefined();
+    expect(block("c").dataset.dropIndicator).toBe("before");
+    await act(async () => pointer(window, "pointerup", 10));
+    expect(rows()).toEqual(["a", "b", "d", "c"]);
+    expect(update.mock.calls[0][1]).toEqual({
       kind: "move_group",
-      destination: { kind: "top", side: "after" },
+      groupId: "d",
+      destination: { kind: "top", side: "before" },
     });
+    target(block("b"));
+    pointer(screen.getByText("组 a"), "pointerdown", 0);
+    pointer(window, "pointermove", 80);
+    expect(block("b").dataset.dropIndicator).toBe("after");
+    await act(async () => pointer(window, "pointerup", 80));
+    expect(rows()).toEqual(["b", "a", "d", "c"]);
+    expect(block("a").dataset.layoutPinned).toBe("true");
+    target(block("c"));
+    pointer(screen.getByText("组 a"), "pointerdown", 0);
+    pointer(window, "pointermove", 80);
+    expect(block("c").dataset.dropIndicator).toBeUndefined();
+    await act(async () => pointer(window, "pointerup", 80));
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(rows()).toEqual(["b", "a", "d", "c"]);
   });
 
   it("highlights the entire card when dropping into a folded group and hides the divider for groups only", async () => {
@@ -320,9 +363,50 @@ describe("active agent list", () => {
     expect(rows()).toEqual(["a", "b", "c"]);
   });
 
-  it("reorders pinned sessions on either half and unpins at the indicated ordinary row", async () => {
+  it("has no pin target on the section heading and snaps a drop over pins to the first ordinary row", async () => {
     mount({ pinnedSessionIds: ["b"], groups: [], order: [] });
     expect(rows()).toEqual(["b", "a", "c"]);
+    const heading = screen.getByRole("button", { name: /活跃会话/ });
+    target(heading);
+    pointer(select("c"), "pointerdown", 100);
+    pointer(window, "pointermove", 10);
+    expect(heading.dataset.dropIndicator).toBeUndefined();
+    await act(async () => pointer(window, "pointerup", 10));
+    expect(update).not.toHaveBeenCalled();
+    target(row("b"));
+    pointer(select("c"), "pointerdown", 0);
+    pointer(window, "pointermove", 55);
+    expect(row("b").dataset.dropIndicator).toBeUndefined();
+    expect(row("a").dataset.dropIndicator).toBe("before");
+    await act(async () => pointer(window, "pointerup", 55));
+    expect(rows()).toEqual(["b", "c", "a"]);
+    expect(row("c").dataset.layoutRow).toBe("session");
+    expect(update.mock.calls[0][1]).toEqual({
+      kind: "move_session",
+      sessionId: "c",
+      destination: { kind: "top", side: "before" },
+    });
+  });
+
+  it.each([false, true])(
+    "only snaps a member over pins when an ordinary row exists (%s)",
+    async (hasFlat) => {
+      mount({ ...grouped, pinnedSessionIds: ["c"] }, hasFlat ? [...agents, agent("d")] : agents);
+      target(row("c"));
+      pointer(select("b"), "pointerdown", 0);
+      pointer(window, "pointermove", 70);
+      expect(row("c").dataset.dropIndicator).toBeUndefined();
+      if (hasFlat) expect(row("d").dataset.dropIndicator).toBe("before");
+      else expect(document.querySelector("[data-drop-indicator]")).toBeNull();
+      await act(async () => pointer(window, "pointerup", 70));
+      expect(update).toHaveBeenCalledTimes(hasFlat ? 1 : 0);
+      expect(row("b").dataset.layoutRow).toBe(hasFlat ? "session" : "member");
+      expect(rows()).toEqual(hasFlat ? ["a", "c", "b", "d"] : ["a", "b", "c"]);
+    },
+  );
+
+  it("reorders pinned sessions on either half and rejects a drop onto an ordinary row", async () => {
+    mount({ pinnedSessionIds: ["c", "b"], groups: [], order: [] });
     target(row("b"));
     pointer(select("c"), "pointerdown", 0);
     pointer(window, "pointermove", 55);
@@ -339,10 +423,29 @@ describe("active agent list", () => {
     target(row("a"));
     pointer(select("c"), "pointerdown", 0);
     pointer(window, "pointermove", 60);
-    expect(row("a").dataset.dropIndicator).toBe("after");
+    expect(row("a").dataset.dropIndicator).toBeUndefined();
     await act(async () => pointer(window, "pointerup", 60));
-    expect(rows()).toEqual(["b", "a", "c"]);
-    expect(row("c").dataset.layoutRow).toBe("session");
+    expect(rows()).toEqual(["c", "b", "a"]);
+    expect(row("c").dataset.layoutRow).toBe("pinned");
+    expect(update).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels a group drag when another device pins its source", () => {
+    mount(grouped);
+    target(row("c"));
+    pointer(screen.getByText("项目"), "pointerdown", 100);
+    pointer(window, "pointermove", 10);
+    expect(document.querySelector("[data-drag-overlay]")).toBeTruthy();
+    act(() => {
+      useSessionStore.getState().setSessions(agents, [], {
+        layout: { ...grouped, pinnedOrder: [{ kind: "group", groupId: "g" }] },
+        revision: 2,
+        bindingId: scope.bindingId,
+      });
+    });
+    expect(document.querySelector("[data-drag-overlay]")).toBeNull();
+    pointer(window, "pointerup", 10);
+    expect(update).not.toHaveBeenCalled();
   });
 
   it("discards a pending merge if another device moves the source into the pinned zone", () => {

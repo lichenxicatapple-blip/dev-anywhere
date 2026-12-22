@@ -1,6 +1,8 @@
 import { useState } from "react";
 import {
   ArrowLeft,
+  Clipboard,
+  ClipboardCheck,
   Command,
   Maximize2,
   Minimize2,
@@ -57,20 +59,33 @@ export const QUALITY_OPTIONS: ReadonlyArray<{
   label: string;
   description: string;
 }> = [
-  { value: "auto", label: "自动", description: "随网络调节" },
-  { value: "hd", label: "高清", description: "画面更清晰" },
+  { value: "hd", label: "高清", description: "画面最清晰" },
+  { value: "auto", label: "均衡", description: "画质与流畅平衡" },
   { value: "smooth", label: "流畅", description: "更省流量" },
 ];
+
+function toolbarActionClass(compact = false) {
+  return cn(
+    "px-2.5 text-xs font-normal text-muted-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent/50",
+    compact ? "h-7 gap-1 rounded-full" : "h-8 gap-1.5 rounded-md",
+  );
+}
+
+const qualityTriggerClass =
+  "gap-1 border-transparent bg-transparent px-2 text-xs font-normal text-muted-foreground shadow-none hover:bg-accent hover:text-foreground dark:bg-transparent dark:hover:bg-accent/50";
 
 export function DesktopClipboardSwitch({
   session,
   mobile = false,
+  compact = false,
 }: {
   session: RemoteDesktopSession;
   mobile?: boolean;
+  compact?: boolean;
 }) {
   const client = useRemoteDesktopClient();
   if (!session.supportsClipboardSync) return null;
+  const Icon = session.clipboardSync ? ClipboardCheck : Clipboard;
   return (
     <button
       type="button"
@@ -87,27 +102,36 @@ export function DesktopClipboardSwitch({
       }
       onClick={() => void client?.setClipboardSync(!session.clipboardSync)}
       className={cn(
-        "inline-flex shrink-0 items-center gap-2 rounded-md font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+        "inline-flex shrink-0 items-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
         mobile
-          ? "min-h-12 w-full justify-between rounded-lg border border-border bg-card px-3.5 py-2.5 text-sm"
-          : "h-8 px-2 text-xs",
+          ? "min-h-12 w-full justify-between gap-2 rounded-lg border border-border bg-card px-3.5 py-2.5 text-sm font-medium hover:bg-accent"
+          : toolbarActionClass(compact),
+        !mobile && session.clipboardSync && "bg-accent text-foreground",
       )}
     >
-      剪贴板同步
-      <span
-        aria-hidden="true"
-        className={cn(
-          "flex h-4 w-7 rounded-full p-0.5 transition-colors",
-          session.clipboardSync ? "bg-primary" : "bg-muted-foreground/35",
-        )}
-      >
-        <span
-          className={cn(
-            "size-3 rounded-full bg-white shadow-sm transition-transform motion-reduce:transition-none",
-            session.clipboardSync && "translate-x-3",
-          )}
+      {!mobile && (
+        <Icon
+          className={cn("size-3.5", session.clipboardSync && "text-primary")}
+          aria-hidden="true"
         />
-      </span>
+      )}
+      剪贴板同步
+      {mobile && (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "flex h-4 w-7 rounded-full p-0.5 transition-colors",
+            session.clipboardSync ? "bg-primary" : "bg-muted-foreground/35",
+          )}
+        >
+          <span
+            className={cn(
+              "size-3 rounded-full bg-white shadow-sm transition-transform motion-reduce:transition-none",
+              session.clipboardSync && "translate-x-3",
+            )}
+          />
+        </span>
+      )}
     </button>
   );
 }
@@ -188,7 +212,7 @@ export function RemoteDesktopHeader({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  className="hidden h-8 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground xl:inline-flex"
+                  className={cn(toolbarActionClass(), "hidden xl:inline-flex")}
                   onClick={onScaleModeToggle}
                   data-slot="remote-desktop-scale-toggle"
                 >
@@ -211,7 +235,7 @@ export function RemoteDesktopHeader({
                 size="sm"
                 aria-label="画质"
                 data-slot="remote-desktop-quality-select"
-                className="h-8 shrink-0 gap-1 px-2 text-xs"
+                className={cn(qualityTriggerClass, "h-8 shrink-0")}
               >
                 <SelectValue />
               </SelectTrigger>
@@ -237,6 +261,7 @@ export function RemoteDesktopHeader({
                   type="button"
                   variant="ghost"
                   size="icon-sm"
+                  className="text-muted-foreground hover:text-foreground"
                   aria-label={fullscreen ? "退出全屏" : "全屏显示"}
                   onClick={onToggleFullscreen}
                   data-slot="remote-desktop-fullscreen-trigger"
@@ -315,13 +340,13 @@ export function RemoteDesktopFullscreenBar({
         onOpenChange={onPopoverOpenChange}
         onSendShortcut={onSendShortcut}
       />
-      <DesktopClipboardSwitch session={session} />
+      <DesktopClipboardSwitch session={session} compact />
 
       <Button
         type="button"
         variant="ghost"
         size="xs"
-        className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+        className={toolbarActionClass(true)}
         onClick={onScaleModeToggle}
       >
         <span className="tabular-nums">{session.scaleMode === "fit" ? "适应" : "1:1"}</span>
@@ -335,7 +360,7 @@ export function RemoteDesktopFullscreenBar({
         <SelectTrigger
           size="sm"
           aria-label="全屏画质"
-          className="h-7 gap-1 border-transparent bg-transparent px-2 text-xs shadow-none hover:bg-accent"
+          className={cn(qualityTriggerClass, "rounded-full data-[size=sm]:h-7")}
         >
           <SelectValue />
         </SelectTrigger>
@@ -361,7 +386,10 @@ export function RemoteDesktopFullscreenBar({
             type="button"
             variant="ghost"
             size="icon-xs"
-            className={cn("size-7 rounded-full", pinned && "bg-accent text-foreground")}
+            className={cn(
+              "size-7 rounded-full text-muted-foreground hover:text-foreground",
+              pinned && "bg-accent text-foreground",
+            )}
             aria-label={pinned ? "取消固定工具栏" : "固定工具栏"}
             aria-pressed={pinned}
             onClick={() => onPinnedChange(!pinned)}
@@ -382,8 +410,8 @@ export function RemoteDesktopFullscreenBar({
           <Button
             type="button"
             variant="ghost"
-            size="xs"
-            className="h-7 gap-1 rounded-full px-2.5 text-xs"
+            size="sm"
+            className={toolbarActionClass(true)}
             onClick={onExitFullscreen}
             data-slot="remote-desktop-exit-fullscreen"
           >
@@ -437,13 +465,9 @@ function RemoteDesktopShortcutsPopover({
         <Button
           type="button"
           variant="ghost"
-          size={compact ? "xs" : "sm"}
+          size="sm"
           disabled={disabled}
-          className={cn(
-            compact
-              ? "h-7 gap-1 rounded-full px-2.5 text-xs"
-              : "h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground",
-          )}
+          className={toolbarActionClass(compact)}
           data-slot="remote-desktop-shortcuts-trigger"
         >
           <Command className="size-3.5" aria-hidden="true" />

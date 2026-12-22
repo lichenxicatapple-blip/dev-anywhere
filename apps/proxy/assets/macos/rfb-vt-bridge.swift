@@ -129,6 +129,25 @@ private struct EncoderRecovery {
     }
 }
 
+private enum CaptureLimit: Int {
+    case smooth = 720, balanced = 1080, hd = 1440
+
+    static func from(_ command: [String: Any]) -> CaptureLimit {
+        if desktopV2, let height = command["maxHeight"] as? Int, let limit = CaptureLimit(rawValue: height) {
+            return limit
+        }
+        return command["hd"] as? Bool == true ? .balanced : .smooth
+    }
+
+    var defaultBitrate: Int { self == .smooth ? 1_500_000 : 3_500_000 }
+
+    // Fit the same 16:9 bounds in either orientation, without upscaling.
+    func scale(_ width: Int, _ height: Int) -> Double {
+        let longEdge = rawValue * 16 / 9
+        return min(1, Double(longEdge) / Double(max(width, height)), Double(rawValue) / Double(min(width, height)))
+    }
+}
+
 private final class Encoder {
     private static let frameRate = 60
     private let session: VTCompressionSession
@@ -147,10 +166,10 @@ private final class Encoder {
     var permitsOutput: () -> Bool = { true }
     var interval: Double { 1 / Double(Self.frameRate) }
 
-    init(_ w: Int, _ h: Int, hd: Bool, generation: Int = 0, bitrate: Int? = nil, smoke: Bool = false) {
-        currentRate = bitrate ?? (hd ? 3_500_000 : 1_500_000)
+    init(_ w: Int, _ h: Int, limit: CaptureLimit, generation: Int = 0, bitrate: Int? = nil, smoke: Bool = false) {
+        currentRate = bitrate ?? limit.defaultBitrate
         self.generation = generation
-        let ratio = min(1, min((hd ? 1920.0 : 1280.0) / Double(max(w,h)), (hd ? 1080.0 : 720.0) / Double(min(w,h))))
+        let ratio = limit.scale(w, h)
         width = max(2, Int(Double(w) * ratio) & ~1)
         height = max(2, Int(Double(h) * ratio) & ~1)
         image = buffer(width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
@@ -427,8 +446,8 @@ private struct Rate {
     var refinement: Int
     var blocked: Bool
 
-    init(_ command: [String: Any], hd: Bool) {
-        bitrate = min(16_000_000, max(800_000, command["bitrate"] as? Int ?? (hd ? 3_500_000 : 1_500_000)))
+    init(_ command: [String: Any], limit: CaptureLimit) {
+        bitrate = min(16_000_000, max(800_000, command["bitrate"] as? Int ?? limit.defaultBitrate))
         fps = min(60, max(20, command["fps"] as? Int ?? 60))
         blocked = command["blocked"] as? Bool == true
         refinement = min(16_000_000, max(0, command["refineBitrate"] as? Int ?? 0))
@@ -439,9 +458,10 @@ private final class Screen {
     private let fd: Int32
     private var width = 0, height = 0
     private var surface: CVPixelBuffer!
-    private var quality = false, paused = true, reset = false
+    private var captureLimit = CaptureLimit.smooth
+    private var paused = true, reset = false
     private var captureGeneration = 0
-    private var rate = Rate([:], hd: false)
+    private var rate = Rate([:], limit: .smooth)
     private var activity = 0
     private var refreshEpoch = 0
     private var fullDeadline: Double?
@@ -796,13 +816,13 @@ private final class Screen {
             ack(serial, true)
         case "bitrate":
             if desktopV2 && !paused && command["generation"] as? Int == captureGeneration {
-                rate = Rate(command, hd: quality)
+                rate = Rate(command, limit: captureLimit)
             }
         case "capture":
             guard current && ready else { return }
             captureGeneration = command["generation"] as? Int ?? captureGeneration + 1
-            quality = command["hd"] as? Bool == true
-            rate = Rate(command, hd: quality)
+            captureLimit = CaptureLimit.from(command)
+            rate = Rate(command, limit: captureLimit)
             if desktopV2 && paused { fullDeadline = now() + 5 }
             paused = false
             reset = true
@@ -925,7 +945,7 @@ private final class Screen {
                 checkConsole()
                 lastConsole = time
             }
-            let stopped = paused, high = quality, refresh = reset, generation = captureGeneration
+            let stopped = paused, limit = captureLimit, refresh = reset, generation = captureGeneration
             let current = refreshEpoch, revision = activity, budget = rate
             reset = false
             if let paste = pendingPaste, time >= paste.deadline { cancelPaste() }
@@ -951,7 +971,7 @@ private final class Screen {
 #else
                     let smoke = false
 #endif
-                    encoder = Encoder(width, height, hd: high, generation: generation, bitrate: budget.bitrate, smoke: smoke)
+                    encoder = Encoder(width, height, limit: limit, generation: generation, bitrate: budget.bitrate, smoke: smoke)
                     encoder!.permitsOutput = { [weak self] in
                         guard let self else { return false }
                         return commandLock.withLock {
@@ -1085,7 +1105,7 @@ if mode == "--smoke" || mode == "--hardware-smoke" {
     checked(CVPixelBufferLockBaseAddress(image, []))
     memset(CVPixelBufferGetBaseAddress(image), 128, CVPixelBufferGetBytesPerRow(image)*800)
     checked(CVPixelBufferUnlockBaseAddress(image, []))
-    let enc = Encoder(1280, 800, hd: true, smoke: mode == "--smoke")
+    let enc = Encoder(1280, 800, limit: .balanced, smoke: mode == "--smoke")
     for force in [true, false, true] {
         let deadline = now() + 5
         while enc.encode(image, force: force) != .emitted {

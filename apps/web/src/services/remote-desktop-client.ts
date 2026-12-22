@@ -122,6 +122,11 @@ export class RemoteDesktopClient {
       this.reset(e.code);
       return;
     }
+    if (e.kind === "size") {
+      // Source pixels define the 1:1 viewport. Only paint updates the decoded dimensions.
+      this.update({ sourceResolution: { width: e.sourceWidth, height: e.sourceHeight } });
+      return;
+    }
     if (e.kind === "unicode_input") {
       if (
         v.display?.displayGeneration === e.displayGeneration &&
@@ -166,7 +171,6 @@ export class RemoteDesktopClient {
     }
     if (e.kind === "control" && (!e.controller || (this.visible && !v.holdUntil))) this.grant(v, e);
     if (e.kind === "clipboard") v.utf8 = e.utf8;
-    // Only actual decoder output may change the canvas geometry.
   }
   private grant(v: Lease, e: Pick<Grant, "controller" | "grantEpoch">) {
     if (e.grantEpoch < v.grantEpoch) return;
@@ -202,6 +206,7 @@ export class RemoteDesktopClient {
       this.update({
         status: "auth",
         authError: code ? errorText(code) : null,
+        sourceResolution: null,
         controlMode: "view_only",
         locked: false,
         supportsClipboardSync: false,

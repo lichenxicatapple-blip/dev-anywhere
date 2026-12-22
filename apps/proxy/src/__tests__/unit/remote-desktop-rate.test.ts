@@ -23,25 +23,63 @@ describe("desktop delivery budget", () => {
       }
     };
   }
+  it.each([
+    ["hd", 1440, 8_000_000, 12_000_000, 16_000_000],
+    ["auto", 1080, 4_500_000, 8_000_000, 12_000_000],
+    ["smooth", 720, 2_200_000, 3_500_000, 4_500_000],
+  ] as const)(
+    "starts %s with separate Relay and direct budgets and permits immediate refinements",
+    (quality, height, relay, direct, cap) => {
+      for (const overRelay of [true, false]) {
+        const rate = new DesktopRateControl(quality, overRelay);
+        const tick = samples(rate);
+        expect(rate.maxHeight).toBe(height);
+        expect(rate.settings()).toEqual({
+          bitrate: overRelay ? relay : direct,
+          fps: 60,
+          refineBitrate: overRelay
+            ? { hd: 14_400_000, auto: 10_000_000, smooth: 4_500_000 }[quality]
+            : cap,
+        });
+        tick(100, { frames: 2, painted: 1, bytes: 1024 });
+        expect(rate.settings()).toEqual({ bitrate: cap, fps: 60, refineBitrate: cap });
+      }
+    },
+  );
+  it("raises the rate on sparse office updates, respecting cooldown, queue and paint progress", () => {
+    const rate = new DesktopRateControl("auto", true);
+    const tick = samples(rate);
+    const small = { frames: 2, bytes: 700, painted: 1, queued: 2 };
+    tick(1, { ...small, painted: 0 });
+    tick(1, { ...small, queued: 3 });
+    expect(rate.settings()).toMatchObject({ bitrate: 4_500_000, refineBitrate: 0 });
+    tick(1, small);
+    expect(rate.settings().bitrate).toBe(5_625_000);
+    tick(2, small);
+    expect(rate.settings().bitrate).toBe(5_625_000);
+    tick(1, { ...small, frames: 1, elapsed: 6000 });
+    expect(rate.settings().bitrate).toBe(5_625_000);
+    tick(1, { ...small, elapsed: 3500, queued: 0 });
+    expect(rate.settings()).toEqual({ bitrate: 7_031_250, refineBitrate: 12_000_000, fps: 60 });
+  });
   it("starts at 1080p on Relay, tolerates ordinary RTT and reduces only on sustained backlog", () => {
     const rate = new DesktopRateControl("auto", true);
     const tick = samples(rate);
-    expect(rate.hd).toBe(true);
-    expect(rate.settings().bitrate).toBe(2200000);
-    tick(1, { inFlight: 30000, rttMs: 115 });
+    expect(rate.maxHeight).toBe(1080);
+    tick(1, { inFlight: 30000, rttMs: 115, frames: 1, painted: 1 });
     tick(1, { blocked: true, elapsed: 1000 });
-    expect(rate.settings().bitrate).toBe(2200000);
+    expect(rate.settings()).toEqual({ bitrate: 4_500_000, fps: 60, refineBitrate: 0 });
     tick(1, { inFlight: 190000 });
-    expect(rate.settings().bitrate).toBe(1540000);
+    expect(rate.settings().bitrate).toBe(3_150_000);
     tick(2, { queued: 10 });
-    expect(rate.hd).toBe(true);
-    expect(rate.settings().bitrate).toBe(1540000);
+    expect(rate.maxHeight).toBe(1080);
+    expect(rate.settings().bitrate).toBe(3_150_000);
     tick(1, { queued: 10 });
-    expect(rate.hd).toBe(false);
+    expect(rate.maxHeight).toBe(720);
     tick(15);
-    expect(rate.hd).toBe(false);
+    expect(rate.maxHeight).toBe(720);
     tick(1);
-    expect(rate.hd).toBe(true);
+    expect(rate.maxHeight).toBe(1080);
     tick(200);
     expect(rate.settings()).toMatchObject({ fps: 60, bitrate: 12000000 });
   });
@@ -51,13 +89,13 @@ describe("desktop delivery budget", () => {
       const rate = new DesktopRateControl(quality, false);
       const tick = samples(rate);
       tick(100, { blocked: true });
-      expect(rate.hd).toBe(quality === "hd");
+      expect(rate.maxHeight).toBe(quality === "hd" ? 1440 : 720);
       expect(rate.settings()).toEqual({ fps: 20, bitrate: 800000, refineBitrate: 0 });
       tick(100, { frames: 1, bytes: 1000, painted: 1 });
       expect(rate.settings().bitrate).toBe(800000);
       tick(150);
       expect(rate.settings().bitrate).toBe(quality === "hd" ? 16000000 : 4500000);
-      expect(rate.hd).toBe(quality === "hd");
+      expect(rate.maxHeight).toBe(quality === "hd" ? 1440 : 720);
     },
   );
 });

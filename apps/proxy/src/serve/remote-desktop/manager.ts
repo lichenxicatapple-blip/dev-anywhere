@@ -20,6 +20,7 @@ import type { RelayConnection } from "../relay-connection.js";
 import {
   DesktopError,
   type DesktopPacket,
+  type DesktopHeight,
   type DesktopRate,
   type DesktopCapture,
   type RemoteDesktopAdapter,
@@ -160,7 +161,7 @@ export class RemoteDesktopManager {
   private lastUnicodeRequest = -Infinity;
   private rate?: DesktopRateControl;
   private applied?: DesktopRate;
-  private hd?: boolean;
+  private maxHeight?: DesktopHeight;
   private resyncTimer?: NodeJS.Timeout;
   private lastKeyRequest = -Infinity;
   constructor(
@@ -737,8 +738,8 @@ export class RemoteDesktopManager {
     if (!this.capture) return;
     const owner = this.rateOwner();
     if (!owner) {
-      if (this.hd !== undefined) this.capture.pause();
-      this.hd = undefined;
+      if (this.maxHeight !== undefined) this.capture.pause();
+      this.maxHeight = undefined;
       this.rate = undefined;
       this.applied = undefined;
       this.config = undefined;
@@ -750,12 +751,16 @@ export class RemoteDesktopManager {
     const relay = owner.media.displayedSource
       ? owner.media.displayedSource === "relay"
       : owner.media.relaying;
-    if (owner.displayGeneration && (this.rate?.quality !== quality || this.rate.relay !== relay))
+    if (!owner.displayGeneration) this.rate = undefined;
+    else if (this.rate?.quality !== quality || this.rate.relay !== relay)
       this.rate = new DesktopRateControl(quality, relay);
-    const hd =
-      this.rate?.hd ??
+    // Only legacy viewers use the original two fixed capture profiles.
+    const maxHeight =
+      this.rate?.maxHeight ??
       (quality === "hd" ||
-        (quality === "auto" && ![...this.viewers.values()].some((v) => v.media.relaying)));
+      (quality === "auto" && ![...this.viewers.values()].some((v) => v.media.relaying))
+        ? 1080
+        : 720);
     const settings = this.rate?.settings();
     if (
       settings &&
@@ -764,7 +769,7 @@ export class RemoteDesktopManager {
       settings.blocked = true;
       settings.refineBitrate = 0;
     }
-    if (hd === this.hd) {
+    if (maxHeight === this.maxHeight && !!settings === !!this.applied) {
       if (
         settings &&
         (settings.bitrate !== this.applied?.bitrate ||
@@ -778,25 +783,25 @@ export class RemoteDesktopManager {
       return;
     }
     this.applied = settings;
-    this.hd = hd;
+    this.maxHeight = maxHeight;
     this.config = undefined;
     this.lastKeyRequest = performance.now();
-    if (settings) this.capture.capture(hd, settings);
-    else this.capture.capture(hd);
+    if (settings) this.capture.capture(maxHeight > 720, { ...settings, maxHeight });
+    else this.capture.capture(maxHeight > 720);
   }
   private resync() {
     if (!this.capture || this.resyncTimer) return;
     const wait = Math.max(0, this.lastKeyRequest + 450 - performance.now());
     this.resyncTimer = setTimeout(() => {
       this.resyncTimer = undefined;
-      if (this.hd !== undefined) {
+      if (this.maxHeight !== undefined) {
         this.lastKeyRequest = performance.now();
         this.capture?.resync();
       }
     }, wait).unref();
   }
   private packet(packet: DesktopPacket) {
-    if (this.hd === undefined) return;
+    if (this.maxHeight === undefined) return;
     const frame = { packetSequence: ++this.sequence, ...packet };
     if (frame.configuration) {
       this.config = frame;
@@ -834,7 +839,7 @@ export class RemoteDesktopManager {
     this.controller = undefined;
     this.gate = undefined;
     this.user = undefined;
-    this.hd = undefined;
+    this.maxHeight = undefined;
     this.config = undefined;
     this.utf8 = false;
     this.rate = undefined;

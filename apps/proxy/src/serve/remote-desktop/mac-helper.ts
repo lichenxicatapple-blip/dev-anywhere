@@ -343,9 +343,15 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           if (closed || current !== edge || locked || !valid()) return false;
           return unicode.type(text);
         },
-        capture: (hd, rate) => {
+        capture: (hd, settings) => {
           if (!closed && !locked) unicode?.resume();
-          write({ type: "capture", hd, generation: ++generation, edge, ...rate });
+          write({
+            type: "capture",
+            hd,
+            generation: ++generation,
+            edge,
+            ...(version === 2 ? settings : undefined),
+          });
         },
         tune: (rate) => write({ type: "bitrate", generation, ...rate }),
         clipboardSync: (syncId) => acknowledged({ type: "clipboard_sync", syncId }),
