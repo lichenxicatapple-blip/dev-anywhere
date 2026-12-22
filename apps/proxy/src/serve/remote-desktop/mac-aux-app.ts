@@ -138,10 +138,12 @@ export async function installUnicodeAux(
       if (existing?.signed) return app;
       const source = join(assets, executable + ".swift");
       const template = await readFile(join(assets, "DEV-Anywhere-Aux.plist"), "utf8");
+      const icon = await readFile(join(assets, "DEV-Anywhere-Aux.icns"));
       const flags = ["-O", "-swift-version", "5"];
       const key = createHash("sha256")
         .update(await readFile(source))
         .update(template)
+        .update(icon)
         .update(JSON.stringify({ arch: process.arch, flags }))
         .digest("hex");
       if (existing?.key === key) return app;
@@ -149,7 +151,10 @@ export async function installUnicodeAux(
       const candidate = join(staging, appName);
       const contents = join(candidate, "Contents");
       const macos = join(contents, "MacOS");
+      const resources = join(contents, "Resources");
       await mkdir(macos, { recursive: true, mode: 0o700 });
+      await mkdir(resources, { mode: 0o700 });
+      await writeFile(join(resources, "AppIcon.icns"), icon);
       await writeFile(
         join(contents, "Info.plist"),
         template.replace("__BUILD__", "1").replace("__BUILD_KEY__", key),

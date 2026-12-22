@@ -890,7 +890,7 @@ describe("desktop authority and capture lifetime", () => {
       leaseId: a.leaseId,
       inputSeq: 1,
       grantEpoch: a.grantEpoch,
-      input: { kind: "key", keysym: 0xffe7, down: true },
+      input: { kind: "key", keysym: 0xffeb, down: true },
     });
     path.lifetime.abort();
     await vi.advanceTimersByTimeAsync(0);
@@ -990,7 +990,7 @@ describe("desktop authority and capture lifetime", () => {
     const event = {
       inputSeq: 1,
       grantEpoch,
-      input: { kind: "shortcut", keys: [0xffe7, 119] },
+      input: { kind: "shortcut", keys: [0xffeb, 119] },
     } as const;
     input.events.emit("message", JSON.stringify(event));
     expect(
@@ -998,7 +998,7 @@ describe("desktop authority and capture lifetime", () => {
         kind: "input",
         leaseId,
         ...event,
-        input: { kind: "shortcut", keys: [0xffe7, 119] },
+        input: { kind: "shortcut", keys: [0xffeb, 119] },
       }),
     ).toEqual({ kind: "ok" });
     expect(input.data.sendMessage).toHaveBeenCalledOnce();

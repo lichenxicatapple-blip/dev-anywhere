@@ -203,6 +203,11 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal(plist.CFBundleName, "DEV Anywhere Aux");
     assert.equal(plist.CFBundleDisplayName, plist.CFBundleName);
     assert.equal(plist.CFBundleIdentifier, "top.vita-tools.dev-anywhere.aux");
+    assert.equal(plist.CFBundleIconFile, "AppIcon");
+    assert.deepEqual(
+      readFileSync(join(app, "Contents/Resources/AppIcon.icns")),
+      readFileSync(new URL("../../apps/proxy/assets/macos/DEV-Anywhere-Aux.icns", import.meta.url)),
+    );
     assert.equal(plist.LSUIElement, true);
     assert.equal(plist.CFBundleVersion, String(spec.build));
     const signature = spawnSync("/usr/bin/codesign", ["-d", "--verbose=4", app], {
@@ -886,8 +891,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
-  async function startDesktopV2(t) {
-    const ctx = consoleFixture(t, {}, ["--desktop-v2"]);
+  async function startDesktopV2(t, flags = []) {
+    const ctx = consoleFixture(t, {}, ["--desktop-v2", ...flags]);
     const io = await handshake(ctx);
     io.command({ type: "capture", generation: 1, edge: 0, hd: true, bitrate: 2200000 });
     assert.equal((await io.read(10))[1], 0);
@@ -933,6 +938,90 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   });
+  const wireKey = (symbol, down) =>
+    Buffer.concat([Buffer.from([4, Number(down), 0, 0]), be(symbol)]);
+  const wireChord = (symbols) =>
+    Buffer.concat([
+      ...symbols.map((symbol) => wireKey(symbol, true)),
+      ...symbols.toReversed().map((symbol) => wireKey(symbol, false)),
+    ]);
+
+  it("translates Option on the RFB wire, preserves Command and releases the exact held keys", async (t) => {
+    const { command, record, read, child, exit } = await startDesktopV2(t);
+    let serial = 0;
+    async function input(input) {
+      command({ type: "input", serial: ++serial, edge: 0, input });
+      assert.equal((await record("ack")).header.ok, true);
+    }
+    for (const [symbol, wire] of [
+      [0xffeb, 0xffeb],
+      [0xffec, 0xffec],
+      [0xffea, 0xffe8],
+      [0xffe9, 0xffe7],
+    ]) {
+      await input({ kind: "key", keysym: symbol, down: true });
+      assert.deepEqual(await read(8), wireKey(wire, true));
+      await input({ kind: "key", keysym: symbol, down: false });
+      assert.deepEqual(await read(8), wireKey(wire, false));
+    }
+    await input({ kind: "shortcut", keys: [0xffeb, 119] });
+    assert.deepEqual(await read(32), wireChord([0xffeb, 119]));
+    await input({ kind: "shortcut", keys: [0xffeb, 0xffe9, 0xff1b] });
+    assert.deepEqual(await read(48), wireChord([0xffeb, 0xffe7, 0xff1b]));
+    // A chord must not release Option already held by the physical keyboard.
+    await input({ kind: "key", keysym: 0xffe9, down: true });
+    assert.deepEqual(await read(8), wireKey(0xffe7, true));
+    await input({ kind: "shortcut", keys: [0xffeb, 0xffe9, 0xff1b] });
+    assert.deepEqual(await read(32), wireChord([0xffeb, 0xff1b]));
+    command({ type: "prepare_unicode", edge: 0, serial: ++serial });
+    assert.equal((await record("ack")).header.ok, true);
+    assert.deepEqual(await read(8), wireKey(0xffe7, false));
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+
+  it("releases keyboard and mouse before requesting the system lock for exact Ctrl-Command-Q chords", async (t) => {
+    const { command, record, read, child, exit } = await startDesktopV2(t);
+    const send = (serial, input) => command({ type: "input", edge: 0, serial, input });
+    send(1, { kind: "key", keysym: 0xffe9, down: true });
+    send(2, { kind: "pointer", buttons: 1, x: 0, y: 0 });
+    for (let i = 0; i < 2; i++) assert.equal((await record("ack")).header.ok, true);
+    assert.deepEqual(await read(8), wireKey(0xffe7, true));
+    assert.deepEqual(await read(6), Buffer.from([5, 1, 0, 0, 0, 0]));
+    send(3, { kind: "shortcut", keys: [0xffe3, 0xffeb, 113] });
+    assert.deepEqual(await read(8), wireKey(0xffe7, false));
+    assert.deepEqual(await read(6), Buffer.from([5, 0, 0, 0, 0, 0]));
+    await record("fixtureLock");
+    assert.equal((await record("ack")).header.ok, true);
+    for (const keys of [
+      [81, 0xffeb, 0xffe3],
+      [0xffe3, 0xffe7, 113],
+    ]) {
+      send(4, { kind: "shortcut", keys });
+      await record("fixtureLock");
+      assert.equal((await record("ack")).header.ok, true);
+    }
+    // Real Option-Q and extra modifiers cannot turn into the lock shortcut.
+    send(5, { kind: "shortcut", keys: [0xffe3, 0xffe9, 113] });
+    assert.equal((await record("ack")).header.ok, true);
+    assert.deepEqual(await read(48), wireChord([0xffe3, 0xffe7, 113]));
+    const extra = [0xffe3, 0xffeb, 0xffe1, 81];
+    send(6, { kind: "shortcut", keys: extra });
+    assert.equal((await record("ack")).header.ok, true);
+    assert.deepEqual(await read(64), wireChord(extra));
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+  it("falls back to one RFB lock chord if the system lock symbol is unavailable", async (t) => {
+    const { command, record, read, child, exit } = await startDesktopV2(t, ["--no-lock-symbol"]);
+    const keys = [0xffe3, 0xffeb, 113];
+    command({ type: "input", serial: 1, edge: 0, input: { kind: "shortcut", keys } });
+    assert.equal((await record("ack")).header.ok, true);
+    assert.deepEqual(await read(48), wireChord(keys));
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+
   it("v2 seals both lock edges, blocks stale commands and pastes but permits physical keys on a fresh lock screen", async (t) => {
     const { set, command, record, socket, read, exit } = await startDesktopV2(t);
     set({ CGSSessionScreenIsLocked: true });
@@ -952,7 +1041,9 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     for (const [edge, input] of [
       [0, key],
       [1, { kind: "text", clipboard: true, text: "fixture" }],
-      [1, { kind: "shortcut", keys: [0xffe7, 118] }],
+      [1, { kind: "shortcut", keys: [0xffeb, 118] }],
+      [1, { kind: "shortcut", keys: [0xffec, 86] }],
+      [1, { kind: "shortcut", keys: [0xffe1, 0xff63] }],
     ]) {
       command({ type: "input", serial: 10, edge, input });
       assert.equal((await record("ack")).header.ok, false);
@@ -961,9 +1052,27 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("ack")).header.ok, false);
     command({ type: "clipboard_sync", edge: 1, syncId: 2, serial: 11 });
     assert.equal((await record("ack")).header.ok, false);
-    command({ type: "input", serial: 12, edge: 1, input: key });
+    // Locked: the lock command is a successful no-op. A held Super key
+    // also blocks a separate V press. Neither may leave extra RFB bytes.
+    command({
+      type: "input",
+      serial: 12,
+      edge: 1,
+      input: { kind: "shortcut", keys: [0xffe3, 0xffeb, 113] },
+    });
     assert.equal((await record("ack")).header.ok, true);
-    assert.equal((await read(8))[1], 1);
+    for (const [keysym, down, ok] of [
+      [0xffeb, true, true],
+      [118, true, false],
+      [0xffeb, false, true],
+    ]) {
+      command({ type: "input", serial: 13, edge: 1, input: { kind: "key", keysym, down } });
+      assert.equal((await record("ack")).header.ok, ok);
+    }
+    assert.deepEqual(await read(16), wireChord([0xffeb]));
+    command({ type: "input", serial: 14, edge: 1, input: key });
+    assert.equal((await record("ack")).header.ok, true);
+    assert.deepEqual(await read(8), wireKey(key.keysym, true));
     set({});
     const unlocked = (await record("lock")).header;
     assert(!unlocked.locked && unlocked.edge === 2);
@@ -989,7 +1098,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       assert.equal(header.serial, id);
       assert.equal(header.ok, ok);
     };
-    request("input", { input: { kind: "key", keysym: 0xffe7, down: true } });
+    request("input", { input: { kind: "key", keysym: 0xffeb, down: true } });
     await ack(1);
     assert.equal((await read(8))[1], 1);
     request("prepare_unicode");
@@ -1073,7 +1182,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     const chord = await read(32);
     assert.deepEqual(
       [0, 8, 16, 24].map((i) => chord.readUInt32BE(i + 4)),
-      [0xffe7, 118, 118, 0xffe7],
+      [0xffeb, 118, 118, 0xffeb],
     );
     command({ type: "input", serial: 3, edge: 0, input: { ...input, text: "🙂".repeat(4097) } });
     await ok(false);
@@ -1365,7 +1474,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     }
     await input({ kind: "pointer", x: 1, y: 1, buttons: 1 });
     assert.deepEqual(await read(6), Buffer.concat([Buffer.from([5, 1]), dimensions(479, 639)]));
-    await input({ kind: "key", keysym: 0xffe7, down: true });
+    await input({ kind: "key", keysym: 0xffeb, down: true });
     assert.equal((await read(8))[1], 1);
     await input({ kind: "release" });
     assert.equal((await read(8))[1], 0);
@@ -1387,7 +1496,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     const chord = await read(32);
     assert.deepEqual(
       [0, 8, 16, 24].map((i) => chord.readUInt32BE(i + 4)),
-      [0xffe7, 118, 118, 0xffe7],
+      [0xffeb, 118, 118, 0xffeb],
     );
     socket.write(Buffer.concat([clipboardHeader, be(-8), be(0x19000001), be(0)]));
     assert.equal((await record("clipboard")).header.utf8, true);

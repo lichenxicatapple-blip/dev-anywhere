@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRemoteDesktopClient } from "@/components/remote-desktop/remote-desktop-binding";
 import { useNavigate } from "react-router";
-import { Monitor, X } from "lucide-react";
+import { Info, Monitor, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SidebarToggle } from "@/components/shell/sidebar-toggle";
 import { toast } from "@/components/toast";
 import { useMediaQuery } from "@/hooks/use-media-query";
+import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
 import {
   selectRemoteDesktopSession,
@@ -174,6 +175,28 @@ export function RemoteDesktopPage() {
     session.status === "reconnecting" ||
     session.status === "error";
   const hideHeader = fullscreen || (isMobileSurface && isMobileLandscape && showLiveStage);
+  // Native fullscreen only renders descendants of pageRef, outside the global toaster.
+  const notice = session.unicodeNotice
+    ? {
+        slot: "remote-desktop-unicode-notice",
+        text: session.unicodeRequested
+          ? "请在系统设置列表中开启「DEV Anywhere Aux」"
+          : "开启 Mac 辅助功能权限后可直接输入中文",
+        action: "去开启",
+        onAction: () => void client.requestUnicodeAccess(),
+        dismiss: "收起辅助功能提示",
+        onDismiss: () => client.dismissUnicodeNotice(),
+      }
+    : session.clipboardPending && session.clipboardSync
+      ? {
+          slot: "remote-desktop-copy-notice",
+          text: "远端已复制",
+          action: "复制",
+          onAction: () => void client.copyPendingClipboard(),
+          dismiss: "收起复制提示",
+          onDismiss: () => client.dismissClipboard(),
+        }
+      : null;
 
   return (
     <div
@@ -264,55 +287,39 @@ export function RemoteDesktopPage() {
           />
         )
       ) : null}
-      {session.unicodeNotice &&
+      {notice &&
       session.status === "streaming" &&
       !session.locked &&
       session.controlMode === "controlling" ? (
         <div
           role="status"
-          data-slot="remote-desktop-unicode-notice"
-          className="absolute left-1/2 top-16 z-50 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-1 rounded-lg border bg-popover py-1.5 pl-3 pr-1.5 text-sm text-popover-foreground shadow-md"
+          data-slot={notice.slot}
+          className={cn(
+            "absolute left-1/2 z-50 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-2",
+            "rounded-lg border border-border border-l-4 border-l-[var(--color-status-working)] bg-card px-3.5 py-2.5 text-[13px] font-medium leading-5 text-foreground shadow-[0_4px_12px_rgba(0,0,0,0.1)]",
+            fullscreen ? "top-14" : "top-4",
+          )}
           onPointerDown={(event) => event.preventDefault()}
         >
-          <span>
-            {session.unicodeRequested
-              ? "请在系统设置列表中开启「DEV Anywhere Aux」"
-              : "开启 Mac 辅助功能权限后可直接输入中文"}
-          </span>
+          <Info className="size-4 shrink-0 text-[var(--color-status-working)]" aria-hidden="true" />
+          <span className="min-w-0">{notice.text}</span>
           <Button
+            type="button"
             size="sm"
-            variant="ghost"
-            className="shrink-0 text-primary"
-            onClick={() => void client.requestUnicodeAccess()}
+            className="h-7 px-2.5 text-xs font-medium"
+            onClick={notice.onAction}
           >
-            去开启
+            {notice.action}
           </Button>
           <Button
-            size="icon"
+            type="button"
+            size="icon-xs"
             variant="ghost"
-            aria-label="收起辅助功能提示"
-            onClick={() => client.dismissUnicodeNotice()}
+            className="text-muted-foreground hover:text-foreground dark:hover:bg-accent"
+            aria-label={notice.dismiss}
+            onClick={notice.onDismiss}
           >
-            <X className="size-4" />
-          </Button>
-        </div>
-      ) : session.clipboardPending && session.clipboardSync ? (
-        <div
-          role="status"
-          data-slot="remote-desktop-copy-notice"
-          className="absolute left-1/2 top-16 z-50 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-lg border bg-popover px-3 py-1.5 text-sm text-popover-foreground shadow-md"
-        >
-          远端已复制
-          <Button size="sm" variant="ghost" onClick={() => void client.copyPendingClipboard()}>
-            复制
-          </Button>
-          <Button
-            size="icon"
-            variant="ghost"
-            aria-label="收起复制提示"
-            onClick={() => client.dismissClipboard()}
-          >
-            <X className="size-4" />
+            <X className="size-4" aria-hidden="true" />
           </Button>
         </div>
       ) : null}

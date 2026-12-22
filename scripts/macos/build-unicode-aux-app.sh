@@ -24,7 +24,8 @@ work=$(mktemp -d "$out/.build-aux.XXXXXX")
 trap 'rm -r "$work"' EXIT
 app="$work/DEV Anywhere Aux.app"
 bin="$app/Contents/MacOS/desktop-unicode-input"
-mkdir -p "$(dirname "$bin")"
+mkdir -p "$(dirname "$bin")" "$app/Contents/Resources"
+cp "$assets/DEV-Anywhere-Aux.icns" "$app/Contents/Resources/AppIcon.icns"
 build=$(date +%s)
 sed -e "s/__BUILD__/$build/" -e 's/__BUILD_KEY__/universal/' "$assets/DEV-Anywhere-Aux.plist" > "$app/Contents/Info.plist"
 for arch in arm64 x86_64; do

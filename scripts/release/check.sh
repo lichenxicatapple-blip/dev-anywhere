@@ -121,6 +121,7 @@ requireFile("assets/scrcpy/scrcpy-server-v4.1");
 requireFile("assets/macos/rfb-vt-bridge.swift");
 requireFile("assets/macos/desktop-unicode-input.swift");
 requireFile("assets/macos/DEV-Anywhere-Aux.plist");
+requireFile("assets/macos/DEV-Anywhere-Aux.icns");
 const auxZip = "assets/macos/DEV-Anywhere-Aux.app.zip";
 const auxManifest = "assets/macos/DEV-Anywhere-Aux.manifest.json";
 if ([auxZip, auxManifest].some(path => existsSync("apps/proxy/" + path))) {

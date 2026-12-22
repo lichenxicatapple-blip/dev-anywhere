@@ -978,16 +978,56 @@ private final class Screen {
         emit(header)
     }
 
+    // Apple Screen Sharing takes Super as Command and Meta as Option.
+    // Keep held keys in wire coordinates for chords, release and paste guards.
+    private func macKeysym(_ symbol: Int) -> Int {
+        switch symbol {
+        case 0xffe9: return 0xffe7
+        case 0xffea: return 0xffe8
+        default: return symbol
+        }
+    }
+
     private func key(_ symbol: Int, down: Bool) {
-        if down { keys.insert(symbol) } else { keys.remove(symbol) }
-        send([4, down ? 1 : 0, 0, 0] + long(symbol))
+        let wire = macKeysym(symbol)
+        if down { keys.insert(wire) } else { keys.remove(wire) }
+        send([4, down ? 1 : 0, 0, 0] + long(wire))
     }
 
     private func chord(_ symbols: [Int]) {
-        let added = symbols.filter { !keys.contains($0) }
-        for k in added { key(k, down: true) }
+        var added = [Int]()
+        for symbol in symbols where !keys.contains(macKeysym(symbol)) {
+            key(symbol, down: true)
+            added.append(symbol)
+        }
         for k in added.reversed() { key(k, down: false) }
     }
+
+    private func isLockShortcut(_ symbols: [Int]) -> Bool {
+        // Check before mapping Alt to Meta. Older clients sent Meta for Command.
+        symbols.count == 3 && symbols.contains(0xffe3) &&
+            (symbols.contains(0xffeb) || symbols.contains(0xffe7)) &&
+            (symbols.contains(0x71) || symbols.contains(0x51))
+    }
+
+    private typealias LockScreen = @convention(c) () -> Void
+    private static let lockScreen: LockScreen? = {
+#if RFB_SOCKETPAIR_TEST
+        if CommandLine.arguments.contains("--no-lock-symbol") { return nil }
+        return {
+            emit(["type": "fixtureLock"])
+        }
+#else
+        // Resolve lazily and keep the framework loaded for the cached function.
+        guard let library = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login",
+                                   RTLD_LAZY | RTLD_LOCAL) else { return nil }
+        guard let symbol = dlsym(library, "SACLockScreenImmediate") else {
+            dlclose(library)
+            return nil
+        }
+        return unsafeBitCast(symbol, to: LockScreen.self)
+#endif
+    }()
 
     private func point(_ mask: Int) {
         send([5, UInt8(mask)] + word(mouseX) + word(mouseY))
@@ -1093,7 +1133,7 @@ private final class Screen {
     private func submitPaste(_ serial: Int) {
         checkConsole()
         guard !paused, !locked else { ack(serial, false, locked ? .locked : .paused); return }
-        chord([0xffe7, 0x76])
+        chord([0xffeb, 0x76])
         // Keep subsequent input behind the paste. This is never a retry and
         // we don't read, back up or restore the previous clipboard.
         if desktopV2 {
@@ -1135,8 +1175,8 @@ private final class Screen {
     }
 
     private func blocksPaste(_ pressed: [Int]) -> Bool {
-        let held = keys.union(pressed)
-        let commandV = !held.isDisjoint(with: [0xffe7, 0xffe8, 0xffeb, 0xffec]) &&
+        let held = keys.union(pressed.map(macKeysym))
+        let commandV = !held.isDisjoint(with: [0xffe9, 0xffea, 0xffeb, 0xffec]) &&
                        !held.isDisjoint(with: [0x56, 0x76])
         let shiftInsert = !held.isDisjoint(with: [0xffe1, 0xffe2]) && held.contains(0xff63)
         return commandV || shiftInsert
@@ -1227,6 +1267,15 @@ private final class Screen {
                 key(symbol, down: down)
             case "shortcut":
                 guard let chordKeys = input["keys"] as? [Int] else { ack(serial, false); return }
+                if isLockShortcut(chordKeys) {
+                    if locked { ack(serial, true); return }
+                    release()
+                    if let lockScreen = Self.lockScreen {
+                        lockScreen()
+                        ack(serial, true)
+                        return
+                    }
+                }
                 if locked && blocksPaste(chordKeys) { ack(serial, false, .locked); return }
                 chord(chordKeys)
             case "text":

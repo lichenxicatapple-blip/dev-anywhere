@@ -107,6 +107,25 @@ function page(sidebar = false) {
 }
 const slot = (name: string) =>
   document.querySelector<HTMLElement>(`[data-slot="remote-desktop-${name}"]`)!;
+function expectDesktopNotice(notice: HTMLElement, action: string, dismiss: string) {
+  expect(slot("page")).toContainElement(notice);
+  expect(notice).toHaveAttribute("role", "status");
+  expect(notice).toHaveClass(
+    "top-4",
+    "bg-card",
+    "border-l-4",
+    "border-l-[var(--color-status-working)]",
+  );
+  const info = notice.querySelector(":scope > svg");
+  expect(info).toHaveAttribute("aria-hidden", "true");
+  expect(info).toHaveClass("size-4", "text-[var(--color-status-working)]");
+  const primary = within(notice).getByRole("button", { name: action });
+  const close = within(notice).getByRole("button", { name: dismiss });
+  expect(primary).toHaveClass("h-7", "bg-primary", "text-primary-foreground");
+  expect(close).toHaveClass("size-6", "text-muted-foreground");
+  expect(fireEvent.pointerDown(primary)).toBe(false);
+  expect(fireEvent.pointerDown(close)).toBe(false);
+}
 const preference = STORAGE_KEYS.desktopClipboardSync(scope.proxyId);
 function emit(event: RemoteDesktopEvent) {
   act(() =>
@@ -666,12 +685,33 @@ describe("remote desktop page", () => {
       for (const key of ["⌘ C", "⌘ V", "⌘ A"])
         expect(Boolean(shortcuts.queryByText(key))).toBe(mobile);
       if (!mobile) expect(shortcuts.queryByText("常用编辑")).toBeNull();
-      if (mobile) {
-        fireEvent.click(shortcuts.getByText("⌘ C"));
-        expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe7, 99] });
-      }
+      fireEvent.click(shortcuts.getByText(mobile ? "⌘ C" : "⌘ W"));
+      expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffeb, mobile ? 99 : 119] });
     },
   );
+  it.each([
+    ["⌃ ⌘ Q", [0xffe3, 0xffeb, 113]],
+    ["⌘ ⌥ Esc", [0xffeb, 0xffe9, 0xff1b]],
+  ] as const)("uses Super for Command in the %s shortcut", async (label, keys) => {
+    await login();
+    fireEvent.click(slot("shortcuts-trigger"));
+    fireEvent.click(within(slot("shortcuts-popover")).getByText(label));
+    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys });
+  });
+  it("keeps mobile sticky Command and Option distinct and clears them after one key", async () => {
+    flags.mobile = true;
+    await login();
+    fireEvent.click(slot("keyboard-trigger"));
+    fireEvent.click(slot("mod-cmd"));
+    fireEvent.click(slot("mod-alt"));
+    const esc = within(slot("mobile-keyboard")).getByText("Esc");
+    fireEvent.click(esc);
+    fireEvent.click(esc);
+    expect(inputs()).toEqual([
+      { kind: "shortcut", keys: [0xffe9, 0xffeb, 0xff1b] },
+      { kind: "shortcut", keys: [0xff1b] },
+    ]);
+  });
   it("keeps the clipboard switch accessible in both desktop toolbars", async () => {
     flags.v2 = true;
     await login();
@@ -867,7 +907,7 @@ describe("remote desktop page", () => {
       if (sync) await act(async () => fireEvent.click(slot("clipboard-sync")));
       const proxy = slot("keyboard-proxy");
       const symbols = new Map([
-        ["Meta", 0xffe7],
+        ["Meta", 0xffeb],
         ["Control", 0xffe3],
         ["Alt", 0xffe9],
         ["Shift", 0xffe1],
@@ -928,12 +968,12 @@ describe("remote desktop page", () => {
     fireEvent.keyUp(proxy, { key: "Meta", code: "MetaRight" });
     const key = (keysym: number, down: boolean) => ({ kind: "key", keysym, down });
     expect(inputs()).toEqual([
-      key(0xffe7, true),
+      key(0xffeb, true),
       ...[97, 99, 102, 115, 122, 120, 107, 112, 49, 91, 0xffc2].flatMap((symbol) => [
         key(symbol, true),
         key(symbol, false),
       ]),
-      key(0xffe7, false),
+      key(0xffeb, false),
     ]);
   });
   it("reconciles missing modifiers without intercepting AltGraph or an active composition", async () => {
@@ -975,10 +1015,10 @@ describe("remote desktop page", () => {
     fireEvent.keyUp(proxy, { key: "Meta", code: "MetaLeft" });
     expect(inputs().slice(-5)).toEqual([
       { kind: "text", text: "local", clipboard: true, syncId: 1 },
-      { kind: "key", keysym: 0xffe7, down: true },
+      { kind: "key", keysym: 0xffeb, down: true },
       { kind: "key", keysym: 97, down: true },
       { kind: "key", keysym: 97, down: false },
-      { kind: "key", keysym: 0xffe7, down: false },
+      { kind: "key", keysym: 0xffeb, down: false },
     ]);
   });
   it("returns focus after toolbar actions and menus but respects an independent local editor", async () => {
@@ -1117,14 +1157,14 @@ describe("remote desktop page", () => {
     fireEvent.keyUp(proxy, { key: "c", code: "KeyC", metaKey: true });
     expect(fireEvent.keyDown(proxy, { key: "v", code: "KeyV", metaKey: true })).toBe(false);
     expect(inputs().filter((i) => i.kind === "key" && i.down)).toEqual(
-      [0xffe7, 99, 118].map((keysym) => ({ kind: "key", keysym, down: true })),
+      [0xffeb, 99, 118].map((keysym) => ({ kind: "key", keysym, down: true })),
     );
     fireEvent.keyUp(proxy, { key: "v", code: "KeyV", metaKey: true });
     fireEvent.keyUp(proxy, { key: "Meta", code: "MetaLeft" });
     await act(async () => fireEvent.click(slot("clipboard-sync")));
     fireEvent.keyDown(proxy, { key: "Meta", code: "MetaLeft" });
     expect(fireEvent.keyDown(proxy, { key: "v", code: "KeyV", metaKey: true })).toBe(true);
-    expect(inputs().at(-1)).toEqual({ kind: "key", keysym: 0xffe7, down: false });
+    expect(inputs().at(-1)).toEqual({ kind: "key", keysym: 0xffeb, down: false });
     paste(proxy, "本地\n🙂");
     expect(inputs().at(-1)).toEqual({ kind: "text", text: "本地\n🙂", clipboard: true, syncId: 1 });
     await act(async () => fireEvent.click(slot("clipboard-sync")));
@@ -1325,7 +1365,7 @@ describe("remote desktop page", () => {
     expect(inputs().filter((i) => i.kind !== "release")).toEqual([]);
     expect(screen.queryByRole("alertdialog")).toBeNull();
     fireEvent.keyDown(proxy, { key: "v", code: "KeyV", ctrlKey: true });
-    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe7, 118] });
+    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffeb, 118] });
   });
   it.each([
     "forbidden",
@@ -1397,9 +1437,10 @@ describe("remote desktop page", () => {
       await act(async () => send(1));
       expect(writeText).toHaveBeenCalledWith("fake-new-copy");
       expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("fake-new-copy");
+      expectDesktopNotice(slot("copy-notice"), "复制", "收起复制提示");
       expect(slot("copy-notice").textContent).not.toContain("fake-new-copy");
       paste(proxy, "old");
-      expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe7, 118] });
+      expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffeb, 118] });
       writeText.mockResolvedValueOnce(undefined);
       await act(async () => fireEvent.click(screen.getByRole("button", { name: "复制" })));
       expect(slot("copy-notice")).toBeNull();
@@ -1609,7 +1650,7 @@ describe("remote desktop page", () => {
     expect(inputs()).toEqual([
       { kind: "pointer", x: 0.5, y: 0.25, buttons: 4 },
       { kind: "pointer", x: 0.5, y: 0.25, buttons: 0 },
-      { kind: "key", keysym: 0xffe7, down: true },
+      { kind: "key", keysym: 0xffeb, down: true },
       { kind: "release" },
     ]);
     act(() =>
@@ -1710,7 +1751,15 @@ describe("remote desktop page", () => {
       expect(inputs()).toEqual([]);
       expect(screen.queryByRole("alertdialog")).toBeNull();
       const notice = slot("unicode-notice");
-      expect(slot("page").contains(notice)).toBe(true);
+      expectDesktopNotice(notice, "去开启", "收起辅助功能提示");
+      if (!mobile) {
+        fireEvent.click(slot("fullscreen-trigger"));
+        expect(slot("page")).toContainElement(notice);
+        expect(notice).toHaveClass("top-14");
+        expect(notice).not.toHaveClass("top-4");
+        fireEvent.click(slot("exit-fullscreen"));
+        expect(notice).toHaveClass("top-4");
+      }
       expect(notice).toHaveTextContent("开启 Mac 辅助功能权限后可直接输入中文");
       expect(commands.some((a) => a.kind === "request_unicode_access")).toBe(false);
       expect(document.activeElement).toBe(proxy);

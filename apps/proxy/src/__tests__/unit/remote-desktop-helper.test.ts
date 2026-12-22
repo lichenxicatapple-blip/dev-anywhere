@@ -57,6 +57,11 @@ vi.mock("node:fs/promises", async (original) => ({
   },
 }));
 
+// Node may omit leading zero bytes. RFB always sends two equal-width fields.
+function fixtureChallenge(prime: Buffer, publicKey: Buffer) {
+  return Buffer.concat([prime, Buffer.alloc(prime.length - publicKey.length), publicKey]);
+}
+
 type Command = { serial: number; op: string; consoleUUID: string; text?: string };
 function inputProcess(onCommand: (command: Command) => { ok: boolean; state: string } | undefined) {
   return new Duplex({
@@ -335,7 +340,7 @@ describe("desktop tool initialization", () => {
         const prime = fixture.getPrime();
         record(
           { type: "challenge", generator: fixture.getGenerator()[0] },
-          Buffer.concat([prime, fixture.generateKeys()]),
+          fixtureChallenge(prime, fixture.generateKeys()),
         );
         expect(JSON.parse(await line())).toEqual({
           type: "challenge_response",
@@ -453,7 +458,7 @@ describe("desktop tool initialization", () => {
           const peer = getDiffieHellman("modp14");
           record(
             { type: "challenge", generator: peer.getGenerator()[0] },
-            Buffer.concat([peer.getPrime(), peer.generateKeys()]),
+            fixtureChallenge(peer.getPrime(), peer.generateKeys()),
           );
           record({
             type: "ready",
@@ -673,10 +678,15 @@ describe("desktop tool initialization", () => {
 // The synthetic peer owns its own key and never opens a socket. Check that
 // the one-shot helper payload interoperates with the ARD 30 record format.
 describe("macOS desktop authentication record", () => {
+  it("keeps the synthetic challenge fixed-width when the public field is short", () => {
+    expect(fixtureChallenge(Buffer.from([1, 2, 3]), Buffer.from([4, 5]))).toEqual(
+      Buffer.from([1, 2, 3, 0, 4, 5]),
+    );
+  });
   it("frames the fixed-width UTF-8 fields and local public value for the test peer", () => {
     const fixture = getDiffieHellman("modp14");
     const prime = fixture.getPrime();
-    const challenge = Buffer.concat([prime, fixture.generateKeys()]);
+    const challenge = fixtureChallenge(prime, fixture.generateKeys());
     const fields = { username: "fixture", password: "例".repeat(21) };
     const response = ardResponse(fields, fixture.getGenerator()[0]!, challenge);
     expect(response.length).toBe(128 + prime.length);

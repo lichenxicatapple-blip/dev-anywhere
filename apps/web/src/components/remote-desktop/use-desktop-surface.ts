@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from "react";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
+import { desktopModifiers } from "@/services/remote-desktop-input";
 import type { DesktopShortcutAction } from "./remote-desktop-toolbar";
 import type { RemoteDesktopStageHandle } from "./remote-desktop-stage";
 
@@ -25,11 +26,8 @@ const keysyms: Record<string, number> = {
   PageUp: 0xff55,
   PageDown: 0xff56,
   End: 0xff57,
-  Shift: 0xffe1,
-  Control: 0xffe3,
   CapsLock: 0xffe5,
-  Meta: 0xffe7,
-  Alt: 0xffe9,
+  ...desktopModifiers,
 };
 export function desktopKeysym(key: string): number | undefined {
   if (Object.hasOwn(keysyms, key)) return keysyms[key];
@@ -39,16 +37,16 @@ export function desktopKeysym(key: string): number | undefined {
   return undefined;
 }
 const shortcuts: Record<string, number[]> = {
-  "cmd-tab": [0xffe7, 0xff09],
-  "cmd-space": [0xffe7, 32],
-  "ctrl-up": [0xffe3, 0xff52],
+  "cmd-tab": [desktopModifiers.Meta, 0xff09],
+  "cmd-space": [desktopModifiers.Meta, 32],
+  "ctrl-up": [desktopModifiers.Control, 0xff52],
   escape: [0xff1b],
-  "cmd-c": [0xffe7, 99],
-  "cmd-v": [0xffe7, 118],
-  "cmd-a": [0xffe7, 97],
-  "cmd-w": [0xffe7, 119],
-  "ctrl-cmd-q": [0xffe3, 0xffe7, 113],
-  "cmd-opt-esc": [0xffe7, 0xffe9, 0xff1b],
+  "cmd-c": [desktopModifiers.Meta, 99],
+  "cmd-v": [desktopModifiers.Meta, 118],
+  "cmd-a": [desktopModifiers.Meta, 97],
+  "cmd-w": [desktopModifiers.Meta, 119],
+  "ctrl-cmd-q": [desktopModifiers.Control, desktopModifiers.Meta, 113],
+  "cmd-opt-esc": [desktopModifiers.Meta, desktopModifiers.Alt, 0xff1b],
 };
 const unit = (x: number) => Math.min(1, Math.max(0, x));
 export function useDesktopSurface(

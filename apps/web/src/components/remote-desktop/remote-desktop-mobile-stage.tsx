@@ -40,6 +40,7 @@ import type {
   RemoteDesktopTouchMode,
 } from "@/stores/remote-desktop-store";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
+import { desktopModifiers } from "@/services/remote-desktop-input";
 import { desktopKeysym, useDesktopSurface } from "./use-desktop-surface";
 import {
   DESKTOP_SHORTCUTS,
@@ -603,9 +604,9 @@ export const RemoteDesktopMobileStage = forwardRef<
     const symbol = desktopKeysym(key);
     if (symbol === undefined) return;
     const keys: number[] = [];
-    if (stickyCtrl) keys.push(0xffe3);
-    if (stickyAlt) keys.push(0xffe9);
-    if (stickyCmd) keys.push(0xffe7);
+    if (stickyCtrl) keys.push(desktopModifiers.Control);
+    if (stickyAlt) keys.push(desktopModifiers.Alt);
+    if (stickyCmd) keys.push(desktopModifiers.Meta);
     keys.push(symbol);
     setStickyCmd(false);
     setStickyCtrl(false);

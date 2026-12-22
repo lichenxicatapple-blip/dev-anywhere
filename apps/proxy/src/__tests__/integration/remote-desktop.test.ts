@@ -691,13 +691,14 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       leaseId,
       grantEpoch,
       inputSeq: 1,
-      input: { kind: "shortcut", keys: [0xffe7, 0xff09] },
+      input: { kind: "shortcut", keys: [0xffeb, 0xff09] },
     } as const;
     for (let i = 0; i < 2; i++)
       expect(
         await viewer.request({ ...input, input: { ...input.input, keys: [...input.input.keys] } }),
       ).toEqual({ kind: "ok" });
     expect(capture.input).toHaveBeenCalledTimes(1);
+    expect(capture.input).toHaveBeenCalledWith(input.input);
     viewer.ws.close();
     await vi.waitFor(() => expect(capture.close).toHaveBeenCalledOnce());
     await expect(reader.read()).rejects.toThrow();

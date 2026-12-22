@@ -24,6 +24,8 @@ const app = "/fixture/" + name;
 const bundle = "top.vita-tools.dev-anywhere.aux";
 const source = "desktop-unicode-input.swift";
 const template = "DEV-Anywhere-Aux.plist";
+const icon = "DEV-Anywhere-Aux.icns";
+const iconPath = "Contents/Resources/AppIcon.icns";
 const noncePattern = /^[a-f0-9]{64}$/u;
 
 describe.skipIf(process.platform === "win32")("Mac desktop input application", () => {
@@ -34,6 +36,7 @@ describe.skipIf(process.platform === "win32")("Mac desktop input application", (
     assets = join(dir, "assets");
     await mkdir(assets);
     await writeFile(join(assets, source), "fixture");
+    await writeFile(join(assets, icon), Buffer.from([0x69, 0x63, 0x6e, 0x73, 0, 0xff]));
     await writeFile(join(assets, template), "__BUILD__\n__BUILD_KEY__");
   });
   afterEach(async () => {
@@ -65,6 +68,9 @@ describe.skipIf(process.platform === "win32")("Mac desktop input application", (
           CFBundleExecutable: "desktop-unicode-input",
         });
       } else if (bin === "/usr/bin/codesign") {
+        if (args.includes("--sign")) {
+          expect(await readFile(join(file, iconPath))).toEqual(await readFile(join(assets, icon)));
+        }
         const isFormal =
           (await readFile(join(file, "Contents/MacOS/desktop-unicode-input"), "utf8")) ===
           "developer";
@@ -114,6 +120,21 @@ describe.skipIf(process.platform === "win32")("Mac desktop input application", (
     await writeFile(join(assets, source), "changed");
     await install();
     expect((await lstat(path)).ino).not.toBe(first);
+    expect(run.mock.calls.filter(([bin]) => bin === "/usr/bin/swiftc")).toHaveLength(2);
+  });
+  it("rebuilds the local app only when the icon bytes change", async () => {
+    const { install, run } = toolchain();
+    const installed = await install();
+    const original = await readFile(join(assets, icon));
+    const bundled = join(installed, iconPath);
+    expect(await readFile(bundled)).toEqual(original);
+    await writeFile(join(assets, icon), original);
+    await install();
+    expect(run.mock.calls.filter(([bin]) => bin === "/usr/bin/swiftc")).toHaveLength(1);
+    const replacement = Buffer.concat([original, Buffer.from([0x01])]);
+    await writeFile(join(assets, icon), replacement);
+    await install();
+    expect(await readFile(bundled)).toEqual(replacement);
     expect(run.mock.calls.filter(([bin]) => bin === "/usr/bin/swiftc")).toHaveLength(2);
   });
   it("respects the explicit per-test DEV_ANYWHERE_DIR instead of the user's Library", async () => {

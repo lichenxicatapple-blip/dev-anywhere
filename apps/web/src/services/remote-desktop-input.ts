@@ -1,5 +1,14 @@
 import type { RemoteDesktopErrorCode, RemoteDesktopInput } from "@dev-anywhere/shared";
 
+// Keep browser input, toolbar chords and paste on the same X11 keysyms.
+// Only the native adapter translates Alt for Apple Screen Sharing.
+export const desktopModifiers = {
+  Meta: 0xffeb, // Super_L (Command)
+  Control: 0xffe3,
+  Alt: 0xffe9,
+  Shift: 0xffe1,
+} as const;
+
 type Pointer = Extract<RemoteDesktopInput, { kind: "pointer" }>;
 type Dispatch = (
   input: RemoteDesktopInput,

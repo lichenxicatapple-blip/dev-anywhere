@@ -1,15 +1,16 @@
 import { useEffect, useRef, type RefObject, type KeyboardEvent } from "react";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
+import { desktopModifiers } from "@/services/remote-desktop-input";
 import { useDesktopKeyboardLock } from "./use-desktop-keyboard-lock";
 import { desktopKeysym } from "./use-desktop-surface";
 
 // A browser IME may report Process/229 (or punctuation from the active
 // layout) even for a command. Resolve those chords from the physical key.
 const modifiers = [
-  ["Meta", "metaKey", 0xffe7],
-  ["Control", "ctrlKey", 0xffe3],
-  ["Alt", "altKey", 0xffe9],
-  ["Shift", "shiftKey", 0xffe1],
+  ["Meta", "metaKey", desktopModifiers.Meta],
+  ["Control", "ctrlKey", desktopModifiers.Control],
+  ["Alt", "altKey", desktopModifiers.Alt],
+  ["Shift", "shiftKey", desktopModifiers.Shift],
 ] as const;
 
 const punctuation: Record<string, string> = {
@@ -95,7 +96,7 @@ export function RemoteDesktopKeyboard({
 
   function releaseModifiers() {
     for (const [code, keysym] of pressed.current) {
-      if (keysym >= 0xffe1 && keysym <= 0xffea) {
+      if (keysym >= 0xffe1 && keysym <= 0xffee) {
         pressed.current.delete(code);
         void client.send({ kind: "key", keysym, down: false });
       }
@@ -145,7 +146,7 @@ export function RemoteDesktopKeyboard({
       if (!apple) {
         e.preventDefault();
         releaseModifiers();
-        void client.send({ kind: "shortcut", keys: [0xffe7, 118] });
+        void client.send({ kind: "shortcut", keys: [desktopModifiers.Meta, 118] });
         return;
       }
     }

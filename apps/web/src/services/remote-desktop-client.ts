@@ -20,7 +20,7 @@ import {
 } from "@/stores/remote-desktop-store";
 import { OrderedInputRoute } from "./device-preview-input-route";
 import { readStorageValue, writeStorageValue, STORAGE_KEYS } from "@/lib/storage-keys";
-import { DesktopInputQueue } from "./remote-desktop-input";
+import { DesktopInputQueue, desktopModifiers } from "./remote-desktop-input";
 import { DesktopClipboard } from "./remote-desktop-clipboard";
 import { RemoteDesktopStream } from "./remote-desktop-stream";
 import { samePreviewScope, type PreviewScope } from "./preview-scope";
@@ -860,7 +860,7 @@ export class RemoteDesktopClient {
       return;
     }
     if (sync.pasteRemote(text)) {
-      void this.send({ kind: "shortcut", keys: [0xffe7, 118] });
+      void this.send({ kind: "shortcut", keys: [desktopModifiers.Meta, 118] });
     } else void this.send({ kind: "text", text, clipboard: true, syncId: sync.id });
   }
   private showUnicodeNotice() {
