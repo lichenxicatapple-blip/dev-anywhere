@@ -60,6 +60,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
   const sockets: WebSocket[] = [];
   let ticket: string | undefined;
   const capture = {
+    preciseScroll: false,
     layout: undefined as DesktopLayout | undefined,
     selectDisplay: vi.fn(async (_id: string) => false),
     capture: vi.fn(),
@@ -80,7 +81,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await once(ws, "open");
     return ws;
   }
-  async function register(supported: boolean, versions = [1, 2, 3]) {
+  async function register(supported: boolean, versions = [1, 2, 3, 4, 5]) {
     const ws = await connect("/proxy?token=p");
     const registered = next(ws, "proxy_register_response");
     ws.send(
@@ -143,7 +144,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         deviceKind: "desktop",
       }),
     );
-    expect((await registration).remoteDesktopVersions).toEqual([1, 2, 3, 4]);
+    expect((await registration).remoteDesktopVersions).toEqual([1, 2, 3, 4, 5]);
     const select = next(ws, "proxy_select_response");
     ws.send(serializeControl({ type: "proxy_select", proxyId }));
     const response = await select;
@@ -162,13 +163,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
             scope,
             requestId,
             action,
-            ...(version === 4
-              ? { remoteDesktopVersions: [1, 2, 3, 4] }
-              : version === 3
-                ? { remoteDesktopVersions: [1, 2, 3] }
-                : version === 2
-                  ? { remoteDesktopVersions: [1, 2] }
-                  : {}),
+            ...(version > 1 ? { remoteDesktopVersions: [1, 2, 3, 4, 5].slice(0, version) } : {}),
           }),
         );
         const reply = await answer;
@@ -181,6 +176,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     ticket = undefined;
+    capture.preciseScroll = false;
     capture.layout = undefined;
     dir = mkdtempSync(join(tmpdir(), "da-desktop-"));
     relay = createRelayServer({
@@ -224,7 +220,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     });
     expect(await viewer.request({ kind: "pause", leaseId })).toEqual({ kind: "ok" });
   });
-  it("switches a v3 viewport over the Relay and accepts input only after the new stream is painted", async () => {
+  it.each([3, 5])("fences input on a v%i Relay display switch", async (version) => {
     const layout = {
       activeDisplayId: "first",
       sourceWidth: 1920,
@@ -235,11 +231,12 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       ],
     };
     capture.layout = layout;
+    capture.preciseScroll = true;
     capture.selectDisplay.mockImplementationOnce(async (activeDisplayId) => {
       events.event({ kind: "displays", layout: { ...layout, activeDisplayId } });
       return true;
     });
-    const viewer = await client("monitors", true, 3);
+    const viewer = await client("monitors", true, version);
     const grant = await viewer.request(auth);
     if (grant.kind !== "authorized") throw new Error("missing grant");
     const { leaseId, grantEpoch } = grant;
@@ -281,6 +278,11 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         sequence: displayGeneration * 2,
         displayGeneration,
       });
+    const point = { x: 1, y: 0, buttons: 1 };
+    const intent =
+      version === 5
+        ? { kind: "scroll" as const, ...point, dx: -2, dy: 160 }
+        : { kind: "pointer" as const, ...point };
     const input = (displayGeneration: number, inputSeq: number) =>
       viewer.request({
         kind: "input",
@@ -288,7 +290,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         grantEpoch,
         displayGeneration,
         inputSeq,
-        input: { kind: "pointer", x: 1, y: 0, buttons: 1 },
+        input: intent,
       });
     const first = await openStream(1);
     expect(await ack(1)).toEqual({ kind: "ok" });
@@ -313,17 +315,21 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     expect(capture.input).toHaveBeenLastCalledWith({ kind: "release" });
     expect(await ack(2)).toEqual({ kind: "ok" });
     expect(await input(2, 4)).toEqual({ kind: "ok" });
+    expect(capture.input).toHaveBeenLastCalledWith(intent);
     await second.cancel();
   });
-  it.each([1, 2, 3])(
+  it.each([1, 2, 3, 4, 5])(
     "streams a large IDR and ordered input on native DataChannels, then reopens Relay from a fresh IDR (v%s)",
     async (protocol) => {
       const v2 = protocol >= 2,
-        v3 = protocol === 3;
+        v3 = protocol >= 3;
+      capture.preciseScroll = true;
       const viewer = await client("native", true, protocol);
       const grant = await viewer.request(auth);
       if (grant.kind !== "authorized") throw new Error("missing grant");
       const { leaseId, grantEpoch } = grant;
+      if (protocol === 5) expect(grant.preciseScroll).toBe(true);
+      else expect(grant).not.toHaveProperty("preciseScroll");
       if (v2)
         expect(grant.display).toEqual({
           displayGeneration: 1,
@@ -439,7 +445,10 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           ...version,
           inputSeq: 1,
           grantEpoch,
-          input: { kind: "key" as const, keysym: 0xff09, down: true },
+          input:
+            protocol === 5
+              ? { kind: "scroll" as const, x: 1, y: 0, buttons: 0, dx: -97, dy: 2 }
+              : { kind: "key" as const, keysym: 0xff09, down: true },
         };
         input.sendMessage(JSON.stringify(inputEvent));
         await vi.waitFor(() =>
@@ -449,6 +458,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           kind: "ok",
         });
         expect(capture.input).toHaveBeenCalledOnce();
+        expect(capture.input).toHaveBeenCalledWith(inputEvent.input);
         const access = await viewer.request({
           kind: "relay",
           leaseId,
@@ -581,7 +591,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           await vi.waitFor(() => expect(upgradedInput.isOpen()).toBe(false));
           expect(capture.input.mock.calls.filter(([i]) => i.kind === "text")).toHaveLength(1);
           if (v3) {
-            expect(grant.desktopVersion).toBe(3);
+            expect(grant.desktopVersion).toBe(protocol);
             const starts = capture.capture.mock.calls.length;
             expect(await viewer.request({ kind: "background", leaseId, revision: 1 })).toEqual({
               kind: "ok",
@@ -604,7 +614,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
               }),
             ).toMatchObject({
               kind: "authorized",
-              desktopVersion: 3,
+              desktopVersion: protocol,
               controller: true,
               display: { displayGeneration: 1 },
             });

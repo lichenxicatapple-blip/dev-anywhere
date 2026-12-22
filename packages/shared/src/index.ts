@@ -418,9 +418,11 @@ export {
 export {
   type DesktopVersion,
   REMOTE_DESKTOP_VERSIONS,
+  DESKTOP_SCROLL_LIMIT,
   desktopVersion,
   desktopChannelId,
   usesDesktopV4Input,
+  supportsDesktopInput,
   validDesktopText,
   validDesktopTyping,
   needsUnicodeInput,

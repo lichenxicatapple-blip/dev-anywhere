@@ -149,6 +149,7 @@ type Rejection = z.infer<typeof rejection>;
 type InputOp = "input" | "prepare_unicode" | "clipboard_sync" | "select_display";
 
 type Header = {
+  preciseScroll?: unknown;
   displays?: unknown;
   activeDisplayId?: unknown;
   reason?: unknown;
@@ -283,6 +284,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     signal = AbortSignal.any([signal, this.stop.signal]);
     const args = version >= 2 ? ["--desktop-v2"] : [];
     if (version >= 3) args.push("--desktop-v3");
+    if (version >= 5) args.push("--desktop-v5");
     let bridge: Awaited<ReturnType<typeof openMacChannel>> | undefined;
     let path: string;
     try {
@@ -331,6 +333,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         { op: InputOp; done: (ok: boolean, reason?: Rejection) => void; timer: NodeJS.Timeout }
       >();
       let ready = false,
+        preciseScroll = false,
         closed = false,
         locked = false,
         utf8 = false,
@@ -420,6 +423,9 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           write({ ...command, edge, serial: id });
         });
       const capture: DesktopCapture = {
+        get preciseScroll() {
+          return preciseScroll;
+        },
         get layout() {
           return layout;
         },
@@ -494,6 +500,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           return;
         }
         if (h.type === "ready" && answered && !ready) {
+          preciseScroll = version >= 5 && h.preciseScroll === true;
           if (version >= 3) {
             layout = readLayout(h);
             if (!layout) return finish("protocol");

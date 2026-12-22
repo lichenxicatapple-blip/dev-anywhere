@@ -22,8 +22,10 @@ const key = (down: boolean) => ({ kind: "key", keysym: 65, down }) as const;
 const release = { kind: "release" } as const;
 const pixels = (dy: number, dx = 0) =>
   ({ kind: "wheel", x: 0.5, y: 0, buttons: 0, dy, dx }) as const;
+const scroll = (dy: number, dx = 0) =>
+  ({ kind: "scroll", x: 0.5, y: 0, buttons: 0, dx, dy }) as const;
 
-function fixture(multiWheel = false) {
+function fixture(mode: "single" | "batch" | "pixel" = "single") {
   vi.useFakeTimers();
   const pending: ((code?: RemoteDesktopErrorCode) => void)[] = [];
   const failed = vi.fn();
@@ -31,7 +33,7 @@ function fixture(multiWheel = false) {
     (_input: RemoteDesktopInput, _reliable: boolean, _canRelay?: () => boolean) =>
       new Promise<RemoteDesktopErrorCode | undefined>((resolve) => pending.push(resolve)),
   );
-  const queue = new DesktopInputQueue(send, failed, multiWheel);
+  const queue = new DesktopInputQueue(send, failed, mode);
   return { pending, send, queue, failed };
 }
 
@@ -215,8 +217,114 @@ describe("desktop input admission", () => {
       expect(Math.abs(sum * 14 - (i + 1) * dy)).toBeLessThanOrEqual(7);
     }
   });
+  it("preserves fractional travel on both axes without a zero packet or legacy notch gain", async () => {
+    const { queue, send } = fixture("pixel");
+    void queue.send(pixels(-0.75, 0.5));
+    expect(send).not.toHaveBeenCalled();
+    void queue.send(pixels(-0.75, 0.5));
+    expect(send.mock.calls[0]![0]).toEqual(scroll(-1, 1));
+    void queue.send(pixels(-0.5, 0.25));
+    void queue.send(pixels(0, 0.75));
+    await vi.advanceTimersByTimeAsync(15);
+    expect(send).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    void queue.send(pixels(10));
+    await vi.advanceTimersByTimeAsync(80);
+    void queue.send(pixels(10));
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      scroll(-1, 1),
+      scroll(-1, 1),
+      scroll(10),
+      scroll(10),
+    ]);
+  });
+  it("splits both axes at 480px, preserves displacement and bounds long tails to three packets", async () => {
+    const { queue, send } = fixture("pixel");
+    void queue.send(pixels(1287, -901));
+    expect(send.mock.calls[0]![0]).toEqual(scroll(480, -480));
+    await vi.advanceTimersByTimeAsync(32);
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      scroll(480, -480),
+      scroll(480, -421),
+      scroll(327),
+    ]);
+    void queue.send(pixels(10_000, -10_000));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send.mock.calls.slice(3).map(([e]) => e)).toEqual(Array(3).fill(scroll(480, -480)));
+  });
+  it("drops only the reversed axis even below one pixel and resets stale fractions and modes", async () => {
+    const { queue, send } = fixture("pixel");
+    void queue.send(pixels(1));
+    void queue.send(pixels(18.5, 6));
+    void queue.send(pixels(-0.5));
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send(pixels(-0.5));
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send(pixels(-0.75));
+    await vi.advanceTimersByTimeAsync(201);
+    void queue.send(pixels(-0.5));
+    void queue.send({ ...pixels(-3, 1), mode: 1 });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send({ ...pixels(1), mode: 2 });
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      scroll(1),
+      scroll(0, 6),
+      scroll(-1),
+      scroll(-96, 32),
+      scroll(400),
+    ]);
+  });
+  it("does not carry a pixel tail across modifiers, large target jumps, touches, or button edges", async () => {
+    const { queue, send } = fixture("pixel");
+    void queue.send(pixels(1));
+    void queue.send(pixels(32));
+    void queue.send({ ...pixels(2), modifiers: 1 });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send(pixels(33));
+    void queue.send({ ...pixels(3), x: 0.6 });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send(pixels(34));
+    void queue.send({ ...pixels(4), start: true });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send(pixels(35));
+    void queue.send({ ...pixels(5), buttons: 3 });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send({ ...pixels(36), buttons: 3 });
+    void queue.send(key(true));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      scroll(1),
+      scroll(2),
+      { ...scroll(3), x: 0.6 },
+      scroll(4),
+      pointer(0.5, 3),
+      { ...scroll(5), buttons: 3 },
+      key(true),
+    ]);
+  });
+  it("expires original sample segments behind eight outstanding pixel packets without delaying release", async () => {
+    const { queue, send, pending } = fixture("pixel");
+    for (let i = 0; i < 8; i++) {
+      void queue.send(pixels(10));
+      await vi.advanceTimersByTimeAsync(16);
+    }
+    void queue.send(pixels(700, 550));
+    await vi.advanceTimersByTimeAsync(100);
+    void queue.send(pixels(15, 30));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send).toHaveBeenCalledTimes(8);
+    pending[0]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send.mock.calls[8]![0]).toEqual(scroll(15, 30));
+    void queue.send(pixels(320));
+    void queue.send(release);
+    expect(send.mock.calls[9]![0]).toEqual(release);
+    pending.forEach((ack) => ack());
+    await vi.advanceTimersByTimeAsync(850);
+    expect(send).toHaveBeenCalledTimes(10);
+  });
   it("preserves a 960px flick and splits only at the v4 packet boundary", async () => {
-    const { queue, send } = fixture(true);
+    const { queue, send } = fixture("batch");
     void queue.send(pixels(960, -700));
     expect(send).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(32);
@@ -226,23 +334,29 @@ describe("desktop input admission", () => {
       pointer(0.5, 0, 21, -2),
     ]);
   });
-  it.each([150, 300])(
-    "preserves high-rate notches through %ims ACKs and bounds the pipeline",
-    async (rtt) => {
+  it.each([
+    [150, "batch"],
+    [300, "batch"],
+    [150, "pixel"],
+    [300, "pixel"],
+  ] as const)(
+    "preserves scroll distance through %ims ACKs and bounds the %s pipeline",
+    async (rtt, mode) => {
       vi.useFakeTimers();
       let outstanding = 0;
       let peak = 0;
-      const ticks: number[] = [];
+      const units: number[] = [];
       const queue = new DesktopInputQueue(
         async (input) => {
-          if (input.kind === "pointer") ticks.push(input.wheel!);
+          if (input.kind === "pointer") units.push(input.wheel!);
+          if (input.kind === "scroll") units.push(input.dy);
           peak = Math.max(peak, ++outstanding);
           await new Promise((resolve) => setTimeout(resolve, rtt));
           --outstanding;
           return undefined;
         },
         vi.fn(),
-        true,
+        mode,
       );
       for (let i = 0; i < 10; i++) {
         void queue.send(pixels(240));
@@ -251,12 +365,14 @@ describe("desktop input admission", () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(peak).toBe(8);
       expect(outstanding).toBe(0);
-      expect(ticks.every((v) => v > 0 && v <= 24)).toBe(true);
-      expect(ticks.reduce((sum, n) => sum + n, 0)).toBe(Math.round(2400 / 14));
+      expect(units.every((v) => v > 0 && v <= (mode === "pixel" ? 480 : 24))).toBe(true);
+      expect(units.reduce((sum, n) => sum + n, 0)).toBe(
+        mode === "pixel" ? 2400 : Math.round(2400 / 14),
+      );
     },
   );
   it("does not let fresh samples renew older queued ticks or delay releases", async () => {
-    const { queue, send, pending } = fixture(true);
+    const { queue, send, pending } = fixture("batch");
     for (let i = 0; i < 8; ++i) {
       void queue.send(pixels(14));
       await vi.advanceTimersByTimeAsync(16);
@@ -277,7 +393,7 @@ describe("desktop input admission", () => {
     expect(send).toHaveBeenCalledTimes(10);
   });
   it("limits the unsent tail to three packets even during a long flick", async () => {
-    const { queue, send } = fixture(true);
+    const { queue, send } = fixture("batch");
     void queue.send(pixels(14));
     for (let i = 0; i < 30; i++) void queue.send(pixels(336));
     await vi.advanceTimersByTimeAsync(100);
@@ -292,7 +408,7 @@ describe("desktop input admission", () => {
         return undefined;
       },
       vi.fn(),
-      true,
+      "batch",
     );
     for (let i = 0; i < 104; ++i) await queue.send(key(true));
     void queue.send(pixels(28));
@@ -307,7 +423,7 @@ describe("desktop input admission", () => {
     expect(sent.at(-1)).toEqual(pointer(0.5, 0, 3));
   });
   it("coalesces nearby samples and clears only the reversing axis, even before a full step", async () => {
-    const { queue, send } = fixture(true);
+    const { queue, send } = fixture("batch");
     void queue.send(pointer(0.5, 0, 4));
     void queue.send(pointer(0.5, 0, 6, -2));
     void queue.send(pointer(0.51, 0, 8, -3));
@@ -322,7 +438,7 @@ describe("desktop input admission", () => {
     expect(send.mock.calls[3]![0]).toEqual(pointer(0.5, 0, -1));
   });
   it("keeps wheel bursts on the same target, gesture, button mask and modifier state", async () => {
-    const { queue, send } = fixture(true);
+    const { queue, send } = fixture("batch");
     void queue.send(pixels(14));
     void queue.send(pixels(28));
     void queue.send({ ...pixels(42), modifiers: 1 });

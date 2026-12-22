@@ -64,6 +64,9 @@ describe("v5 desktop controls", () => {
       true,
     );
     expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 5, action: next }).success).toBe(
+      true,
+    );
+    expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 6, action: next }).success).toBe(
       false,
     );
     for (const input of [
@@ -92,6 +95,65 @@ describe("v5 desktop controls", () => {
           desktopVersion: 4,
           action: { kind: "input", leaseId: "one", grantEpoch: 1, inputSeq: 1, input },
         }).success,
+      ).toBe(false);
+  });
+  it("bounds signed pixel vectors identically on the direct and relayed paths", () => {
+    const scroll = { kind: "scroll", x: 0, y: 1, buttons: 7, dx: -480, dy: 480 };
+    const valid = (input: object, expected: boolean, displayGeneration: number | undefined = 1) => {
+      const event = { inputSeq: 1, grantEpoch: 1, displayGeneration, input };
+      const action = { kind: "input", leaseId: "one", ...event };
+      expect(RemoteDesktopDirectInputSchema.safeParse(event).success).toBe(expected);
+      expect(RelayControlSchema.safeParse({ ...request, action }).success).toBe(expected);
+    };
+    valid(scroll, true);
+    valid({ ...scroll, dx: 1, dy: 0 }, true);
+    valid({ ...scroll, dx: 0, dy: -1 }, true);
+    valid(scroll, false, 0);
+    expect(
+      RemoteDesktopDirectInputSchema.safeParse({ inputSeq: 1, grantEpoch: 1, input: scroll })
+        .success,
+    ).toBe(false);
+    for (const bad of [
+      { dx: 0, dy: 0 },
+      { dx: 481 },
+      { dy: -481 },
+      { x: -0.01 },
+      { y: 1.1 },
+      { buttons: 8 },
+      { dx: 0.25 },
+      { dy: undefined },
+      { dy: NaN },
+      { unit: "line" },
+      { wheel: 1 },
+      { displayGeneration: 1 },
+    ])
+      valid({ ...scroll, ...bad }, false);
+  });
+  it("only accepts a positive native scroll capability on an explicit v5 display grant", () => {
+    const result = {
+      kind: "authorized",
+      leaseId: "one",
+      desktopVersion: 5,
+      controller: true,
+      grantEpoch: 1,
+      display: { displayGeneration: 1, locked: false, unicodeInput: "ready" },
+      utf8: true,
+      resumable: true,
+    };
+    const response = { type: "remote_desktop_response", requestId: "1", scope, result };
+    expect(RelayControlSchema.parse(response)).toEqual(response);
+    const precise = { ...result, preciseScroll: true };
+    expect(RelayControlSchema.parse({ ...response, result: precise })).toMatchObject({
+      result: precise,
+    });
+    for (const bad of [
+      { desktopVersion: 4 },
+      { desktopVersion: undefined },
+      { display: undefined },
+      { preciseScroll: false },
+    ])
+      expect(
+        RelayControlSchema.safeParse({ ...response, result: { ...precise, ...bad } }).success,
       ).toBe(false);
   });
   it("requires a current grant for selection and a bounded, unambiguous display list", () => {
@@ -141,6 +203,8 @@ describe("v5 desktop controls", () => {
       ).toBe(false);
   });
   it("negotiates a common desktop version without changing legacy wire data", () => {
+    expect(desktopVersion([1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6])).toBe(5);
+    expect(desktopVersion([1, 2, 3, 4, 5], [1, 2, 3, 4])).toBe(4);
     expect(desktopVersion([1, 2, 3, 4], [1, 2, 3, 4, 5])).toBe(4);
     expect(desktopVersion([1, 2, 3], [1, 2, 3, 4])).toBe(3);
     expect(desktopVersion([1, 2, 3], [1, 2])).toBe(2);

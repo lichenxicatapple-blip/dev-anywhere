@@ -43,7 +43,7 @@ function fixture(versions = [1], clientVersions?: number[]) {
         true,
       );
     }
-    const login = (v2: boolean | 3 | 4 = false) => {
+    const login = (v2: boolean | 3 | 4 | 5 = false, preciseScroll = false) => {
       request({ kind: "auth", username: "demo", password: "only-here", quality: "auto" }, "auth");
       const sent = proxy.messages.at(-1);
       if (sent?.type !== "remote_desktop_command") throw Error("missing command");
@@ -60,7 +60,8 @@ function fixture(versions = [1], clientVersions?: number[]) {
             grantEpoch: 1,
             utf8: false,
             resumable: !!v2,
-            ...(v2 === 3 || v2 === 4 ? { desktopVersion: v2 } : {}),
+            ...(typeof v2 === "number" ? { desktopVersion: v2 } : {}),
+            ...(preciseScroll ? { preciseScroll: true as const } : {}),
             ...(v2
               ? { display: { displayGeneration: 1, locked: false, unicodeInput: "ready" as const } }
               : {}),
@@ -506,6 +507,64 @@ describe("desktop binding cancellation", () => {
     });
     expect(again.messages).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
+    f.bridge.dispose();
+  });
+  it.each([
+    [1, 5, false],
+    [5, 2, false],
+    [3, 5, false],
+    [5, 4, false],
+    [4, 5, false],
+    [5, 5, false],
+    [5, 5, true],
+  ] as const)(
+    "checks the v%s proxy and v%s browser intersection and native scroll grant (%s)",
+    (proxy, web, precise) => {
+      const versions = [1, 2, 3, 4, 5];
+      const f = fixture(versions.slice(0, proxy), versions.slice(0, web));
+      const c = f.client("a");
+      const version = Math.min(proxy, web);
+      c.login(version === 1 ? false : version === 2 ? true : (version as 3 | 4 | 5), precise)();
+      expect(c.messages.at(-1)).toMatchObject({ result: { kind: "authorized" } });
+      const action = {
+        kind: "input",
+        leaseId: "leasea",
+        grantEpoch: 1,
+        inputSeq: 1,
+        displayGeneration: 1,
+        input: { kind: "scroll", x: 0, y: 1, buttons: 2, dx: -1, dy: 480 },
+      } as const;
+      c.request(action, "scroll");
+      if (precise) {
+        expect(f.proxy.messages.at(-1)).toMatchObject({ desktopVersion: 5, action });
+        c.confirm();
+        c.request({ ...action, displayGeneration: 2 }, "stale");
+        expect(c.messages.at(-1)).toMatchObject({ result: { code: "expired" } });
+      } else {
+        expect(f.proxy.messages).toHaveLength(1);
+        expect(c.messages.at(-1)).toMatchObject({ result: { code: "protocol" } });
+      }
+      if (version >= 4) {
+        const fallback = {
+          ...action,
+          inputSeq: 2,
+          input: { kind: "pointer", x: 0, y: 1, buttons: 0, wheel: -24 },
+        } as const;
+        c.request(fallback, "ticks");
+        expect(f.proxy.messages.at(-1)).toMatchObject({
+          desktopVersion: version,
+          action: fallback,
+        });
+      }
+      f.bridge.dispose();
+    },
+  );
+  it("does not forward an unexpected native grant to a v4 client", () => {
+    const f = fixture([4, 5], [4]);
+    const c = f.client("a");
+    c.login(5, true)();
+    expect(c.messages.at(-1)).toMatchObject({ result: { code: "protocol" } });
+    expect(f.proxy.messages.at(-1)).toMatchObject({ type: "remote_desktop_revoke" });
     f.bridge.dispose();
   });
   it("gates multi-step and horizontal wheel inputs to v4 while keeping v3/v4 displays and held routing", () => {

@@ -5,7 +5,7 @@ import {
   decodeDevicePreviewH264ProxyPacket,
   encodeDevicePreviewH264HttpPacket,
   desktopVersion,
-  usesDesktopV4Input,
+  supportsDesktopInput,
   serializeControl,
   type ControlMessage,
   type DesktopVersion,
@@ -20,6 +20,7 @@ type Generation = { socket: WebSocket; connectionId: string; versions: number[] 
 type Binding = { client: WebSocket; scope: PreviewScope; clientId: string; generation: Generation };
 type Viewer = Binding & {
   version: DesktopVersion;
+  preciseScroll?: true;
   displayGeneration?: number;
   transition: number;
   background: boolean;
@@ -193,7 +194,8 @@ export class RemoteDesktopBridge {
           action.kind === "foreground" ||
           ("quality" in action && action.quality === "balanced"))) ||
       (version >= 3 && (action.kind === "pause" || action.kind === "resume")) ||
-      (version < 4 && action.kind === "input" && usesDesktopV4Input(action.input))
+      (action.kind === "input" &&
+        !supportsDesktopInput(action.input, version, viewer?.preciseScroll))
     )
       return reply({ kind: "error", code: "protocol" });
     if (
@@ -457,6 +459,8 @@ export class RemoteDesktopBridge {
       if (result.kind === "authorized") {
         if (
           p.version >= 2 !== !!result.display ||
+          (result.preciseScroll && p.version < 5) ||
+          (p.kind !== "auth" && viewer && viewer.preciseScroll !== result.preciseScroll) ||
           (p.version < 3 && result.display?.displays !== undefined) ||
           (p.version >= 3
             ? result.desktopVersion !== p.version
@@ -475,6 +479,7 @@ export class RemoteDesktopBridge {
             leaseId: result.leaseId,
             paused: false,
             version: p.version,
+            preciseScroll: result.preciseScroll,
             transition: 0,
             background: false,
             lastSyncId: 0,

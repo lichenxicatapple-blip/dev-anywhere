@@ -36,6 +36,7 @@ export type DesktopCallbacks = {
   ) => void;
 };
 export interface DesktopCapture {
+  readonly preciseScroll?: boolean;
   readonly locked?: boolean;
   readonly layout?: DesktopLayout;
   selectDisplay?(displayId: string): Promise<boolean>;

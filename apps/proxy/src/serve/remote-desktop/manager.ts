@@ -2,7 +2,7 @@ import { nanoid } from "nanoid";
 import {
   desktopTextMode,
   desktopChannelId,
-  usesDesktopV4Input,
+  supportsDesktopInput,
   validDesktopText,
   validDesktopTyping,
   needsUnicodeInput,
@@ -292,7 +292,8 @@ export class RemoteDesktopManager {
       controller: this.controller === v,
       utf8: this.utf8,
       resumable: this.canResume(v),
-      ...(v.version >= 3 ? { desktopVersion: v.version as 3 | 4 } : {}),
+      ...(v.version === 1 || v.version === 2 ? {} : { desktopVersion: v.version }),
+      ...(v.version >= 5 && this.capture?.preciseScroll ? { preciseScroll: true } : {}),
       ...(v.displayGeneration
         ? {
             display: {
@@ -596,7 +597,8 @@ export class RemoteDesktopManager {
       (e.input.kind === "release" ||
         (!this.selecting && v.media.active && (!v.displayGeneration || v.media.painted)));
     if (this.viewer(v, v.leaseId) !== v || !this.gate) return fail("forbidden");
-    if (v.version < 4 && usesDesktopV4Input(e.input)) return fail("protocol");
+    if (!supportsDesktopInput(e.input, v.version, this.capture?.preciseScroll))
+      return fail("protocol");
     if (!valid())
       return fail(
         v.version >= 3 &&
@@ -696,7 +698,8 @@ export class RemoteDesktopManager {
           action.kind === "foreground" ||
           ("quality" in action && action.quality === "balanced"))) ||
       (version >= 3 && (action.kind === "pause" || action.kind === "resume")) ||
-      (version < 4 && action.kind === "input" && usesDesktopV4Input(action.input))
+      (action.kind === "input" &&
+        !supportsDesktopInput(action.input, version, this.capture?.preciseScroll))
     )
       return fail("protocol");
     if (action.kind === "probe") {

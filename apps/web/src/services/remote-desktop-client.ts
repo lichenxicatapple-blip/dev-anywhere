@@ -308,6 +308,7 @@ export class RemoteDesktopClient {
     if (
       response.kind !== "authorized" ||
       response.desktopVersion !== v.desktopVersion ||
+      response.preciseScroll !== v.preciseScroll ||
       response.leaseId !== v.leaseId ||
       !!v.display !== !!response.display ||
       (!hot && response.display && response.display.displayGeneration <= (v.heldDisplay ?? 0)) ||
@@ -611,7 +612,12 @@ export class RemoteDesktopClient {
       v.display !== display
     )
       return false;
-    if (result.kind !== "authorized" || result.leaseId !== v.leaseId) {
+    if (
+      result.kind !== "authorized" ||
+      result.leaseId !== v.leaseId ||
+      result.desktopVersion !== v.desktopVersion ||
+      result.preciseScroll !== v.preciseScroll
+    ) {
       this.warn(errorText(result.kind === "error" ? result.code : "forbidden"));
       return false;
     }
@@ -664,6 +670,9 @@ export class RemoteDesktopClient {
   release() {
     if (this.lease?.controller && this.visible) void this.send({ kind: "release" });
   }
+  get preciseScroll() {
+    return this.lease?.desktopVersion === 5 && this.lease.preciseScroll === true;
+  }
   async send(input: DesktopInputIntent): Promise<boolean> {
     const v = this.lease;
     if (!this.visible || !v?.controller || this.session?.status !== "streaming") return false;
@@ -676,7 +685,7 @@ export class RemoteDesktopClient {
     v.queue ??= new DesktopInputQueue(
       (intent, reliable, canRelay) => this.dispatch(v, intent, reliable, canRelay),
       (code) => this.inputFailure(v, code),
-      (v.desktopVersion ?? 1) >= 4,
+      this.preciseScroll ? "pixel" : (v.desktopVersion ?? 1) >= 4 ? "batch" : "single",
     );
     if (input.kind !== "text" && this.ime && !v.queue.isMove(input)) {
       if (input.kind === "release") this.cancelCommit();

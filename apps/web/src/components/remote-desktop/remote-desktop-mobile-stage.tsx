@@ -444,7 +444,7 @@ export const RemoteDesktopMobileStage = forwardRef<
       } else if (g.twoFingerKind === "scroll") {
         // Count the whole displacement that qualified this gesture as a scroll.
         pointer(cursorRef.current.x, cursorRef.current.y, 0, {
-          dx: 0,
+          dx: client.preciseScroll ? (deciding ? midX - g.pinchStartMidX : dx) : 0,
           dy: deciding ? midY - g.pinchStartMidY : dy,
           start: deciding,
         });

@@ -1,4 +1,8 @@
-import type { RemoteDesktopErrorCode, RemoteDesktopInput } from "@dev-anywhere/shared";
+import {
+  DESKTOP_SCROLL_LIMIT,
+  type RemoteDesktopErrorCode,
+  type RemoteDesktopInput,
+} from "@dev-anywhere/shared";
 
 // Keep browser input, toolbar chords and paste on the same X11 keysyms.
 // Only the native adapter translates Alt for Apple Screen Sharing.
@@ -13,7 +17,6 @@ const PIXELS_PER_STEP = 14;
 const WHEEL_IDLE_MS = 180;
 const WHEEL_MAX_PACKET = 24;
 const WHEEL_TTL_MS = 200;
-const WHEEL_MAX_QUEUED = 3 * WHEEL_MAX_PACKET;
 const SLOW_NOTCH_MS = 50;
 const NORMAL_PENDING_LIMIT = 24;
 const NORMAL_RATE_LIMIT = 104;
@@ -21,8 +24,8 @@ const NORMAL_RATE_LIMIT = 104;
 type Pointer = Extract<RemoteDesktopInput, { kind: "pointer" }>;
 type Point = Pick<Pointer, "x" | "y" | "buttons">;
 
-// Local samples only. The lease queue converts these to bounded RFB ticks
-// before a sequence is assigned, on both the direct and relay paths.
+// Only the lease queue can emit wire scroll packets, before a sequence is
+// assigned, on both the direct and relay paths.
 export type WheelSample = {
   dx: number;
   dy: number;
@@ -31,7 +34,7 @@ export type WheelSample = {
   start?: boolean;
 };
 type WheelIntent = { kind: "wheel" } & Point & WheelSample;
-export type DesktopInputIntent = RemoteDesktopInput | WheelIntent;
+export type DesktopInputIntent = Exclude<RemoteDesktopInput, { kind: "scroll" }> | WheelIntent;
 type Dispatch = (
   input: RemoteDesktopInput,
   reliable: boolean,
@@ -43,7 +46,7 @@ class WheelAxis {
   private dir = 0;
   private lastAt = -Infinity;
 
-  consume(delta: number, mode: number, now: number) {
+  consume(delta: number, mode: number, now: number, precise: boolean) {
     if (!Number.isFinite(delta) || !delta) return 0;
     const gap = now - this.lastAt;
     const dir = Math.sign(delta);
@@ -52,12 +55,14 @@ class WheelAxis {
     this.lastAt = now;
     this.dir = dir;
 
-    // Line and page units keep their previous gains independently of pixel tuning.
-    if (mode === 1 || mode === 2) {
-      const distance = delta * (mode === 1 ? 32 : 400) + this.rest;
-      const count = Math.trunc(distance / 24);
-      this.rest = distance - count * 24;
-      if (!count && fresh && Math.abs(distance) >= 4) {
+    // Resolve line/page deltas once. Only legacy RFB needs notch rounding.
+    if (precise || mode === 1 || mode === 2) {
+      const distance = delta * (mode === 1 ? 32 : mode === 2 ? 400 : 1) + this.rest;
+      if (!Number.isFinite(distance)) return 0;
+      const step = precise ? 1 : 24;
+      const count = Math.trunc(distance / step);
+      this.rest = distance - count * step;
+      if (!precise && !count && fresh && Math.abs(distance) >= 4) {
         this.rest = 0;
         return dir;
       }
@@ -85,6 +90,8 @@ export class DesktopWheelAccumulator {
   private y = new WheelAxis();
   private mode = 0;
 
+  constructor(private readonly precise = false) {}
+
   reset() {
     this.x = new WheelAxis();
     this.y = new WheelAxis();
@@ -93,36 +100,50 @@ export class DesktopWheelAccumulator {
   consume(dx: number, dy: number, mode: number, now = performance.now()) {
     if (mode !== this.mode) this.reset();
     this.mode = mode;
-    const wheel = this.y.consume(dy, mode, now);
-    const wheelX = this.x.consume(dx, mode, now);
+    const wheel = this.y.consume(dy, mode, now, this.precise);
+    const wheelX = this.x.consume(dx, mode, now, this.precise);
     return { ...(wheel ? { wheel } : {}), ...(wheelX ? { wheelX } : {}) };
   }
 }
 
-// One expiry per unsent tick (at most three packets per axis). An arriving
-// sample can displace older ticks but never extend their original lifetime.
-class WheelTicks {
-  private readonly deadlines: number[] = [];
+// Store one deadline per sample, not per pixel. Displacing or splitting a
+// pending sample never extends its lifetime, and each axis reverses alone.
+class WheelTail {
+  private readonly samples: { count: number; until: number }[] = [];
+  private total = 0;
   private sign = 0;
 
-  add(ticks: number, direction: number, until: number, cap: number) {
-    if (direction && Math.sign(direction) !== this.sign) {
-      this.deadlines.length = 0;
+  add(units: number, direction: number, until: number, cap: number) {
+    if (Number.isFinite(direction) && direction && Math.sign(direction) !== this.sign) {
+      this.samples.length = this.total = 0;
       this.sign = Math.sign(direction);
     }
-    const count = Math.min(cap, Math.abs(ticks));
-    const excess = this.deadlines.length + count - cap;
-    if (excess > 0) this.deadlines.splice(0, excess);
-    for (let i = 0; i < count; ++i) this.deadlines.push(until);
+    if (!units) return;
+    const count = Math.min(cap, Math.abs(units));
+    const excess = this.total + count - cap;
+    if (excess > 0) this.take(excess);
+    this.samples.push({ count, until });
+    this.total += count;
   }
 
   deadline(now: number) {
-    while (this.deadlines.length && this.deadlines[0]! <= now) this.deadlines.shift();
-    return this.deadlines[0] ?? Infinity;
+    while (this.samples.length && this.samples[0]!.until <= now)
+      this.total -= this.samples.shift()!.count;
+    return this.samples[0]?.until ?? Infinity;
   }
 
   take(limit: number) {
-    return this.sign * this.deadlines.splice(0, limit).length;
+    const count = Math.min(this.total, limit);
+    let remaining = count;
+    while (remaining > 0) {
+      const sample = this.samples[0]!;
+      const part = Math.min(sample.count, remaining);
+      remaining -= part;
+      sample.count -= part;
+      if (!sample.count) this.samples.shift();
+    }
+    this.total -= count;
+    return count ? this.sign * count : 0;
   }
 }
 
@@ -144,8 +165,9 @@ export class DesktopInputQueue {
     modifiers: number;
     mode: number;
     accumulator: DesktopWheelAccumulator;
-    x: WheelTicks;
-    y: WheelTicks;
+    precise: boolean;
+    x: WheelTail;
+    y: WheelTail;
   };
   private nextMove = 0;
   private nextWheel = 0;
@@ -158,8 +180,12 @@ export class DesktopInputQueue {
   constructor(
     private readonly dispatch: Dispatch,
     private readonly failed: (code: RemoteDesktopErrorCode) => void,
-    private readonly multiWheel = false,
+    private readonly wheelMode: "single" | "batch" | "pixel" = "single",
   ) {}
+
+  private get multiWheel() {
+    return this.wheelMode !== "single";
+  }
 
   private clearMotion() {
     clearTimeout(this.timer);
@@ -213,11 +239,13 @@ export class DesktopInputQueue {
     const { x, y, buttons } = input;
     const point = { x, y, buttons };
     const sample = input.kind === "wheel" ? input : undefined;
+    const precise = !!sample && this.wheelMode === "pixel";
     const modifiers = sample?.modifiers ?? 0;
     const mode = sample?.mode ?? 0;
     if (
       !this.wheel ||
       sample?.start ||
+      precise !== this.wheel.precise ||
       modifiers !== this.wheel.modifiers ||
       mode !== this.wheel.mode
     ) {
@@ -226,9 +254,10 @@ export class DesktopInputQueue {
         point,
         modifiers,
         mode,
-        accumulator: new DesktopWheelAccumulator(),
-        x: new WheelTicks(),
-        y: new WheelTicks(),
+        precise,
+        accumulator: new DesktopWheelAccumulator(precise),
+        x: new WheelTail(),
+        y: new WheelTail(),
       };
     }
     const w = this.wheel;
@@ -236,8 +265,9 @@ export class DesktopInputQueue {
     const { wheel = 0, wheelX = 0 } =
       input.kind === "wheel" ? w.accumulator.consume(input.dx, input.dy, mode, now) : input;
     const until = now + (this.multiWheel ? WHEEL_TTL_MS : WHEEL_IDLE_MS);
-    w.y.add(wheel, sample?.dy ?? wheel, until, this.multiWheel ? WHEEL_MAX_QUEUED : 4);
-    if (this.multiWheel) w.x.add(wheelX, sample?.dx ?? wheelX, until, WHEEL_MAX_QUEUED);
+    const cap = this.multiWheel ? 3 * (precise ? DESKTOP_SCROLL_LIMIT : WHEEL_MAX_PACKET) : 4;
+    w.y.add(wheel, sample?.dy ?? wheel, until, cap);
+    if (this.multiWheel) w.x.add(wheelX, sample?.dx ?? wheelX, until, cap);
     if (wheel || (this.multiWheel && wheelX)) {
       w.point = point;
       this.latest = undefined;
@@ -267,14 +297,22 @@ export class DesktopInputQueue {
     }
     if (w && scroll) {
       this.nextWheel = now + (this.multiWheel ? 16 : 26);
-      const wheel = w.y.take(this.multiWheel ? WHEEL_MAX_PACKET : 1);
-      const wheelX = w.x.take(WHEEL_MAX_PACKET);
-      const packet: Pointer = {
-        kind: "pointer",
-        ...w.point,
-        ...(wheel ? { wheel } : {}),
-        ...(wheelX ? { wheelX } : {}),
-      };
+      const limit = w.precise ? DESKTOP_SCROLL_LIMIT : this.multiWheel ? WHEEL_MAX_PACKET : 1;
+      const wheel = w.y.take(limit);
+      const wheelX = w.x.take(limit);
+      const packet: RemoteDesktopInput = w.precise
+        ? {
+            kind: "scroll",
+            ...w.point,
+            dx: wheelX,
+            dy: wheel,
+          }
+        : {
+            kind: "pointer",
+            ...w.point,
+            ...(wheel ? { wheel } : {}),
+            ...(wheelX ? { wheelX } : {}),
+          };
       ++this.scrolling;
       // Already sequenced input keeps its original target and order on a
       // prompt fallback. Never start a second lifetime at the route switch.

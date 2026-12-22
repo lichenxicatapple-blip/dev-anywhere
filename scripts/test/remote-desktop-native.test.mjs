@@ -470,10 +470,23 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     const set = consoleState(path, initial);
     return { ...launch(t, fixture, [path, ...args]), set };
   }
-  async function challenge(socket, record) {
+  const appleExtension = Buffer.from("000000000001bff6e7ebfc0000000000000000000000", "hex");
+  const appleRfb = { apple: true, payload: Buffer.concat([appleExtension, Buffer.from("Mac")]) };
+  it("keeps probe on 3.8 and stops before authentication even with a v5 flag", async (t) => {
+    const { child, record, exit } = launch(t, fixture, ["--probe", "--desktop-v5"]);
+    const socket = child.stdio[4];
     const read = readFrom(socket);
     socket.write("RFB 003.889\n");
     assert.equal((await read(12)).toString(), "RFB 003.008\n");
+    socket.write(Buffer.from([1, 30]));
+    await record("probe");
+    assert.equal((await exit)[0], 0);
+    assert.equal(socket.bytesRead, 12);
+  });
+  async function challenge(socket, record, { banner = "RFB 003.889\n", apple = false } = {}) {
+    const read = readFrom(socket);
+    socket.write(banner);
+    assert.equal((await read(12)).toString(), apple ? "RFB 003.889\n" : "RFB 003.008\n");
     socket.write(Buffer.from([3, 1, 2, 30]));
     assert.equal((await read(1))[0], 30);
     socket.write(Buffer.concat([dimensions(2, 128), Buffer.alloc(256, 42)]));
@@ -486,9 +499,10 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     { child, record, bridge, socket = child.stdio[4] },
     result = 0,
     size = dimensions(640, 480),
+    rfb = {},
   ) {
     const command = (value) => (bridge ?? child.stdin).write(JSON.stringify(value) + "\n");
-    const read = await challenge(socket, record);
+    const read = await challenge(socket, record, rfb);
     // No real identity, password, system clipboard or screen is used.
     if (bridge) {
       command({ type: "challenge_response", bytes: 256 });
@@ -498,8 +512,9 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(256), Buffer.alloc(256, 7));
     socket.write(be(result));
     if (result) return;
-    assert.equal((await read(1))[0], 1);
-    socket.write(Buffer.concat([size, Buffer.alloc(20)]));
+    assert.equal((await read(1))[0], rfb.apple ? 0x81 : 1);
+    const payload = rfb.payload ?? Buffer.alloc(0);
+    socket.write(Buffer.concat([size, Buffer.alloc(16), be(payload.length), payload]));
     assert.equal((await read(20))[0], 0);
     assert.equal((await read(20))[0], 2);
     const ready = (await record("ready")).header;
@@ -513,9 +528,10 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   const main = { id: 42, primary: true, x: 0, y: 0, w: 320, h: 240 };
   const left = { id: 7, x: -320, y: 0, w: 320, h: 240 };
   const v3 = ["--desktop-v2", "--desktop-v3"];
+  const v5 = [...v3, "--desktop-v5"];
   const updateRequest = (x, y, w, h, incremental = false) =>
     Buffer.concat([Buffer.from([3, Number(incremental)]), dimensions(x, y), dimensions(w, h)]);
-  async function bridgeFixture(t, greeting = "ready\n") {
+  async function bridgeFixture(t, greeting = "ready\n", flags = v3) {
     const { socketPath, boot, nonce, prepare } = rendezvous(t, "bridge.sock");
     const server = createServer();
     t.after(() => server.close());
@@ -524,7 +540,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     chmodSync(socketPath, 0o600);
     prepare();
     const connected = once(server, "connection");
-    const ctx = consoleFixture(t, {}, [...v3, "--bootstrap", boot]);
+    const ctx = consoleFixture(t, {}, [...flags, "--bootstrap", boot]);
     const [bridge] = await Promise.race([connected, ctx.exit]);
     assert.equal(typeof bridge, "object", "helper failed to connect: " + bridge);
     t.after(() => bridge.destroy());
@@ -562,6 +578,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       ["--bootstrap", "relative/bootstrap.json"],
       ["--bootstrap", boot, "--bootstrap", boot],
       ["--desktop-v2", "--desktop-v2", "--bootstrap", boot],
+      ["--desktop-v5", "--desktop-v5", "--bootstrap", boot],
       ...["--probe", "--smoke", "--hardware-smoke", "--eof-smoke", "--unknown"].map((flag) => [
         flag,
         "--bootstrap",
@@ -901,9 +918,9 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
-  async function startDesktopV2(t, flags = []) {
+  async function startDesktopV2(t, flags = [], rfb = {}) {
     const ctx = consoleFixture(t, {}, ["--desktop-v2", ...flags]);
-    const io = await handshake(ctx);
+    const io = await handshake(ctx, 0, undefined, rfb);
     io.command({ type: "capture", generation: 1, edge: 0, hd: true, bitrate: 2200000 });
     assert.equal((await io.read(10))[1], 0);
     io.socket.write(fullImage());
@@ -951,6 +968,186 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   function wirePointers(x, y, masks) {
     return Buffer.concat(
       masks.map((mask) => Buffer.concat([Buffer.from([5, mask]), dimensions(x, y)])),
+    );
+  }
+  // Expected values are independent of the Swift encoder, from in-memory
+  // CGEvent(.pixel) samples. All offsets here are relative to the payload.
+  function wireScroll(x, y, [px, linesX, fixedX], [py, linesY, fixedY]) {
+    const payload = Buffer.alloc(54);
+    payload.writeUInt16BE(11, 2);
+    payload.writeInt16BE(linesX, 4);
+    payload.writeInt16BE(linesY, 6);
+    payload.writeInt32BE(fixedX, 0x0a);
+    payload.writeInt32BE(fixedY, 0x0e);
+    payload.writeInt32BE(px, 0x16);
+    payload.writeInt32BE(py, 0x1a);
+    payload.writeUInt32BE(2, 0x2e);
+    payload.writeUInt16BE(x, 0x32);
+    payload.writeUInt16BE(y, 0x34);
+    return Buffer.concat([Buffer.from([0x17, 0, 0, 0x36]), payload]);
+  }
+  const zeroAxis = [0, 0, 0];
+  it("negotiates v5 over the Aqua channel and accepts the exact 22-byte capability header", async (t) => {
+    const ctx = await bridgeFixture(t, "ready\n", v5);
+    assert.equal(appleExtension.length, 22);
+    const { ready, socket, read, command } = await handshake(ctx, 0, undefined, {
+      apple: true,
+      payload: appleExtension,
+    });
+    assert.equal(ready.preciseScroll, true);
+    command({ type: "capture", generation: 1, edge: 0, hd: true });
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
+    socket.write(fullImage());
+    await ctx.record("size");
+    await ctx.record("configuration");
+    await ctx.record("frame");
+    await read(10);
+    command({
+      type: "input",
+      edge: 0,
+      serial: 1,
+      input: {
+        kind: "scroll",
+        x: 0,
+        y: 1,
+        buttons: 0,
+        dx: 1,
+        dy: 0,
+      },
+    });
+    assert((await ctx.record("ack")).header.ok);
+    assert.deepEqual(
+      await read(64),
+      Buffer.concat([wirePointers(0, 479, [0]), wireScroll(0, 479, [-1, -1, -6553], zeroAxis)]),
+    );
+    ctx.bridge.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+  it("sends exact continuous X/Y deltas at cropped Retina coordinates in a single write", async (t) => {
+    const ctx = consoleFixture(t, { displays: [left, main] }, [...v5, "--trace-pointer"]);
+    const { ready, command, read, socket } = await handshake(
+      ctx,
+      0,
+      dimensions(1280, 480),
+      appleRfb,
+    );
+    assert.equal(ready.preciseScroll, true);
+    assert.equal(ready.activeDisplayId, "42");
+    command({ type: "capture", generation: 1, edge: 0, hd: true });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480));
+    socket.write(Buffer.concat([rect(1280, 480), Buffer.alloc(1280 * 480 * 4, 42)]));
+    await ctx.record("configuration");
+    await ctx.record("frame");
+    assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480, true));
+    let serial = 0;
+    const check = async (input, ...parts) => {
+      command({ type: "input", edge: 0, serial: ++serial, input });
+      if (parts.length) {
+        const expected = Buffer.concat(parts);
+        assert.equal((await ctx.record("fixturePointerWrite")).header.length, expected.length);
+        assert.deepEqual(await read(expected.length), expected);
+      }
+      const { header } = await ctx.record("ack");
+      assert.equal(header.serial, serial);
+      assert.equal(header.ok, parts.length > 0);
+    };
+    const at = { kind: "scroll", x: 0, y: 0, buttons: 4, dx: -3, dy: 16 };
+    for (const bad of [
+      { dx: 481 },
+      { dy: -481 },
+      { dx: 0, dy: 0 },
+      { dy: 0.5 },
+      { buttons: 8 },
+      { x: -1 },
+    ])
+      await check({ ...at, ...bad });
+    await check(
+      at,
+      wirePointers(640, 0, [2]),
+      wireScroll(640, 0, [3, 1, 19660], [-16, -1, -104857]),
+    );
+    await check({ ...at, dx: 0, dy: -1 }, wireScroll(640, 0, zeroAxis, [1, 1, 6553]));
+    await check(
+      { ...at, dx: 480, dy: -480 },
+      wireScroll(640, 0, [-480, -48, -3145728], [480, 48, 3145728]),
+    );
+    await check(
+      { ...at, buttons: 2, dx: 29, dy: 0 },
+      wirePointers(640, 0, [4]),
+      wireScroll(640, 0, [-29, -2, -190054], zeroAxis),
+    );
+    await check(
+      { ...at, x: 1, y: 1, buttons: 2, dx: 1, dy: -3 },
+      wirePointers(1279, 479, [4]),
+      wireScroll(1279, 479, [-1, -1, -6553], [3, 1, 19660]),
+    );
+    await check({ kind: "release" }, wirePointers(1279, 479, [0]));
+    await check(
+      { ...at, x: 1, y: 1, buttons: 0, dx: 0, dy: 1 },
+      wirePointers(1279, 479, [0]),
+      wireScroll(1279, 479, zeroAxis, [-1, -1, -6553]),
+    );
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+  const noScroll = Buffer.from(appleExtension);
+  noScroll[8] &= 0xfe;
+  const invalidExtension = Buffer.from(appleExtension);
+  invalidExtension[1] = 1;
+  for (const [name, flags, rfb, precise] of [
+    ["pre-v5 client", ["--desktop-v3"], { payload: appleExtension }, false],
+    ["3.8 server", ["--desktop-v5"], { banner: "RFB 003.008\n", payload: appleExtension }, false],
+    [
+      "3.889 short",
+      ["--desktop-v5"],
+      { apple: true, payload: appleExtension.subarray(0, 21) },
+      false,
+    ],
+    ["3.889 malformed", ["--desktop-v5"], { apple: true, payload: invalidExtension }, false],
+    ["3.889 without bit 23", ["--desktop-v5"], { apple: true, payload: noScroll }, false],
+    ["3.889 with bit 23", ["--desktop-v5"], appleRfb, true],
+  ]) {
+    it(
+      "maps every button by negotiated banner independently of scroll support: " + name,
+      async (t) => {
+        const { command, ready, read, record, child, exit } = await startDesktopV2(
+          t,
+          [...flags, "--trace-pointer"],
+          rfb,
+        );
+        assert.equal(ready.preciseScroll, precise ? true : undefined);
+        let serial = 0;
+        const center = { x: 0.5, y: 0.5, buttons: 0 };
+        if (!precise) {
+          command({
+            type: "input",
+            edge: 0,
+            serial: ++serial,
+            input: { ...center, kind: "scroll", dx: 1, dy: -1 },
+          });
+          assert.equal((await record("ack")).header.ok, false);
+        }
+        const masks = rfb.apple ? [0, 1, 4, 5, 2, 3, 6, 7] : [0, 1, 2, 3, 4, 5, 6, 7];
+        for (const [buttons, mask] of masks.entries()) {
+          const input = { ...center, kind: "pointer", buttons };
+          command({ type: "input", edge: 0, serial: ++serial, input });
+          assert.equal((await record("fixturePointerWrite")).header.length, 6);
+          assert.deepEqual(await read(6), wirePointers(320, 240, [mask]));
+          assert((await record("ack")).header.ok);
+          command({
+            type: "input",
+            edge: 0,
+            serial: ++serial,
+            input: { ...input, wheel: -1, wheelX: 1 },
+          });
+          assert.equal((await record("fixturePointerWrite")).header.length, 12);
+          assert.deepEqual(await read(12), wirePointers(320, 240, [8 | mask, mask]));
+          assert((await record("ack")).header.ok);
+        }
+        child.stdin.end();
+        assert.equal((await exit)[0], 0);
+      },
     );
   }
   it("batches vertical wheel pairs once and never emits horizontal button bits to Apple", async (t) => {

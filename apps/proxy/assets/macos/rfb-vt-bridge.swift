@@ -62,7 +62,7 @@ private final class AquaChannel {
                 guard path == nil, let value = args.popFirst(), value.hasPrefix("/") else { _exit(1) }
                 path = value
             } else {
-                guard (arg == "--desktop-v2" || arg == "--desktop-v3"),
+                guard ["--desktop-v2", "--desktop-v3", "--desktop-v5"].contains(arg),
                       modes.insert(arg).inserted else { _exit(1) }
             }
         }
@@ -214,7 +214,8 @@ private final class AquaChannel {
 }
 
 private let aqua = AquaChannel.openIfRequested()
-private let desktopV3 = CommandLine.arguments.contains("--desktop-v3")
+private let desktopV5 = CommandLine.arguments.contains("--desktop-v5")
+private let desktopV3 = desktopV5 || CommandLine.arguments.contains("--desktop-v3")
 private let desktopV2 = desktopV3 || CommandLine.arguments.contains("--desktop-v2")
 private let maxPacket = 2 * 1024 * 1024
 private let outputLock = NSLock()
@@ -797,9 +798,16 @@ private final class Screen {
     private let clipboard = LocalClipboard()
     private var monitor: DispatchSourceTimer?
     private var keys = Set<Int>()
+    // The negotiated banner sets button order even when the server has no
+    // extended event capability. Keep logical button masks in lastPointer.
+    private var appleRFB = false
+    private var supportsAppleScroll = false
     private struct Pointer: Equatable {
         let x, y, buttons: Int
-        var bytes: [UInt8] { [5, UInt8(buttons)] + word(x) + word(y) }
+        func bytes(appleRFB: Bool) -> [UInt8] {
+            let mask = appleRFB ? (buttons & 1) | ((buttons & 2) << 1) | ((buttons & 4) >> 1) : buttons
+            return [5, UInt8(mask)] + word(x) + word(y)
+        }
     }
     private var lastPointer: Pointer?
     private var textLimit: Int?
@@ -932,7 +940,7 @@ private final class Screen {
     private func send(_ bytes: [UInt8]) {
         guard bytes.withUnsafeBytes({ writeExact(fd, $0) }) else { fail("disconnected") }
 #if RFB_SOCKETPAIR_TEST
-        if bytes.first == 5 && CommandLine.arguments.contains("--trace-pointer") {
+        if (bytes.first == 5 || bytes.first == 0x17) && CommandLine.arguments.contains("--trace-pointer") {
             emit(["type": "fixturePointerWrite", "length": bytes.count])
         }
 #endif
@@ -941,7 +949,8 @@ private final class Screen {
     func authenticate(probe: Bool) {
         guard let version = String(data: receive(12), encoding: .ascii),
               ["RFB 003.889\n", "RFB 003.008\n"].contains(version) else { fail("unsupported_server") }
-        send(Array("RFB 003.008\n".utf8))
+        appleRFB = !probe && desktopV5 && version == "RFB 003.889\n"
+        send(Array((appleRFB ? version : "RFB 003.008\n").utf8))
         let types = receive(uint(1))
         guard types.contains(30) else { fail("unsupported_server") }
         if probe {
@@ -962,10 +971,14 @@ private final class Screen {
         answer.resetBytes(in: 0..<answer.count)
         guard sent else { fail("disconnected") }
         guard uint(4) == 0 else { fail("auth_failed") }
-        send([1]) // shared ClientInit must not disconnect another screen-sharing user
+        send([appleRFB ? 0x81 : 1]) // Always shared, request the extension only with .889.
         let w = uint(2), h = uint(2)
         _ = receive(16)
-        _ = receive(uint(4))
+        // The length already includes the extension: reserved(2), flags(4),
+        // MSB-first command bitmap(16), then the name. Command 23 is bit 0 of byte 2.
+        let payload = receive(uint(4))
+        supportsAppleScroll = appleRFB && payload.count >= 22 && payload[0] == 0 &&
+            payload[1] == 0 && (payload[8] & 1) != 0
         resize(w, h)
         send([0,0,0,0,32,24,0,1,0,255,0,255,0,255,16,8,0,0,0,0])
         send([2,0,0,4] + long(0) + long(-223) + long(-224) + long(0xc0a1e5ce))
@@ -975,6 +988,7 @@ private final class Screen {
             var header: [String: Any] = ["type": "ready", "edge": edge, "locked": locked, "utf8": desktopV2]
             if desktopV2 { header["consoleUUID"] = initialUUID }
             if desktopV3 { layout.describe(activeID, in: &header) }
+            if supportsAppleScroll { header["preciseScroll"] = true }
             emit(header)
         }
         observeConsole()
@@ -1065,7 +1079,7 @@ private final class Screen {
     private func point(_ target: Pointer, wheel: Int, horizontal: Bool) {
         // AppleVNCServer ignores positioning on wheel pulses and treats
         // buttons 6/7 as ordinary pointer input, not horizontal scrolling.
-        let base = target.bytes
+        let base = target.bytes(appleRFB: appleRFB)
         let scrolling = wheel != 0 || horizontal
         var bytes = scrolling && target == lastPointer ? [] : base
         if wheel != 0 {
@@ -1083,9 +1097,31 @@ private final class Screen {
         lastPointer = target
     }
 
+    private func scroll(_ target: Pointer, dx: Int, dy: Int) {
+        // Apple EventMessage2, scroll subtype. Quartz encodes horizontal
+        // before vertical, positive left/up. A continuous event carries all
+        // three representations of the same displacement, including sub-line motion.
+        func lines(_ pixels: Int) -> Int {
+            pixels == 0 ? 0 : pixels.signum() * max(1, abs(pixels) / 10)
+        }
+        let x = -dx, y = -dy
+        var bytes = target == lastPointer ? [] : target.bytes(appleRFB: appleRFB)
+        bytes.reserveCapacity(bytes.count + 58)
+        bytes += [0x17, 0, 0, 54, 0, 0, 0, 11]
+        bytes += word(lines(x)) + word(lines(y)) + word(0)
+        bytes += long(x * 65536 / 10) + long(y * 65536 / 10) + long(0)
+        bytes += long(x) + long(y) + long(0)
+        bytes += long(0) + long(0) + long(0) // no synthetic phase, count or momentum
+        bytes += long(2) + word(target.x) + word(target.y)
+        send(bytes)
+        lastPointer = target
+    }
+
     private func release() {
         for k in Array(keys) { key(k, down: false) }
-        if let p = lastPointer, p.buttons != 0 { send(Pointer(x: p.x, y: p.y, buttons: 0).bytes) }
+        if let p = lastPointer, p.buttons != 0 {
+            send(Pointer(x: p.x, y: p.y, buttons: 0).bytes(appleRFB: appleRFB))
+        }
         lastPointer = nil
         cancelPaste()
     }
@@ -1308,16 +1344,28 @@ private final class Screen {
             guard current, !paused, fullDeadline == nil, width > 0, pendingPaste == nil else { ack(serial, false, rejection(current: current)); return }
             activity += 1
             switch input["kind"] as? String {
-            case "pointer":
-                let x = input["x"] as? Double ?? 0, y = input["y"] as? Double ?? 0
+            case "pointer", "scroll":
+                guard let x = input["x"] as? Double, (0...1).contains(x),
+                      let y = input["y"] as? Double, (0...1).contains(y),
+                      let buttons = input["buttons"] as? Int, (0...7).contains(buttons)
+                else { ack(serial, false, .invalid); return }
                 let view = layout.viewport(activeID)
                 let target = Pointer(
-                    x: view.x + Int((min(1, max(0,x)) * Double(view.w - 1)).rounded()),
-                    y: view.y + Int((min(1, max(0,y)) * Double(view.h - 1)).rounded()),
-                    buttons: (input["buttons"] as? Int ?? 0) & 7
+                    x: view.x + Int((x * Double(view.w - 1)).rounded()),
+                    y: view.y + Int((y * Double(view.h - 1)).rounded()),
+                    buttons: buttons
                 )
-                point(target, wheel: input["wheel"] as? Int ?? 0,
-                      horizontal: (input["wheelX"] as? Int ?? 0) != 0)
+                if input["kind"] as? String == "scroll" {
+                    guard supportsAppleScroll,
+                          let dx = input["dx"] as? Int, (-480...480).contains(dx),
+                          let dy = input["dy"] as? Int, (-480...480).contains(dy),
+                          dx != 0 || dy != 0
+                    else { ack(serial, false, .invalid); return }
+                    scroll(target, dx: dx, dy: dy)
+                } else {
+                    point(target, wheel: input["wheel"] as? Int ?? 0,
+                          horizontal: (input["wheelX"] as? Int ?? 0) != 0)
+                }
             case "key":
                 guard let symbol = input["keysym"] as? Int else { ack(serial, false); return }
                 let down = input["down"] as? Bool == true

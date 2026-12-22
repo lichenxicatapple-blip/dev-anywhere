@@ -2,7 +2,7 @@ import { z } from "zod";
 import { IdSchema } from "./id.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
 
-export const REMOTE_DESKTOP_VERSIONS = [1, 2, 3, 4] as const;
+export const REMOTE_DESKTOP_VERSIONS = [1, 2, 3, 4, 5] as const;
 export type DesktopVersion = (typeof REMOTE_DESKTOP_VERSIONS)[number];
 
 // A v1 request has no advertisement. Only send extensions after the current
@@ -65,17 +65,25 @@ const wheelDelta = z
   .min(-24)
   .max(24)
   .refine((n) => n !== 0);
+// The v5 wire unit is always a signed CSS pixel. Only the viewer knows the
+// browser's deltaMode. Legacy pointer.wheel remains a count of RFB pulses.
+export const DESKTOP_SCROLL_LIMIT = 480;
+const pixelDelta = z.number().int().min(-DESKTOP_SCROLL_LIMIT).max(DESKTOP_SCROLL_LIMIT);
+const pointerPosition = {
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1),
+  buttons: z.number().int().min(0).max(7),
+};
 const input = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("key"), keysym: symbol, down: z.boolean() }),
   z.strictObject({ kind: z.literal("shortcut"), keys: z.array(symbol).min(1).max(5) }),
   z.strictObject({
     kind: z.literal("pointer"),
-    x: z.number().min(0).max(1),
-    y: z.number().min(0).max(1),
-    buttons: z.number().int().min(0).max(7),
+    ...pointerPosition,
     wheel: wheelDelta.optional(),
     wheelX: wheelDelta.optional(),
   }),
+  z.strictObject({ kind: z.literal("scroll"), ...pointerPosition, dx: pixelDelta, dy: pixelDelta }),
   z.strictObject({ kind: z.literal("release") }),
   z.strictObject({
     kind: z.literal("text"),
@@ -96,6 +104,8 @@ function validInput({
   input: z.infer<typeof input>;
   displayGeneration?: number;
 }) {
+  if (data.kind === "scroll")
+    return displayGeneration !== undefined && (data.dx !== 0 || data.dy !== 0);
   if (data.kind !== "text") return true;
   if (displayGeneration === undefined) return data.syncId === undefined;
   return data.clipboard
@@ -276,15 +286,18 @@ export const RemoteDesktopResultSchema = z.discriminatedUnion("kind", [
       "unsupported_server",
     ]),
   }),
-  z.strictObject({
-    kind: z.literal("authorized"),
-    desktopVersion: z.union([z.literal(3), z.literal(4)]).optional(),
-    ...lease,
-    ...grant,
-    utf8: z.boolean(),
-    resumable: z.boolean(),
-    display: grantedDisplay.optional(),
-  }),
+  z
+    .strictObject({
+      kind: z.literal("authorized"),
+      desktopVersion: z.literal([3, 4, 5]).optional(),
+      preciseScroll: z.literal(true).optional(),
+      ...lease,
+      ...grant,
+      utf8: z.boolean(),
+      resumable: z.boolean(),
+      display: grantedDisplay.optional(),
+    })
+    .refine((g) => !g.preciseScroll || (g.desktopVersion === 5 && !!g.display)),
   z.strictObject({ kind: z.literal("relay"), streamId: IdSchema, ticket: IdSchema }),
   z.strictObject({ kind: z.literal("ok") }),
 ]);
@@ -334,6 +347,14 @@ export function usesDesktopV4Input(data: RemoteDesktopInput) {
     data.kind === "pointer" &&
     (data.wheelX !== undefined || (data.wheel !== undefined && Math.abs(data.wheel) > 1))
   );
+}
+export function supportsDesktopInput(
+  input: RemoteDesktopInput,
+  version: DesktopVersion,
+  preciseScroll?: boolean,
+) {
+  if (input.kind === "scroll") return version >= 5 && preciseScroll === true;
+  return version >= 4 || !usesDesktopV4Input(input);
 }
 export type RemoteDesktopDirectInput = z.infer<typeof RemoteDesktopDirectInputSchema>;
 export type RemoteDesktopInputAck = z.infer<typeof RemoteDesktopInputAckSchema>;

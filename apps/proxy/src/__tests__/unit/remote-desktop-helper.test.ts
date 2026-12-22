@@ -265,7 +265,7 @@ describe("desktop tool initialization", () => {
     adapter.dispose();
   });
 
-  it.skipIf(platform.value === "win32").each([1, 2, 3] as const)(
+  it.skipIf(platform.value === "win32").each([1, 2, 3, 4, 5] as const)(
     "uses one private v%s socket for ARD, commands and media and retires its GUI label",
     async (version) => {
       const adapter = new MacOsScreenSharingAdapter();
@@ -325,6 +325,7 @@ describe("desktop tool initialization", () => {
           expect.stringMatching(/[a-f0-9]{64}$/u),
           ...(version >= 2 ? ["--desktop-v2"] : []),
           ...(version >= 3 ? ["--desktop-v3"] : []),
+          ...(version >= 5 ? ["--desktop-v5"] : []),
           "--bootstrap",
           file,
         ]);
@@ -354,12 +355,14 @@ describe("desktop tool initialization", () => {
           locked: true,
           edge: 0,
           utf8: true,
+          preciseScroll: true,
           displays: [],
           activeDisplayId: "all",
           sourceWidth: 1280,
           sourceHeight: 720,
         });
         const capture = await result;
+        expect(capture.preciseScroll).toBe(version === 5);
         expect(bootout).not.toHaveBeenCalled();
         capture.capture(true);
         expect(JSON.parse(await line())).toMatchObject({ type: "capture", generation: 1, edge: 0 });
@@ -427,7 +430,7 @@ describe("desktop tool initialization", () => {
     expect(native.execute.mock.calls[2]![1]).toEqual(["--version"]);
     adapter.dispose();
   });
-  it.each([2, 3] as const)(
+  it.each([2, 3, 5] as const)(
     "isolates v%s capture and clipboard records across helper lock edges",
     async (version) => {
       const proc = Object.assign(new EventEmitter(), {
@@ -466,7 +469,7 @@ describe("desktop tool initialization", () => {
             locked: false,
             utf8: true,
             consoleUUID: "same-console",
-            ...(version === 3
+            ...(version >= 3
               ? { displays: [], activeDisplayId: "all", sourceWidth: 1280, sourceHeight: 800 }
               : {}),
           });
@@ -481,10 +484,13 @@ describe("desktop tool initialization", () => {
           new AbortController().signal,
           version,
         );
-        expect(native.spawn.mock.calls[0]?.[1]).toEqual(
-          version === 3 ? ["--desktop-v2", "--desktop-v3"] : ["--desktop-v2"],
-        );
-        expect(capture.layout?.activeDisplayId).toBe(version === 3 ? "all" : undefined);
+        expect(native.spawn.mock.calls[0]?.[1]).toEqual([
+          "--desktop-v2",
+          ...(version >= 3 ? ["--desktop-v3"] : []),
+          ...(version === 5 ? ["--desktop-v5"] : []),
+        ]);
+        expect(capture.preciseScroll).toBe(false);
+        expect(capture.layout?.activeDisplayId).toBe(version >= 3 ? "all" : undefined);
         expect(capture).toMatchObject({ locked: false, utf8: true });
         capture.capture(true, {
           maxHeight: 1440,
@@ -566,7 +572,7 @@ describe("desktop tool initialization", () => {
         });
         record({ ...frame, generation: 4 }, Buffer.from([0, 0, 1, 101]));
         expect(packet).toHaveBeenCalledOnce();
-        if (version === 3) {
+        if (version >= 3) {
           const displays = [
             { id: "42", label: "显示器 1", primary: true, width: 640, height: 800 },
             { id: "7", label: "显示器 2", primary: false, width: 640, height: 800 },
@@ -595,7 +601,7 @@ describe("desktop tool initialization", () => {
                 : capture.clipboardSync!(null);
             const { serial } = JSON.parse(proc.stdin.read().toString());
             record({ type: "ack", serial, ok: false, reason, op: "untrusted" });
-            if (version === 3 && op === "input") await expect(writing).rejects.toThrow("busy");
+            if (version >= 3 && op === "input") await expect(writing).rejects.toThrow("busy");
             else await expect(writing).resolves.toBe(false);
           };
           await reject("deadline", "input");

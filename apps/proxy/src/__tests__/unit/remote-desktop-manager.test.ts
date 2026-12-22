@@ -39,9 +39,10 @@ function channel(open = true) {
 }
 const auth = { kind: "auth", quality: "auto", username: "user", password: "sample" } as const;
 const grants: RemoteDesktopManager[] = [];
-function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2: boolean | 3 | 4 = false) {
+function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2: boolean | 3 | 4 | 5 = false) {
   let hooks: DesktopCallbacks;
   const capture = {
+    preciseScroll: false,
     capture: vi.fn(),
     layout: undefined as DesktopLayout | undefined,
     selectDisplay: vi.fn(async (_id: string) => true),
@@ -87,9 +88,7 @@ function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2: boolean | 3 | 
       type: "remote_desktop_command",
       ...identity(id),
       requestId,
-      ...(v2
-        ? { desktopVersion: v2 === 4 ? (4 as const) : v2 === 3 ? (3 as const) : (2 as const) }
-        : {}),
+      ...(v2 ? { desktopVersion: v2 === true ? (2 as const) : v2 } : {}),
       action: { ...action },
     });
     return () => sent.find((m) => m.type === "remote_desktop_result" && m.requestId === requestId);
@@ -1058,6 +1057,63 @@ describe("desktop authority and capture lifetime", () => {
     f.manager.dispose();
     expect(data.close).toHaveBeenCalledOnce();
   });
+  it.each([
+    [false, true],
+    [true, true],
+    [3, true],
+    [4, true],
+    [5, false],
+    [5, true],
+  ] as const)(
+    "checks native precision on both relay and direct input (version %s, native %s)",
+    async (version, native) => {
+      const f = fixture({}, version);
+      f.capture.preciseScroll = native;
+      const g = await f.login();
+      const enabled = version === 5 && native;
+      if (enabled) expect(g.preciseScroll).toBe(true);
+      else expect(g).not.toHaveProperty("preciseScroll");
+      const channel = g.leaseId + (version ? ".1" : "");
+      f.attach(channel);
+      await vi.advanceTimersByTimeAsync(0);
+      keyframe(f);
+      if (version)
+        expect(
+          await f.send({
+            kind: "display_ack",
+            leaseId: g.leaseId,
+            source: "p2p",
+            sequence: 2,
+            displayGeneration: 1,
+          }),
+        ).toEqual({ kind: "ok" });
+      const input = { kind: "scroll", x: 0.4, y: 0.7, buttons: 0, dx: -3, dy: 480 } as const;
+      const event = { grantEpoch: g.grantEpoch, displayGeneration: 1, inputSeq: 1, input };
+      const direct = f.attach(channel, "a", true);
+      direct.events.emit("message", JSON.stringify(event));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(JSON.parse(direct.data.sendMessage.mock.calls.at(-1)![0])).toMatchObject(
+        enabled ? { success: true } : { success: false, code: "protocol" },
+      );
+      // A direct ACK can be lost. The same sequence on Relay must not scroll twice.
+      expect(await f.send({ kind: "input", leaseId: g.leaseId, ...event })).toEqual(
+        enabled ? { kind: "ok" } : { kind: "error", code: "protocol" },
+      );
+      expect(f.capture.input.mock.calls.filter(([e]) => e.kind === "scroll")).toEqual(
+        enabled ? [[input]] : [],
+      );
+      if (version === 5 && !native)
+        expect(
+          await f.send({
+            kind: "input",
+            leaseId: g.leaseId,
+            ...event,
+            inputSeq: 2,
+            input: { kind: "pointer", x: 0, y: 0, buttons: 0, wheel: -24 },
+          }),
+        ).toEqual({ kind: "ok" });
+    },
+  );
   it("accepts multi-step and horizontal wheel only on v4 and omits bogus control-lost on close", async () => {
     const f3 = fixture({}, 3);
     const g3 = await f3.login();

@@ -1448,8 +1448,8 @@ export class RelayClient {
         ("quality" in action && action.quality === "balanced")) &&
         !this.desktopVersions.some((v) => v >= 3)) ||
       (action.kind === "input" &&
-        usesDesktopV4Input(action.input) &&
-        !this.desktopVersions.some((v) => v >= 4)) ||
+        ((usesDesktopV4Input(action.input) && !this.desktopVersions.some((v) => v >= 4)) ||
+          (action.input.kind === "scroll" && !this.desktopVersions.includes(5)))) ||
       ("displayGeneration" in action &&
         action.displayGeneration !== undefined &&
         !this.desktopVersions.some((v) => v >= 2))

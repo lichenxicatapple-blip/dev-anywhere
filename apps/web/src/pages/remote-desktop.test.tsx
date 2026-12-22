@@ -27,6 +27,8 @@ const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = 
     v2: false,
     v3: false,
     v4: false,
+    v5: false,
+    precise: false,
     multi: false,
     mobile: false,
     landscape: false,
@@ -178,7 +180,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   flags.unicodeInput = "ready";
   localStorage.removeItem(preference);
-  flags.v2 = flags.v3 = flags.v4 = flags.multi = false;
+  flags.v2 = flags.v3 = flags.v4 = flags.v5 = flags.precise = flags.multi = false;
   flags.mobile = false;
   flags.landscape = false;
   flags.utf8 = true;
@@ -194,12 +196,15 @@ beforeEach(() => {
         grantEpoch: action.kind === "foreground" ? 3 : 1,
         utf8: flags.utf8,
         resumable: flags.resumable,
-        ...(flags.v4
-          ? { desktopVersion: 4 as const }
-          : flags.v3
-            ? { desktopVersion: 3 as const }
-            : {}),
-        ...(flags.v2 || flags.v3 || flags.v4
+        ...(flags.precise ? { preciseScroll: true as const } : {}),
+        ...(flags.v5
+          ? { desktopVersion: 5 as const }
+          : flags.v4
+            ? { desktopVersion: 4 as const }
+            : flags.v3
+              ? { desktopVersion: 3 as const }
+              : {}),
+        ...(flags.v2 || flags.v3 || flags.v4 || flags.v5
           ? {
               display: {
                 displayGeneration:
@@ -1566,31 +1571,52 @@ describe("remote desktop page", () => {
     expect(commands.some((a) => a.kind === "pause")).toBe(false);
     expect(inputs().filter((i) => i.kind === "text")).toHaveLength(0);
   });
-  it.each([false, true])(
-    "keeps two-finger travel before the scroll threshold (pinch=%s)",
-    async (pinch) => {
-      flags.v4 = flags.mobile = true;
+  it.each([
+    [4, false, false],
+    [4, false, true],
+    [5, false, false],
+    [5, true, false],
+    [5, true, true],
+  ] as const)(
+    "keeps both axes of two-finger travel before the scroll threshold (v%i, precise=%s, pinch=%s)",
+    async (version, precise, pinch) => {
+      flags.v4 = version === 4;
+      flags.v5 = version === 5;
+      flags.precise = precise;
+      flags.mobile = true;
       await login();
       const surface = slot("gesture-surface");
-      const touches = (y: number, distance = 80) => ({
+      const touches = (y: number, x = 150, distance = 80) => ({
         touches: [
-          { clientX: 150 - distance / 2, clientY: y },
-          { clientX: 150 + distance / 2, clientY: y },
+          { clientX: x - distance / 2, clientY: y },
+          { clientX: x + distance / 2, clientY: y },
         ],
       });
       fireEvent.touchStart(surface, touches(100));
-      fireEvent.touchMove(surface, touches(112));
+      fireEvent.touchMove(surface, touches(112, 144));
       expect(inputs()).toHaveLength(0);
-      fireEvent.touchMove(surface, touches(128, pinch ? 120 : 80));
+      fireEvent.touchMove(surface, touches(128, 130, pinch ? 120 : 80));
       fireEvent.touchEnd(surface, { touches: [] });
       expect(inputs()).toEqual(
-        pinch ? [] : [expect.objectContaining({ kind: "pointer", wheel: 2 })],
+        pinch
+          ? []
+          : [
+              expect.objectContaining(
+                precise ? { kind: "scroll", dx: -20, dy: 28 } : { kind: "pointer", wheel: 2 },
+              ),
+            ],
       );
     },
   );
-  describe("desktop wheel delivery", () => {
+  describe.each([
+    [4, false],
+    [5, false],
+    [5, true],
+  ] as const)("desktop wheel delivery (v%i, precise=%s)", (version, precise) => {
     beforeEach(async () => {
-      flags.v4 = true;
+      flags.v4 = version === 4;
+      flags.v5 = version === 5;
+      flags.precise = precise;
       await login();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
       vi.spyOn(slot("canvas"), "getBoundingClientRect").mockReturnValue(
@@ -1611,7 +1637,7 @@ describe("remote desktop page", () => {
       attachInput(channel as unknown as RTCDataChannel);
       return channel;
     }
-    it("reads the browser's units first and puts only v4 fields on the wire", () => {
+    it("reads the browser's units first and sends only the granted wire format", () => {
       let modeRead = false;
       const event = new WheelEvent("wheel", { cancelable: true, clientX: 420, clientY: 230 });
       Object.defineProperties(event, {
@@ -1626,9 +1652,27 @@ describe("remote desktop page", () => {
       });
       expect(fireEvent(slot("canvas"), event)).toBe(false);
       expect(inputs()).toEqual([
-        { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 4, wheelX: -4 },
+        precise
+          ? { kind: "scroll", x: 0.5, y: 0.5, buttons: 0, dx: -96, dy: 96 }
+          : { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 4, wheelX: -4 },
       ]);
     });
+    it.each([
+      [2, 4],
+      [4, 2],
+    ] as const)(
+      "keeps DOM button %i in standard RFB order (%i) before the native boundary",
+      (buttons, mask) => {
+        wheel(28, buttons);
+        const position = { x: 0.5, y: 0.5, buttons: mask };
+        expect(inputs()).toEqual([
+          { kind: "pointer", ...position },
+          precise
+            ? { kind: "scroll", ...position, dx: 0, dy: 28 }
+            : { kind: "pointer", ...position, wheel: 2 },
+        ]);
+      },
+    );
     it.each(["display", "control"] as const)(
       "clears the queued tail on a %s change",
       async (kind) => {
@@ -1639,8 +1683,10 @@ describe("remote desktop page", () => {
         await act(async () => {
           await vi.advanceTimersByTimeAsync(100);
         });
-        expect(inputs().filter((i) => i.kind === "pointer")).toEqual([
-          { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 24 },
+        expect(inputs().filter((i) => i.kind === "pointer" || i.kind === "scroll")).toEqual([
+          precise
+            ? { kind: "scroll", x: 0.5, y: 0.5, buttons: 0, dx: 0, dy: 480 }
+            : { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 24 },
         ]);
       },
     );
@@ -1692,6 +1738,9 @@ describe("remote desktop page", () => {
           if (ms < 850) channel.dispatchEvent(new Event("close"));
         });
         const direct = channel.send.mock.calls.map(([data]) => JSON.parse(data));
+        expect(direct[1].input).toMatchObject(
+          precise ? { kind: "scroll", dx: 0, dy: 28 } : { kind: "pointer", wheel: 2 },
+        );
         const relayed = commands.filter((a) => a.kind === "input");
         expect(relayed.map((a) => a.inputSeq)).toEqual(
           ms === 100 ? [1, 2, 3, 4, 5, 6] : [1, 3, 5, 6],

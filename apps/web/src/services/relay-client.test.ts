@@ -203,6 +203,31 @@ describe("RelayClient request handling", () => {
       result: { kind: "ok" },
     });
     expect(await pending).toEqual({ kind: "ok" });
+    const scroll = {
+      kind: "input",
+      leaseId: "one",
+      grantEpoch: 1,
+      inputSeq: 1,
+      displayGeneration: 1,
+      input: { kind: "scroll", buttons: 0, x: 0.3, y: 1, dx: -2, dy: 47 },
+    } as const;
+    advertise([1, 2, 3, 4]);
+    const before = ws.sent.length;
+    expect(await relay.requestDesktop(scope, scroll)).toMatchObject({ code: "unsupported" });
+    expect(ws.sent).toHaveLength(before);
+    advertise([1, 2, 3, 4, 5, 6]);
+    const sent = relay.requestDesktop(scope, scroll);
+    expect(JSON.parse(String(ws.sent.at(-1)))).toMatchObject({
+      action: scroll,
+      remoteDesktopVersions: [1, 2, 3, 4, 5],
+    });
+    ws.emit({
+      type: "remote_desktop_response",
+      requestId: sentRequestId(ws, before),
+      scope,
+      result: { kind: "ok" },
+    });
+    expect(await sent).toEqual({ kind: "ok" });
   });
 
   it("registers a device descriptor for client management", () => {
