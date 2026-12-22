@@ -29,6 +29,7 @@ import {
   X,
   ZoomOut,
 } from "lucide-react";
+import { toast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useVisualViewportInsets } from "@/hooks/use-visual-viewport";
@@ -43,6 +44,7 @@ import { desktopKeysym, useDesktopSurface } from "./use-desktop-surface";
 import {
   DESKTOP_SHORTCUTS,
   QUALITY_OPTIONS,
+  DesktopClipboardSwitch,
   type DesktopShortcutAction,
 } from "./remote-desktop-toolbar";
 import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
@@ -87,7 +89,6 @@ interface RemoteDesktopMobileStageProps {
   onRetryConnection: () => void;
   onDisconnect: () => void;
   onShortcutFeedback: (shortcut: DesktopShortcutAction) => void;
-  onTextFeedback: () => void;
 }
 
 interface ViewTransform {
@@ -122,7 +123,6 @@ export const RemoteDesktopMobileStage = forwardRef<
     onRetryConnection,
     onDisconnect,
     onShortcutFeedback,
-    onTextFeedback,
   },
   ref,
 ) {
@@ -159,7 +159,6 @@ export const RemoteDesktopMobileStage = forwardRef<
     client,
     canControl,
     onShortcutFeedback,
-    onTextFeedback,
   );
   const showCursor = useCallback(() => {
     const el = cursorElement.current,
@@ -593,7 +592,12 @@ export const RemoteDesktopMobileStage = forwardRef<
     }
   }, []);
 
-  const compositionEcho = useRef<{ text: string; until: number } | null>(null);
+  const compositionEcho = useRef<string | null>(null);
+  useEffect(() => {
+    composingRef.current = false;
+    compositionEcho.current = null;
+    resetKeyboardProxy();
+  }, [canControl, session.locked, resetKeyboardProxy]);
   function sendSpecialMobileKey(key: string) {
     const symbol = desktopKeysym(key);
     if (symbol === undefined) return;
@@ -614,11 +618,15 @@ export const RemoteDesktopMobileStage = forwardRef<
       desktopKeysym(text) !== undefined
     )
       sendSpecialMobileKey(text);
-    else void client.text(text);
+    else client.commitText(text);
   }
   function handleProxyInput(event: ReactFormEvent<HTMLTextAreaElement>) {
     const native = event.nativeEvent as InputEvent;
     if (composingRef.current || native.isComposing) return;
+    if (native.inputType === "insertFromPaste") {
+      resetKeyboardProxy();
+      return;
+    }
     const raw = event.currentTarget.value;
     const inserted = raw.startsWith(KEYBOARD_PROXY_SENTINEL)
       ? raw.slice(KEYBOARD_PROXY_SENTINEL.length)
@@ -628,12 +636,7 @@ export const RemoteDesktopMobileStage = forwardRef<
     resetKeyboardProxy();
     // Safari and Gboard can emit a final input after compositionend. Consume
     // only that one event. New composition/key/paste starts a new edit.
-    if (
-      echo &&
-      performance.now() <= echo.until &&
-      (echo.text === inserted || echo.text === native.data)
-    )
-      return;
+    if (echo && (echo === inserted || echo === native.data)) return;
     if (raw.length === 0 || inserted === "\n" || inserted === "\r") {
       if (Date.now() - lastHandledKeyTsRef.current > 40)
         sendSpecialMobileKey(raw.length ? "Enter" : "Backspace");
@@ -643,7 +646,7 @@ export const RemoteDesktopMobileStage = forwardRef<
     if (!composingRef.current) return;
     composingRef.current = false;
     if (data) {
-      compositionEcho.current = { text: data, until: performance.now() + 80 };
+      compositionEcho.current = data;
       sendDirectTextToDesktop(data);
     }
     resetKeyboardProxy();
@@ -651,12 +654,27 @@ export const RemoteDesktopMobileStage = forwardRef<
   function handleProxyPaste(event: ReactClipboardEvent<HTMLTextAreaElement>) {
     event.preventDefault();
     compositionEcho.current = null;
-    const text = event.clipboardData.getData("text/plain");
-    if (text) void client.text(text, true);
+    if (!composingRef.current) {
+      if (client.acceptsLocalPaste) client.paste(event.clipboardData.getData("text/plain"));
+      else if (
+        canControl &&
+        !session.locked &&
+        session.supportsClipboardSync &&
+        !session.clipboardSync
+      )
+        toast.info("请先开启剪贴板同步", { id: "remote-desktop-clipboard-sync", duration: 1800 });
+    }
     resetKeyboardProxy();
   }
   function handleProxyKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
-    if (composingRef.current || event.nativeEvent.isComposing) return;
+    if (
+      composingRef.current ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229 ||
+      event.key === "Dead" ||
+      event.getModifierState("AltGraph")
+    )
+      return;
     if (event.key !== "Unidentified") compositionEcho.current = null;
     if (
       [
@@ -688,6 +706,9 @@ export const RemoteDesktopMobileStage = forwardRef<
 
   function closeMobileKeyboard() {
     composingRef.current = false;
+    compositionEcho.current = null;
+    resetKeyboardProxy();
+    client.release();
     setKeyboardOpen(false);
     setStickyCmd(false);
     setStickyCtrl(false);
@@ -1160,6 +1181,7 @@ export const RemoteDesktopMobileStage = forwardRef<
                     })}
                   </div>
                 </fieldset>
+                <DesktopClipboardSwitch session={session} mobile />
 
                 <button
                   type="button"

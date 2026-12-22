@@ -3,7 +3,6 @@ import {
   useRef,
   useState,
   forwardRef,
-  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { AlertTriangle, Eye, Keyboard, RefreshCw } from "lucide-react";
@@ -11,7 +10,8 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
-import { desktopKeysym, useDesktopSurface } from "./use-desktop-surface";
+import { focusDesktopKeyboard, RemoteDesktopKeyboard } from "./remote-desktop-keyboard";
+import { useDesktopSurface } from "./use-desktop-surface";
 import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
 import { RemoteDesktopFullscreenBar, type DesktopShortcutAction } from "./remote-desktop-toolbar";
 
@@ -21,8 +21,7 @@ function rfbButtons(buttons: number) {
 
 export interface RemoteDesktopStageHandle {
   sendShortcut: (shortcut: DesktopShortcutAction) => void;
-  sendText: (text: string) => void;
-  focusCanvas: () => void;
+  focusKeyboard: () => void;
 }
 
 interface RemoteDesktopStageProps {
@@ -37,7 +36,6 @@ interface RemoteDesktopStageProps {
   onScaleModeToggle: () => void;
   onExitFullscreen: () => void;
   onShortcutFeedback: (shortcut: DesktopShortcutAction) => void;
-  onTextFeedback: () => void;
 }
 
 export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDesktopStageProps>(
@@ -54,13 +52,12 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
       onScaleModeToggle,
       onExitFullscreen,
       onShortcutFeedback,
-      onTextFeedback,
     },
     ref,
   ) {
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const { width: DESKTOP_LOGICAL_WIDTH, height: DESKTOP_LOGICAL_HEIGHT } = session.resolution;
-    const pressed = useRef(new Map<string, number>());
+    const keyboardRef = useRef<HTMLTextAreaElement>(null);
     const [focused, setFocused] = useState(false);
     const [fullscreenBarHovered, setFullscreenBarHovered] = useState(false);
     const [fullscreenBarPinned, setFullscreenBarPinned] = useState(false);
@@ -87,18 +84,19 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
       return () => window.clearTimeout(timer);
     }, [fullscreen]);
 
-    const { pointer, triggerShortcut, injectText, release } = useDesktopSurface(
+    const { pointer, triggerShortcut, release } = useDesktopSurface(
       ref,
       canvasRef,
       client,
       canControl,
       onShortcutFeedback,
-      onTextFeedback,
+      keyboardRef,
     );
     function sendPointer(event: ReactPointerEvent<HTMLCanvasElement>, move = false) {
       if (!canControl) return;
       if (event.type === "pointerdown") {
-        event.currentTarget.focus({ preventScroll: true });
+        event.preventDefault();
+        focusDesktopKeyboard(keyboardRef.current, event.clientX, event.clientY);
         event.currentTarget.setPointerCapture?.(event.pointerId);
       }
       const rect = event.currentTarget.getBoundingClientRect();
@@ -128,40 +126,11 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
             event.deltaY > 0 ? 1 : -1,
           );
       };
-      const clear = () => pressed.current.clear();
-      window.addEventListener("blur", clear);
       canvas.addEventListener("wheel", wheel, { passive: false });
       return () => {
-        clear();
-        window.removeEventListener("blur", clear);
         canvas.removeEventListener("wheel", wheel);
       };
     }, [canControl, pointer]);
-    function handleKey(event: ReactKeyboardEvent<HTMLCanvasElement>, down: boolean) {
-      if (!canControl || event.nativeEvent.isComposing) return;
-      const id = event.code || event.key;
-      if (fullscreen && event.key === "Escape" && down) {
-        event.preventDefault();
-        onExitFullscreen();
-        return;
-      }
-      const keysym = pressed.current.get(id) ?? (down ? desktopKeysym(event.key) : undefined);
-      if (keysym === undefined) {
-        if (down && [...event.key].length === 1) void client.text(event.key);
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      if (down) pressed.current.set(id, keysym);
-      else pressed.current.delete(id);
-      void client.send({ kind: "key", keysym, down });
-      // macOS sometimes suppresses keyup for a key held during Command.
-      if (!down && event.key === "Meta" && pressed.current.size) {
-        pressed.current.clear();
-        release();
-      }
-    }
-
     function openFullscreenBar() {
       if (hideTimerRef.current !== null) {
         window.clearTimeout(hideTimerRef.current);
@@ -199,6 +168,16 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
         data-scale-mode={session.scaleMode}
         data-control-mode={session.controlMode}
       >
+        {canControl && (
+          <RemoteDesktopKeyboard
+            keyboardRef={keyboardRef}
+            client={client}
+            fullscreen={fullscreen}
+            onExitFullscreen={onExitFullscreen}
+            onFocusChange={setFocused}
+            release={release}
+          />
+        )}
         {/* Fullscreen top-center hover hotzone — intentionally centered and narrow so macOS top-left Apple menu and top-right status icons are never obstructed */}
         {fullscreen ? (
           <div
@@ -226,7 +205,6 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
                 onPinnedChange={setFullscreenBarPinned}
                 onPopoverOpenChange={setFullscreenPopoverOpen}
                 onSendShortcut={triggerShortcut}
-                onSendText={injectText}
                 onQualityChange={onQualityChange}
                 onScaleModeToggle={onScaleModeToggle}
                 onExitFullscreen={onExitFullscreen}
@@ -291,27 +269,12 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
           >
             <canvas
               ref={canvasRef}
-              tabIndex={canControl ? 0 : -1}
               aria-label={`${proxyName} 远程桌面画面`}
               data-slot="remote-desktop-canvas"
-              onFocus={() => setFocused(true)}
-              onBlur={() => {
-                pressed.current.clear();
-                setFocused(false);
-                release();
-              }}
               onPointerMove={(event) => sendPointer(event, true)}
               onPointerDown={(event) => sendPointer(event)}
               onPointerUp={(event) => sendPointer(event)}
               onPointerCancel={release}
-              onKeyDown={(event) => handleKey(event, true)}
-              onKeyUp={(event) => handleKey(event, false)}
-              onPaste={(event) => {
-                if (canControl) {
-                  event.preventDefault();
-                  injectText(event.clipboardData.getData("text/plain"));
-                }
-              }}
               onContextMenu={(event) => {
                 if (canControl) event.preventDefault();
               }}

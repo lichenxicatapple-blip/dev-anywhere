@@ -63,7 +63,10 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     capture: vi.fn(),
     resync: vi.fn(),
     pause: vi.fn(),
-    input: vi.fn(async () => true),
+    unicodeInput: "ready" as const,
+    typeUnicode: vi.fn(async (_text: string, valid: () => boolean) => valid()),
+    clipboardSync: vi.fn(async () => true),
+    input: vi.fn(async (_input: { kind: string }) => true),
     close: vi.fn(),
   };
   async function connect(path: string, secure = true, headers = {}) {
@@ -84,7 +87,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         protocolVersion: 5,
         proxyId,
         proxyVersion: "0.19.5",
-        remoteDesktopVersions: supported ? [1] : undefined,
+        remoteDesktopVersions: supported ? [1, 2] : undefined,
       }),
     );
     const { connectionId } = await registered;
@@ -99,7 +102,8 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       },
       url,
       {
-        resumable: false,
+        resumable: true,
+        legacyResumable: false,
         probe: async () => ({ kind: "probe", state: "ready", username: "fixture" }),
         open: async (_, hooks) => {
           events = hooks;
@@ -124,7 +128,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         local.handle(msg);
     });
   }
-  async function client(id: string, secure = true) {
+  async function client(id: string, secure = true, v2 = false) {
     const ws = await connect("/client?token=c", secure);
     const registration = next(ws, "client_register_response");
     ws.send(
@@ -137,7 +141,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         deviceKind: "desktop",
       }),
     );
-    expect((await registration).remoteDesktopVersions).toEqual([1]);
+    expect((await registration).remoteDesktopVersions).toEqual([1, 2]);
     const select = next(ws, "proxy_select_response");
     ws.send(serializeControl({ type: "proxy_select", proxyId }));
     const response = await select;
@@ -150,7 +154,15 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       async request(action: RemoteDesktopAction) {
         const answer = next(ws, "remote_desktop_response");
         const requestId = String(++n);
-        ws.send(serializeControl({ type: "remote_desktop_request", scope, requestId, action }));
+        ws.send(
+          serializeControl({
+            type: "remote_desktop_request",
+            scope,
+            requestId,
+            action,
+            ...(v2 ? { remoteDesktopVersions: [1, 2] } : {}),
+          }),
+        );
         const reply = await answer;
         expect(reply.scope).toEqual(scope);
         expect(reply.requestId).toBe(requestId);
@@ -190,108 +202,280 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await register(false);
     expect(await first.request({ kind: "probe" })).toEqual({ kind: "error", code: "unsupported" });
   });
-  it("streams a large IDR and ordered input on native DataChannels, then reopens Relay from a fresh IDR", async () => {
-    const viewer = await client("native");
-    const grant = await viewer.request(auth);
-    if (grant.kind !== "authorized") throw new Error("missing grant");
-    const { leaseId, grantEpoch } = grant;
-    const { PeerConnection } = await loadFileRtc();
-    const options = { iceServers: [], maxMessageSize: 65536 };
-    const sender = new PeerConnection("desktop-producer", options);
-    const receiver = new PeerConnection("desktop-viewer", options);
-    const life = new AbortController();
-    try {
-      const peer = {
-        scope: viewer.scope,
-        clientId: "native",
-        valid: () => !life.signal.aborted,
-        peerId: "direct",
-      };
-      sender.onDataChannel((dc) => {
-        manager.attach(
-          peer,
-          leaseId,
-          dc.getLabel().startsWith(REMOTE_DESKTOP_INPUT_PREFIX),
-          dc,
-          life.signal,
-          () => {},
-        );
-      });
-      for (const [local, other] of [
-        [sender, receiver],
-        [receiver, sender],
-      ] as const) {
-        local.onGatheringStateChange((state) => {
-          if (state !== "complete" || life.signal.aborted) return;
-          const description = local.localDescription()!;
-          other.setRemoteDescription(description.sdp, description.type);
+  it.each([false, true])(
+    "streams a large IDR and ordered input on native DataChannels, then reopens Relay from a fresh IDR (v2=%s)",
+    async (v2) => {
+      const viewer = await client("native", true, v2);
+      const grant = await viewer.request(auth);
+      if (grant.kind !== "authorized") throw new Error("missing grant");
+      const { leaseId, grantEpoch } = grant;
+      if (v2)
+        expect(grant.display).toEqual({
+          displayGeneration: 1,
+          unicodeInput: "ready",
+          locked: false,
         });
+      else expect(grant.display).toBeUndefined();
+      const channelId = v2 ? leaseId + ".1" : leaseId;
+      const version = v2 ? { displayGeneration: 1 } : {};
+      const { PeerConnection } = await loadFileRtc();
+      const options = { iceServers: [], maxMessageSize: 65536 };
+      const sender = new PeerConnection("desktop-producer", options);
+      const receiver = new PeerConnection("desktop-viewer", options);
+      const life = new AbortController();
+      try {
+        const peer = {
+          scope: viewer.scope,
+          clientId: "native",
+          valid: () => !life.signal.aborted,
+          peerId: "direct",
+        };
+        sender.onDataChannel((dc) => {
+          manager.attach(
+            peer,
+            channelId,
+            dc.getLabel().startsWith(REMOTE_DESKTOP_INPUT_PREFIX),
+            dc,
+            life.signal,
+            () => {},
+          );
+        });
+        for (const [local, other] of [
+          [sender, receiver],
+          [receiver, sender],
+        ] as const) {
+          local.onGatheringStateChange((state) => {
+            if (state !== "complete" || life.signal.aborted) return;
+            const description = local.localDescription()!;
+            other.setRemoteDescription(description.sdp, description.type);
+          });
+        }
+        const media = receiver.createDataChannel(REMOTE_DESKTOP_MEDIA_PREFIX + channelId);
+        const parts: Buffer[] = [];
+        let received = 0;
+        media.onMessage((data) => {
+          if (typeof data === "string") return;
+          const bytes = Buffer.from(data as ArrayBuffer);
+          parts.push(bytes);
+          received += bytes.length;
+          media.sendMessage(`rx:${received}`);
+        });
+        await vi.waitFor(
+          () =>
+            expect(capture.capture).toHaveBeenCalledWith(
+              true,
+              ...(v2 ? [expect.objectContaining({ bitrate: 6_000_000 })] : []),
+            ),
+          { timeout: 4500 },
+        );
+        const large = { ...key, annexB: Buffer.concat([key.annexB, Buffer.alloc(333_333, 23)]) };
+        const expected = Buffer.concat([
+          encodeDevicePreviewH264HttpPacket({ ...config, packetSequence: 1 }),
+          encodeDevicePreviewH264HttpPacket({ ...large, packetSequence: 2 }),
+        ]);
+        events.packet(config);
+        events.packet(large);
+        await vi.waitFor(() => expect(received).toBe(expected.length), { timeout: 3000 });
+        expect(Buffer.concat(parts).equals(expected)).toBe(true);
+        expect(ticket).toBeUndefined();
+        if (v2) {
+          expect(
+            await viewer.request({
+              kind: "display_ack",
+              leaseId,
+              source: "p2p",
+              sequence: 2,
+              displayGeneration: 1,
+            }),
+          ).toEqual({ kind: "ok" });
+          const change = next(viewer.ws, "remote_desktop_event");
+          expect(
+            await viewer.request({
+              kind: "clipboard_sync",
+              enabled: true,
+              leaseId,
+              displayGeneration: 1,
+              grantEpoch,
+              syncId: 7,
+            }),
+          ).toEqual({ kind: "ok" });
+          events.event({ kind: "clipboard_text", text: "模拟复制", syncId: 1 });
+          expect((await change).event).toMatchObject({
+            kind: "clipboard_text",
+            text: "模拟复制",
+            syncId: 7,
+          });
+        }
+        media.sendMessage("ack:2");
+        const input = receiver.createDataChannel(REMOTE_DESKTOP_INPUT_PREFIX + channelId);
+        let reply: unknown;
+        input.onMessage((msg) => {
+          if (typeof msg === "string") reply = JSON.parse(msg);
+        });
+        await vi.waitFor(() => expect(input.isOpen()).toBe(true));
+        const inputEvent = {
+          ...version,
+          inputSeq: 1,
+          grantEpoch,
+          input: { kind: "key" as const, keysym: 0xff09, down: true },
+        };
+        input.sendMessage(JSON.stringify(inputEvent));
+        await vi.waitFor(() =>
+          expect(reply).toMatchObject({ leaseId, grantEpoch, success: true, inputSeq: 1 }),
+        );
+        expect(await viewer.request({ kind: "input", leaseId, ...inputEvent })).toEqual({
+          kind: "ok",
+        });
+        expect(capture.input).toHaveBeenCalledOnce();
+        const access = await viewer.request({
+          kind: "relay",
+          leaseId,
+          failedPeerId: "direct",
+          ...version,
+        });
+        if (access.kind !== "relay") throw new Error("missing ticket");
+        const relayClosed = new Promise<void>((resolve) => {
+          relay.httpServer.once("upgrade", (_req, socket) => socket.once("close", () => resolve()));
+        });
+        const http = fetch(
+          url.replace("ws:", "http:") + "/api/remote-desktop-streams/" + access.streamId,
+          {
+            headers: { Authorization: "Bearer c", "x-desktop-ticket": access.ticket },
+            signal: AbortSignal.timeout(4000),
+          },
+        );
+        await vi.waitFor(() => {
+          if (v2)
+            expect(capture.capture).toHaveBeenLastCalledWith(
+              true,
+              expect.objectContaining({ bitrate: 2_200_000 }),
+            );
+          else expect(capture.capture).toHaveBeenLastCalledWith(false);
+        });
+        events.packet({ ...key, keyframe: false });
+        events.packet(config);
+        events.packet(key);
+        const response = await http;
+        const reader = response.body!.getReader();
+        const start = encodeDevicePreviewH264HttpPacket({ ...config, packetSequence: 4 });
+        expect((await reader.read()).value!.subarray(0, start.length)).toEqual(start);
+        if (v2) {
+          expect(
+            await viewer.request({
+              kind: "display_ack",
+              leaseId,
+              source: "relay",
+              sequence: 5,
+              displayGeneration: 1,
+            }),
+          ).toEqual({ kind: "ok" });
+          // A healthy upgrade must transfer the displayed leg before HTTP
+          // closes, without dropping the clipboard grant in between.
+          expect(
+            await viewer.request({
+              kind: "clipboard_sync",
+              enabled: true,
+              leaseId,
+              displayGeneration: 1,
+              grantEpoch,
+              syncId: 8,
+            }),
+          ).toEqual({ kind: "ok" });
+          capture.resync.mockClear();
+          const upgrade = receiver.createDataChannel(REMOTE_DESKTOP_MEDIA_PREFIX + channelId);
+          const upgradeFrame = vi.fn();
+          upgrade.onMessage(upgradeFrame);
+          await vi.waitFor(() => expect(capture.resync).toHaveBeenCalled(), { timeout: 2000 });
+          events.packet(config);
+          events.packet(key);
+          await vi.waitFor(() => expect(upgradeFrame).toHaveBeenCalled());
+          expect(
+            await viewer.request({
+              kind: "display_ack",
+              leaseId,
+              source: "p2p",
+              sequence: 7,
+              displayGeneration: 1,
+            }),
+          ).toEqual({ kind: "ok" });
+          upgrade.sendMessage("ack:7");
+          await reader.cancel();
+          await relayClosed;
+          expect(
+            await viewer.request({
+              kind: "input",
+              leaseId,
+              ...inputEvent,
+              inputSeq: 2,
+              input: { kind: "key", keysym: 0xff09, down: false },
+            }),
+          ).toEqual({ kind: "ok" });
+          expect(capture.clipboardSync).toHaveBeenLastCalledWith(2);
+          const copied = next(viewer.ws, "remote_desktop_event");
+          events.event({ kind: "clipboard_text", text: "after handoff", syncId: 2 });
+          expect((await copied).event).toMatchObject({ kind: "clipboard_text", syncId: 8 });
+          // Text always takes the authenticated control route, even when the
+          // picture is direct. A repeated sequence must execute only once.
+          const edit = {
+            ...inputEvent,
+            inputSeq: 3,
+            input: { kind: "text" as const, text: "中文🙂", clipboard: false },
+          };
+          expect(await viewer.request({ kind: "input", leaseId, ...edit })).toEqual({ kind: "ok" });
+          expect(await viewer.request({ kind: "input", leaseId, ...edit })).toEqual({ kind: "ok" });
+          expect(capture.typeUnicode).toHaveBeenCalledExactlyOnceWith(
+            "中文🙂",
+            expect.any(Function),
+          );
+          const paste = {
+            ...edit,
+            inputSeq: 4,
+            input: { kind: "text" as const, text: "跨机", clipboard: true, syncId: 8 },
+          };
+          expect(await viewer.request({ kind: "input", leaseId, ...paste })).toEqual({
+            kind: "ok",
+          });
+          expect(capture.input).toHaveBeenLastCalledWith({ ...paste.input, syncId: 2 });
+          expect(
+            await viewer.request({
+              kind: "clipboard_sync",
+              leaseId,
+              grantEpoch,
+              displayGeneration: 1,
+              syncId: 9,
+              enabled: false,
+            }),
+          ).toEqual({ kind: "ok" });
+          expect(
+            await viewer.request({ kind: "input", leaseId, ...paste, inputSeq: 5 }),
+          ).toMatchObject({ kind: "error" });
+          const upgradedInput = receiver.createDataChannel(REMOTE_DESKTOP_INPUT_PREFIX + channelId);
+          await vi.waitFor(() => expect(upgradedInput.isOpen()).toBe(true));
+          upgradedInput.sendMessage(JSON.stringify({ ...paste, inputSeq: 5 }));
+          await vi.waitFor(() => expect(upgradedInput.isOpen()).toBe(false));
+          expect(capture.input.mock.calls.filter(([i]) => i.kind === "text")).toHaveLength(1);
+          expect(await viewer.request({ kind: "pause", leaseId })).toEqual({ kind: "ok" });
+          expect(await viewer.request({ kind: "resume", leaseId })).toMatchObject({
+            kind: "authorized",
+            controller: true,
+            display: { displayGeneration: 2 },
+          });
+          expect(
+            await viewer.request({ kind: "relay", leaseId, displayGeneration: 1 }),
+          ).toMatchObject({ code: "expired" });
+          expect(
+            await viewer.request({ kind: "relay", leaseId, displayGeneration: 2 }),
+          ).toMatchObject({ kind: "relay" });
+        }
+        if (!v2) await reader.cancel().catch(() => {});
+      } finally {
+        life.abort();
+        sender.close();
+        receiver.close();
       }
-      const media = receiver.createDataChannel(REMOTE_DESKTOP_MEDIA_PREFIX + leaseId);
-      const parts: Buffer[] = [];
-      let received = 0;
-      media.onMessage((data) => {
-        if (typeof data === "string") return;
-        const bytes = Buffer.from(data as ArrayBuffer);
-        parts.push(bytes);
-        received += bytes.length;
-        media.sendMessage(`rx:${received}`);
-      });
-      await vi.waitFor(() => expect(capture.capture).toHaveBeenCalledWith(true), { timeout: 4500 });
-      const large = { ...key, annexB: Buffer.concat([key.annexB, Buffer.alloc(333_333, 23)]) };
-      const expected = Buffer.concat([
-        encodeDevicePreviewH264HttpPacket({ ...config, packetSequence: 1 }),
-        encodeDevicePreviewH264HttpPacket({ ...large, packetSequence: 2 }),
-      ]);
-      events.packet(config);
-      events.packet(large);
-      await vi.waitFor(() => expect(received).toBe(expected.length), { timeout: 3000 });
-      expect(Buffer.concat(parts).equals(expected)).toBe(true);
-      expect(ticket).toBeUndefined();
-      media.sendMessage("ack:2");
-      const input = receiver.createDataChannel(REMOTE_DESKTOP_INPUT_PREFIX + leaseId);
-      let reply: unknown;
-      input.onMessage((msg) => {
-        if (typeof msg === "string") reply = JSON.parse(msg);
-      });
-      await vi.waitFor(() => expect(input.isOpen()).toBe(true));
-      const inputEvent = {
-        inputSeq: 1,
-        grantEpoch,
-        input: { kind: "key" as const, keysym: 0xff09, down: true },
-      };
-      input.sendMessage(JSON.stringify(inputEvent));
-      await vi.waitFor(() =>
-        expect(reply).toMatchObject({ leaseId, grantEpoch, success: true, inputSeq: 1 }),
-      );
-      expect(await viewer.request({ kind: "input", leaseId, ...inputEvent })).toEqual({
-        kind: "ok",
-      });
-      expect(capture.input).toHaveBeenCalledOnce();
-      const access = await viewer.request({ kind: "relay", leaseId, failedPeerId: "direct" });
-      if (access.kind !== "relay") throw new Error("missing ticket");
-      const http = fetch(
-        url.replace("ws:", "http:") + "/api/remote-desktop-streams/" + access.streamId,
-        {
-          headers: { Authorization: "Bearer c", "x-desktop-ticket": access.ticket },
-          signal: AbortSignal.timeout(4000),
-        },
-      );
-      await vi.waitFor(() => expect(capture.capture).toHaveBeenLastCalledWith(false));
-      events.packet({ ...key, keyframe: false });
-      events.packet(config);
-      events.packet(key);
-      const response = await http;
-      const reader = response.body!.getReader();
-      const start = encodeDevicePreviewH264HttpPacket({ ...config, packetSequence: 4 });
-      expect((await reader.read()).value!.subarray(0, start.length)).toEqual(start);
-      await reader.cancel();
-    } finally {
-      life.abort();
-      sender.close();
-      receiver.close();
-    }
-  }, 15000);
+    },
+    15000,
+  );
   it("delivers a framed picture through both one-time tickets and revokes on unbind", async () => {
     const viewer = await client("a");
     const other = await client("b");

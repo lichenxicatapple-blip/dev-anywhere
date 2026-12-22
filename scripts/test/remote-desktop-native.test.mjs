@@ -11,6 +11,9 @@ import { inflateSync } from "node:zlib";
 const source = fileURLToPath(
   new URL("../../apps/proxy/assets/macos/rfb-vt-bridge.swift", import.meta.url),
 );
+const unicodeSource = fileURLToPath(
+  new URL("../../apps/proxy/assets/macos/desktop-unicode-input.swift", import.meta.url),
+);
 const max = 2 * 1024 * 1024;
 function readFrom(stream) {
   const iterator = stream[Symbol.asyncIterator]();
@@ -73,12 +76,12 @@ const dimensions = (w, h) => Buffer.concat([be(w, 2), be(h, 2)]);
 const rect = (w, h, format = 0) =>
   Buffer.concat([Buffer.from([0, 0, 0, 1]), Buffer.alloc(4), dimensions(w, h), be(format)]);
 describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => {
-  let dir, file, fixture;
+  let dir, file, fixture, unicodeFixture;
   before(() => {
     dir = mkdtempSync(join(tmpdir(), "da-rfb-"));
     file = join(dir, "native");
     fixture = join(dir, "socketpair");
-    const build = (output, flags) =>
+    const build = (output, flags, input = source) =>
       execFileSync(
         "/usr/bin/swiftc",
         [
@@ -87,7 +90,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
           "-module-cache-path",
           join(dir, "modules"),
           ...flags,
-          source,
+          input,
           "-o",
           output,
         ],
@@ -95,9 +98,109 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       );
     build(file, ["-O"]);
     build(fixture, ["-D", "RFB_SOCKETPAIR_TEST"]);
+    // Compile the production entry point, but only ever launch the fixture.
+    build(join(dir, "desktop-unicode-input"), ["-O"], unicodeSource);
+    unicodeFixture = join(dir, "unicode-fixture");
+    build(unicodeFixture, ["-D", "DESKTOP_UNICODE_TEST"], unicodeSource);
   });
   after(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+  function inputFixture(t) {
+    const { child, exit } = launch(t, unicodeFixture);
+    const read = readFrom(child.stdout);
+    let serial = 0;
+    const send = async (fields) => {
+      child.stdin.write(
+        JSON.stringify({
+          serial: ++serial,
+          consoleUUID: "fixture",
+          op: "type",
+          granted: true,
+          ...fields,
+        }) + "\n",
+      );
+      let line = "";
+      for (;;) {
+        const byte = (await read(1))[0];
+        if (byte === 10) break;
+        line += String.fromCharCode(byte);
+        assert(line.length < 2048);
+      }
+      const result = JSON.parse(line);
+      assert.equal(result.serial, serial);
+      assert(!("text" in result));
+      return result;
+    };
+    return {
+      send,
+      close: async () => {
+        child.stdin.end();
+        assert.equal((await exit)[0], 0);
+      },
+    };
+  }
+  it("refuses non-pipe standard input and never echoes malformed commands", async (t) => {
+    const detached = spawn(unicodeFixture, [], { stdio: ["ignore", "pipe", "ignore"] });
+    assert.equal((await once(detached, "exit"))[0], 1);
+    const { child, exit } = launch(t, unicodeFixture);
+    let output = "";
+    child.stdout.on("data", (chunk) => {
+      output += chunk.toString();
+    });
+    child.stdin.end('{"op":"type","text":"do not echo"}\n');
+    assert.equal((await exit)[0], 1);
+    assert.equal(output, "");
+  });
+  it("splits Unicode only between complete graphemes and preflights the whole edit", async (t) => {
+    const { send, close } = inputFixture(t);
+    for (const glyph of ["🙂", "e\u0301", "👩‍👩‍👧‍👦", "🇨🇳", "👍🏽"]) {
+      const edit = await send({ text: "a".repeat(19) + glyph + "x" });
+      assert.equal(edit.ok, true);
+      assert.deepEqual(edit.chunks, [19, glyph.length + 1]);
+    }
+    assert.deepEqual((await send({ text: "中".repeat(20) })).chunks, [20]);
+    assert.equal((await send({ text: "🙂".repeat(256) })).ok, true);
+    for (const suffix of [
+      "\t",
+      "\r",
+      "\n",
+      "\0",
+      "\x1b",
+      "\x7f",
+      "\x85",
+      "\u2028",
+      "\u2029",
+      "a" + "\u0301".repeat(20),
+      "🙂".repeat(246),
+    ]) {
+      const edit = await send({ text: "中".repeat(21) + suffix });
+      assert(!edit.ok);
+      assert.deepEqual(edit.chunks, []);
+    }
+    await close();
+  });
+  it("separates permission requests from preflight and stops before any stale console or revoked fragment", async (t) => {
+    const { send, close } = inputFixture(t);
+    for (const op of ["preflight", "request", "type"]) {
+      const denied = await send({ op, text: "中文", granted: false });
+      assert.equal(denied.state, "permission_required");
+      assert.equal(denied.requested, op === "request");
+      assert.deepEqual(denied.chunks, []);
+      const locked = await send({ op, text: "中文", lockedAt: 0, granted: false });
+      assert(!locked.ok && !locked.requested);
+      assert.deepEqual(locked.chunks, []);
+    }
+    const changed = await send({ text: "中文", consoleUUID: "another-console" });
+    assert.equal(changed.state, "unavailable");
+    assert.deepEqual(changed.chunks, []);
+    for (const patch of [{ lockedAt: 1 }, { revokedAt: 1 }]) {
+      const partial = await send({ text: "中".repeat(60), ...patch });
+      assert(!partial.ok);
+      assert.deepEqual(partial.chunks, [20]);
+    }
+    assert.equal((await send({ op: "preflight" })).state, "ready");
+    await close();
   });
   it("encodes distinct configuration and IDR records and accepts another forced IDR", async (t) => {
     const { record, exit } = launch(t, file, ["--smoke"]);
@@ -205,9 +308,237 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     socket.write(Buffer.concat([size, Buffer.alloc(20)]));
     assert.equal((await read(20))[0], 0);
     assert.equal((await read(20))[0], 2);
-    await record("ready");
+    const ready = (await record("ready")).header;
+    if (child.spawnargs.includes("--desktop-v2")) assert.equal(ready.consoleUUID, "console-A");
+    else assert.equal(ready.consoleUUID, undefined);
     return { socket, read, command };
   }
+  const fullImage = (value = 73) =>
+    Buffer.concat([rect(640, 480), Buffer.alloc(640 * 480 * 4, value)]);
+  async function startDesktopV2(t) {
+    const ctx = consoleFixture(t, {}, ["--desktop-v2"]);
+    const io = await handshake(ctx);
+    io.command({ type: "capture", generation: 1, edge: 0, hd: true, bitrate: 2200000 });
+    assert.equal((await io.read(10))[1], 0);
+    io.socket.write(fullImage());
+    await ctx.record("size");
+    await ctx.record("configuration");
+    assert.equal((await ctx.record("frame")).header.keyframe, true);
+    assert.equal((await io.read(10))[1], 1);
+    return { ...ctx, ...io };
+  }
+  it("v2 drains a stale incremental, rejects incomplete overlapping updates and resumes on full coverage", async (t) => {
+    const { command, record, socket, read, child, exit } = await startDesktopV2(t);
+    command({ type: "pause" });
+    command({ type: "capture", generation: 3, edge: 0, hd: true });
+    assert.equal((await record("size")).header.generation, 3);
+    assert.deepEqual(await read(10), Buffer.from([3, 0, 0, 0, 0, 0, 0, 1, 0, 1]));
+    // An entire old desktop may still be in the pipe. It can't prime the new encoder.
+    socket.write(fullImage(66));
+    assert.deepEqual(
+      await read(10),
+      Buffer.concat([Buffer.from([3, 0, 0, 0, 0, 0]), dimensions(640, 480)]),
+    );
+    socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
+    const half = (y) =>
+      Buffer.concat([
+        dimensions(0, y),
+        dimensions(640, 240),
+        be(0),
+        Buffer.alloc(640 * 240 * 4, 91),
+      ]);
+    const tiled = (y) => Buffer.concat([be(2), half(0), half(y)]);
+    socket.write(tiled(0));
+    // A capability response provides a barrier on the same ordered test socket.
+    socket.write(Buffer.concat([be(0x03000000), be(-8), be(0x11000001), be(65535)]));
+    await record("clipboard");
+    await read(16);
+    command({ type: "input", edge: 0, serial: 1, input: { kind: "key", keysym: 65, down: true } });
+    assert.equal((await record("ack")).header.ok, false);
+    socket.write(tiled(240));
+    assert.equal((await record("configuration")).header.generation, 3);
+    const frame = (await record("frame")).header;
+    assert(frame.keyframe && frame.generation === 3);
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+  it("v2 seals both lock edges, blocks stale commands and pastes but permits physical keys on a fresh lock screen", async (t) => {
+    const { set, command, record, socket, read, exit } = await startDesktopV2(t);
+    set({ CGSSessionScreenIsLocked: true });
+    const locked = (await record("lock")).header;
+    assert(locked.locked && locked.edge === 1);
+    command({ type: "capture", generation: 2, edge: 0, hd: true });
+    command({ type: "capture", generation: 3, edge: 1, hd: true });
+    assert.equal((await record("size")).header.generation, 3);
+    assert.deepEqual((await read(10)).subarray(6), dimensions(1, 1));
+    socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
+    assert.equal((await read(10))[1], 0);
+    socket.write(fullImage(44));
+    await record("configuration");
+    assert.equal((await record("frame")).header.generation, 3);
+    await read(10);
+    const key = { kind: "key", keysym: 97, down: true };
+    for (const [edge, input] of [
+      [0, key],
+      [1, { kind: "text", clipboard: true, text: "fixture" }],
+      [1, { kind: "shortcut", keys: [0xffe7, 118] }],
+    ]) {
+      command({ type: "input", serial: 10, edge, input });
+      assert.equal((await record("ack")).header.ok, false);
+    }
+    command({ type: "prepare_unicode", edge: 1, serial: 9 });
+    assert.equal((await record("ack")).header.ok, false);
+    command({ type: "clipboard_sync", edge: 1, syncId: 2, serial: 11 });
+    assert.equal((await record("ack")).header.ok, false);
+    command({ type: "input", serial: 12, edge: 1, input: key });
+    assert.equal((await record("ack")).header.ok, true);
+    assert.equal((await read(8))[1], 1);
+    set({});
+    const unlocked = (await record("lock")).header;
+    assert(!unlocked.locked && unlocked.edge === 2);
+    assert.equal((await read(8))[1], 0);
+    set({ CGSSessionUniqueSessionUUID: "another-console" });
+    assert.equal((await record("error")).header.code, "locked");
+    assert.equal((await exit)[0], 1);
+  });
+  it("v2 fails closed if a fresh framebuffer never arrives after an edge", async (t) => {
+    const { command, record, exit } = await startDesktopV2(t);
+    command({ type: "pause" });
+    command({ type: "capture", edge: 0, generation: 2 });
+    await record("size");
+    assert.equal((await record("error")).header.code, "timeout");
+    assert.equal((await exit)[0], 1);
+  });
+  it("v2 releases held modifiers before Unicode and cancels a late Extended Clipboard request across opt-ins", async (t) => {
+    const { command, record, socket, read, child, exit } = await startDesktopV2(t);
+    let serial = 0;
+    const request = (type, params = {}) => command({ type, edge: 0, serial: ++serial, ...params });
+    const ack = async (id, ok = true) => {
+      const { header } = await record("ack");
+      assert.equal(header.serial, id);
+      assert.equal(header.ok, ok);
+    };
+    request("input", { input: { kind: "key", keysym: 0xffe7, down: true } });
+    await ack(1);
+    assert.equal((await read(8))[1], 1);
+    request("prepare_unicode");
+    await ack(2);
+    assert.equal((await read(8))[1], 0);
+    const input = { kind: "text", clipboard: true, text: "新内容", syncId: 9 };
+    request("input", { input });
+    await ack(3, false);
+    request("clipboard_sync", { syncId: 9 });
+    await ack(4);
+    request("input", { input: { ...input, syncId: 8 } });
+    await ack(5, false);
+    socket.write(Buffer.concat([be(0x03000000), be(-8), be(0x19000001), be(0)]));
+    await record("clipboard");
+    await read(16);
+    request("input", { input });
+    assert.equal((await read(12)).readUInt32BE(8), 0x08000001);
+    request("clipboard_sync", { syncId: null });
+    await ack(6, false);
+    await ack(7);
+    request("clipboard_sync", { syncId: 10 });
+    await ack(8);
+    socket.write(Buffer.concat([be(0x03000000), be(-4), be(0x02000001)]));
+    socket.write(Buffer.concat([be(0x03000000), be(-8), be(0x11000001), be(65535)]));
+    await record("clipboard");
+    assert.equal((await read(16)).readUInt32BE(8), 0x03000001);
+    request("input", { input });
+    await ack(9, false);
+    request("input", { input: { kind: "text", text: "不能回退到剪贴板", clipboard: false } });
+    await ack(10, false);
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+  it("v2 only shares new, non-sensitive UTF-8 changes after opt-in, excludes its own writes, and seals on lock", async (t) => {
+    const { set, command, record, child, read, exit } = await startDesktopV2(t);
+    const plain = "public.utf8-plain-text";
+    const fixture = (text, types = [plain]) =>
+      command({ type: "fixtureClipboard", text, types, serial: 21 });
+    const ok = async (value = true) => assert.equal((await record("ack")).header.ok, value);
+    fixture("pre-existing");
+    await ok();
+    command({ type: "clipboard_sync", edge: 0, syncId: 15, serial: 1 });
+    await ok();
+    for (const tag of ["ConcealedType", "TransientType", "AutoGeneratedType"]) {
+      fixture("redacted", [plain, "org.nspasteboard." + tag]);
+      await ok();
+    }
+    fixture("non-text", ["public.png"]);
+    await ok();
+    fixture("🙂".repeat(4097));
+    await ok();
+    fixture("invalid\0text");
+    await ok();
+    const input = { kind: "text", clipboard: true, syncId: 15, text: "中文🙂\n第二行" };
+    command({ type: "input", serial: 2, edge: 0, input });
+    await ok();
+    const chord = await read(32);
+    assert.deepEqual(
+      [0, 8, 16, 24].map((i) => chord.readUInt32BE(i + 4)),
+      [0xffe7, 118, 118, 0xffe7],
+    );
+    command({ type: "input", serial: 3, edge: 0, input: { ...input, text: "🙂".repeat(4097) } });
+    await ok(false);
+    fixture("远端新文本🙂");
+    const change = await record("clipboard_text");
+    assert.equal(change.body.toString(), "远端新文本🙂");
+    assert.equal(change.header.syncId, 15);
+    await ok();
+    command({ type: "clipboard_sync", edge: 0, syncId: null, serial: 4 });
+    await ok();
+    fixture("disabled");
+    await ok();
+    command({ type: "clipboard_sync", edge: 0, syncId: 16, serial: 5 });
+    await ok();
+    set({ CGSSessionScreenIsLocked: true });
+    await record("lock");
+    fixture("after lock");
+    await ok();
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+  it("v2 hot-tunes without another configuration or forced IDR and bounds static refinements", async (t) => {
+    const ctx = consoleFixture(t, {}, ["--desktop-v2", "--trace-encoder"]);
+    const { command, socket, read } = await handshake(ctx);
+    command({ type: "capture", hd: true, edge: 0, generation: 1, bitrate: 2200000 });
+    await read(10);
+    socket.write(fullImage());
+    await ctx.record("size");
+    assert.equal((await ctx.record("settings")).header.bitrate, 2200000);
+    await ctx.record("configuration");
+    await ctx.record("frame");
+    await ctx.record("attempt");
+    await read(10);
+    command({ type: "bitrate", generation: 1, bitrate: 3200000, fps: 50, refineBitrate: 4400000 });
+    const tuned = async (bits) => assert.equal((await ctx.record("tuned")).header.bitrate, bits);
+    await tuned(3200000);
+    for (let i = 0; i < 2; i++) {
+      await tuned(4400000);
+      const frame = (await ctx.record("frame")).header;
+      assert.equal(frame.keyframe, false);
+      assert.equal(frame.generation, 1);
+      assert.equal((await ctx.record("attempt")).header.requestedIDR, false);
+      await tuned(3200000);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    command({ type: "bitrate", generation: 1, bitrate: 1800000 });
+    await tuned(1800000);
+    command({ type: "bitrate", generation: 1, bitrate: 1500000, blocked: true });
+    await tuned(1500000);
+    for (const shade of [100, 101]) {
+      socket.write(fullImage(shade));
+      assert.equal((await read(10))[1], 1);
+    }
+    command({ type: "bitrate", generation: 1, bitrate: 2200000 });
+    await tuned(2200000);
+    assert.equal((await ctx.record("frame")).header.keyframe, false);
+    assert.equal((await ctx.record("attempt")).header.requestedIDR, false);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
   for (const hd of [false, true]) {
     it(`delivers the last static update after a high-detail 1080p burst (hd=${hd})`, async (t) => {
       const ctx = consoleFixture(t, {}, ["--trace-encoder"]);

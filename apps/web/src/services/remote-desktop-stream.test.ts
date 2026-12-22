@@ -11,7 +11,7 @@ import { desktopPlayback } from "./remote-desktop-playback";
 import { DevicePreviewWebCodecsPlayer } from "./device-preview-webcodecs-player";
 
 vi.mock("./remote-desktop-playback", () => ({
-  desktopPlayback: vi.fn(() => ({ feed: vi.fn(), close: vi.fn() })),
+  desktopPlayback: vi.fn(() => ({ feed: vi.fn(), queued: () => 2, close: vi.fn() })),
 }));
 class Channel extends EventTarget {
   readyState = "open";
@@ -45,7 +45,7 @@ function gop(seq: number) {
   return records;
 }
 const streams: RemoteDesktopStream[] = [];
-function fixture(ready: boolean) {
+function fixture(ready: boolean, displayGeneration?: number) {
   let open!: Parameters<DirectFileRoute["watchDesktop"]>[2];
   const http: ReadableStreamDefaultController<Uint8Array>[] = [];
   const fetchMock = vi.fn(async (_url: string, opts: RequestInit) => {
@@ -67,6 +67,7 @@ function fixture(ready: boolean) {
         : { kind: "ok" },
   );
   const canvas = document.createElement("canvas"),
+    reconnecting = vi.fn(),
     paint = vi.fn(),
     failed = vi.fn(),
     input = vi.fn();
@@ -80,12 +81,14 @@ function fixture(ready: boolean) {
       },
     },
     leaseId: "lease",
+    displayGeneration,
+    rtt: () => 68,
     canvas,
     request,
     paint,
     input,
     failed,
-    reconnecting: vi.fn(),
+    reconnecting,
   });
   streams.push(stream);
   stream.start();
@@ -102,7 +105,19 @@ function fixture(ready: boolean) {
     return channel;
   }
   const decoder = (n: number) => vi.mocked(desktopPlayback).mock.calls[n]![2];
-  return { direct, stream, fetchMock, request, clear, http, paint, input, decoder, failed };
+  return {
+    direct,
+    stream,
+    fetchMock,
+    request,
+    clear,
+    http,
+    paint,
+    input,
+    decoder,
+    failed,
+    reconnecting,
+  };
 }
 const tick = () => vi.advanceTimersByTimeAsync(0);
 describe("desktop route handoff", () => {
@@ -118,6 +133,102 @@ describe("desktop route handoff", () => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
+  it("v2 binds the paint barrier and cumulative feedback to the current display only", async () => {
+    const f = fixture(true, 9);
+    const channel = f.direct();
+    const data = gop(41);
+    channel.receive(data.buffer);
+    await tick();
+    expect(f.request).not.toHaveBeenCalled();
+    f.decoder(0).paint();
+    expect(f.paint).not.toHaveBeenCalled();
+    await tick();
+    expect(f.request.mock.calls[0]?.[0]).toEqual({
+      kind: "display_ack",
+      leaseId: "lease",
+      displayGeneration: 9,
+      source: "p2p",
+      sequence: 42,
+    });
+    expect(f.paint).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(750);
+    expect(f.request.mock.calls[1]?.[0]).toEqual({
+      kind: "feedback",
+      leaseId: "lease",
+      displayGeneration: 9,
+      source: "p2p",
+      sequence: 42,
+      receivedBytes: data.byteLength,
+      receivedFrames: 1,
+      paintedFrames: 1,
+      rttMs: 68,
+      queuedFrames: 2,
+    });
+    await vi.advanceTimersByTimeAsync(750);
+    expect(f.request).toHaveBeenCalledTimes(2);
+    f.stream.close();
+    f.decoder(0).paint();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(f.paint).toHaveBeenCalledOnce();
+    expect(f.request).toHaveBeenCalledTimes(2);
+  });
+  it.each([false, true])(
+    "keeps the v2 Relay picture and lease until the direct display is acknowledged (leg lost=%s)",
+    async (lost) => {
+      const f = fixture(false, 9);
+      await tick();
+      const http = f.fetchMock.mock.calls[0]![1].signal!;
+      f.http[0]!.enqueue(gop(4));
+      await tick();
+      f.decoder(0).paint();
+      await tick();
+      expect(f.paint.mock.calls.map(([src]) => src)).toEqual(["relay"]);
+      f.clear.mockClear();
+      let confirm!: (value: RemoteDesktopResult) => void;
+      f.request.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            confirm = resolve;
+          }),
+      );
+      const direct = f.direct();
+      direct.receive(gop(4).buffer);
+      await tick();
+      f.decoder(1).paint();
+      f.decoder(1).paint();
+      await tick();
+      expect(f.request).toHaveBeenLastCalledWith(
+        { kind: "display_ack", leaseId: "lease", source: "p2p", sequence: 5, displayGeneration: 9 },
+        expect.anything(),
+      );
+      expect(f.reconnecting).not.toHaveBeenCalled();
+      expect(f.clear).not.toHaveBeenCalled();
+      expect(http.aborted).toBe(false);
+      expect(direct.send).not.toHaveBeenCalledWith("ack:5");
+      expect(f.paint).toHaveBeenCalledOnce();
+      if (lost) {
+        direct.close();
+        await tick();
+        expect(f.reconnecting).toHaveBeenCalledOnce();
+        expect(f.clear).toHaveBeenCalledOnce();
+        expect(f.http).toHaveLength(2);
+      }
+      confirm({ kind: "ok" });
+      await tick();
+      expect(http.aborted).toBe(true);
+      if (lost) {
+        expect(f.fetchMock.mock.calls[1]![1].signal!.aborted).toBe(false);
+        expect(direct.send).not.toHaveBeenCalledWith("ack:5");
+        expect(f.paint).toHaveBeenCalledOnce();
+      } else {
+        expect(direct.send).toHaveBeenCalledWith("ack:5");
+        expect(f.paint.mock.calls.map(([src]) => src)).toEqual(["relay", "p2p"]);
+        expect(f.clear).not.toHaveBeenCalled();
+        expect(f.reconnecting).not.toHaveBeenCalled();
+      }
+      expect(f.failed).not.toHaveBeenCalled();
+    },
+  );
   it("opens a hot peer without HTTP, confirms only after paint, and probes a static picture", async () => {
     const f = fixture(true),
       channel = f.direct();

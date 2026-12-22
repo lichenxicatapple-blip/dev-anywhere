@@ -18,21 +18,32 @@ function socket() {
   return { ws, messages };
 }
 
-function fixture() {
+function fixture(versions = [1], clientVersions?: number[]) {
   const registry = new RelayRegistry();
   const bridge = new RemoteDesktopBridge(registry, "test-token");
   const proxy = socket();
   registry.registerProxy("p", proxy.ws, "0.19.5");
-  bridge.register("p", proxy.ws, "connection", [1]);
+  bridge.register("p", proxy.ws, "connection", versions);
   const client = (id: string) => {
     const { ws, messages } = socket();
     const bindingId = registry.bindClientById(id, "p", ws);
     if (!bindingId) throw new Error("missing test binding");
     const scope = { proxyId: "p", bindingId };
     function request(action: RemoteDesktopAction, requestId: string) {
-      bridge.fromClient(id, ws, { type: "remote_desktop_request", requestId, scope, action }, true);
+      bridge.fromClient(
+        id,
+        ws,
+        {
+          type: "remote_desktop_request",
+          requestId,
+          scope,
+          action,
+          remoteDesktopVersions: clientVersions,
+        },
+        true,
+      );
     }
-    const login = () => {
+    const login = (v2 = false) => {
       request({ kind: "auth", username: "demo", password: "only-here", quality: "auto" }, "auth");
       const sent = proxy.messages.at(-1);
       if (sent?.type !== "remote_desktop_command") throw Error("missing command");
@@ -48,11 +59,25 @@ function fixture() {
             controller: true,
             grantEpoch: 1,
             utf8: false,
-            resumable: false,
+            resumable: v2,
+            ...(v2
+              ? { display: { displayGeneration: 1, locked: false, unicodeInput: "ready" as const } }
+              : {}),
           },
         });
     };
-    return { ws, messages, request, login };
+    const confirm = (index = -1) => {
+      const last = proxy.messages.at(index);
+      if (last?.type !== "remote_desktop_command") throw new Error("missing command");
+      bridge.fromProxy(proxy.ws, {
+        type: "remote_desktop_result",
+        requestId: last.requestId,
+        clientId: id,
+        scope,
+        result: { kind: "ok" },
+      });
+    };
+    return { ws, messages, request, login, confirm, scope };
   };
   return { registry, bridge, proxy, client };
 }
@@ -62,6 +87,245 @@ describe("desktop binding cancellation", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+  it.each([
+    [[1, 2], undefined, false],
+    [[1], [1, 2], false],
+    [[1, 2], [1, 2], true],
+  ] as [number[], number[] | undefined, boolean][])(
+    "selects desktop versions per binding (%j / %j)",
+    (versions, web, v2) => {
+      const f = fixture(versions, web),
+        a = f.client("a");
+      a.login(v2)();
+      const first = f.proxy.messages[0]!;
+      if (v2) expect(first).toMatchObject({ desktopVersion: 2 });
+      else expect(first).not.toHaveProperty("desktopVersion");
+      a.request(
+        {
+          kind: "clipboard_sync",
+          leaseId: "leasea",
+          displayGeneration: 1,
+          grantEpoch: 1,
+          enabled: true,
+          syncId: 1,
+        },
+        "sync",
+      );
+      expect(f.proxy.messages).toHaveLength(v2 ? 2 : 1);
+      f.bridge.dispose();
+    },
+  );
+  it("routes clipboard changes only to the current controller for this display and opt-in", () => {
+    const f = fixture([1, 2], [1, 2]),
+      a = f.client("a"),
+      b = f.client("b");
+    a.login(true)();
+    const scope = { bindingId: f.registry.getClientBinding("a")!.bindingId, proxyId: "p" };
+    const emit = (syncId: number) =>
+      f.bridge.fromProxy(f.proxy.ws, {
+        type: "remote_desktop_event",
+        scope,
+        leaseId: "leasea",
+        event: {
+          kind: "clipboard_text",
+          text: "fixture",
+          displayGeneration: 1,
+          syncId,
+          grantEpoch: 1,
+        },
+      });
+    emit(1);
+    a.request(
+      {
+        kind: "clipboard_sync",
+        leaseId: "leasea",
+        displayGeneration: 1,
+        grantEpoch: 1,
+        enabled: true,
+        syncId: 2,
+      },
+      "sync",
+    );
+    emit(2);
+    a.confirm();
+    emit(1);
+    emit(2);
+    f.bridge.fromProxy(f.proxy.ws, {
+      type: "remote_desktop_event",
+      scope,
+      leaseId: "leasea",
+      event: { kind: "display", locked: true, displayGeneration: 2, unicodeInput: "unavailable" },
+    });
+    emit(2);
+    expect(
+      a.messages.filter(
+        (m) => m.type === "remote_desktop_event" && m.event.kind === "clipboard_text",
+      ),
+    ).toHaveLength(1);
+    expect(b.messages).toHaveLength(0);
+    f.bridge.dispose();
+  });
+  it("requires confirmed clipboard opt-in, and ignores pending activation after a disable or display change", () => {
+    const f = fixture([1, 2], [1, 2]);
+    const a = f.client("a");
+    a.login(true)();
+    const ids = { leaseId: "leasea", displayGeneration: 1, grantEpoch: 1 };
+    const sync = { kind: "clipboard_sync", ...ids, enabled: true, syncId: 1 } as const;
+    const paste = {
+      kind: "input",
+      ...ids,
+      inputSeq: 1,
+      input: { kind: "text", clipboard: true, text: "sample", syncId: 1 },
+    } as const;
+    a.request(sync, "enable");
+    a.request(paste, "before");
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
+    a.confirm();
+    a.request(paste, "accepted");
+    expect(f.proxy.messages.at(-1)).toMatchObject({ action: paste });
+    a.request({ ...sync, syncId: 2 }, "pending");
+    a.request({ ...sync, syncId: 3, enabled: false }, "off");
+    a.confirm(-2);
+    expect(a.messages.at(-1)).toMatchObject({ requestId: "pending", result: { code: "expired" } });
+    a.request({ ...sync, syncId: 4 }, "on");
+    a.confirm();
+    a.request(paste, "wrong-id");
+    expect(a.messages.at(-1)).toMatchObject({
+      requestId: "wrong-id",
+      result: { code: "forbidden" },
+    });
+    a.request({ ...sync, syncId: 5 }, "pending-lock");
+    f.bridge.fromProxy(f.proxy.ws, {
+      type: "remote_desktop_event",
+      leaseId: ids.leaseId,
+      scope: a.scope,
+      event: { kind: "display", displayGeneration: 2, locked: true, unicodeInput: "unavailable" },
+    });
+    a.confirm();
+    expect(a.messages.at(-1)).toMatchObject({
+      requestId: "pending-lock",
+      result: { code: "expired" },
+    });
+    f.bridge.dispose();
+  });
+
+  it("allows only a current, unlocked v2 controller to request access and scopes state updates", () => {
+    for (const v2 of [false, true]) {
+      const f = fixture([1, 2], v2 ? [1, 2] : [1]);
+      const a = f.client("a");
+      a.login(v2)();
+      const req = {
+        kind: "request_unicode_access",
+        leaseId: "leasea",
+        displayGeneration: 1,
+        grantEpoch: 1,
+      } as const;
+      a.request(req, "permission");
+      expect(f.proxy.messages).toHaveLength(v2 ? 2 : 1);
+      const emit = (displayGeneration: number) =>
+        f.bridge.fromProxy(f.proxy.ws, {
+          type: "remote_desktop_event",
+          scope: a.scope,
+          leaseId: "leasea",
+          event: { kind: "unicode_input", displayGeneration, unicodeInput: "ready" },
+        });
+      const before = a.messages.length;
+      emit(2);
+      emit(1);
+      expect(a.messages.length - before).toBe(v2 ? 1 : 0);
+      a.request({ ...req, grantEpoch: 2 }, "bad");
+      if (v2) {
+        a.request({ kind: "pause", leaseId: req.leaseId }, "pause");
+        a.request(req, "paused");
+        expect(a.messages.at(-1)).toMatchObject({
+          requestId: "paused",
+          result: { code: "forbidden" },
+        });
+        const count = a.messages.length;
+        emit(1);
+        expect(a.messages).toHaveLength(count);
+      }
+      expect(f.proxy.messages).toHaveLength(v2 ? 3 : 1);
+      f.bridge.dispose();
+    }
+  });
+
+  it("rejects a replayed opt-in and seals a timed-out clipboard grant", () => {
+    const f = fixture([1, 2], [1, 2]),
+      a = f.client("a");
+    a.login(true)();
+    const sync = {
+      kind: "clipboard_sync",
+      leaseId: "leasea",
+      displayGeneration: 1,
+      grantEpoch: 1,
+      enabled: true,
+      syncId: 1,
+    } as const;
+    a.request(sync, "first");
+    vi.advanceTimersByTime(6000);
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "timeout" } });
+    a.request(sync, "replayed");
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
+    const last = a.messages.length;
+    f.bridge.fromProxy(f.proxy.ws, {
+      type: "remote_desktop_event",
+      scope: { bindingId: f.registry.getClientBinding("a")!.bindingId, proxyId: "p" },
+      leaseId: "leasea",
+      event: {
+        kind: "clipboard_text",
+        displayGeneration: 1,
+        grantEpoch: 1,
+        syncId: 1,
+        text: "ignored",
+      },
+    });
+    expect(a.messages).toHaveLength(last);
+    f.bridge.dispose();
+  });
+  it("does not let a delayed pause detach a resumed display or let a stale grant resume a paused one", () => {
+    const f = fixture([1, 2], [1, 2]);
+    const a = f.client("a");
+    a.login(true)();
+    const leaseId = "leasea";
+    const begin = (kind: "pause" | "resume" | "claim") => {
+      a.request({ kind, leaseId }, kind);
+      const call = f.proxy.messages.at(-1);
+      if (call?.type !== "remote_desktop_command") throw Error("no command");
+      return () =>
+        f.bridge.fromProxy(f.proxy.ws, {
+          type: "remote_desktop_result",
+          requestId: call.requestId,
+          scope: call.scope,
+          clientId: "a",
+          result:
+            kind === "pause"
+              ? { kind: "ok" }
+              : {
+                  kind: "authorized",
+                  controller: true,
+                  grantEpoch: 3,
+                  leaseId,
+                  utf8: true,
+                  resumable: true,
+                  display: { displayGeneration: 2, locked: false, unicodeInput: "ready" as const },
+                },
+        });
+    };
+    const old = begin("pause");
+    begin("resume")();
+    old();
+    a.request({ kind: "relay", leaseId, displayGeneration: 1 }, "stale");
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "expired" } });
+    a.request({ kind: "relay", leaseId, displayGeneration: 2 }, "new");
+    expect(a.messages.at(-1)).toMatchObject({ result: { kind: "relay" } });
+    const claim = begin("claim");
+    begin("pause")();
+    claim();
+    a.request({ kind: "relay", leaseId, displayGeneration: 2 }, "paused");
+    expect(a.messages.at(-1)).toMatchObject({ result: { code: "expired" } });
+    f.bridge.dispose();
   });
   it("revokes only this unfinished authentication and rejects late success", () => {
     const f = fixture(),

@@ -26,6 +26,7 @@ export function desktopPlayback(
     });
     return {
       feed: (packet: DevicePreviewHttpH264Packet) => player.feed(packet),
+      queued: () => player.queuedFrames,
       close: () => player.destroy(true),
     };
   }
@@ -84,6 +85,7 @@ export function desktopPlayback(
   }
   return {
     feed: (packet: DevicePreviewHttpH264Packet) => player.feed(packet),
+    queued: () => player.queuedFrames,
     close() {
       closed = true;
       if (frame !== undefined) {

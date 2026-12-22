@@ -6,6 +6,7 @@ import {
   type RemoteDesktopAction,
   type RemoteDesktopResult,
   type RemoteDesktopInput,
+  type RemoteDesktopUnicodeInput,
   type RelayControlMessage,
 } from "@dev-anywhere/shared";
 import { RemoteDesktopManager } from "#src/serve/remote-desktop/manager.js";
@@ -37,10 +38,15 @@ function channel(open = true) {
 }
 const auth = { kind: "auth", quality: "auto", username: "user", password: "sample" } as const;
 const grants: RemoteDesktopManager[] = [];
-function fixture(options: Partial<RemoteDesktopAdapter> = {}) {
+function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2 = false) {
   let hooks: DesktopCallbacks;
   const capture = {
     capture: vi.fn(),
+    tune: vi.fn(),
+    clipboardSync: vi.fn(async (_id: number | null) => true),
+    unicodeInput: "ready" as RemoteDesktopUnicodeInput,
+    requestUnicodeAccess: vi.fn(async () => true),
+    typeUnicode: vi.fn(async (_text: string, _valid: () => boolean) => true),
     pause: vi.fn(),
     resync: vi.fn(),
     close: vi.fn(),
@@ -78,6 +84,7 @@ function fixture(options: Partial<RemoteDesktopAdapter> = {}) {
       type: "remote_desktop_command",
       ...identity(id),
       requestId,
+      ...(v2 ? { desktopVersion: 2 as const } : {}),
       action: { ...action },
     });
     return () => sent.find((m) => m.type === "remote_desktop_result" && m.requestId === requestId);
@@ -120,6 +127,373 @@ afterEach(() => {
 });
 
 describe("desktop authority and capture lifetime", () => {
+  const keyframe = (f: ReturnType<typeof fixture>) => {
+    f.hooks().packet({
+      configuration: true,
+      keyframe: false,
+      durationMs: 0,
+      annexB: Buffer.from([0, 0, 1, 103, 66]),
+    });
+    f.hooks().packet({
+      configuration: false,
+      keyframe: true,
+      durationMs: 16,
+      annexB: Buffer.from([0, 0, 1, 101, 1]),
+    });
+  };
+  it("v2 requires the painted display and a live, opted-in controller for any clipboard event", async () => {
+    const f = fixture({}, true);
+    const { leaseId, grantEpoch, display } = await f.login();
+    expect(display).toEqual({ displayGeneration: 1, locked: false, unicodeInput: "ready" });
+    expect(f.attach(leaseId).data.close).toHaveBeenCalledOnce();
+    f.attach(leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.capture.capture).toHaveBeenCalledWith(true, {
+      bitrate: 6_000_000,
+      refineBitrate: 0,
+      fps: 60,
+    });
+    const receipt = {
+      kind: "display_ack",
+      source: "p2p",
+      leaseId,
+      sequence: 2,
+      displayGeneration: 1,
+    } as const;
+    const input = {
+      kind: "input",
+      leaseId,
+      grantEpoch,
+      inputSeq: 2,
+      displayGeneration: 1,
+      input: { kind: "key", keysym: 97, down: true },
+    } as const;
+    const sync = {
+      kind: "clipboard_sync",
+      leaseId,
+      grantEpoch,
+      displayGeneration: 1,
+      enabled: true,
+      syncId: 4,
+    } as const;
+    expect(await f.send(receipt)).toMatchObject({ code: "forbidden" });
+    keyframe(f);
+    expect(await f.send(input)).toMatchObject({ code: "forbidden" });
+    expect(await f.send(sync)).toMatchObject({ code: "forbidden" });
+    expect(await f.send({ ...input, inputSeq: 1, input: { kind: "release" } })).toEqual({
+      kind: "ok",
+    });
+    expect(await f.send({ ...receipt, source: "relay" })).toMatchObject({ code: "forbidden" });
+    expect(await f.send(receipt)).toEqual({ kind: "ok" });
+    expect(await f.send(input)).toEqual({ kind: "ok" });
+    expect(await f.send(sync)).toEqual({ kind: "ok" });
+    expect(f.capture.clipboardSync).toHaveBeenCalledWith(1);
+    const clip = { kind: "clipboard_text", text: "synthetic新", syncId: 1 } as const;
+    f.hooks().event({ ...clip, syncId: 2 });
+    f.hooks().event(clip);
+    const copies = () =>
+      f.sent.filter((m) => m.type === "remote_desktop_event" && m.event.kind === "clipboard_text");
+    expect(copies()).toMatchObject([
+      { leaseId, event: { syncId: 4, text: clip.text, displayGeneration: 1, grantEpoch } },
+    ]);
+    expect(await f.send({ ...sync, syncId: 5, enabled: false })).toEqual({ kind: "ok" });
+    expect(await f.send(sync)).toMatchObject({ code: "forbidden" });
+    expect(await f.send({ ...sync, syncId: 6 })).toEqual({ kind: "ok" });
+    f.hooks().event(clip);
+    f.hooks().event({ kind: "lock", locked: true });
+    f.hooks().event({ ...clip, syncId: 2 });
+    expect(copies()).toHaveLength(1);
+    expect(f.capture.clipboardSync).toHaveBeenLastCalledWith(null);
+    expect(f.capture.close).not.toHaveBeenCalled();
+    expect(f.capture.pause).toHaveBeenCalledOnce();
+    expect(f.sent).toContainEqual(
+      expect.objectContaining({
+        leaseId,
+        event: { kind: "display", locked: true, displayGeneration: 2, unicodeInput: "unavailable" },
+      }),
+    );
+    expect(await f.send(receipt)).toMatchObject({ code: "forbidden" });
+    expect(f.attach(leaseId + ".1").data.close).toHaveBeenCalledOnce();
+    f.attach(leaseId + ".2");
+    await vi.advanceTimersByTimeAsync(0);
+    keyframe(f);
+    expect(await f.send({ ...receipt, displayGeneration: 2 })).toMatchObject({ code: "forbidden" });
+    expect(await f.send({ ...receipt, displayGeneration: 2, sequence: 4 })).toEqual({ kind: "ok" });
+    expect(await f.send({ ...sync, displayGeneration: 2, syncId: 7 })).toMatchObject({
+      code: "forbidden",
+    });
+    expect(
+      await f.send({
+        ...input,
+        displayGeneration: 2,
+        inputSeq: 3,
+        input: { kind: "text", text: "x", clipboard: true },
+      }),
+    ).toMatchObject({ code: "text_unsupported" });
+    expect(await f.send({ ...input, displayGeneration: 2, inputSeq: 4 })).toEqual({ kind: "ok" });
+    f.hooks().event({ kind: "lock", locked: false });
+    expect(await f.send({ ...input, displayGeneration: 2, inputSeq: 5 })).toMatchObject({
+      code: "forbidden",
+    });
+  });
+  async function controlling() {
+    const f = fixture({}, true);
+    const { leaseId, grantEpoch } = await f.login();
+    const ids = { leaseId, grantEpoch, displayGeneration: 1 };
+    const paint = async () => {
+      f.attach(leaseId + ".1");
+      await vi.advanceTimersByTimeAsync(0);
+      keyframe(f);
+      expect(
+        await f.send({
+          kind: "display_ack",
+          leaseId,
+          source: "p2p",
+          sequence: 2,
+          displayGeneration: 1,
+        }),
+      ).toEqual({ kind: "ok" });
+    };
+    return { f, ids, paint };
+  }
+  it("requires an explicit live, painted v2 grant for the permission request and throttles repeated clicks", async () => {
+    const { f, ids, paint } = await controlling();
+    const access = { kind: "request_unicode_access", ...ids } as const;
+    f.capture.unicodeInput = "permission_required";
+    expect(await f.send(access)).toMatchObject({ code: "forbidden" });
+    await paint();
+    expect(await f.send({ ...access, grantEpoch: 43 })).toMatchObject({ code: "forbidden" });
+    const other = await f.login("b");
+    expect(
+      await f.send({ ...access, leaseId: other.leaseId, grantEpoch: other.grantEpoch }, "b"),
+    ).toMatchObject({ code: "forbidden" });
+    const edit = {
+      kind: "input",
+      ...ids,
+      inputSeq: 1,
+      input: { kind: "text", text: "新", clipboard: false },
+    } as const;
+    expect(await f.send(edit)).toMatchObject({ code: "permission_required" });
+    expect(f.capture.requestUnicodeAccess).not.toHaveBeenCalled();
+    expect(f.capture.typeUnicode).not.toHaveBeenCalled();
+    expect(f.capture.clipboardSync).not.toHaveBeenCalled();
+    expect(await f.send(access)).toEqual({ kind: "ok" });
+    expect(await f.send(access)).toMatchObject({ code: "rate_limited" });
+    expect(f.capture.requestUnicodeAccess).toHaveBeenCalledOnce();
+    f.capture.unicodeInput = "ready";
+    f.hooks().event({ kind: "unicode_input", unicodeInput: "ready" });
+    expect(f.sent.at(-1)).toMatchObject({
+      event: { kind: "unicode_input", displayGeneration: 1, unicodeInput: "ready" },
+    });
+    // Failed text is not replayed by an authorization change or duplicate sequence.
+    expect(await f.send(edit)).toMatchObject({ code: "permission_required" });
+    expect(f.capture.typeUnicode).not.toHaveBeenCalled();
+    f.hooks().event({ kind: "lock", locked: true });
+    expect(await f.send({ ...access, displayGeneration: 2 })).toMatchObject({ code: "forbidden" });
+    expect(f.capture.requestUnicodeAccess).toHaveBeenCalledOnce();
+  });
+
+  it("keeps Unicode in the same input queue ahead of Return without touching either clipboard", async () => {
+    const { f, ids, paint } = await controlling();
+    await paint();
+    let finish!: (ok: boolean) => void;
+    f.capture.typeUnicode.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const edit = {
+      kind: "input",
+      ...ids,
+      inputSeq: 1,
+      input: { kind: "text", text: "文字🙂", clipboard: false },
+    } as const;
+    const typed = f.command(edit);
+    const duplicate = f.command(edit);
+    const key = { kind: "key", keysym: 0xff0d, down: true } as const;
+    const enter = f.command({ ...edit, inputSeq: 2, input: key });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.capture.typeUnicode).toHaveBeenCalledOnce();
+    expect(f.capture.typeUnicode).toHaveBeenCalledWith("文字🙂", expect.any(Function));
+    expect(f.capture.input).not.toHaveBeenCalled();
+    expect(enter()).toBeUndefined();
+    finish(true);
+    await vi.advanceTimersByTimeAsync(0);
+    for (const response of [typed, duplicate, enter])
+      expect(response()).toMatchObject({ result: { kind: "ok" } });
+    expect(f.capture.input.mock.calls).toEqual([[key]]);
+    expect(f.capture.clipboardSync).not.toHaveBeenCalled();
+    f.capture.typeUnicode.mockRejectedValueOnce(new DesktopError("permission_required"));
+    expect(await f.send({ ...edit, inputSeq: 3 })).toMatchObject({ code: "permission_required" });
+    expect(
+      await f.send({ ...edit, inputSeq: 4, input: { ...edit.input, text: "bad\n" } }),
+    ).toMatchObject({ code: "text_unsupported" });
+    expect(f.capture.input.mock.calls).toEqual([[key]]);
+  });
+
+  it("requires a confirmed sync at entry and again after prior input drains, mapping the wire id to a unique native id", async () => {
+    const { f, ids, paint } = await controlling();
+    await paint();
+    const sync = { ...ids, kind: "clipboard_sync", enabled: true, syncId: 9 } as const;
+    const paste = {
+      ...ids,
+      kind: "input",
+      inputSeq: 1,
+      input: { kind: "text", text: "a\n中", clipboard: true, syncId: 9 },
+    } as const;
+    expect(await f.send(paste)).toMatchObject({ code: "forbidden" });
+    let enable!: (ok: boolean) => void;
+    f.capture.clipboardSync.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          enable = resolve;
+        }),
+    );
+    const pending = f.command(sync);
+    expect(await f.send(paste)).toMatchObject({ code: "forbidden" });
+    f.hooks().event({ kind: "clipboard_text", syncId: 1, text: "not authorized" });
+    expect(
+      f.sent.some((m) => m.type === "remote_desktop_event" && m.event.kind === "clipboard_text"),
+    ).toBe(false);
+    enable(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pending()).toMatchObject({ result: { kind: "ok" } });
+    expect(await f.send(paste)).toEqual({ kind: "ok" });
+    expect(f.capture.input).toHaveBeenCalledWith({ ...paste.input, syncId: 1 });
+    let release!: (ok: boolean) => void;
+    f.capture.input.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    f.command({ ...paste, inputSeq: 2, input: { kind: "key", keysym: 97, down: false } });
+    const blocked = f.command({ ...paste, inputSeq: 3 });
+    expect(await f.send({ ...sync, enabled: false, syncId: 10 })).toEqual({ kind: "ok" });
+    expect(await f.send({ ...sync, syncId: 11 })).toEqual({ kind: "ok" });
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(blocked()).toMatchObject({ result: { code: "forbidden" } });
+    expect(await f.send({ ...paste, inputSeq: 4 })).toMatchObject({ code: "forbidden" });
+    expect(f.capture.input).toHaveBeenCalledTimes(2);
+    expect(await f.send({ ...paste, inputSeq: 5, input: { ...paste.input, syncId: 11 } })).toEqual({
+      kind: "ok",
+    });
+    expect(f.capture.input).toHaveBeenLastCalledWith({ ...paste.input, syncId: 2 });
+  });
+  it("v2 rejects forged delivery totals, rolls display generation on resume, and expires by wall clock", async () => {
+    const f = fixture({}, true);
+    const { leaseId } = await f.login();
+    const path = f.attach(leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    keyframe(f);
+    const receipt = {
+      kind: "display_ack",
+      source: "p2p",
+      leaseId,
+      sequence: 2,
+      displayGeneration: 1,
+    } as const;
+    expect(await f.send(receipt)).toEqual({ kind: "ok" });
+    const receivedBytes = path.data.sendMessageBinary.mock.calls.reduce(
+      (n, [bytes]) => n + bytes.byteLength,
+      0,
+    );
+    const report = {
+      ...receipt,
+      kind: "feedback",
+      receivedBytes,
+      receivedFrames: 1,
+      paintedFrames: 1,
+      rttMs: 20,
+      queuedFrames: 0,
+    } as const;
+    await vi.advanceTimersByTimeAsync(750);
+    await f.send({ ...report, receivedBytes: receivedBytes + 1 });
+    await f.send({ ...report, paintedFrames: 2 });
+    await f.send({ ...report, sequence: 3 });
+    expect(f.capture.tune).not.toHaveBeenCalled();
+    await f.send(report);
+    expect(f.capture.tune).toHaveBeenCalledWith(
+      expect.objectContaining({ bitrate: 6000000, refineBitrate: 8400000 }),
+    );
+    await f.send({ kind: "pause", leaseId });
+    const result = await f.send({ kind: "resume", leaseId });
+    expect(result).toMatchObject({ kind: "authorized", display: { displayGeneration: 2 } });
+    expect(await f.send(receipt)).toMatchObject({ code: "forbidden" });
+    expect(f.attach(leaseId + ".1").data.close).toHaveBeenCalledOnce();
+    await f.send({ kind: "pause", leaseId });
+    vi.setSystemTime(Date.now() + 14 * 60_000);
+    await f.send({ kind: "pause", leaseId });
+    vi.setSystemTime(Date.now() + 60_001);
+    expect(await f.send({ kind: "resume", leaseId })).toMatchObject({ code: "expired" });
+  });
+  it("rejects queued keystrokes if the wall-clock lease expires during a preceding input", async () => {
+    const f = fixture({}, true);
+    const { leaseId, grantEpoch } = await f.login();
+    f.attach(leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    keyframe(f);
+    expect(
+      await f.send({
+        kind: "display_ack",
+        source: "p2p",
+        sequence: 2,
+        displayGeneration: 1,
+        leaseId,
+      }),
+    ).toEqual({ kind: "ok" });
+    const press = {
+      kind: "input",
+      leaseId,
+      grantEpoch,
+      displayGeneration: 1,
+      input: { kind: "key", keysym: 100, down: true },
+    } as const;
+    let done!: (result: boolean) => void;
+    f.capture.input.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          done = resolve;
+        }),
+    );
+    f.command({ ...press, inputSeq: 1 });
+    const second = f.command({ ...press, inputSeq: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 45_001);
+    done(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(second()).toMatchObject({ result: { code: "forbidden" } });
+    expect(f.capture.input).toHaveBeenCalledOnce();
+  });
+  it("v2 coalesces before encoding when all paths are blocked and resumes without forcing a fresh GOP", async () => {
+    const f = fixture({}, true);
+    const { leaseId } = await f.login();
+    const route = f.attach(leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    f.hooks().packet({
+      configuration: true,
+      keyframe: false,
+      durationMs: 0,
+      annexB: Buffer.from([0, 0, 1, 103, 66]),
+    });
+    f.hooks().packet({
+      configuration: false,
+      keyframe: true,
+      durationMs: 16,
+      annexB: Buffer.concat([Buffer.from([0, 0, 1, 101]), Buffer.alloc(300000)]),
+    });
+    expect(f.capture.tune).toHaveBeenLastCalledWith(expect.objectContaining({ blocked: true }));
+    route.events.emit("message", "rx:262144");
+    expect(f.capture.tune).toHaveBeenLastCalledWith({
+      bitrate: 6000000,
+      refineBitrate: 0,
+      fps: 60,
+    });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(f.capture.resync).not.toHaveBeenCalled();
+  });
   it("single-flights auth, bounds failures across clients and never automatically retries", async () => {
     const open = vi.fn(async () => {
       throw new DesktopError("auth_failed");

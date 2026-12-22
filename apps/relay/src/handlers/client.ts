@@ -4,7 +4,7 @@ import {
   ControlErrorCode,
   isClientToProxyRelayControlType,
   RELAY_CONTROL_PROTOCOL_VERSION,
-  REMOTE_DESKTOP_VERSION,
+  REMOTE_DESKTOP_VERSIONS,
   RelayCloseCode,
   RelayErrorCode,
   RelayProtocolRejectReason,
@@ -113,7 +113,7 @@ function handleClientRegister(
       serializeControl({
         type: "client_register_response",
         devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
-        ...(desktopAvailable ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] } : {}),
+        ...(desktopAvailable ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] } : {}),
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "new",
       }),
@@ -146,7 +146,7 @@ function handleClientRegister(
       serializeControl({
         type: "client_register_response",
         devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
-        ...(desktopAvailable ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] } : {}),
+        ...(desktopAvailable ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] } : {}),
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "proxy_offline",
         ...assignedId,
@@ -163,7 +163,7 @@ function handleClientRegister(
     serializeControl({
       type: "client_register_response",
       devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
-      ...(desktopAvailable ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] } : {}),
+      ...(desktopAvailable ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] } : {}),
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "restored",
       ...assignedId,

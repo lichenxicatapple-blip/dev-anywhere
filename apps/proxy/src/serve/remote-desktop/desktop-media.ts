@@ -1,6 +1,8 @@
 import { WebSocket } from "ws";
 import type { DataChannel } from "node-datachannel";
 import {
+  DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES,
+  type RemoteDesktopAction,
   encodeDevicePreviewH264ProxyPacket,
   encodeDevicePreviewH264HttpPacket,
   RemoteDesktopDirectInputSchema,
@@ -10,6 +12,7 @@ import {
   type PreviewScope,
   type ControlMessage,
 } from "@dev-anywhere/shared";
+import type { DeliverySample } from "./desktop-rate.js";
 import { forwardDirectMedia, type DirectMediaSink } from "../direct-media.js";
 
 export interface DesktopPeer {
@@ -26,13 +29,28 @@ export type DesktopChannelHandler = (
   lifetime: AbortSignal,
   done: () => void,
 ) => void;
-type Route = {
+type Feedback = Extract<RemoteDesktopAction, { kind: "feedback" }>;
+type Receipt = Extract<RemoteDesktopAction, { kind: "display_ack" }>;
+function counters() {
+  return {
+    keyframes: new Set<number>(),
+    sentBytes: 0,
+    sentFrames: 0,
+    last: 0,
+    acknowledged: 0,
+    pressure: false,
+    blockedAt: 0,
+    at: performance.now(),
+    previous: undefined as Feedback | undefined,
+  };
+}
+type Route = ReturnType<typeof counters> & {
   close: () => void;
   send: (config: DevicePreviewH264Packet | undefined, frame: DevicePreviewH264Packet) => void;
   blocked: boolean;
   needsKeyframe: boolean;
 };
-type DirectRoute = Route & { peerId: string; keyframes: Set<number>; confirmed: boolean };
+type DirectRoute = Route & { peerId: string; confirmed: boolean };
 const HIGH_WATER = 192 * 1024;
 const WRITE_STALL_MS = 10_000;
 
@@ -41,6 +59,7 @@ const WRITE_STALL_MS = 10_000;
 export class DesktopMedia {
   private direct?: DirectRoute;
   private relay?: Route;
+  private displayed?: Route;
   private inputClose?: () => void;
   private connecting?: WebSocket;
   private closed = false;
@@ -59,19 +78,110 @@ export class DesktopMedia {
   get relaying() {
     return !!this.relay && !this.direct?.confirmed;
   }
+  get blocked() {
+    // Stop encoding only while no leg can consume a new picture. Keep a
+    // healthy observer moving even if another path is stalled.
+    return (
+      this.active &&
+      (!this.direct || this.direct.blocked) &&
+      (!this.relay || !!this.direct?.confirmed || this.relay.blocked)
+    );
+  }
+  get painted() {
+    return !!this.displayed && (this.direct === this.displayed || this.relay === this.displayed);
+  }
+  get displayedSource() {
+    if (!this.painted) return;
+    return this.displayed === this.direct ? "p2p" : "relay";
+  }
+  confirm(receipt: Receipt) {
+    const route = receipt.source === "p2p" ? this.direct : this.relay;
+    if (
+      !route ||
+      !route.keyframes.has(receipt.sequence) ||
+      receipt.sequence < route.acknowledged ||
+      (route === this.relay && this.direct?.confirmed)
+    )
+      return false;
+    this.displayed = route;
+    route.acknowledged = receipt.sequence;
+    if (route === this.direct) this.direct.confirmed = true;
+    this.hooks.changed();
+    return true;
+  }
+  feedback(report: Feedback): DeliverySample | undefined {
+    const route = this.displayed;
+    if (
+      !route ||
+      this.displayedSource !== report.source ||
+      report.sequence < route.acknowledged ||
+      report.sequence > route.last ||
+      report.receivedBytes > route.sentBytes ||
+      report.receivedFrames > route.sentFrames ||
+      report.paintedFrames > report.receivedFrames ||
+      report.queuedFrames > report.receivedFrames
+    )
+      return;
+    const prev = route.previous;
+    if (
+      prev &&
+      (report.sequence < prev.sequence ||
+        report.receivedBytes <= prev.receivedBytes ||
+        report.receivedFrames < prev.receivedFrames ||
+        report.paintedFrames < prev.paintedFrames)
+    )
+      return;
+    const at = performance.now();
+    const elapsed = at - route.at;
+    if (elapsed < 350) return;
+    route.at = at;
+    route.previous = report;
+    const blocked = route.pressure || route.blocked;
+    route.pressure = false;
+    return {
+      at,
+      elapsed,
+      bytes: report.receivedBytes - (prev?.receivedBytes ?? 0),
+      frames: report.receivedFrames - (prev?.receivedFrames ?? 0),
+      painted: report.paintedFrames - (prev?.paintedFrames ?? 0),
+      inFlight: route.sentBytes - report.receivedBytes,
+      rttMs: report.rttMs,
+      queued: report.queuedFrames,
+      blocked,
+    };
+  }
+  private block(route: Route) {
+    if (route.blocked) return;
+    route.blockedAt = performance.now();
+    route.blocked = true;
+    this.hooks.changed();
+  }
   private writable(route: Route) {
     route.blocked = false;
+    if (performance.now() - route.blockedAt >= 60) route.pressure = true;
+    this.hooks.changed();
     if (route.needsKeyframe) this.hooks.resync();
   }
   push(config: DevicePreviewH264Packet | undefined, frame: DevicePreviewH264Packet) {
     const send = (route: Route) => {
       if (route.blocked) {
+        route.pressure = true;
         route.needsKeyframe = true;
         return;
       }
       if (route.needsKeyframe && !config) return;
       route.needsKeyframe = false;
       try {
+        if (config) {
+          route.keyframes.add(frame.packetSequence);
+          if (route.keyframes.size > 8)
+            route.keyframes.delete(route.keyframes.values().next().value!);
+          route.sentBytes +=
+            DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES + config.annexB.byteLength;
+        }
+        route.last = frame.packetSequence;
+        route.sentFrames++;
+        route.sentBytes += DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES + frame.annexB.byteLength;
         route.send(config, frame);
       } catch {
         route.close();
@@ -121,6 +231,7 @@ export class DesktopMedia {
         },
       );
     const route: Route = {
+      ...counters(),
       blocked: false,
       needsKeyframe: true,
       close: () => {
@@ -131,7 +242,7 @@ export class DesktopMedia {
         if (config) write(config);
         write(frame);
         if (socket.bufferedAmount >= HIGH_WATER) {
-          route.blocked = true;
+          this.block(route);
           lastQueued = socket.bufferedAmount;
           blockedAt = performance.now();
           timer = setTimeout(check, 40).unref();
@@ -165,7 +276,7 @@ export class DesktopMedia {
   private attach(peer: DesktopPeer, sink: DirectMediaSink) {
     const route: DirectRoute = {
       peerId: peer.peerId,
-      keyframes: new Set(),
+      ...counters(),
       confirmed: false,
       blocked: false,
       needsKeyframe: true,
@@ -174,9 +285,6 @@ export class DesktopMedia {
         if (!peer.valid()) return sink.close();
         const bytes = encodeDevicePreviewH264HttpPacket(frame);
         if (config) {
-          route.keyframes.add(frame.packetSequence);
-          if (route.keyframes.size > 8)
-            route.keyframes.delete(route.keyframes.values().next().value!);
           sink.write(Buffer.concat([encodeDevicePreviewH264HttpPacket(config), bytes]));
         } else sink.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
       },
@@ -192,7 +300,7 @@ export class DesktopMedia {
     });
     return {
       pause: () => {
-        route.blocked = true;
+        this.block(route);
       },
       resume: () => {
         if (this.direct === route) this.writable(route);
@@ -264,6 +372,7 @@ export class DesktopMedia {
     });
   }
   detach() {
+    this.displayed = undefined;
     this.connecting?.terminate();
     this.connecting = undefined;
     this.relay?.close();

@@ -1,12 +1,6 @@
 import { spawn, execFile, type ChildProcess } from "node:child_process";
-import {
-  createCipheriv,
-  createDiffieHellman,
-  createHash,
-  randomBytes,
-  randomUUID,
-} from "node:crypto";
-import { readFile, chmod, link, lstat, mkdir, rm } from "node:fs/promises";
+import { createCipheriv, createDiffieHellman, createHash, randomBytes } from "node:crypto";
+import { readFile, chmod, link, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 import { promisify } from "node:util";
@@ -14,10 +8,12 @@ import { userInfo } from "node:os";
 import {
   DEVICE_PREVIEW_FRAME_MAX_BYTES,
   RemoteDesktopFailure,
+  validDesktopText,
   type RemoteDesktopInput,
 } from "@dev-anywhere/shared";
 import { z } from "zod";
 import { PROXY_PACKAGE_ROOT } from "../../version.js";
+import { MacUnicodeInput } from "./mac-unicode-input.js";
 import { serviceLogger } from "../../common/logger.js";
 import { APP_DIR } from "../../common/paths.js";
 import {
@@ -33,9 +29,9 @@ const execute = promisify(execFile);
 const compiler = "/usr/bin/swiftc";
 const flags = ["-O", "-swift-version", "5"];
 const toolEnv = { PATH: "/usr/bin:/bin", HOME: process.env.HOME };
-const source = join(PROXY_PACKAGE_ROOT, "assets", "macos", "rfb-vt-bridge.swift");
-
-async function compile(signal: AbortSignal) {
+async function compile(signal: AbortSignal, name: "rfb-vt-bridge" | "desktop-unicode-input") {
+  const unicode = name === "desktop-unicode-input";
+  const source = join(PROXY_PACKAGE_ROOT, "assets", "macos", name + ".swift");
   const opts = { env: toolEnv, timeout: 5000, signal, maxBuffer: 128 * 1024 };
   const version = await (async () => {
     await execute("/usr/bin/xcode-select", ["-p"], opts);
@@ -46,27 +42,38 @@ async function compile(signal: AbortSignal) {
   });
   const hash = createHash("sha256")
     .update(await readFile(source))
-    .update(JSON.stringify({ arch: process.arch, flags, version }))
+    .update(JSON.stringify({ arch: process.arch, flags, version: unicode ? undefined : version }))
     .digest("hex");
-  const dir = join(APP_DIR, "cache", "remote-desktop");
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const info = await lstat(dir);
-  if (!info.isDirectory() || info.uid !== process.getuid?.())
-    throw new DesktopError("compile_failed");
-  await chmod(dir, 0o700);
-  const file = join(dir, hash);
+  // Reuse the exact input binary across bridge and toolchain updates. The
+  // linker derives its default Mach-O identifier from the output basename.
+  const root = join(APP_DIR, "cache", "remote-desktop");
+  const dir = unicode ? join(root, "unicode-" + hash) : root;
+  for (const path of unicode ? [root, dir] : [root]) {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    const info = await lstat(path);
+    if (!info.isDirectory() || info.uid !== process.getuid?.())
+      throw new DesktopError("compile_failed");
+    await chmod(path, 0o700);
+  }
+  const file = join(dir, unicode ? name : hash);
   async function cached() {
     const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
       return null;
     });
     if (!stat) return false;
-    if (!stat.isFile() || stat.uid !== info.uid || (stat.mode & 0o777) !== 0o700 || !stat.size)
+    if (
+      !stat.isFile() ||
+      stat.uid !== process.getuid?.() ||
+      (stat.mode & 0o777) !== 0o700 ||
+      !stat.size
+    )
       throw new DesktopError("compile_failed");
     return true;
   }
   if (await cached()) return file;
-  const temp = join(dir, "." + randomUUID());
+  const staging = await mkdtemp(join(dir, ".compile-"));
+  const temp = join(staging, name);
   try {
     await execute(compiler, [...flags, source, "-o", temp], { ...opts, timeout: 75000 });
     await chmod(temp, 0o700);
@@ -77,7 +84,7 @@ async function compile(signal: AbortSignal) {
     }
     return file;
   } finally {
-    await rm(temp, { force: true });
+    await rm(staging, { recursive: true, force: true });
   }
 }
 
@@ -137,9 +144,13 @@ const helperFailure = z.object({
 
 type Header = {
   type: string;
+  consoleUUID?: string;
   bytes: number;
   generator: number;
   generation: number;
+  locked: boolean;
+  edge: number;
+  syncId: number;
   serial: number;
   ok: boolean;
   utf8: boolean;
@@ -189,15 +200,25 @@ class NativeReader {
 }
 
 export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
-  readonly resumable = false;
+  readonly resumable = true;
+  readonly legacyResumable = false;
   private readonly stop = new AbortController();
   private tool?: Promise<string>;
+  private unicodeTool?: Promise<string>;
+  private readonly inputs = new Set<MacUnicodeInput>();
+  private ensureUnicodeTool() {
+    this.unicodeTool ??= compile(this.stop.signal, "desktop-unicode-input").catch((error) => {
+      this.unicodeTool = undefined;
+      throw error;
+    });
+    return this.unicodeTool;
+  }
   private readonly active = new Set<ChildProcess>();
   // The login form can outlive the Proxy process that answered the probe.
   private ensureTool() {
     if (this.stop.signal.aborted) throw new DesktopError("disconnected");
     if (process.platform !== "darwin") throw new DesktopError("platform_unsupported");
-    this.tool ??= compile(this.stop.signal).catch((error) => {
+    this.tool ??= compile(this.stop.signal, "rfb-vt-bridge").catch((error) => {
       this.tool = undefined;
       throw error instanceof DesktopError ? error : new DesktopError("compile_failed");
     });
@@ -233,12 +254,16 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     credentials: DesktopCredentials,
     callbacks: DesktopCallbacks,
     signal: AbortSignal,
+    version: 1 | 2 = 1,
   ): Promise<DesktopCapture> {
     if (signal.aborted) throw new DesktopError("disconnected");
     const path = await this.ensureTool();
     if (signal.aborted || this.stop.signal.aborted) throw new DesktopError("disconnected");
     return new Promise((resolve, reject) => {
-      const proc = spawn(path, [], { env: toolEnv, stdio: ["pipe", "pipe", "ignore", "pipe"] });
+      const proc = spawn(path, version === 2 ? ["--desktop-v2"] : [], {
+        env: toolEnv,
+        stdio: ["pipe", "pipe", "ignore", "pipe"],
+      });
       this.active.add(proc);
       const pipe = proc.stdio[3] as Writable | null;
       const stdin = proc.stdin,
@@ -247,9 +272,13 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
       const pending = new Map<number, { done: (ok: boolean) => void; timer: NodeJS.Timeout }>();
       let ready = false,
         closed = false,
+        locked = false,
+        utf8 = false,
+        edge = 0,
         serial = 0,
         generation = 0,
         answered = false;
+      let unicode: MacUnicodeInput | undefined;
       const authTimer = setTimeout(() => finish("timeout"), 15_000).unref();
       const abort = () => finish("disconnected");
       const finish = (code: DesktopError["code"], notify = true) => {
@@ -262,6 +291,10 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           p.done(false);
         }
         pending.clear();
+        if (unicode) {
+          this.inputs.delete(unicode);
+          unicode.pause();
+        }
         credentials.password = "";
         credentials.username = "";
         proc.stdin?.destroy();
@@ -284,21 +317,45 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         }
         stdin.write(JSON.stringify(command) + "\n");
       };
+      const acknowledged = (command: object) =>
+        new Promise<boolean>((done) => {
+          if (closed || pending.size >= 32) return done(false);
+          const id = ++serial;
+          const timer = setTimeout(() => finish("timeout"), 3000).unref();
+          pending.set(id, { done, timer });
+          write({ ...command, edge, serial: id });
+        });
       const capture: DesktopCapture = {
-        capture: (hd) => write({ type: "capture", hd, generation: ++generation }),
+        get locked() {
+          return locked;
+        },
+        get utf8() {
+          return utf8;
+        },
+        get unicodeInput() {
+          return unicode?.availability ?? "unavailable";
+        },
+        requestUnicodeAccess: () => unicode?.requestAccess() ?? Promise.resolve(false),
+        typeUnicode: async (text, valid) => {
+          const current = edge;
+          if (!unicode || locked || !(await acknowledged({ type: "prepare_unicode" })))
+            return false;
+          if (closed || current !== edge || locked || !valid()) return false;
+          return unicode.type(text);
+        },
+        capture: (hd, rate) => {
+          if (!closed && !locked) unicode?.resume();
+          write({ type: "capture", hd, generation: ++generation, edge, ...rate });
+        },
+        tune: (rate) => write({ type: "bitrate", generation, ...rate }),
+        clipboardSync: (syncId) => acknowledged({ type: "clipboard_sync", syncId }),
         pause: () => {
+          unicode?.pause();
           ++generation;
           write({ type: "pause" });
         },
         resync: () => write({ type: "resync" }),
-        input: (input: RemoteDesktopInput) =>
-          new Promise<boolean>((done) => {
-            if (closed || pending.size >= 32) return done(false);
-            const id = ++serial;
-            const timer = setTimeout(() => finish("timeout"), 3000).unref();
-            pending.set(id, { done, timer });
-            write({ type: "input", serial: id, input });
-          }),
+        input: (input: RemoteDesktopInput) => acknowledged({ type: "input", input }),
         close: () => finish("disconnected", false),
       };
       const handle = (h: Header, body: Buffer) => {
@@ -317,6 +374,24 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           return;
         }
         if (h.type === "ready" && answered && !ready) {
+          if (version === 2) {
+            if (typeof h.locked !== "boolean" || h.edge !== 0 || typeof h.utf8 !== "boolean")
+              return finish("protocol");
+            locked = h.locked;
+            utf8 = h.utf8;
+            if (h.consoleUUID && typeof h.consoleUUID === "string" && h.consoleUUID.length <= 128) {
+              unicode = new MacUnicodeInput(
+                () => this.ensureUnicodeTool(),
+                h.consoleUUID,
+                (state) => {
+                  if (!closed && !locked)
+                    callbacks.event({ kind: "unicode_input", unicodeInput: state });
+                },
+              );
+              this.inputs.add(unicode);
+              if (!locked) unicode.resume();
+            }
+          }
           ready = true;
           clearTimeout(authTimer);
           resolve(capture);
@@ -349,7 +424,40 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
               sourceHeight: h.sourceHeight,
             });
             break;
+          case "lock":
+            if (
+              version !== 2 ||
+              typeof h.locked !== "boolean" ||
+              h.locked === locked ||
+              h.edge !== edge + 1
+            )
+              return finish("protocol");
+            ++generation;
+            locked = h.locked;
+            edge = h.edge;
+            unicode?.pause();
+            callbacks.event({ kind: "lock", locked });
+            break;
+          case "clipboard_text": {
+            try {
+              if (
+                version !== 2 ||
+                locked ||
+                h.edge !== edge ||
+                !Number.isSafeInteger(h.syncId) ||
+                body.byteLength > 16384
+              )
+                break;
+              const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+              if (validDesktopText(text))
+                callbacks.event({ kind: "clipboard_text", syncId: h.syncId, text });
+            } finally {
+              body.fill(0);
+            }
+            break;
+          }
           case "clipboard":
+            utf8 = h.utf8;
             callbacks.event({ kind: "clipboard", utf8: h.utf8 });
             break;
           case "ack": {
@@ -386,6 +494,8 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
   }
   dispose() {
     this.stop.abort();
+    for (const input of this.inputs) input.pause();
+    this.inputs.clear();
     for (const proc of this.active) this.terminate(proc);
   }
 }

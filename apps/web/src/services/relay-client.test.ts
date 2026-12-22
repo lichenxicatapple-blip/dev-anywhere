@@ -133,6 +133,7 @@ describe("RelayClient request handling", () => {
     ).toMatchObject({ code: "disconnected" });
     expect(ws.sent).toHaveLength(0);
     const response = relay.requestDesktop(scope, { kind: "probe" });
+    expect(JSON.parse(String(ws.sent.at(-1)))).not.toHaveProperty("remoteDesktopVersions");
     const reply = {
       type: "remote_desktop_response",
       requestId: sentRequestId(ws),
@@ -151,6 +152,43 @@ describe("RelayClient request handling", () => {
       code: "unsupported",
     });
     expect(ws.sent).toHaveLength(1);
+  });
+
+  it("advertises the negotiated desktop subprotocol only to capable Relay sockets", async () => {
+    const { relay, ws } = createClient();
+    const scope = restorePreviewScope(relay, ws);
+    ws.secureDesktopTransport = true;
+    const advertise = (remoteDesktopVersions: number[]) =>
+      ws.emit({
+        type: "client_register_response",
+        protocolVersion: 5,
+        status: "restored",
+        ...scope,
+        remoteDesktopVersions,
+      });
+    const action = {
+      kind: "display_ack",
+      source: "relay",
+      displayGeneration: 1,
+      sequence: 2,
+      leaseId: "one",
+    } as const;
+    advertise([1]);
+    expect(await relay.requestDesktop(scope, action)).toMatchObject({ code: "unsupported" });
+    expect(ws.sent).toHaveLength(0);
+    advertise([1, 2, 3]);
+    const pending = relay.requestDesktop(scope, action);
+    expect(JSON.parse(String(ws.sent.at(-1)))).toMatchObject({
+      action,
+      remoteDesktopVersions: [1, 2],
+    });
+    ws.emit({
+      type: "remote_desktop_response",
+      requestId: sentRequestId(ws),
+      scope,
+      result: { kind: "ok" },
+    });
+    expect(await pending).toEqual({ kind: "ok" });
   });
 
   it("registers a device descriptor for client management", () => {

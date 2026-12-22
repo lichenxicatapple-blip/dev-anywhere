@@ -3,6 +3,7 @@ import type {
   RemoteDesktopEvent,
   RemoteDesktopInput,
   RemoteDesktopResult,
+  RemoteDesktopUnicodeInput,
 } from "@dev-anywhere/shared";
 
 export type DesktopPacket = {
@@ -13,12 +14,31 @@ export type DesktopPacket = {
 };
 export type DesktopProbe = Extract<RemoteDesktopResult, { kind: "probe" }>;
 export type DesktopCredentials = { username: string; password: string };
+export type DesktopRate = {
+  bitrate: number;
+  fps: number;
+  refineBitrate: number;
+  blocked?: boolean;
+};
 export type DesktopCallbacks = {
   packet: (packet: DesktopPacket) => void;
-  event: (event: Extract<RemoteDesktopEvent, { kind: "size" | "clipboard" | "closed" }>) => void;
+  event: (
+    event:
+      | Extract<RemoteDesktopEvent, { kind: "size" | "clipboard" | "closed" }>
+      | { kind: "lock"; locked: boolean }
+      | { kind: "unicode_input"; unicodeInput: RemoteDesktopUnicodeInput }
+      | { kind: "clipboard_text"; syncId: number; text: string },
+  ) => void;
 };
 export interface DesktopCapture {
-  capture(hd: boolean): void;
+  readonly locked?: boolean;
+  readonly utf8?: boolean;
+  readonly unicodeInput?: RemoteDesktopUnicodeInput;
+  requestUnicodeAccess?(): Promise<boolean>;
+  typeUnicode?(text: string, valid: () => boolean): Promise<boolean>;
+  capture(hd: boolean, rate?: DesktopRate): void;
+  tune?(rate: DesktopRate): void;
+  clipboardSync?(syncId: number | null): Promise<boolean>;
   pause(): void;
   resync(): void;
   input(input: RemoteDesktopInput): Promise<boolean>;
@@ -28,11 +48,13 @@ export interface DesktopCapture {
 // requires a positive lock-state signal. Adapters opt in independently.
 export interface RemoteDesktopAdapter {
   readonly resumable: boolean;
+  readonly legacyResumable?: boolean;
   probe(): Promise<DesktopProbe>;
   open(
     credentials: DesktopCredentials,
     callbacks: DesktopCallbacks,
     signal: AbortSignal,
+    version?: 1 | 2,
   ): Promise<DesktopCapture>;
   verifyViewer?(credentials: DesktopCredentials, signal: AbortSignal): Promise<boolean>;
   dispose(): void;

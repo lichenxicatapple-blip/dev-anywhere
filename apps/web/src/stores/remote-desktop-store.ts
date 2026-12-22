@@ -33,6 +33,12 @@ export interface RemoteDesktopSession {
   quality: RemoteDesktopQuality;
   scaleMode: RemoteDesktopScaleMode;
   controlMode: RemoteDesktopControlMode;
+  supportsClipboardSync: boolean;
+  clipboardSync: boolean;
+  clipboardPending: boolean;
+  clipboardStarting: boolean;
+  unicodeNotice: boolean;
+  locked: boolean;
   touchMode: RemoteDesktopTouchMode;
   username: string;
   authError: string | null;
@@ -49,6 +55,12 @@ function createSession(): RemoteDesktopSession {
     quality: "auto",
     scaleMode: "fit",
     controlMode: "view_only",
+    supportsClipboardSync: false,
+    clipboardSync: false,
+    clipboardPending: false,
+    clipboardStarting: false,
+    unicodeNotice: false,
+    locked: false,
     touchMode: "trackpad",
     username: "",
     authError: null,

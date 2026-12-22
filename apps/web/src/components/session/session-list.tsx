@@ -367,6 +367,7 @@ export function SessionList({ layout }: SessionListProps) {
             setCreatePreviewOpen(true);
           }}
           onOpenRemoteDesktop={() => {
+            if (!canOpenNewDesktop(selectedProxyId)) return;
             setCreateTypeOpen(false);
             if (selectedProxyId) {
               useRemoteDesktopStore.getState().open(selectedProxyId);
@@ -607,6 +608,7 @@ export function CreateSessionButton() {
       showBlockedTip();
       return;
     }
+    if (!canOpenNewDesktop(selectedProxyId)) return;
     suppressMenuRestoreFocusRef.current = true;
     useRemoteDesktopStore.getState().open(selectedProxyId);
     navigate("/remote-desktop");
@@ -686,8 +688,8 @@ export function CreateSessionButton() {
             />
           }
           title="远程桌面"
-          badge={hasRemoteDesktop ? "已开启" : undefined}
-          description="查看和操控当前开发机桌面"
+          disabled={hasRemoteDesktop}
+          description={hasRemoteDesktop ? "远程桌面已连接" : "查看和操控当前开发机桌面"}
           onSelect={handleOpenRemoteDesktop}
         />
       </DropdownMenuContent>
@@ -818,8 +820,8 @@ function CreateSessionTypeSheet({
               />
             }
             title="远程桌面"
-            badge={hasRemoteDesktop ? "已开启" : undefined}
-            description="查看和操控当前开发机桌面"
+            disabled={hasRemoteDesktop}
+            description={hasRemoteDesktop ? "远程桌面已连接" : "查看和操控当前开发机桌面"}
             onClick={() => chooseSessionType(onOpenRemoteDesktop)}
           />
         </div>
@@ -940,12 +942,19 @@ function CreateTerminalShellDialog({
   );
 }
 
+function canOpenNewDesktop(proxyId: string | null) {
+  return (
+    proxyId &&
+    proxyId === useAppStore.getState().selectedProxyId &&
+    !selectRemoteDesktopSession(useRemoteDesktopStore.getState(), proxyId)
+  );
+}
+
 function CreateMenuOption({
   slot,
   icon,
   title,
   description,
-  badge,
   disabled,
   onSelect,
 }: {
@@ -953,7 +962,6 @@ function CreateMenuOption({
   icon: ReactNode;
   title: string;
   description: string;
-  badge?: string;
   disabled?: boolean;
   onSelect: () => void;
 }) {
@@ -974,9 +982,6 @@ function CreateMenuOption({
           <span id={titleId} className="font-medium text-foreground">
             {title}
           </span>
-          {badge ? (
-            <span className="text-[11px] font-normal text-muted-foreground">{badge}</span>
-          ) : null}
         </span>
         <span id={descId} className="mt-0.5 block text-xs leading-4 text-muted-foreground">
           {description}
@@ -991,7 +996,6 @@ function CreateSheetOption({
   icon,
   title,
   description,
-  badge,
   disabled,
   onClick,
 }: {
@@ -999,7 +1003,6 @@ function CreateSheetOption({
   icon: ReactNode;
   title: string;
   description: string;
-  badge?: string;
   disabled?: boolean;
   onClick: () => void;
 }) {
@@ -1022,9 +1025,6 @@ function CreateSheetOption({
           <span id={titleId} className="font-medium text-foreground">
             {title}
           </span>
-          {badge ? (
-            <span className="text-[11px] font-normal text-muted-foreground">{badge}</span>
-          ) : null}
         </span>
         <span
           id={descId}

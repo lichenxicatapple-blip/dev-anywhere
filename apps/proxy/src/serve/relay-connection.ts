@@ -11,7 +11,7 @@ import {
   ProxyProtocolAdmissionDirection,
   RELAY_JSON_MESSAGE_MAX_BYTES,
   RELAY_CONTROL_PROTOCOL_VERSION,
-  REMOTE_DESKTOP_VERSION,
+  REMOTE_DESKTOP_VERSIONS,
   RelayCloseCode,
   RelayControlSchema,
   serializeControl,
@@ -239,7 +239,7 @@ export class RelayConnection extends EventEmitter {
           serializeControl({
             type: "proxy_register",
             ...(this.token && this.relayUrl.startsWith("wss://")
-              ? { remoteDesktopVersions: [REMOTE_DESKTOP_VERSION] }
+              ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] }
               : {}),
             protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
             proxyId: this.proxyId,

@@ -583,7 +583,7 @@ export const MarkdownView = memo(function MarkdownView({
     >
       <Markdown
         remarkPlugins={[
-          remarkGfm,
+          [remarkGfm, { singleTilde: false }],
           [remarkMath, { singleDollarTextMath: false }],
           remarkChatMath,
           remarkCjkFriendly,

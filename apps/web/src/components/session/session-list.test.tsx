@@ -24,6 +24,7 @@ vi.mock("@/components/preview/create-frontend-preview-dialog", () => ({
 }));
 vi.mock("@/components/preview/preview-list", () => ({ PreviewList: () => null }));
 
+import { useRemoteDesktopStore } from "@/stores/remote-desktop-store";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
 import { forgetSessionListViewState } from "@/stores/session-list-view-state";
@@ -110,7 +111,42 @@ describe("terminal shell creation choices", () => {
       name: "PowerShell 7",
     });
   });
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    useRemoteDesktopStore.setState({ byProxyId: {} });
+  });
+
+  it.each(["desktop", "mobile"] as const)(
+    "disables new desktops for every active state on %s",
+    (layout) => {
+      renderCreate(layout);
+      const get = () =>
+        screen.getByRole(layout === "desktop" ? "menuitem" : "button", { name: "远程桌面" });
+      const disabled = () =>
+        layout === "desktop"
+          ? get().getAttribute("aria-disabled") === "true"
+          : get().hasAttribute("disabled");
+      const store = useRemoteDesktopStore.getState();
+      act(() => store.open("linux"));
+      expect(disabled()).toBe(false);
+      act(() => store.open("windows"));
+      for (const status of [
+        "setup_required",
+        "auth",
+        "connecting",
+        "streaming",
+        "paused",
+        "reconnecting",
+        "error",
+      ] as const) {
+        act(() => store.update("windows", { status }));
+        expect(disabled()).toBe(true);
+        expect(get().textContent).toContain("远程桌面已连接");
+      }
+      act(() => store.disconnect("windows"));
+      expect(disabled()).toBe(false);
+    },
+  );
 
   it("remembers terminal collapse across mobile remounts and isolates machines", () => {
     useSessionStore.setState({

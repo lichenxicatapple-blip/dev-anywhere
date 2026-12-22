@@ -67,6 +67,9 @@ export function RemoteDesktopSetupCard({
                 开启 <span className="text-foreground">屏幕共享</span>，并允许账户{" "}
                 <span className="font-mono text-foreground">{username}</span> 访问
               </span>
+              <span className="mt-2 block text-balance text-xs leading-5">
+                如需直接输入中文，连入后按提示开启 隐私与安全性 → 辅助功能
+              </span>
             </>
           )}
         </p>

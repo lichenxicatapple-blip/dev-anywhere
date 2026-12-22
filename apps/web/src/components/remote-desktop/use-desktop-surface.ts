@@ -57,7 +57,7 @@ export function useDesktopSurface(
   client: RemoteDesktopClient,
   canControl: boolean,
   onShortcutFeedback: (shortcut: DesktopShortcutAction) => void,
-  onTextFeedback: () => void,
+  keyboardRef?: RefObject<HTMLTextAreaElement | null>,
 ) {
   const pending = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latest = useRef<(() => void) | undefined>(undefined);
@@ -117,23 +117,13 @@ export function useDesktopSurface(
     },
     [canControl, client, onShortcutFeedback],
   );
-  const injectText = useCallback(
-    (text: string) => {
-      if (canControl)
-        void client.text(text, true).then((ok) => {
-          if (ok) onTextFeedback();
-        });
-    },
-    [canControl, client, onTextFeedback],
-  );
   useImperativeHandle(
     ref,
     () => ({
-      focusCanvas: () => canvasRef.current?.focus({ preventScroll: true }),
+      focusKeyboard: () => keyboardRef?.current?.focus({ preventScroll: true }),
       sendShortcut: triggerShortcut,
-      sendText: injectText,
     }),
-    [canvasRef, injectText, triggerShortcut],
+    [keyboardRef, triggerShortcut],
   );
-  return { pointer, release, triggerShortcut, injectText };
+  return { pointer, release, triggerShortcut };
 }

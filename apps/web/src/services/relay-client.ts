@@ -6,7 +6,7 @@ import {
   MessageEnvelopeSchema,
   FileVersionConflict,
   RELAY_CONTROL_PROTOCOL_VERSION,
-  REMOTE_DESKTOP_VERSION,
+  REMOTE_DESKTOP_VERSIONS,
   RemoteDesktopActionSchema,
   type RemoteDesktopAction,
   type RemoteDesktopResult,
@@ -359,7 +359,7 @@ export class RelayClient {
   private devicePreviewInputSequence = 0;
   private readonly inputRoutes = new Map<string, DevicePreviewInputRoute>();
   private registered = false;
-  private remoteDesktopSupported = false;
+  private desktopVersions: number[] = [];
   devicePreviewCapabilities: Extract<
     RelayControlMessage,
     { type: "client_register_response" }
@@ -385,8 +385,9 @@ export class RelayClient {
         this.clearImages();
         this.registered = true;
         this.devicePreviewCapabilities = parsed.devicePreviewCapabilities;
-        this.remoteDesktopSupported =
-          parsed.remoteDesktopVersions?.includes(REMOTE_DESKTOP_VERSION) === true;
+        this.desktopVersions = REMOTE_DESKTOP_VERSIONS.filter((v) =>
+          parsed.remoteDesktopVersions?.includes(v),
+        );
         if (parsed.status === "restored" || parsed.status === "proxy_offline") {
           if (parsed.clientId && parsed.clientId !== this.clientId) {
             if (useAppStore.getState().clientId === this.clientId) {
@@ -456,7 +457,7 @@ export class RelayClient {
     this.resetFileRoutes();
     this.registered = false;
     this.devicePreviewCapabilities = undefined;
-    this.remoteDesktopSupported = false;
+    this.desktopVersions = [];
     this.boundProxyId = null;
     this.previewScope = null;
     const clientDevice = describeCurrentClientDevice();
@@ -1438,7 +1439,12 @@ export class RelayClient {
   ): Promise<RemoteDesktopResult> {
     if (!this.registered || !this.previewScope || !samePreviewScope(this.previewScope, scope))
       return Promise.resolve({ kind: "error", code: "disconnected" });
-    if (!this.remoteDesktopSupported)
+    if (
+      !this.desktopVersions.length ||
+      ("displayGeneration" in action &&
+        action.displayGeneration !== undefined &&
+        !this.desktopVersions.includes(2))
+    )
       return Promise.resolve({ kind: "error", code: "unsupported" });
     if (!this.ws.secureDesktopTransport)
       return Promise.resolve({ kind: "error", code: "insecure" });
@@ -1452,7 +1458,17 @@ export class RelayClient {
         msg.requestId === requestId &&
         samePreviewScope(scope, msg.scope),
       () =>
-        this.ws.send(JSON.stringify({ type: "remote_desktop_request", requestId, scope, action })),
+        this.ws.send(
+          JSON.stringify({
+            type: "remote_desktop_request",
+            requestId,
+            scope,
+            action,
+            ...(this.desktopVersions.includes(2)
+              ? { remoteDesktopVersions: this.desktopVersions }
+              : {}),
+          }),
+        ),
       "远程桌面响应超时",
       action.kind === "probe" ? 95_000 : action.kind === "auth" ? 25_000 : 8000,
       requestId,

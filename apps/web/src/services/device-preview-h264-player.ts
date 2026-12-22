@@ -165,6 +165,10 @@ export class DevicePreviewH264Player {
     this.feedFrame(packet);
   }
 
+  get queuedFrames() {
+    return this.bufferedPacketCount;
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;

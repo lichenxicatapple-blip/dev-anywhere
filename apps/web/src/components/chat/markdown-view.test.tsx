@@ -222,6 +222,12 @@ describe("MarkdownView CJK emphasis", () => {
     expect(container.textContent).toBe("user_id 与 name 对应抽象的“心像”说明");
   });
 
+  it("keeps single tilde ranges but parses double-tilde deletion", () => {
+    const { container } = render(<MarkdownView text="3~5 分钟或 15~20 分钟，~~删除~~" />);
+    expect(container.textContent).toBe("3~5 分钟或 15~20 分钟，删除");
+    expect(Array.from(container.querySelectorAll("del"), (el) => el.textContent)).toEqual(["删除"]);
+  });
+
   it("handles GFM table cells, strikethrough and emphasis inside a link label", () => {
     const text = [
       "| 表示 | 状态 |",

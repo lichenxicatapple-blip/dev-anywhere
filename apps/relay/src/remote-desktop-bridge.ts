@@ -4,7 +4,7 @@ import { WebSocket } from "ws";
 import {
   decodeDevicePreviewH264ProxyPacket,
   encodeDevicePreviewH264HttpPacket,
-  REMOTE_DESKTOP_VERSION,
+  desktopVersion,
   serializeControl,
   type ControlMessage,
   type PreviewScope,
@@ -14,11 +14,27 @@ import {
 import type { RelayRegistry } from "./registry.js";
 
 type ClientRequest = ControlMessage<"remote_desktop_request">;
-type Generation = { socket: WebSocket; connectionId: string; supported: boolean };
+type Generation = { socket: WebSocket; connectionId: string; versions: number[] };
 type Binding = { client: WebSocket; scope: PreviewScope; clientId: string; generation: Generation };
-type Viewer = Binding & { leaseId: string; paused: boolean; stream?: Stream; offer?: Offer };
+type Viewer = Binding & {
+  version: 1 | 2;
+  displayGeneration?: number;
+  transition: number;
+  controller: boolean;
+  grantEpoch: number;
+  sync?: { id: number; confirmed: boolean };
+  lastSyncId: number;
+  locked: boolean;
+  leaseId: string;
+  paused: boolean;
+  stream?: Stream;
+  offer?: Offer;
+};
 type Offer = { id: string; ticket: string; failedPeerId?: string; timer: NodeJS.Timeout };
 type Pending = Binding & {
+  version: 1 | 2;
+  transition?: number;
+  enablingSyncId?: number;
   requestId: string;
   leaseId?: string;
   kind: RemoteDesktopAction["kind"];
@@ -59,7 +75,7 @@ export class RemoteDesktopBridge {
     this.proxies.set(proxyId, {
       socket,
       connectionId,
-      supported: !!versions?.includes(REMOTE_DESKTOP_VERSION),
+      versions: versions?.slice() ?? [],
     });
   }
   disconnected(proxyId: string, socket: WebSocket) {
@@ -154,7 +170,8 @@ export class RemoteDesktopBridge {
     const reply = (result: RemoteDesktopResult) => this.reply(client, base, requestId, result);
     const generation = this.proxies.get(scope.proxyId);
     if (!generation) return reply(closeCode);
-    if (!generation.supported) return reply({ kind: "error", code: "unsupported" });
+    const version = desktopVersion(generation.versions, msg.remoteDesktopVersions);
+    if (!version) return reply({ kind: "error", code: "unsupported" });
     if (!secure || !this.clientToken) return reply({ kind: "error", code: "insecure" });
     const identity = { ...base, generation };
     if (!this.valid(identity)) return reply(closeCode);
@@ -164,6 +181,36 @@ export class RemoteDesktopBridge {
       (!viewer || viewer.leaseId !== action.leaseId || !this.valid(viewer))
     )
       return reply({ kind: "error", code: "expired" });
+    if ((viewer && viewer.version !== version) || (version === 1 && "displayGeneration" in action))
+      return reply({ kind: "error", code: "protocol" });
+    if (
+      viewer &&
+      ("displayGeneration" in action || action.kind === "input" || action.kind === "relay") &&
+      action.displayGeneration !== viewer.displayGeneration
+    )
+      return reply({ kind: "error", code: "expired" });
+    if (
+      viewer &&
+      (action.kind === "request_unicode_access" ||
+        (version === 2 &&
+          action.kind === "input" &&
+          action.input.kind === "text" &&
+          action.input.clipboard))
+    ) {
+      if (
+        viewer.paused ||
+        viewer.locked ||
+        !viewer.controller ||
+        action.grantEpoch !== viewer.grantEpoch
+      )
+        return reply({ kind: "error", code: "forbidden" });
+      if (
+        action.kind === "input" &&
+        action.input.kind === "text" &&
+        (!viewer.sync?.confirmed || viewer.sync.id !== action.input.syncId)
+      )
+        return reply({ kind: "error", code: "forbidden" });
+    }
     if (action.kind === "cancel_auth") {
       // Only cancel the pending proof for this live binding. A response that
       // already won the race is handled by the client's lease-specific close.
@@ -206,6 +253,26 @@ export class RemoteDesktopBridge {
         ))
     )
       return reply({ kind: "error", code: "busy" });
+    if (viewer && (kind === "pause" || kind === "resume")) {
+      viewer.transition++;
+      if (kind === "pause") {
+        viewer.paused = true;
+        viewer.sync = undefined;
+        this.detach(viewer);
+      }
+    }
+    if (viewer && action.kind === "clipboard_sync") {
+      if (
+        viewer.paused ||
+        viewer.locked ||
+        !viewer.controller ||
+        viewer.grantEpoch !== action.grantEpoch ||
+        action.syncId <= viewer.lastSyncId
+      )
+        return reply({ kind: "error", code: "forbidden" });
+      viewer.lastSyncId = action.syncId;
+      viewer.sync = action.enabled ? { id: action.syncId, confirmed: false } : undefined;
+    }
     const id = nanoid();
     const timer = setTimeout(
       () => this.timeout(id),
@@ -213,19 +280,37 @@ export class RemoteDesktopBridge {
     ).unref();
     this.pending.set(id, {
       ...identity,
+      version,
+      transition: viewer?.transition,
+      enablingSyncId:
+        action.kind === "clipboard_sync" && action.enabled ? action.syncId : undefined,
       kind,
       requestId,
       timer,
       leaseId: "leaseId" in action ? action.leaseId : undefined,
     });
     generation.socket.send(
-      serializeControl({ type: "remote_desktop_command", requestId: id, clientId, scope, action }),
+      serializeControl({
+        type: "remote_desktop_command",
+        requestId: id,
+        clientId,
+        scope,
+        action,
+        ...(version === 2 ? { desktopVersion: 2 as const } : {}),
+      }),
     );
+  }
+  private cancelEnable(p: Pending) {
+    if (p.enablingSyncId === undefined) return;
+    const viewer = this.viewers.get(p.scope.bindingId);
+    if (viewer && viewer.leaseId === p.leaseId && viewer.sync?.id === p.enablingSyncId)
+      viewer.sync = undefined;
   }
   private timeout(id: string) {
     const p = this.pending.get(id);
     if (!p) return;
     this.finish(id, p);
+    this.cancelEnable(p);
     if (p.kind === "auth") this.revoke(p);
     this.reply(p.client, p, p.requestId, { kind: "error", code: "timeout" });
   }
@@ -245,7 +330,40 @@ export class RemoteDesktopBridge {
         !this.valid(viewer)
       )
         return;
-      if (msg.event.kind === "closed") this.remove(viewer);
+      const event = msg.event;
+      if (event.kind === "display") {
+        if (viewer.version !== 2 || event.displayGeneration <= (viewer.displayGeneration ?? 0))
+          return;
+        viewer.displayGeneration = event.displayGeneration;
+        viewer.locked = event.locked;
+        viewer.sync = undefined;
+        this.detach(viewer);
+      } else if (event.kind === "unicode_input") {
+        if (
+          viewer.version !== 2 ||
+          viewer.paused ||
+          viewer.locked ||
+          viewer.displayGeneration !== event.displayGeneration
+        )
+          return;
+      } else if (event.kind === "control") {
+        if (event.grantEpoch < viewer.grantEpoch) return;
+        if (event.grantEpoch !== viewer.grantEpoch || !event.controller) viewer.sync = undefined;
+        viewer.controller = event.controller;
+        viewer.grantEpoch = event.grantEpoch;
+      } else if (
+        event.kind === "clipboard_text" &&
+        (viewer.version !== 2 ||
+          viewer.paused ||
+          viewer.locked ||
+          !viewer.controller ||
+          viewer.grantEpoch !== event.grantEpoch ||
+          !viewer.sync?.confirmed ||
+          viewer.sync.id !== event.syncId ||
+          viewer.displayGeneration !== event.displayGeneration)
+      )
+        return;
+      if (event.kind === "closed") this.remove(viewer);
       viewer.client.send(serializeControl(msg));
       return;
     }
@@ -261,7 +379,19 @@ export class RemoteDesktopBridge {
     this.finish(msg.requestId, p);
     if (p.leaseId && p.leaseId !== viewer?.leaseId)
       return this.reply(p.client, p, p.requestId, closeCode);
+    if (
+      viewer &&
+      (p.kind === "pause" || p.kind === "resume" || p.kind === "claim") &&
+      viewer.transition !== p.transition
+    )
+      return this.reply(p.client, p, p.requestId, closeCode);
     const result = msg.result;
+    if (result.kind !== "ok") this.cancelEnable(p);
+    else if (p.enablingSyncId !== undefined) {
+      if (viewer?.sync?.id !== p.enablingSyncId)
+        return this.reply(p.client, p, p.requestId, { kind: "error", code: "expired" });
+      viewer.sync.confirmed = true;
+    }
     if (result.kind !== "error") {
       const expected =
         p.kind === "probe"
@@ -272,6 +402,10 @@ export class RemoteDesktopBridge {
       if (result.kind !== expected)
         return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
       if (result.kind === "authorized") {
+        if ((p.version === 2) !== !!result.display) {
+          if (p.kind === "auth") this.revoke(p, result.leaseId);
+          return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
+        }
         if (p.kind === "auth") {
           if (viewer) return this.reply(p.client, p, p.requestId, { kind: "error", code: "busy" });
           this.viewers.set(bindingId, {
@@ -281,10 +415,37 @@ export class RemoteDesktopBridge {
             generation: gen,
             leaseId: result.leaseId,
             paused: false,
+            version: p.version,
+            transition: 0,
+            lastSyncId: 0,
+            controller: result.controller,
+            grantEpoch: result.grantEpoch,
+            displayGeneration: result.display?.displayGeneration,
+            locked: result.display?.locked ?? false,
           });
         } else if (!viewer || viewer.leaseId !== result.leaseId)
           return this.reply(p.client, p, p.requestId, closeCode);
-        else viewer.paused = false;
+        else {
+          if (p.kind === "resume") viewer.paused = false;
+          if (
+            result.display &&
+            result.display.displayGeneration >= (viewer.displayGeneration ?? 0)
+          ) {
+            if (
+              viewer.displayGeneration !== result.display.displayGeneration ||
+              result.display.locked
+            )
+              viewer.sync = undefined;
+            viewer.displayGeneration = result.display.displayGeneration;
+            viewer.locked = result.display.locked;
+          }
+          if (result.grantEpoch >= viewer.grantEpoch) {
+            if (result.grantEpoch !== viewer.grantEpoch || !result.controller)
+              viewer.sync = undefined;
+            viewer.grantEpoch = result.grantEpoch;
+            viewer.controller = result.controller;
+          }
+        }
       }
       if (viewer && p.kind === "pause") {
         viewer.paused = true;
@@ -344,6 +505,7 @@ export class RemoteDesktopBridge {
         streamId: stream.id,
         ticket: stream.ticket,
         failedPeerId: offer.failedPeerId,
+        displayGeneration: v.displayGeneration,
       }),
     );
   }

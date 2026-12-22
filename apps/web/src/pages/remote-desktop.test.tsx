@@ -1,11 +1,18 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { it, describe, expect, beforeEach, afterEach, vi } from "vitest";
-import type { RemoteDesktopAction, RemoteDesktopResult } from "@dev-anywhere/shared";
+import type {
+  RemoteDesktopAction,
+  RemoteDesktopResult,
+  RemoteDesktopEvent,
+  RemoteDesktopUnicodeInput,
+} from "@dev-anywhere/shared";
 import type { InboundMessage } from "@/services/relay-client";
+import { STORAGE_KEYS } from "@/lib/storage-keys";
 import { useAppStore } from "@/stores/app-store";
 import { useRemoteDesktopStore } from "@/stores/remote-desktop-store";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { toast } from "@/components/toast";
 import { RemoteDesktopBinding } from "@/components/remote-desktop/remote-desktop-binding";
 import { RemoteDesktopSection } from "@/components/remote-desktop/remote-desktop-row";
 import { RemoteDesktopPage } from "./remote-desktop";
@@ -14,7 +21,14 @@ const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = 
   commands: [] as RemoteDesktopAction[],
   handlers: new Set<(message: InboundMessage) => void>(),
   request: vi.fn<(action: RemoteDesktopAction) => Promise<RemoteDesktopResult>>(),
-  flags: { mobile: false, landscape: false, utf8: true, resumable: false },
+  flags: {
+    unicodeInput: "ready" as RemoteDesktopUnicodeInput,
+    v2: false,
+    mobile: false,
+    landscape: false,
+    utf8: true,
+    resumable: false,
+  },
   paint: vi.fn<(source?: "p2p" | "relay") => void>(),
   reconnecting: vi.fn<() => void>(),
   stop: vi.fn(),
@@ -77,6 +91,15 @@ function page(sidebar = false) {
 }
 const slot = (name: string) =>
   document.querySelector<HTMLElement>(`[data-slot="remote-desktop-${name}"]`)!;
+const preference = STORAGE_KEYS.desktopClipboardSync(scope.proxyId);
+function emit(event: RemoteDesktopEvent) {
+  act(() =>
+    handlers.forEach((handler) =>
+      handler({ type: "remote_desktop_event", scope, leaseId: "one", event }),
+    ),
+  );
+}
+const syncs = () => commands.filter((a) => a.kind === "clipboard_sync");
 const inputs = () => commands.flatMap((action) => (action.kind === "input" ? [action.input] : []));
 async function waitForPicture() {
   const password = await screen.findByPlaceholderText<HTMLInputElement>("输入登录密码");
@@ -114,6 +137,9 @@ function compose(target: HTMLElement, text: string) {
 }
 beforeEach(() => {
   vi.clearAllMocks();
+  flags.unicodeInput = "ready";
+  localStorage.removeItem(preference);
+  flags.v2 = false;
   flags.mobile = false;
   flags.landscape = false;
   flags.utf8 = true;
@@ -124,12 +150,26 @@ beforeEach(() => {
   request.mockReset().mockImplementation(async (action) => {
     if (action.kind === "probe") return { kind: "probe", username: "testuser", state: "ready" };
     if (action.kind === "resume" || action.kind === "auth")
-      return { ...grant, utf8: flags.utf8, resumable: flags.resumable };
+      return {
+        ...grant,
+        utf8: flags.utf8,
+        resumable: flags.resumable,
+        ...(flags.v2
+          ? {
+              display: {
+                displayGeneration: action.kind === "resume" ? 2 : 1,
+                locked: false,
+                unicodeInput: flags.unicodeInput,
+              },
+            }
+          : {}),
+      };
     return { kind: "ok" };
   });
 });
 afterEach(() => {
   cleanup();
+  localStorage.removeItem(preference);
   vi.restoreAllMocks();
   expect(handlers.size).toBe(0);
 });
@@ -197,6 +237,129 @@ describe("remote desktop page", () => {
     ]);
   });
 
+  it("offers opt-in in the mobile sheet and closes it when the grant is lost", async () => {
+    flags.mobile = true;
+    flags.v2 = true;
+    await login();
+    fireEvent.click(slot("mobile-more-trigger"));
+    const toggle = within(slot("mobile-more-sheet")).getByRole("switch", { name: "剪贴板同步" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    await act(async () => fireEvent.click(toggle));
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    act(() =>
+      handlers.forEach((handler) =>
+        handler({
+          type: "remote_desktop_event",
+          scope,
+          leaseId: "one",
+          event: { kind: "control", controller: false, grantEpoch: 2 },
+        }),
+      ),
+    );
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(toggle).toBeDisabled();
+  });
+  it.each([
+    { v2: false, mobile: false },
+    { v2: true, mobile: false },
+    { v2: true, mobile: true },
+  ])(
+    "keeps keyboard focus and the current edit across Relay to direct handoff (v2=$v2 mobile=$mobile)",
+    async ({ v2, mobile }) => {
+      flags.v2 = v2;
+      flags.mobile = mobile;
+      page();
+      await waitForPicture();
+      act(() => paint("relay"));
+      if (mobile) fireEvent.click(slot("keyboard-trigger"));
+      else if (v2) await act(async () => fireEvent.click(slot("clipboard-sync")));
+      const proxy = slot("keyboard-proxy");
+      act(() => proxy.focus());
+      fireEvent.compositionStart(proxy);
+      act(() => paint("p2p"));
+      expect(slot("keyboard-proxy")).toBe(proxy);
+      expect(document.activeElement).toBe(proxy);
+      expect(slot("reconnecting-overlay")).toBeNull();
+      if (v2 && !mobile) expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "true");
+      fireEvent.compositionEnd(proxy, { data: "test" });
+      expect(inputs()).toEqual([{ kind: "text", text: "test", clipboard: false }]);
+    },
+  );
+
+  it.each([
+    { platform: "MacIntel", modifiers: ["Control", "Meta"], sync: true },
+    { platform: "MacIntel", modifiers: ["Shift", "Meta"], sync: true },
+    { platform: "MacIntel", modifiers: ["Shift", "Meta"], sync: false },
+    { platform: "MacIntel", modifiers: ["Alt", "Meta"], sync: true },
+    { platform: "Win32", modifiers: ["Control", "Shift"], sync: false },
+    { platform: "Win32", modifiers: ["Control", "Shift"], sync: true },
+    { platform: "Win32", modifiers: ["Control", "Meta"], sync: true },
+  ])(
+    "forwards the complete $platform $modifiers + V chord (sync=$sync)",
+    async ({ platform, modifiers, sync }) => {
+      flags.v2 = true;
+      vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+      await login();
+      if (sync) await act(async () => fireEvent.click(slot("clipboard-sync")));
+      const proxy = slot("keyboard-proxy");
+      const symbols = new Map([
+        ["Meta", 0xffe7],
+        ["Control", 0xffe3],
+        ["Alt", 0xffe9],
+        ["Shift", 0xffe1],
+      ]);
+      for (const key of modifiers) fireEvent.keyDown(proxy, { key, code: key + "Left" });
+      const shifted = modifiers.includes("Shift");
+      const event = {
+        key: shifted ? "V" : "v",
+        code: "KeyV",
+        metaKey: modifiers.includes("Meta"),
+        ctrlKey: modifiers.includes("Control"),
+        altKey: modifiers.includes("Alt"),
+        shiftKey: shifted,
+      };
+      expect(fireEvent.keyDown(proxy, event)).toBe(false);
+      expect(inputs()).toEqual(
+        [...modifiers.map((key) => symbols.get(key)), event.key.charCodeAt(0)].map((keysym) => ({
+          kind: "key",
+          keysym,
+          down: true,
+        })),
+      );
+      fireEvent.keyUp(proxy, event);
+      expect(inputs().at(-1)).toEqual({
+        kind: "key",
+        keysym: event.key.charCodeAt(0),
+        down: false,
+      });
+    },
+  );
+  it("keeps Mac Command-C/V on the remote machine until the user explicitly enables sync", async () => {
+    flags.v2 = true;
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    await login();
+    const proxy = slot("keyboard-proxy");
+    fireEvent.keyDown(proxy, { key: "Meta", code: "MetaLeft" });
+    fireEvent.keyDown(proxy, { key: "c", code: "KeyC", metaKey: true });
+    fireEvent.keyUp(proxy, { key: "c", code: "KeyC", metaKey: true });
+    expect(fireEvent.keyDown(proxy, { key: "v", code: "KeyV", metaKey: true })).toBe(false);
+    expect(inputs().filter((i) => i.kind === "key" && i.down)).toEqual(
+      [0xffe7, 99, 118].map((keysym) => ({ kind: "key", keysym, down: true })),
+    );
+    fireEvent.keyUp(proxy, { key: "v", code: "KeyV", metaKey: true });
+    fireEvent.keyUp(proxy, { key: "Meta", code: "MetaLeft" });
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    fireEvent.keyDown(proxy, { key: "Meta", code: "MetaLeft" });
+    expect(fireEvent.keyDown(proxy, { key: "v", code: "KeyV", metaKey: true })).toBe(true);
+    expect(inputs().at(-1)).toEqual({ kind: "key", keysym: 0xffe7, down: false });
+    paste(proxy, "本地\n🙂");
+    expect(inputs().at(-1)).toEqual({ kind: "text", text: "本地\n🙂", clipboard: true, syncId: 1 });
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    const spy = vi.fn();
+    fireEvent.paste(proxy, { clipboardData: { getData: spy } });
+    expect(spy).not.toHaveBeenCalled();
+    expect(slot("text-trigger")).toBeNull();
+  });
   it("switches mobile quality in one row and preserves the guide and disconnect controls", async () => {
     flags.mobile = true;
     await login();
@@ -237,11 +400,15 @@ describe("remote desktop page", () => {
     request.mockResolvedValueOnce({ kind: "probe", state: "missing_tools", username: "dev" });
     page();
     expect(await screen.findByText("xcode-select --install")).toBeTruthy();
+    expect(slot("setup")).not.toHaveTextContent("辅助功能");
     expect(slot("setup-back")).toBeNull();
     fireEvent.click(slot("recheck"));
     await screen.findByPlaceholderText("输入登录密码");
     expect(commands.map((c) => c.kind)).toEqual(["probe", "probe"]);
     fireEvent.click(slot("open-guide"));
+    expect(slot("setup")).toHaveTextContent(
+      "如需直接输入中文，连入后按提示开启 隐私与安全性 → 辅助功能",
+    );
     expect(slot("setup-back")).toBeTruthy();
     fireEvent.click(slot("setup-back"));
     expect(slot("auth-submit")).toBeTruthy();
@@ -312,6 +479,218 @@ describe("remote desktop page", () => {
     await waitFor(() => expect(commands.at(-1)).toEqual({ kind: "disconnect", leaseId: "one" }));
     expect(useRemoteDesktopStore.getState().byProxyId).toEqual({});
   });
+  it("does not read local paste data in v2 privacy mode, and never replays cancelled compositions", async () => {
+    flags.v2 = true;
+    await login();
+    const proxy = slot("keyboard-proxy");
+    const data = vi.fn();
+    fireEvent.paste(proxy, { clipboardData: { getData: data } });
+    expect(data).not.toHaveBeenCalled();
+    expect(slot("clipboard-sync").getAttribute("aria-checked")).toBe("false");
+    fireEvent.compositionStart(proxy);
+    fireEvent.keyDown(proxy, { key: "Enter", keyCode: 229 });
+    fireEvent.compositionEnd(proxy, { data: "" });
+    fireEvent.compositionStart(proxy);
+    fireEvent.blur(proxy);
+    fireEvent.compositionEnd(proxy, { data: "discard" });
+    fireEvent.input(proxy, { data: "discard", target: { value: "discard" } });
+    expect(inputs().filter((i) => i.kind !== "release")).toEqual([]);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    fireEvent.keyDown(proxy, { key: "v", code: "KeyV", ctrlKey: true });
+    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe7, 118] });
+  });
+  it.each([
+    "forbidden",
+    "expired",
+    "locked",
+    "timeout",
+    "transport",
+    "disconnected",
+    "input_failed",
+  ] as const)(
+    "clears local clipboard state on an unsuccessful disable without dropping a safe session (%s)",
+    async (code) => {
+      flags.v2 = true;
+      await login();
+      const toggle = slot("clipboard-sync");
+      await act(async () => fireEvent.click(toggle));
+      expect(toggle).toHaveAttribute("aria-checked", "true");
+      request.mockResolvedValueOnce({ kind: "error", code });
+      await act(async () => fireEvent.click(toggle));
+      expect(commands.some((a) => a.kind === "clipboard_sync" && !a.enabled)).toBe(true);
+      if (code === "forbidden" || code === "expired" || code === "locked") {
+        expect(slot("page").dataset.status).toBe("streaming");
+        expect(toggle).toHaveAttribute("aria-checked", "false");
+        expect(warn).not.toHaveBeenCalled();
+        expect(stop).not.toHaveBeenCalled();
+        expect(commands.some((a) => a.kind === "disconnect")).toBe(false);
+      } else {
+        expect(commands.at(-1)).toMatchObject({ kind: "disconnect", leaseId: "one" });
+        expect(slot("page").dataset.status).toBe("auth");
+      }
+    },
+  );
+  it("keeps v2 clipboard opt-in local to the displayed grant, and never pastes stale local text over a new remote copy", async () => {
+    flags.v2 = true;
+    const writeText = vi.fn().mockRejectedValue(new Error("gesture required"));
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      await login();
+      const toggle = slot("clipboard-sync");
+      await act(async () => fireEvent.click(toggle));
+      expect(writeText).not.toHaveBeenCalled();
+      expect(commands.at(-1)).toMatchObject({
+        kind: "clipboard_sync",
+        enabled: true,
+        syncId: 1,
+        displayGeneration: 1,
+      });
+      const proxy = slot("keyboard-proxy");
+      paste(proxy, "old");
+      expect(inputs().at(-1)).toMatchObject({ kind: "text", text: "old" });
+      const send = (syncId: number) =>
+        handlers.forEach((handler) =>
+          handler({
+            type: "remote_desktop_event",
+            scope,
+            leaseId: "one",
+            event: {
+              kind: "clipboard_text",
+              syncId,
+              grantEpoch: 1,
+              displayGeneration: 1,
+              text: "fake-new-copy",
+            },
+          }),
+        );
+      await act(async () => send(2));
+      expect(writeText).not.toHaveBeenCalled();
+      await act(async () => send(1));
+      expect(writeText).toHaveBeenCalledWith("fake-new-copy");
+      expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("fake-new-copy");
+      expect(slot("copy-notice").textContent).not.toContain("fake-new-copy");
+      paste(proxy, "old");
+      expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe7, 118] });
+      writeText.mockResolvedValueOnce(undefined);
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "复制" })));
+      expect(slot("copy-notice")).toBeNull();
+      expect(writeText).toHaveBeenCalledTimes(2);
+      await act(async () => send(1));
+      paste(proxy, "new-local");
+      expect(inputs().at(-1)).toMatchObject({ kind: "text", text: "new-local" });
+      await act(async () => send(1));
+      act(() =>
+        handlers.forEach((handler) =>
+          handler({
+            type: "remote_desktop_event",
+            scope,
+            leaseId: "one",
+            event: {
+              kind: "display",
+              displayGeneration: 2,
+              locked: true,
+              unicodeInput: "unavailable",
+            },
+          }),
+        ),
+      );
+      expect(slot("copy-notice")).toBeNull();
+      expect(slot("keyboard-proxy")).toBeNull();
+      expect(stop).toHaveBeenCalled();
+      act(() => paint());
+      expect(slot("clipboard-sync").getAttribute("aria-checked")).toBe("false");
+      expect((slot("clipboard-sync") as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => send(1));
+      expect(writeText).toHaveBeenCalledTimes(4);
+      fireEvent.keyDown(slot("keyboard-proxy"), { key: "a" });
+      expect(commands.at(-1)).toMatchObject({
+        kind: "input",
+        displayGeneration: 2,
+        input: { kind: "key", keysym: 97 },
+      });
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+  it("commits the same IME edit twice only if there were two distinct edits", async () => {
+    flags.v2 = true;
+    await login();
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    const proxy = slot("keyboard-proxy");
+    compose(proxy, "中");
+    compose(proxy, "中");
+    fireEvent.keyDown(proxy, { key: "x" });
+    expect(inputs().filter((i) => i.kind === "text")).toEqual([
+      { kind: "text", text: "中中", clipboard: false },
+    ]);
+    expect(inputs().at(-1)).toMatchObject({ kind: "key", keysym: 120 });
+    compose(proxy, "pending发");
+    fireEvent.blur(proxy);
+    fireEvent.keyDown(proxy, { key: "y" });
+    expect(inputs().filter((i) => i.kind === "text")).toHaveLength(1);
+  });
+  it("serializes a rapid hide / show / hide and ignores late paints, old grants and clipboard changes", async () => {
+    flags.v2 = flags.resumable = true;
+    await login();
+    const oldPaint = paint.getMockImplementation()!;
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    let finishPause!: (r: RemoteDesktopResult) => void;
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishPause = resolve;
+        }),
+    );
+    visibilityChange("hidden");
+    visibilityChange("visible");
+    visibilityChange("hidden");
+    act(() => oldPaint());
+    expect(commands.filter((c) => c.kind === "pause")).toHaveLength(1);
+    expect(commands.filter((c) => c.kind === "resume")).toHaveLength(0);
+    expect(slot("page").dataset.status).toBe("paused");
+    expect(slot("canvas")).toBeNull();
+    expect(useRemoteDesktopStore.getState().byProxyId.mac?.clipboardSync).toBe(false);
+    visibilityChange("visible");
+    await act(async () => finishPause({ kind: "ok" }));
+    expect(commands.filter((c) => c.kind === "resume")).toHaveLength(1);
+    expect(slot("page").dataset.status).toBe("reconnecting");
+    act(() => oldPaint());
+    expect(slot("keyboard-proxy")).toBeNull();
+    expect(localStorage.getItem(preference)).toBe("1");
+    await act(async () => paint());
+    expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "true");
+    expect(syncs().at(-1)).toMatchObject({ enabled: true, displayGeneration: 2 });
+    fireEvent.keyDown(slot("keyboard-proxy"), { key: "a" });
+    expect(commands.at(-1)).toMatchObject({ kind: "input", displayGeneration: 2 });
+  });
+  it("does not resume the previous display generation or extend the absolute deadline", async () => {
+    flags.v2 = flags.resumable = true;
+    await login();
+    visibilityChange("hidden");
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 15 * 60 * 1000 + 1);
+    visibilityChange("visible");
+    await waitFor(() => expect(slot("page").dataset.status).toBe("auth"));
+    expect(commands.some((a) => a.kind === "resume")).toBe(false);
+    expect(slot("canvas")).toBeNull();
+  });
+  it("releases all desktop keys on blur without suspending the active picture", async () => {
+    flags.v2 = true;
+    await login();
+    const proxy = slot("keyboard-proxy");
+    fireEvent.keyDown(proxy, { key: "Shift", code: "ShiftLeft" });
+    fireEvent.compositionStart(proxy);
+    fireEvent(window, new Event("blur"));
+    fireEvent.compositionEnd(proxy, { data: "late" });
+    fireEvent.input(proxy, { data: "late", target: { value: "late" } });
+    fireEvent.keyUp(proxy, { key: "Shift", code: "ShiftLeft" });
+    expect(inputs().at(-1)).toMatchObject({ kind: "release" });
+    expect(slot("page").dataset.status).toBe("streaming");
+    expect(commands.some((a) => a.kind === "pause")).toBe(false);
+    expect(inputs().filter((i) => i.kind === "text")).toHaveLength(0);
+  });
   it("maps pointer coordinates and releases keyboard control on blur, revoke and lock", async () => {
     await login();
     const canvas = slot("canvas");
@@ -324,8 +703,9 @@ describe("remote desktop page", () => {
       canvas,
       new MouseEvent("pointerup", { bubbles: true, buttons: 0, clientX: 420, clientY: 130 }),
     );
-    fireEvent.keyDown(canvas, { key: "Meta", code: "MetaLeft" });
-    fireEvent.blur(canvas);
+    fireEvent.keyDown(slot("keyboard-proxy"), { key: "Meta", code: "MetaLeft" });
+    expect(document.activeElement).toBe(slot("keyboard-proxy"));
+    fireEvent.blur(slot("keyboard-proxy"));
     expect(inputs()).toEqual([
       { kind: "pointer", x: 0.5, y: 0.25, buttons: 4 },
       { kind: "pointer", x: 0.5, y: 0.25, buttons: 0 },
@@ -359,140 +739,277 @@ describe("remote desktop page", () => {
     expect(slot("auth-error").textContent).toContain("锁屏");
     expect(stop).toHaveBeenCalledOnce();
   });
-  it("asks once per lease, preserves the mobile keyboard and sends each IME commit and multiline paste once", async () => {
-    flags.mobile = true;
+  it("hints without reading a v2 mobile paste when sync is off, even after using direct IME input", async () => {
+    flags.mobile = flags.v2 = true;
     await login();
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     fireEvent.click(slot("keyboard-trigger"));
     const proxy = slot("keyboard-proxy");
+    const getData = vi.fn(() => "private");
+    expect(fireEvent.paste(proxy, { clipboardData: { getData } })).toBe(false);
+    fireEvent.input(proxy, { inputType: "insertFromPaste", target: { value: "private" } });
+    expect(getData).not.toHaveBeenCalled();
+    expect(toast.info).toHaveBeenCalledOnce();
+    expect(toast.info).toHaveBeenCalledWith("请先开启剪贴板同步", expect.anything());
+    expect(inputs()).toEqual([]);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(document.activeElement).toBe(proxy);
     compose(proxy, "中文");
-    expect(screen.getByRole("alertdialog").textContent).toContain("覆盖 Mac 当前剪贴板");
-    expect(inputs()).toEqual([]);
-    expect(document.activeElement).toBe(proxy);
-    const allow = screen.getByRole("button", { name: "允许" });
-    expect(fireEvent.pointerDown(allow)).toBe(false);
-    fireEvent.click(allow);
     await waitFor(() => expect(inputs()).toHaveLength(1));
-    expect(document.activeElement).toBe(proxy);
-    expect(slot("mobile-keyboard")).toBeTruthy();
-    compose(proxy, "继续");
-    paste(proxy, "one\ntwo");
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(confirm).not.toHaveBeenCalled();
-    expect(inputs()).toEqual([
-      { kind: "text", text: "中文", clipboard: true },
-      { kind: "text", text: "继续", clipboard: true },
-      { kind: "text", text: "one\ntwo", clipboard: true },
-    ]);
-    expect(document.body.textContent).not.toContain("one\ntwo");
-    visibilityChange("hidden");
-    expect(commands.at(-1)?.kind).toBe("disconnect");
-    visibilityChange("visible");
-    await submitLogin();
-    paste(slot("keyboard-proxy"), "unapproved");
-    expect(screen.getByRole("alertdialog")).toBeTruthy();
-    expect(document.body.textContent).not.toContain("unapproved");
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(inputs()).toHaveLength(3);
+    fireEvent.paste(proxy, { clipboardData: { getData } });
+    expect(getData).not.toHaveBeenCalled();
+    expect(inputs()).toEqual([{ kind: "text", text: "中文", clipboard: false }]);
+    expect(commands.some((a) => a.kind === "clipboard_sync")).toBe(false);
   });
-  it("does not prompt for direct typing, refuses a canceled paste and cancels pending consent on control loss", async () => {
-    flags.mobile = true;
+  it("accepts one v2 mobile paste when sync is on and refuses clipboard access after locking", async () => {
+    flags.mobile = flags.v2 = true;
     await login();
+    fireEvent.click(slot("mobile-more-trigger"));
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    fireEvent.keyDown(slot("mobile-more-sheet"), { key: "Escape" });
+    await waitFor(() => expect(slot("mobile-more-sheet")).toBeNull());
+    fireEvent.click(slot("keyboard-trigger"));
     const proxy = slot("keyboard-proxy");
-    fireEvent.input(proxy, { target: { value: " hello" } });
+    paste(proxy, "手机\n🙂");
+    fireEvent.input(proxy, { inputType: "insertFromPaste", target: { value: "手机\n🙂" } });
+    expect(inputs()).toEqual([{ kind: "text", text: "手机\n🙂", clipboard: true, syncId: 1 }]);
     expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(inputs()).toEqual([{ kind: "text", text: "hello", clipboard: false }]);
-    paste(proxy, "unapproved");
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    paste(proxy, "pending");
-    const allow = screen.getByRole("button", { name: "允许" });
     act(() =>
-      handlers.forEach((handler) =>
-        handler({
+      handlers.forEach((h) =>
+        h({
           type: "remote_desktop_event",
           scope,
           leaseId: "one",
-          event: { kind: "control", controller: false, grantEpoch: 2 },
+          event: {
+            kind: "display",
+            displayGeneration: 2,
+            locked: true,
+            unicodeInput: "unavailable",
+          },
         }),
       ),
     );
+    act(() => paint());
+    const getData = vi.fn();
+    fireEvent.paste(slot("keyboard-proxy"), { clipboardData: { getData } });
+    expect(getData).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
     expect(screen.queryByRole("alertdialog")).toBeNull();
-    fireEvent.click(allow);
-    expect(inputs()).toHaveLength(1);
   });
-  it("shares consent between the desktop text popover and paste without disclosing the text in the prompt", async () => {
-    await login();
-    fireEvent.click(slot("text-trigger"));
-    fireEvent.change(await screen.findByPlaceholderText("输入或粘贴文本..."), {
-      target: { value: "第一行\n第二行" },
-    });
-    fireEvent.click(slot("text-submit"));
-    const dialog = await screen.findByRole("alertdialog");
-    expect(dialog.textContent).not.toContain("第一行");
-    const sent = () => inputs().filter((input) => input.kind === "text");
-    expect(sent()).toEqual([]);
-    fireEvent.click(screen.getByRole("button", { name: "允许" }));
-    await waitFor(() => expect(sent()).toHaveLength(1));
-    paste(slot("canvas"), "second paste");
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(sent()).toEqual([
-      { kind: "text", text: "第一行\n第二行", clipboard: true },
-      { kind: "text", text: "second paste", clipboard: true },
-    ]);
-  });
-  it("releases held input while awaiting consent; Escape drops the paste", async () => {
-    await login();
-    const canvas = slot("canvas");
-    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 640, 400));
-    fireEvent.keyDown(canvas, { key: "Meta", code: "MetaLeft" });
-    fireEvent(canvas, new MouseEvent("pointerdown", { bubbles: true, buttons: 1 }));
-    paste(canvas, "pending");
-    expect(inputs()).toContainEqual({ kind: "release" });
-    fireEvent(canvas, new MouseEvent("pointerup", { bubbles: true, buttons: 0 }));
-    expect(inputs().at(-1)).toMatchObject({ kind: "pointer", buttons: 0 });
-    fireEvent.keyDown(screen.getByRole("alertdialog"), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(inputs().some((input) => input.kind === "text")).toBe(false);
-  });
-  it("confirms inside the fullscreen subtree and never submits a stale paste after lock", async () => {
-    await login();
-    const pageEl = slot("page");
-    const descriptor = Object.getOwnPropertyDescriptor(document, "fullscreenElement");
-    Object.defineProperty(document, "fullscreenElement", { configurable: true, value: pageEl });
-    try {
-      paste(slot("canvas"), "fixture-paste");
-      const prompt = screen.getByRole("alertdialog");
-      expect(pageEl.contains(prompt)).toBe(true);
-      expect(prompt.textContent).not.toContain("fixture-paste");
-      expect(document.activeElement?.textContent).toBe("取消");
-      act(() =>
-        handlers.forEach((handler) =>
-          handler({
-            type: "remote_desktop_event",
-            scope,
-            leaseId: "one",
-            event: { kind: "closed", code: "locked" },
-          }),
-        ),
-      );
+  it.each([false, true])(
+    "keeps permission guidance inside the desktop without replaying a blocked IME edit (mobile=%s)",
+    async (mobile) => {
+      flags.v2 = true;
+      flags.mobile = mobile;
+      flags.unicodeInput = "permission_required";
+      await login();
+      if (mobile) fireEvent.click(slot("keyboard-trigger"));
+      const proxy = slot("keyboard-proxy");
+      const getData = vi.fn();
+      compose(proxy, "待授权");
+      compose(proxy, "未发送");
+      expect(inputs()).toEqual([]);
       expect(screen.queryByRole("alertdialog")).toBeNull();
-      expect(slot("auth-error").textContent).toContain("锁屏");
-      expect(inputs().some((input) => input.kind === "text")).toBe(false);
+      const notice = slot("unicode-notice");
+      expect(slot("page").contains(notice)).toBe(true);
+      expect(notice).toHaveTextContent("开启 Mac「辅助功能」后可直接输入中文");
+      expect(commands.some((a) => a.kind === "request_unicode_access")).toBe(false);
+      expect(document.activeElement).toBe(proxy);
+      expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("待授权");
+      fireEvent.click(within(notice).getByRole("button", { name: "收起辅助功能提示" }));
+      expect(slot("unicode-notice")).toBeNull();
+      compose(proxy, "再次");
+      const open = screen.getByRole("button", { name: "去开启" });
+      await act(async () => {
+        fireEvent.click(open);
+        fireEvent.click(open);
+      });
+      expect(commands.filter((a) => a.kind === "request_unicode_access")).toEqual([
+        { kind: "request_unicode_access", displayGeneration: 1, grantEpoch: 1, leaseId: "one" },
+      ]);
+      emit({ kind: "unicode_input", displayGeneration: 2, unicodeInput: "ready" });
+      expect(slot("unicode-notice")).not.toBeNull();
+      emit({ kind: "unicode_input", displayGeneration: 1, unicodeInput: "ready" });
+      expect(slot("unicode-notice")).toBeNull();
+      fireEvent.paste(proxy, { clipboardData: { getData } });
+      expect(getData).not.toHaveBeenCalled();
+      expect(inputs()).toEqual([]);
+      compose(proxy, "新🙂");
+      await waitFor(() =>
+        expect(inputs()).toEqual([{ kind: "text", text: "新🙂", clipboard: false }]),
+      );
+      expect(localStorage.getItem(preference)).toBeNull();
+    },
+  );
+  it("handles an authorization change on the actual write, even when sync is enabled", async () => {
+    flags.v2 = true;
+    await login();
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    request.mockResolvedValueOnce({ kind: "error", code: "permission_required" });
+    const proxy = slot("keyboard-proxy");
+    compose(proxy, "文本");
+    await waitFor(() => expect(slot("unicode-notice")).not.toBeNull());
+    expect(inputs()).toEqual([{ kind: "text", text: "文本", clipboard: false }]);
+    compose(proxy, "未投递");
+    paste(proxy, "跨机");
+    expect(inputs().at(-1)).toEqual({ kind: "text", text: "跨机", clipboard: true, syncId: 1 });
+    emit({ kind: "control", controller: false, grantEpoch: 2 });
+    expect(slot("unicode-notice")).toBeNull();
+    expect(inputs().filter((i) => i.kind === "text")).toHaveLength(2);
+  });
+  it.each(["lock", "pause", "disconnect"])(
+    "clears the authorization hint on %s",
+    async (reason) => {
+      flags.v2 = flags.resumable = true;
+      flags.unicodeInput = "permission_required";
+      await login();
+      compose(slot("keyboard-proxy"), "测试");
+      expect(slot("unicode-notice")).toBeTruthy();
+      if (reason === "lock")
+        emit({ kind: "display", displayGeneration: 2, locked: true, unicodeInput: "unavailable" });
+      else if (reason === "pause") visibilityChange("hidden");
+      else emit({ kind: "closed", code: "locked" });
+      expect(slot("unicode-notice")).toBeNull();
+      expect(useRemoteDesktopStore.getState().byProxyId.mac?.unicodeNotice).toBeFalsy();
+      expect(inputs().some((i) => i.kind === "text")).toBe(false);
+    },
+  );
+  it("never uses the clipboard as a fallback for unavailable or malformed typed text", async () => {
+    flags.v2 = true;
+    flags.unicodeInput = "unavailable";
+    await login();
+    const proxy = slot("keyboard-proxy");
+    compose(proxy, "无助手");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("暂不支持"));
+    emit({ kind: "unicode_input", displayGeneration: 1, unicodeInput: "ready" });
+    for (const value of ["一\n二", "a\tb", "文".repeat(513)]) compose(proxy, value);
+    fireEvent.keyDown(proxy, { key: "Enter" });
+    expect(inputs()).toEqual([{ kind: "key", keysym: 0xff0d, down: true }]);
+    expect(slot("unicode-notice")).toBeNull();
+  });
+  it("keeps literal v1 key input available without exposing new fields or silently pasting", async () => {
+    localStorage.setItem(preference, "1");
+    await login();
+    const proxy = slot("keyboard-proxy");
+    const getData = vi.fn();
+    compose(proxy, "abc");
+    compose(proxy, "文字");
+    fireEvent.paste(proxy, { clipboardData: { getData } });
+    expect(getData).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("升级"));
+    expect(inputs()).toEqual([{ kind: "text", text: "abc", clipboard: false }]);
+    expect(
+      commands.some((a) => a.kind === "clipboard_sync" || a.kind === "request_unicode_access"),
+    ).toBe(false);
+    expect(slot("clipboard-sync")).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("remembers only explicit switches per proxy and restores once after each new live grant", async () => {
+    flags.v2 = true;
+    const other = STORAGE_KEYS.desktopClipboardSync("other");
+    localStorage.setItem(other, "1");
+    try {
+      const first = page();
+      await submitLogin();
+      expect(syncs()).toEqual([]);
+      await act(async () => fireEvent.click(slot("clipboard-sync")));
+      expect(localStorage.getItem(preference)).toBe("1");
+      first.unmount();
+      expect(localStorage.getItem(preference)).toBe("1");
+      commands.length = 0;
+      page();
+      await waitForPicture();
+      expect(syncs()).toHaveLength(0);
+      await act(async () => paint("relay"));
+      expect(syncs()).toHaveLength(1);
+      act(() => paint("p2p"));
+      expect(syncs()).toHaveLength(1);
+      expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "true");
+      emit({ kind: "display", displayGeneration: 2, locked: true, unicodeInput: "unavailable" });
+      act(() => paint());
+      expect(syncs()).toHaveLength(1);
+      expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "false");
+      emit({ kind: "display", displayGeneration: 3, locked: false, unicodeInput: "ready" });
+      expect(syncs()).toHaveLength(1);
+      await act(async () => paint());
+      expect(syncs().at(-1)).toMatchObject({ enabled: true, displayGeneration: 3, syncId: 2 });
+      emit({ kind: "control", controller: false, grantEpoch: 2 });
+      expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "false");
+      expect(localStorage.getItem(preference)).toBe("1");
+      await act(async () => emit({ kind: "control", controller: true, grantEpoch: 3 }));
+      emit({ kind: "control", controller: true, grantEpoch: 3 });
+      expect(syncs()).toHaveLength(3);
+      expect(syncs().at(-1)).toMatchObject({ enabled: true, grantEpoch: 3, syncId: 3 });
+      await act(async () => fireEvent.click(slot("clipboard-sync")));
+      expect(syncs().at(-1)).toMatchObject({ enabled: false });
+      expect(localStorage.getItem(preference)).toBe("0");
+      expect(localStorage.getItem(other)).toBe("1");
+      emit({ kind: "control", controller: false, grantEpoch: 4 });
+      emit({ kind: "control", controller: true, grantEpoch: 5 });
+      expect(syncs()).toHaveLength(4);
     } finally {
-      if (descriptor) Object.defineProperty(document, "fullscreenElement", descriptor);
-      else Reflect.deleteProperty(document, "fullscreenElement");
+      localStorage.removeItem(other);
     }
   });
-  it("reports unsupported Unicode without replacing bytes or reading the system clipboard", async () => {
-    flags.mobile = true;
-    flags.utf8 = false;
+  it("re-reads an opt-out from another tab before restoring a paused session", async () => {
+    flags.v2 = flags.resumable = true;
     await login();
-    fireEvent.input(slot("keyboard-proxy"), { target: { value: " 中文" } });
-    expect(inputs()).toEqual([]);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Latin-1"));
+    await act(async () => fireEvent.click(slot("clipboard-sync")));
+    expect(localStorage.getItem(preference)).toBe("1");
+    visibilityChange("hidden");
+    localStorage.setItem(preference, "0");
+    visibilityChange("visible");
+    await waitFor(() => expect(slot("page").dataset.status).toBe("reconnecting"));
+    await act(async () => paint());
+    expect(syncs()).toHaveLength(1);
+    expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem(preference)).toBe("0");
   });
+  it("requires a confirmed sync ID and discards a delayed enable across revocation", async () => {
+    flags.v2 = true;
+    await login();
+    let enable!: (value: RemoteDesktopResult) => void;
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          enable = resolve;
+        }),
+    );
+    fireEvent.click(slot("clipboard-sync"));
+    expect(slot("clipboard-sync")).toBeDisabled();
+    const getData = vi.fn(() => "late");
+    fireEvent.paste(slot("keyboard-proxy"), { clipboardData: { getData } });
+    expect(getData).not.toHaveBeenCalled();
+    emit({ kind: "control", controller: false, grantEpoch: 2 });
+    await act(async () => enable({ kind: "ok" }));
+    expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem(preference)).toBe("1");
+    await act(async () => emit({ kind: "control", controller: true, grantEpoch: 3 }));
+    paste(slot("keyboard-proxy"), "new");
+    expect(inputs().at(-1)).toEqual({ kind: "text", text: "new", clipboard: true, syncId: 2 });
+  });
+  it.each(["forbidden", "timeout", "input_failed"] as const)(
+    "keeps the session and stored preference after a failed automatic restore (%s)",
+    async (code) => {
+      flags.v2 = true;
+      localStorage.setItem(preference, "1");
+      page();
+      await waitForPicture();
+      request.mockResolvedValueOnce({ kind: "error", code });
+      await act(async () => paint("relay"));
+      act(() => paint("p2p"));
+      expect(slot("page").dataset.status).toBe("streaming");
+      expect(localStorage.getItem(preference)).toBe("1");
+      expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "false");
+      expect(slot("clipboard-sync")).not.toBeDisabled();
+      expect(toast.info).toHaveBeenCalledWith("剪贴板同步未恢复");
+      expect(warn).not.toHaveBeenCalled();
+      expect(syncs().filter((a) => a.enabled)).toHaveLength(1);
+      expect(commands.some((a) => a.kind === "disconnect")).toBe(false);
+      paste(slot("keyboard-proxy"), "never");
+      expect(inputs()).toHaveLength(0);
+    },
+  );
   it.each([false, true])(
     "drops the live picture on pagehide and honors resumable=%s",
     async (resumable) => {

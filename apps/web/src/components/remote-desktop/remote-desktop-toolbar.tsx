@@ -1,7 +1,6 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useState } from "react";
 import {
   ArrowLeft,
-  ClipboardPaste,
   Command,
   Maximize2,
   Minimize2,
@@ -11,7 +10,6 @@ import {
   PinOff,
   Power,
   Scan,
-  Send,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SidebarToggle } from "@/components/shell/sidebar-toggle";
@@ -24,7 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Textarea } from "@/components/ui/textarea";
+import { useRemoteDesktopClient } from "./remote-desktop-binding";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
 
@@ -64,13 +62,63 @@ export const QUALITY_OPTIONS: ReadonlyArray<{
   { value: "smooth", label: "流畅", description: "更省流量" },
 ];
 
+export function DesktopClipboardSwitch({
+  session,
+  mobile = false,
+}: {
+  session: RemoteDesktopSession;
+  mobile?: boolean;
+}) {
+  const client = useRemoteDesktopClient();
+  if (!session.supportsClipboardSync) return null;
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-label="剪贴板同步"
+      aria-checked={session.clipboardSync}
+      aria-busy={session.clipboardStarting}
+      data-slot="remote-desktop-clipboard-sync"
+      disabled={
+        session.status !== "streaming" ||
+        session.locked ||
+        session.controlMode !== "controlling" ||
+        session.clipboardStarting
+      }
+      onClick={() => void client?.setClipboardSync(!session.clipboardSync)}
+      className={cn(
+        "inline-flex shrink-0 items-center gap-2 rounded-md font-medium transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+        mobile
+          ? "min-h-12 w-full justify-between rounded-lg border border-border bg-card px-3.5 py-2.5 text-sm"
+          : "h-8 px-2 text-xs",
+      )}
+    >
+      剪贴板同步
+      <span
+        aria-hidden="true"
+        className={cn(
+          "flex h-4 w-7 rounded-full p-0.5 transition-colors",
+          session.clipboardSync ? "bg-primary" : "bg-muted-foreground/35",
+        )}
+      >
+        <span
+          className={cn(
+            "size-3 rounded-full bg-white shadow-sm transition-transform motion-reduce:transition-none",
+            session.clipboardSync && "translate-x-3",
+          )}
+        />
+      </span>
+    </button>
+  );
+}
+
 interface RemoteDesktopToolbarProps {
   proxyName: string;
   session: RemoteDesktopSession;
   fullscreen: boolean;
   onBack: () => void;
   onSendShortcut: (shortcut: DesktopShortcutAction) => void;
-  onSendText: (text: string) => void;
+
   onQualityChange: (quality: RemoteDesktopQuality) => void;
   onScaleModeToggle: () => void;
   onToggleFullscreen: () => void;
@@ -84,7 +132,7 @@ export function RemoteDesktopHeader({
   fullscreen,
   onBack,
   onSendShortcut,
-  onSendText,
+
   onQualityChange,
   onScaleModeToggle,
   onToggleFullscreen,
@@ -132,7 +180,7 @@ export function RemoteDesktopHeader({
           {/* Desktop toolbar actions */}
           <div className="hidden shrink-0 items-center gap-1 md:flex">
             <RemoteDesktopShortcutsPopover disabled={!canControl} onSendShortcut={onSendShortcut} />
-            <RemoteDesktopTextPopover disabled={!canControl} onSendText={onSendText} />
+            <DesktopClipboardSwitch session={session} />
 
             <Tooltip delayDuration={400}>
               <TooltipTrigger asChild>
@@ -228,7 +276,7 @@ export function RemoteDesktopFullscreenBar({
   onPinnedChange,
   onPopoverOpenChange,
   onSendShortcut,
-  onSendText,
+
   onQualityChange,
   onScaleModeToggle,
   onExitFullscreen,
@@ -240,7 +288,7 @@ export function RemoteDesktopFullscreenBar({
   onPinnedChange: (pinned: boolean) => void;
   onPopoverOpenChange: (open: boolean) => void;
   onSendShortcut: (shortcut: DesktopShortcutAction) => void;
-  onSendText: (text: string) => void;
+
   onQualityChange: (quality: RemoteDesktopQuality) => void;
   onScaleModeToggle: () => void;
   onExitFullscreen: () => void;
@@ -267,12 +315,7 @@ export function RemoteDesktopFullscreenBar({
         onOpenChange={onPopoverOpenChange}
         onSendShortcut={onSendShortcut}
       />
-      <RemoteDesktopTextPopover
-        disabled={!canControl}
-        compact
-        onOpenChange={onPopoverOpenChange}
-        onSendText={onSendText}
-      />
+      <DesktopClipboardSwitch session={session} />
 
       <Button
         type="button"
@@ -442,101 +485,6 @@ function RemoteDesktopShortcutsPopover({
             </div>
           ))}
         </div>
-      </PopoverContent>
-    </Popover>
-  );
-}
-
-function RemoteDesktopTextPopover({
-  disabled,
-  compact = false,
-  onOpenChange,
-  onSendText,
-}: {
-  disabled: boolean;
-  compact?: boolean;
-  onOpenChange?: (open: boolean) => void;
-  onSendText: (text: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [text, setText] = useState("");
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  function handleOpenChange(next: boolean) {
-    setOpen(next);
-    onOpenChange?.(next);
-    if (next) {
-      window.setTimeout(() => textareaRef.current?.focus(), 20);
-    }
-  }
-
-  function submitText(event?: FormEvent) {
-    event?.preventDefault();
-    const value = text;
-    if (!value) return;
-    onSendText(value);
-    setText("");
-    handleOpenChange(false);
-  }
-
-  return (
-    <Popover open={open} onOpenChange={handleOpenChange}>
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size={compact ? "xs" : "sm"}
-          disabled={disabled}
-          className={cn(
-            compact
-              ? "h-7 gap-1 rounded-full px-2.5 text-xs"
-              : "h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground",
-          )}
-          data-slot="remote-desktop-text-trigger"
-        >
-          <ClipboardPaste className="size-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">发送文本</span>
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        align="end"
-        sideOffset={8}
-        className="w-80 p-3"
-        data-slot="remote-desktop-text-popover"
-      >
-        <form onSubmit={submitText} className="space-y-2.5">
-          <div className="space-y-0.5">
-            <p className="text-xs font-medium text-foreground">发送文本到远程焦点</p>
-            <p className="text-[11px] text-muted-foreground">支持中文、长命令或剪贴板内容</p>
-          </div>
-          <Textarea
-            ref={textareaRef}
-            rows={3}
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-                event.preventDefault();
-                submitText();
-              }
-            }}
-            placeholder="输入或粘贴文本..."
-            className="min-h-[76px] resize-none text-xs"
-            data-slot="remote-desktop-text-input"
-          />
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-muted-foreground">⌘ / Ctrl + Enter 发送</span>
-            <Button
-              type="submit"
-              size="xs"
-              disabled={!text.trim()}
-              data-slot="remote-desktop-text-submit"
-            >
-              <Send className="size-3" aria-hidden="true" />
-              发送
-            </Button>
-          </div>
-        </form>
       </PopoverContent>
     </Popover>
   );

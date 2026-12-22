@@ -19,7 +19,12 @@ export function RemoteDesktopBinding({
   const client = useMemo(
     () =>
       proxyId && bindingId && relay
-        ? new RemoteDesktopClient({ proxyId, bindingId }, relay, (message) => toast.error(message))
+        ? new RemoteDesktopClient(
+            { proxyId, bindingId },
+            relay,
+            (message) => toast.error(message),
+            (message) => toast.info(message),
+          )
         : null,
     [proxyId, bindingId, relay],
   );

@@ -116,6 +116,10 @@ export class DevicePreviewWebCodecsPlayer {
     }
   }
 
+  get queuedFrames() {
+    return this.decoder?.decodeQueueSize ?? 0;
+  }
+
   destroy(keepPicture = false): void {
     if (this.destroyed) return;
     this.destroyed = true;

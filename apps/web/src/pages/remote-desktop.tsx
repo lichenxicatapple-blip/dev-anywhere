@@ -1,17 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRemoteDesktopClient } from "@/components/remote-desktop/remote-desktop-binding";
 import { useNavigate } from "react-router";
-import { Monitor } from "lucide-react";
+import { Monitor, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import type { DesktopClipboardPrompt } from "@/services/remote-desktop-client";
 import { SidebarToggle } from "@/components/shell/sidebar-toggle";
 import { toast } from "@/components/toast";
 import { useMediaQuery } from "@/hooks/use-media-query";
@@ -34,11 +25,6 @@ import {
 } from "@/components/remote-desktop/remote-desktop-stage";
 import { RemoteDesktopMobileStage } from "@/components/remote-desktop/remote-desktop-mobile-stage";
 
-function keepMobileKeyboard(event: { preventDefault(): void }) {
-  if (document.activeElement?.getAttribute("data-slot") === "remote-desktop-keyboard-proxy")
-    event.preventDefault();
-}
-
 export function RemoteDesktopPage() {
   const navigate = useNavigate();
   const client = useRemoteDesktopClient();
@@ -58,7 +44,6 @@ export function RemoteDesktopPage() {
   const stageRef = useRef<RemoteDesktopStageHandle>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
-  const [clipboardPrompt, setClipboardPrompt] = useState<DesktopClipboardPrompt | null>(null);
 
   const proxyName = selectedProxyName ?? selectedProxyId ?? "开发机";
 
@@ -66,7 +51,7 @@ export function RemoteDesktopPage() {
     if (!client) return;
     function visibility() {
       if (document.visibilityState === "hidden") client?.suspend();
-      else client?.enter(setClipboardPrompt);
+      else client?.enter();
     }
     const leave = () => client.leave();
     const release = () => client.release();
@@ -84,7 +69,12 @@ export function RemoteDesktopPage() {
     };
   }, [client]);
   useEffect(() => {
-    if (session?.status === "streaming" && !isMobileSurface) stageRef.current?.focusCanvas();
+    if (
+      session?.status === "streaming" &&
+      !isMobileSurface &&
+      document.activeElement === document.body
+    )
+      stageRef.current?.focusKeyboard();
   }, [session?.status, isMobileSurface]);
 
   // Sync native browser Fullscreen state
@@ -162,7 +152,7 @@ export function RemoteDesktopPage() {
   async function handleClaimControl() {
     if (await client?.claim()) {
       toast.success("已接管桌面控制权", { duration: 1800 });
-      stageRef.current?.focusCanvas();
+      stageRef.current?.focusKeyboard();
     }
   }
   function handleTouchModeChange(touchMode: RemoteDesktopTouchMode) {
@@ -178,7 +168,7 @@ export function RemoteDesktopPage() {
   return (
     <div
       ref={pageRef}
-      className="flex h-full min-h-0 flex-col bg-background"
+      className="relative flex h-full min-h-0 flex-col bg-background"
       data-slot="remote-desktop-page"
       data-status={session.status}
       data-transport={session.transport}
@@ -190,7 +180,6 @@ export function RemoteDesktopPage() {
           fullscreen={fullscreen}
           onBack={() => navigate("/sessions")}
           onSendShortcut={(shortcut) => stageRef.current?.sendShortcut(shortcut)}
-          onSendText={(text) => stageRef.current?.sendText(text)}
           onQualityChange={handleQualityChange}
           onScaleModeToggle={handleScaleModeToggle}
           onToggleFullscreen={toggleFullscreen}
@@ -243,7 +232,6 @@ export function RemoteDesktopPage() {
             onShortcutFeedback={(shortcut: DesktopShortcutAction) =>
               toast.info(`已发送 ${shortcut.keys}`, { duration: 1400 })
             }
-            onTextFeedback={() => toast.success("已发送文本到远程桌面", { duration: 1500 })}
           />
         ) : (
           <RemoteDesktopStage
@@ -261,46 +249,56 @@ export function RemoteDesktopPage() {
             onShortcutFeedback={(shortcut: DesktopShortcutAction) =>
               toast.info(`已发送 ${shortcut.keys}`, { duration: 1400 })
             }
-            onTextFeedback={() => toast.success("已发送文本到远程桌面", { duration: 1500 })}
           />
         )
       ) : null}
-      {clipboardPrompt ? (
-        <Dialog
-          open
-          onOpenChange={(open) => {
-            if (!open) clipboardPrompt.answer(false);
-          }}
+      {session.unicodeNotice &&
+      session.status === "streaming" &&
+      !session.locked &&
+      session.controlMode === "controlling" ? (
+        <div
+          role="status"
+          data-slot="remote-desktop-unicode-notice"
+          className="absolute left-1/2 top-16 z-50 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-1 rounded-lg border bg-popover py-1.5 pl-3 pr-1.5 text-sm text-popover-foreground shadow-md"
+          onPointerDown={(event) => event.preventDefault()}
         >
-          <DialogContent
-            role="alertdialog"
-            portalContainer={document.fullscreenElement}
-            showCloseButton={false}
-            className="top-[calc(var(--dev-visual-viewport-height,100dvh)/2)] max-h-[calc(var(--dev-visual-viewport-height,100dvh)-1rem)] overflow-y-auto sm:max-w-sm"
-            onOpenAutoFocus={keepMobileKeyboard}
-            onPointerDown={keepMobileKeyboard}
-            onCloseAutoFocus={(event) => {
-              event.preventDefault();
-              if (!isMobileSurface && document.visibilityState !== "hidden")
-                stageRef.current?.focusCanvas();
-            }}
+          <span>开启 Mac「辅助功能」后可直接输入中文</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="shrink-0 text-primary"
+            onClick={() => void client.requestUnicodeAccess()}
           >
-            <DialogHeader className="text-left">
-              <DialogTitle>远程剪贴板</DialogTitle>
-              <DialogDescription>
-                发送中文或粘贴会覆盖 Mac 当前剪贴板，本次连接内是否允许？
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => clipboardPrompt.answer(false)}>
-                取消
-              </Button>
-              <Button type="button" onClick={() => clipboardPrompt.answer(true)}>
-                允许
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+            去开启
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="收起辅助功能提示"
+            onClick={() => client.dismissUnicodeNotice()}
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+      ) : session.clipboardPending && session.clipboardSync ? (
+        <div
+          role="status"
+          data-slot="remote-desktop-copy-notice"
+          className="absolute left-1/2 top-16 z-50 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-lg border bg-popover px-3 py-1.5 text-sm text-popover-foreground shadow-md"
+        >
+          远端已复制
+          <Button size="sm" variant="ghost" onClick={() => void client.copyPendingClipboard()}>
+            复制
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            aria-label="收起复制提示"
+            onClick={() => client.dismissClipboard()}
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
       ) : null}
     </div>
   );

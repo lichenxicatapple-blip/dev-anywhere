@@ -1,6 +1,12 @@
 import { it, expect, describe } from "vitest";
 import { RelayControlSchema, RELAY_CONTROL_PROTOCOL_VERSION } from "../relay-control.js";
-import { RemoteDesktopDirectInputSchema } from "../remote-desktop.js";
+import {
+  desktopVersion,
+  RemoteDesktopDirectInputSchema,
+  validDesktopText,
+  validDesktopTyping,
+  needsUnicodeInput,
+} from "../remote-desktop.js";
 const scope = { proxyId: "local", bindingId: "a" };
 const request = {
   type: "remote_desktop_request",
@@ -23,6 +29,98 @@ describe("v5 desktop controls", () => {
       );
     }
   });
+  it("negotiates a common desktop version without changing legacy wire data", () => {
+    expect(desktopVersion([1, 2])).toBe(1);
+    expect(desktopVersion([1], [1, 2])).toBe(1);
+    expect(desktopVersion([1, 2], [1, 2, 9])).toBe(2);
+    expect(desktopVersion([1], [2])).toBeUndefined();
+    expect(desktopVersion(undefined, [1, 2])).toBeUndefined();
+    const current = { ...request, remoteDesktopVersions: [1, 2] };
+    expect(RelayControlSchema.parse(current)).toEqual(current);
+    const receipt = {
+      kind: "display_ack",
+      source: "relay",
+      leaseId: "lease",
+      sequence: 2,
+      displayGeneration: 1,
+    };
+    expect(RelayControlSchema.safeParse({ ...current, action: receipt }).success).toBe(true);
+    expect(
+      RelayControlSchema.safeParse({ ...current, action: { ...receipt, displayGeneration: 0 } })
+        .success,
+    ).toBe(false);
+    expect(validDesktopText("🌻".repeat(4096))).toBe(true);
+    for (const value of ["", "中".repeat(5500), "bad\0", "\udc01"])
+      expect(validDesktopText(value)).toBe(false);
+  });
+
+  it("keeps typed Unicode single-line and binds only v2 clipboard pastes to a sync id", () => {
+    expect(needsUnicodeInput("Hello~ ")).toBe(false);
+    for (const text of ["é", "ok中文", "👨‍👨‍👧", "e\u0301"]) expect(needsUnicodeInput(text)).toBe(true);
+    expect(validDesktopTyping("🙂".repeat(256))).toBe(true);
+    for (const text of [
+      "",
+      "\0",
+      "\r",
+      "\n",
+      "\t",
+      "\u007f",
+      "\u009f",
+      "\u2028",
+      "\u2029",
+      "\udc00",
+      "a".repeat(513),
+    ])
+      expect(validDesktopTyping(text)).toBe(false);
+    const wire = (input: unknown, v2 = true) => {
+      const data = { grantEpoch: 1, inputSeq: 3, input, ...(v2 ? { displayGeneration: 2 } : {}) };
+      const parsed = RemoteDesktopDirectInputSchema.safeParse(data).success;
+      expect(
+        RelayControlSchema.safeParse({
+          ...request,
+          action: { kind: "input", leaseId: "l", ...data },
+        }).success,
+      ).toBe(parsed);
+      return parsed;
+    };
+    const typed = { kind: "text", text: "组合🙂", clipboard: false };
+    const pasted = { ...typed, text: "行\n段", clipboard: true };
+    expect(wire(typed)).toBe(true);
+    expect(wire({ ...typed, text: "bad\n" })).toBe(false);
+    expect(wire({ ...typed, syncId: 1 })).toBe(false);
+    expect(wire(pasted)).toBe(false);
+    expect(wire({ ...pasted, syncId: 1 })).toBe(true);
+    expect(wire({ ...pasted, syncId: 1 }, false)).toBe(false);
+    expect(wire(pasted, false)).toBe(true);
+    expect(wire({ ...pasted, text: "中".repeat(6000), syncId: 1 })).toBe(false);
+  });
+
+  it("scopes explicit permission requests and capability events to a display", () => {
+    const action = {
+      kind: "request_unicode_access",
+      leaseId: "l",
+      grantEpoch: 3,
+      displayGeneration: 7,
+    };
+    expect(RelayControlSchema.safeParse({ ...request, action }).success).toBe(true);
+    for (const props of [
+      { displayGeneration: 0 },
+      { grantEpoch: undefined },
+      { text: "hidden" },
+      { url: "https://example.org" },
+    ])
+      expect(
+        RelayControlSchema.safeParse({ ...request, action: { ...action, ...props } }).success,
+      ).toBe(false);
+    for (const unicodeInput of ["ready", "permission_required", "unavailable", "unknown"]) {
+      const event = { kind: "unicode_input", displayGeneration: 1, unicodeInput };
+      expect(
+        RelayControlSchema.safeParse({ type: "remote_desktop_event", scope, leaseId: "l", event })
+          .success,
+      ).toBe(unicodeInput !== "unknown");
+    }
+  });
+
   it("requires an explicit binding and rejects destination, identity or credential overrides", () => {
     expect(RelayControlSchema.parse(request)).toEqual(request);
     for (const invalid of [

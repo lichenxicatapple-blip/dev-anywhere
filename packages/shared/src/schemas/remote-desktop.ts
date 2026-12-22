@@ -2,7 +2,44 @@ import { z } from "zod";
 import { IdSchema } from "./id.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
 
-export const REMOTE_DESKTOP_VERSION = 1;
+export const REMOTE_DESKTOP_VERSIONS = [1, 2] as const;
+
+// A v1 request has no advertisement. Only send extensions after the current
+// Relay and the current Proxy have both advertised the requested version.
+export function desktopVersion(
+  relayOrProxy: readonly number[] | undefined,
+  client: readonly number[] = [1],
+) {
+  return REMOTE_DESKTOP_VERSIONS.filter((v) => relayOrProxy?.includes(v) && client.includes(v)).at(
+    -1,
+  );
+}
+export function desktopChannelId(leaseId: string, displayGeneration?: number) {
+  return displayGeneration === undefined ? leaseId : leaseId + "." + displayGeneration;
+}
+
+const unicodeInput = z.enum(["ready", "permission_required", "unavailable"]);
+export type RemoteDesktopUnicodeInput = z.infer<typeof unicodeInput>;
+
+// Typing is a bounded, single-line edit. Newlines and tabs must never turn
+// into submit/navigation. Explicit clipboard pastes have a separate budget.
+export function validDesktopTyping(text: string) {
+  return text.length > 0 && text.length <= 512 && !/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(text);
+}
+export function needsUnicodeInput(text: string) {
+  return /[^\x20-\x7e]/u.test(text);
+}
+
+const utf8 = new TextEncoder();
+export function validDesktopText(s: string) {
+  return (
+    s.length > 0 &&
+    s.length <= 16384 &&
+    !s.includes("\0") &&
+    !/\p{Cs}/u.test(s) &&
+    utf8.encode(s).length <= 16384
+  );
+}
 export const REMOTE_DESKTOP_MEDIA_PREFIX = "remote-desktop-v1:";
 export const REMOTE_DESKTOP_INPUT_PREFIX = "remote-desktop-input-v1:";
 export const RemoteDesktopVersions = z.array(z.number().int().min(1).max(65535)).max(16);
@@ -15,7 +52,7 @@ const username = z
   .max(255)
   .regex(/^\P{Cc}+$/u);
 
-/** A control character in a paste must never become a simulated key press. */
+/** Legacy v1 only. v2 never infers a paste from the contents of an edit. */
 export function desktopTextMode(text: string, utf8: boolean) {
   if (Array.from(text).some((c) => c.codePointAt(0)! > 255))
     return utf8 ? "clipboard" : "unsupported";
@@ -40,15 +77,37 @@ const input = z.discriminatedUnion("kind", [
       .max(16384)
       .refine((s) => !s.includes("\0")),
     clipboard: z.boolean(),
+    syncId: epoch.optional(),
   }),
 ]);
 
-export const RemoteDesktopDirectInputSchema = z.strictObject({
-  inputSeq: epoch,
-  grantEpoch: epoch,
-  input,
-});
+function validInput({
+  input: data,
+  displayGeneration,
+}: {
+  input: z.infer<typeof input>;
+  displayGeneration?: number;
+}) {
+  if (data.kind !== "text") return true;
+  if (displayGeneration === undefined) return data.syncId === undefined;
+  return data.clipboard
+    ? data.syncId !== undefined && validDesktopText(data.text)
+    : data.syncId === undefined && validDesktopTyping(data.text);
+}
+
+export const RemoteDesktopDirectInputSchema = z
+  .strictObject({
+    displayGeneration: epoch.optional(),
+    inputSeq: epoch,
+    grantEpoch: epoch,
+    input,
+  })
+  .refine(validInput);
 const lease = { leaseId: IdSchema };
+const display = z.strictObject({ displayGeneration: epoch, locked: z.boolean(), unicodeInput });
+const source = z.enum(["p2p", "relay"]);
+const count = z.number().int().min(0).safe();
+const receipt = { ...lease, displayGeneration: epoch, source, sequence: epoch };
 export const RemoteDesktopFailure = z.enum([
   "unsupported",
   "platform_unsupported",
@@ -70,6 +129,7 @@ export const RemoteDesktopFailure = z.enum([
   "transport",
   "input_failed",
   "text_unsupported",
+  "permission_required",
   "timeout",
 ]);
 export const RemoteDesktopActionSchema = z.discriminatedUnion("kind", [
@@ -85,8 +145,39 @@ export const RemoteDesktopActionSchema = z.discriminatedUnion("kind", [
       .refine((s) => !s.includes("\0")),
     quality,
   }),
-  z.strictObject({ kind: z.literal("relay"), ...lease, failedPeerId: IdSchema.optional() }),
-  z.strictObject({ kind: z.literal("input"), ...lease, ...RemoteDesktopDirectInputSchema.shape }),
+  z.strictObject({
+    kind: z.literal("relay"),
+    ...lease,
+    failedPeerId: IdSchema.optional(),
+    displayGeneration: epoch.optional(),
+  }),
+  z.strictObject({ kind: z.literal("display_ack"), ...receipt }),
+  z.strictObject({
+    kind: z.literal("feedback"),
+    ...receipt,
+    receivedBytes: count,
+    receivedFrames: count,
+    paintedFrames: count,
+    queuedFrames: count.max(65535),
+    rttMs: count.max(10000),
+  }),
+  z.strictObject({
+    kind: z.literal("clipboard_sync"),
+    ...lease,
+    displayGeneration: epoch,
+    grantEpoch: epoch,
+    syncId: epoch,
+    enabled: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal("request_unicode_access"),
+    ...lease,
+    displayGeneration: epoch,
+    grantEpoch: epoch,
+  }),
+  z
+    .strictObject({ kind: z.literal("input"), ...lease, ...RemoteDesktopDirectInputSchema.shape })
+    .refine(validInput),
   z.strictObject({ kind: z.literal("quality"), ...lease, quality }),
   ...(["pause", "resume", "claim", "disconnect", "resync", "ping"] as const).map((kind) =>
     z.strictObject({ kind: z.literal(kind), ...lease }),
@@ -112,11 +203,21 @@ export const RemoteDesktopResultSchema = z.discriminatedUnion("kind", [
     ...grant,
     utf8: z.boolean(),
     resumable: z.boolean(),
+    display: display.optional(),
   }),
   z.strictObject({ kind: z.literal("relay"), streamId: IdSchema, ticket: IdSchema }),
   z.strictObject({ kind: z.literal("ok") }),
 ]);
 export const RemoteDesktopEventSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("display"), ...display.shape }),
+  z.strictObject({ kind: z.literal("unicode_input"), displayGeneration: epoch, unicodeInput }),
+  z.strictObject({
+    kind: z.literal("clipboard_text"),
+    displayGeneration: epoch,
+    grantEpoch: epoch,
+    syncId: epoch,
+    text: z.string().max(16384).refine(validDesktopText),
+  }),
   z.strictObject({ kind: z.literal("closed"), code: RemoteDesktopFailure }),
   z.strictObject({ kind: z.literal("control"), ...grant }),
   z.strictObject({ kind: z.literal("clipboard"), utf8: z.boolean() }),

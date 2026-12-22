@@ -894,11 +894,13 @@ const relayControlDefinitions = [
   // Desktop requests have no generic forwarding direction. Both Relay
   // handlers rebuild the authenticated route and address only that viewer.
   strictControl("remote_desktop_request", {
+    remoteDesktopVersions: RemoteDesktopVersions.optional(),
     ...RequiredRequestIdShape,
     scope: PreviewScopeSchema,
     action: RemoteDesktopActionSchema,
   }),
   strictControl("remote_desktop_command", {
+    desktopVersion: z.literal(2).optional(),
     ...RequiredRequestIdShape,
     scope: PreviewScopeSchema,
     clientId: IdSchema,
@@ -921,6 +923,7 @@ const relayControlDefinitions = [
     event: RemoteDesktopEventSchema,
   }),
   strictControl("remote_desktop_stream_start", {
+    displayGeneration: z.number().int().positive().safe().optional(),
     scope: PreviewScopeSchema,
     clientId: IdSchema,
     leaseId: IdSchema,

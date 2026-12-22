@@ -24,7 +24,7 @@
 
 ## What it is
 
-DEV Anywhere lets you work on your development machine from a browser on your computer, phone, or tablet. Chat with a coding agent, use the terminal, respond to tool approvals, and transfer files. You can also preview a local web app or interact with a running iOS Simulator or Android Emulator.
+DEV Anywhere lets you work on your development machine from a browser on your computer, phone, or tablet. Chat with a coding agent, use the terminal, respond to tool approvals, and transfer files. You can also preview a local web app or interact with a running iOS Simulator or Android Emulator. If your development machine runs macOS, you can view and control its desktop remotely.
 
 Start a session in the browser, or prefix your local agent command with `dev-anywhere` to use the same session from your terminal and the browser.
 
@@ -307,6 +307,16 @@ Updating or restarting the Proxy preserves web-preview links, and simulator vide
 - iOS Simulator previews require a Mac with Apple silicon and Xcode 26 or later. DEV Anywhere downloads the simulator controls the first time you open a preview.
 - Android Emulator previews require `adb`.
 
+### Remote desktop (macOS)
+
+Choose **New → Remote desktop** to connect to your Mac. The sidebar shows one remote desktop entry per development machine.
+
+- Video uses P2P when available and automatically falls back to the Relay. Quality adapts to your network, and text and images sharpen when the screen is still.
+- Use your computer’s keyboard to type, including in Chinese. On a phone, use trackpad gestures or direct touch. Two-way clipboard sync is off by default. Your browser remembers your choice for each Mac.
+- Switching sessions or browser tabs pauses video and keeps the connection open for up to 15 minutes. If your Mac locks while the same user stays signed in, you can unlock it remotely from the macOS lock screen.
+
+Install Xcode Command Line Tools on the Mac. In **System Settings → General → Sharing**, turn on **Screen Sharing** and allow access for your account. The Relay must use HTTPS/WSS and require separate tokens for the browser and Proxy. To type Chinese or emoji directly, grant **Accessibility** permission on the Mac when prompted after connecting.
+
 ### Approvals, search, and files
 
 - See whether a session is working, awaiting approval, or idle, along with the development machine's connection status.
@@ -401,7 +411,7 @@ The table below covers devices used to access the Web interface. Development mac
 ## Security boundaries
 
 - Coding agents and Shells use the permissions of the account running the Proxy and can access its files and processes. DEV Anywhere does not add a sandbox.
-- Public access must use HTTPS/WSS, but the application does not provide end-to-end encryption. The Relay can read forwarded sessions, files, voice, simulator video and interactions, and web-preview settings and status. Deploy it on infrastructure you trust.
+- Public access must use HTTPS/WSS. The application does not provide end-to-end encryption. The Relay can read the data it forwards, including sessions, files, voice, web preview settings and status, and video and input for simulators and remote desktops. Remote desktop sign-in credentials pass through the Relay even when video uses P2P. Deploy the Relay on a server you manage and trust.
 - `RELAY_PROXY_TOKEN` and `RELAY_CLIENT_TOKEN` authenticate development machines and browsers respectively. Keep both private: do not share token-bearing links or commit `~/.dev-anywhere/config.json` to a project repository. Replace credentials if they leak.
 - Removing an offline machine from the list does not revoke its access. If a machine is lost, sold, or transferred, replace the Relay's Proxy Token and update the other development machines.
 - Tool approvals ask for confirmation before an operation that needs authorization. Enabling `Always Yes` or bypassing approvals reduces those confirmations and may increase the impact of mistakes.

@@ -1,3 +1,4 @@
+import { desktopChannelId } from "@dev-anywhere/shared";
 import type {
   RemoteDesktopAction,
   RemoteDesktopResult,
@@ -19,11 +20,17 @@ type Leg = {
   parser: DevicePreviewHttpH264PacketParser;
   config?: DevicePreviewHttpH264Packet;
   last: number;
+  receivedBytes: number;
+  receivedFrames: number;
+  paintedFrames: number;
+  lastFrame: number;
   ack?: (n: number) => void;
 };
 interface StreamOptions {
   route: Pick<DirectFileRoute, "watchDesktop" | "ready">;
   leaseId: string;
+  displayGeneration?: number;
+  rtt?: () => number;
   canvas: HTMLCanvasElement;
   request: (action: RemoteDesktopAction, signal?: AbortSignal) => Promise<RemoteDesktopResult>;
   input: (channel: RTCDataChannel) => void;
@@ -35,6 +42,10 @@ const leg = (source: Source): Leg => ({
   source,
   parser: new DevicePreviewHttpH264PacketParser(),
   last: 0,
+  lastFrame: 0,
+  receivedBytes: 0,
+  receivedFrames: 0,
+  paintedFrames: 0,
 });
 
 // The HTTP and SCTP readers never share a record parser. Only a fresh
@@ -49,6 +60,7 @@ export class RemoteDesktopStream {
   private useWebCodecs = DevicePreviewWebCodecsPlayer.isAvailable();
   private playerGeneration = 0;
   private painted = false;
+  private feedback?: ReturnType<typeof setInterval>;
   private high = 0;
   private retry = 0;
   private fallback?: ReturnType<typeof setTimeout>;
@@ -62,7 +74,7 @@ export class RemoteDesktopStream {
     watchDirectMedia(
       route.watchDesktop.bind(route),
       {
-        leaseId,
+        leaseId: desktopChannelId(leaseId, this.options.displayGeneration),
         onInputChannel: input,
         onRoute: (id, active) => {
           if (active) this.peer = id;
@@ -93,6 +105,7 @@ export class RemoteDesktopStream {
   }
   private read(path: Leg, data: Uint8Array) {
     if (this.life.signal.aborted) return;
+    path.receivedBytes += data.byteLength;
     for (const packet of path.parser.push(data)) {
       if (packet.sequence <= path.last) throw new Error("Invalid desktop sequence");
       path.last = packet.sequence;
@@ -101,6 +114,8 @@ export class RemoteDesktopStream {
         path.config = packet;
         continue;
       }
+      path.receivedFrames++;
+      path.lastFrame = packet.sequence;
       const config = path.config;
       path.config = undefined;
       if (packet.keyframe !== !!config || (config && config.sequence + 1 !== packet.sequence))
@@ -116,7 +131,10 @@ export class RemoteDesktopStream {
         continue;
       if (path !== this.active) {
         if (!config) continue;
-        this.resetPlayer();
+        // A Relay → direct upgrade within this display keeps the presented
+        // pixels and input grant alive until the direct decoder takes over.
+        if (!upgrade && this.active && this.options.displayGeneration) this.options.reconnecting();
+        this.resetPlayer(upgrade);
         this.active = path;
         this.install(path, packet.sequence);
       }
@@ -127,10 +145,25 @@ export class RemoteDesktopStream {
     }
   }
   private install(path: Leg, first: number) {
-    const { canvas } = this.options;
+    const { canvas, displayGeneration, leaseId } = this.options;
+    let authorized = false;
     const generation = ++this.playerGeneration;
     const live = () =>
       this.playerGeneration === generation && this.active === path && !this.life.signal.aborted;
+    const accept = () => {
+      if (path.source === "p2p") {
+        // In v2 the Proxy must move its displayed route before either the
+        // DataChannel ACK or HTTP abort can retire the previous grant.
+        path.ack?.(first);
+        if (!live()) return; // An ACK send failure can start a new HTTP leg.
+        clearTimeout(this.fallback);
+        this.http?.abort();
+        this.http = undefined;
+      }
+      authorized = true;
+      if (displayGeneration !== undefined) this.report(path, displayGeneration);
+      this.options.paint(path.source, canvas.width, canvas.height);
+    };
     const fail = () => {
       if (!live()) return;
       this.resetPlayer();
@@ -144,20 +177,31 @@ export class RemoteDesktopStream {
       this.player = desktopPlayback(canvas, this.useWebCodecs, {
         paint: () => {
           if (!live()) return;
+          path.paintedFrames = Math.min(path.receivedFrames, path.paintedFrames + 1);
           if (!this.painted) {
             this.painted = true;
             clearTimeout(this.decoderTimer);
             clearTimeout(this.resyncTimer);
             this.retry = 0;
-            if (path.source === "p2p") {
-              // Only a decoded, presented picture can stop the Relay leg.
-              path.ack?.(first);
-              clearTimeout(this.fallback);
-              this.http?.abort();
-              this.http = undefined;
-            }
-          }
-          this.options.paint(path.source, canvas.width, canvas.height);
+            if (displayGeneration === undefined) return accept();
+            void this.options
+              .request(
+                {
+                  kind: "display_ack",
+                  leaseId,
+                  displayGeneration,
+                  source: path.source,
+                  sequence: first,
+                },
+                this.life.signal,
+              )
+              .then((result) => {
+                if (!live()) return;
+                if (result.kind !== "ok")
+                  return this.options.failed(result.kind === "error" ? result.code : "protocol");
+                accept();
+              });
+          } else if (authorized) this.options.paint(path.source, canvas.width, canvas.height);
         },
         resync: () => {
           if (live()) this.resync();
@@ -173,6 +217,34 @@ export class RemoteDesktopStream {
       queueMicrotask(fail);
     }
   }
+  private report(path: Leg, displayGeneration: number) {
+    let lastReported = 0,
+      pending = false;
+    this.feedback = setInterval(() => {
+      if (pending || path !== this.active || path.receivedBytes === lastReported) return;
+      pending = true;
+      lastReported = path.receivedBytes;
+      void this.options
+        .request(
+          {
+            kind: "feedback",
+            leaseId: this.options.leaseId,
+            displayGeneration,
+            source: path.source,
+            sequence: path.lastFrame,
+            receivedBytes: path.receivedBytes,
+            receivedFrames: path.receivedFrames,
+            paintedFrames: path.paintedFrames,
+            queuedFrames: this.player?.queued() ?? 0,
+            rttMs: this.options.rtt?.() ?? 0,
+          },
+          this.life.signal,
+        )
+        .finally(() => {
+          pending = false;
+        });
+    }, 750);
+  }
   private resync() {
     if (!this.life.signal.aborted)
       void this.options.request(
@@ -180,14 +252,16 @@ export class RemoteDesktopStream {
         this.life.signal,
       );
   }
-  private resetPlayer() {
+  private resetPlayer(keepPicture = false) {
     ++this.playerGeneration;
+    clearInterval(this.feedback);
     this.active = undefined;
     this.painted = false;
     clearTimeout(this.decoderTimer);
     clearTimeout(this.resyncTimer);
     this.player?.close();
     this.player = undefined;
+    if (this.options.displayGeneration && !keepPicture) this.clearCanvas();
   }
   private openHttp(failedPeerId?: string) {
     if (this.life.signal.aborted || (this.active?.source === "p2p" && this.painted)) return;
@@ -215,7 +289,17 @@ export class RemoteDesktopStream {
     started: () => void,
   ) {
     const { leaseId, request } = this.options;
-    const ticket = await request({ kind: "relay", leaseId, failedPeerId }, signal);
+    const ticket = await request(
+      {
+        kind: "relay",
+        leaseId,
+        failedPeerId,
+        ...(this.options.displayGeneration
+          ? { displayGeneration: this.options.displayGeneration }
+          : {}),
+      },
+      signal,
+    );
     signal.throwIfAborted();
     const token = getRelayClientToken();
     if (ticket.kind !== "relay" || !token) throw new Error("Desktop channel unavailable");
@@ -256,6 +340,9 @@ export class RemoteDesktopStream {
     this.http = undefined;
     clearTimeout(this.fallback);
     this.resetPlayer();
+    if (!this.options.displayGeneration) this.clearCanvas();
+  }
+  private clearCanvas() {
     const { canvas } = this.options;
     canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
   }
