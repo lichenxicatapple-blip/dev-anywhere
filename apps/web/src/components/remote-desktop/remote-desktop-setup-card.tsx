@@ -5,6 +5,7 @@ import { toast } from "@/components/toast";
 import type { DesktopSetupReason } from "@/stores/remote-desktop-store";
 
 const guides = {
+  desktop_login_required: ["开发机尚未登录桌面", "请先在 Mac 上登录系统账户，再连接远程桌面。"],
   missing_tools: ["缺少编译工具", "请在开发机终端执行："],
   platform_unsupported: ["暂不支持这台开发机", "远程桌面目前仅支持 macOS，请切换到 Mac 开发机。"],
   unsupported: ["远程桌面不可用", "Relay 或开发机尚未支持远程桌面，请先升级两端服务。"],

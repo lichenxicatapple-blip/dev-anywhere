@@ -154,6 +154,7 @@ const receipt = { ...lease, displayGeneration: epoch, source, sequence: epoch };
 export const RemoteDesktopFailure = z.enum([
   "unsupported",
   "platform_unsupported",
+  "desktop_login_required",
   "setup_required",
   "missing_tools",
   "compile_failed",
@@ -261,6 +262,7 @@ export const RemoteDesktopResultSchema = z.discriminatedUnion("kind", [
     username,
     state: z.enum([
       "ready",
+      "desktop_login_required",
       "setup_required",
       "missing_tools",
       "platform_unsupported",

@@ -16,6 +16,8 @@ import {
 import { z } from "zod";
 import { PROXY_PACKAGE_ROOT } from "../../version.js";
 import { installUnicodeAux } from "./mac-aux-app.js";
+import { hasAquaSession, launchInAquaGui, needsAquaBridge, toolEnv } from "./mac-aqua-launch.js";
+import { openMacChannel } from "./mac-private-channel.js";
 import { MacUnicodeInput } from "./mac-unicode-input.js";
 import { serviceLogger } from "../../common/logger.js";
 import { APP_DIR } from "../../common/paths.js";
@@ -32,7 +34,6 @@ import {
 const execute = promisify(execFile);
 const compiler = "/usr/bin/swiftc";
 const flags = ["-O", "-swift-version", "5"];
-const toolEnv = { PATH: "/usr/bin:/bin", HOME: process.env.HOME };
 async function compile(signal: AbortSignal) {
   const name = "rfb-vt-bridge";
   const source = join(PROXY_PACKAGE_ROOT, "assets", "macos", name + ".swift");
@@ -246,7 +247,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     return this.tool;
   }
   async probe(): Promise<DesktopProbe> {
-    const username = userInfo().username;
+    const { username, uid } = userInfo();
     try {
       const file = await this.ensureTool();
       const { stdout } = await execute(file, ["--probe"], {
@@ -256,6 +257,8 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         env: toolEnv,
       });
       if (JSON.parse(stdout).type !== "probe") throw new DesktopError("protocol");
+      if ((await needsAquaBridge()) && !(await hasAquaSession(uid, this.stop.signal)))
+        return { kind: "probe", username, state: "desktop_login_required" };
       return { kind: "probe", username, state: "ready" };
     } catch (error) {
       if (
@@ -277,20 +280,50 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     signal: AbortSignal,
     version: DesktopVersion = 1,
   ): Promise<DesktopCapture> {
-    if (signal.aborted) throw new DesktopError("disconnected");
-    const path = await this.ensureTool();
-    if (signal.aborted || this.stop.signal.aborted) throw new DesktopError("disconnected");
+    signal = AbortSignal.any([signal, this.stop.signal]);
+    const args = version >= 2 ? ["--desktop-v2"] : [];
+    if (version === 3) args.push("--desktop-v3");
+    let bridge: Awaited<ReturnType<typeof openMacChannel>> | undefined;
+    let path: string;
+    try {
+      signal.throwIfAborted();
+      const aqua = await needsAquaBridge();
+      if (aqua && !(await hasAquaSession(userInfo().uid, signal))) {
+        signal.throwIfAborted();
+        throw new DesktopError("desktop_login_required");
+      }
+      signal.throwIfAborted();
+      path = await this.ensureTool();
+      signal.throwIfAborted();
+      if (aqua) {
+        bridge = await openMacChannel("bridge", signal, (bootstrap, opening) =>
+          launchInAquaGui({
+            labelPrefix: "top.vita-tools.dev-anywhere.desktop",
+            programArguments: [path, ...args, "--bootstrap", bootstrap],
+            env: toolEnv,
+            signal: opening,
+          }),
+        );
+        signal.throwIfAborted();
+        if (bridge.socket.destroyed) throw new DesktopError("disconnected");
+      }
+    } catch (error) {
+      credentials.password = credentials.username = "";
+      bridge?.socket.destroy();
+      void bridge?.job?.bootout();
+      throw error instanceof DesktopError ? error : new DesktopError("disconnected");
+    }
     return new Promise((resolve, reject) => {
-      const args = version >= 2 ? ["--desktop-v2"] : [];
-      if (version === 3) args.push("--desktop-v3");
-      const proc = spawn(path, args, {
-        env: toolEnv,
-        stdio: ["pipe", "pipe", "ignore", "pipe"],
-      });
-      this.active.add(proc);
-      const pipe = proc.stdio[3] as Writable | null;
-      const stdin = proc.stdin,
-        stdout = proc.stdout;
+      const proc = bridge
+        ? undefined
+        : spawn(path, args, {
+            env: toolEnv,
+            stdio: ["pipe", "pipe", "ignore", "pipe"],
+          });
+      if (proc) this.active.add(proc);
+      const pipe = proc?.stdio[3] as Writable | null | undefined;
+      const stdin = bridge?.socket ?? proc?.stdin,
+        stdout = bridge?.socket ?? proc?.stdout;
       const reader = new NativeReader();
       let lastRejection = -Infinity;
       const pending = new Map<
@@ -325,19 +358,25 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         }
         credentials.password = "";
         credentials.username = "";
-        proc.stdin?.destroy();
+        stdin?.destroy();
         pipe?.destroy();
-        this.terminate(proc);
+        if (proc) this.terminate(proc);
+        void bridge?.job?.bootout();
         if (!ready) reject(new DesktopError(code));
         else if (notify) callbacks.event({ kind: "closed", code });
       };
-      proc.once("error", abort);
-      proc.once("close", () => {
-        this.active.delete(proc);
-        abort();
-      });
-      for (const stream of [stdin, stdout, pipe]) stream?.on("error", abort);
-      if (!stdin || !stdout || !pipe) return finish("disconnected");
+      if (proc) {
+        proc.once("error", abort);
+        proc.once("close", () => {
+          this.active.delete(proc);
+          abort();
+        });
+        for (const stream of [stdin, stdout, pipe]) stream?.on("error", abort);
+      } else {
+        bridge?.socket.once("error", abort);
+        bridge?.socket.once("close", abort);
+      }
+      if (!stdin || !stdout || (!bridge && !pipe)) return finish("disconnected");
       const write = (command: unknown) => {
         if (closed || !stdin.writable || stdin.writableLength > 128 * 1024) {
           finish("disconnected");
@@ -438,7 +477,20 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           const response = ardResponse(credentials, h.generator, body);
           credentials.username = "";
           credentials.password = "";
-          pipe.end(response, () => response.fill(0));
+          const clear = () => {
+            response.fill(0);
+          };
+          try {
+            if (bridge) {
+              // The same socket carries commands only after the helper's ready record.
+              write({ type: "challenge_response", bytes: response.length });
+              if (closed) clear();
+              else bridge.socket.write(response, clear);
+            } else pipe!.end(response, clear);
+          } catch {
+            clear();
+            finish("disconnected");
+          }
           return;
         }
         if (h.type === "ready" && answered && !ready) {
@@ -568,6 +620,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           finish(error instanceof DesktopError ? error.code : "protocol");
         }
       });
+      bridge?.socket.resume();
     });
   }
 

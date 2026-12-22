@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installUnicodeAux } from "#src/serve/remote-desktop/mac-aux-app.js";
+import * as gui from "#src/serve/remote-desktop/mac-aqua-launch.js";
 import { launchUnicodeAux } from "#src/serve/remote-desktop/mac-aux-channel.js";
 
 const name = "DEV Anywhere Aux.app";
@@ -188,6 +189,111 @@ describe.skipIf(process.platform === "win32")("Mac desktop input application", (
 });
 
 describe.skipIf(process.platform === "win32")("LaunchServices private bootstrap", () => {
+  it.each(["ready", "cancel", "late"] as const)(
+    "loads open(1) in Aqua and removes just that temporary job on %s",
+    async (scenario) => {
+      const controller = new AbortController();
+      const bootout = vi.fn(async () => {});
+      const task = { label: "test", bootout };
+      const mode = vi.spyOn(gui, "needsAquaBridge").mockResolvedValue(true);
+      let path = "";
+      let peer: Socket | undefined;
+      let complete: () => void = () => {};
+      const launcher = vi
+        .spyOn(gui, "launchInAquaGui")
+        .mockImplementation(async ({ programArguments, signal, env }) => {
+          path = programArguments.at(-1)!;
+          expect(programArguments).toEqual([
+            "/usr/bin/open",
+            "-g",
+            "-n",
+            app,
+            "--args",
+            "--bootstrap",
+            path,
+          ]);
+          expect(Object.keys(env).sort()).toEqual(["HOME", "PATH"]);
+          if (scenario === "late") {
+            await new Promise<void>((resolve) => {
+              complete = resolve;
+            });
+            expect(signal.aborted).toBe(true);
+          } else if (scenario === "ready") {
+            const boot = JSON.parse(await readFile(path, "utf8"));
+            peer = connect(boot.socketPath);
+            peer.write(boot.nonce + "\n");
+          }
+          return task;
+        });
+      let socket: Socket | undefined;
+      try {
+        const result = launchUnicodeAux(app, controller.signal);
+        if (scenario === "ready") {
+          socket = await result;
+          expect((await once(peer!, "data"))[0].toString()).toBe("ready\n");
+          peer!.write("still-alive\n");
+          const bytes = once(socket, "data");
+          socket.resume();
+          expect((await bytes)[0].toString()).toBe("still-alive\n");
+        } else {
+          await vi.waitFor(() => expect(launcher).toHaveBeenCalledOnce());
+          controller.abort();
+          await expect(result).rejects.toThrow("Input channel unavailable");
+          complete();
+        }
+        await vi.waitFor(() => expect(bootout).toHaveBeenCalledOnce());
+        expect(existsSync(dirname(path))).toBe(false);
+      } finally {
+        controller.abort();
+        complete();
+        socket?.destroy();
+        peer?.destroy();
+        launcher.mockRestore();
+        mode.mockRestore();
+      }
+    },
+  );
+  it("closes a partial helper handshake and unloads its GUI job after five seconds", async () => {
+    const controller = new AbortController();
+    const bootout = vi.fn(async () => {});
+    const mode = vi.spyOn(gui, "needsAquaBridge").mockResolvedValue(true);
+    let started!: (path: string) => void;
+    const listening = new Promise<string>((resolve) => {
+      started = resolve;
+    });
+    const launcher = vi
+      .spyOn(gui, "launchInAquaGui")
+      .mockImplementation(async ({ programArguments }) => {
+        started(programArguments.at(-1)!);
+        return { label: "test", bootout };
+      });
+    let peer: Socket | undefined;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const unavailable = expect(launchUnicodeAux(app, controller.signal)).rejects.toThrow(
+        "Input channel unavailable",
+      );
+      const path = await listening;
+      const { socketPath, nonce } = JSON.parse(await readFile(path, "utf8"));
+      peer = connect(socketPath);
+      await once(peer, "connect");
+      const closed = once(peer, "close");
+      peer.write(nonce.substring(0, 32));
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(bootout).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await unavailable;
+      await closed;
+      expect(bootout).toHaveBeenCalledOnce();
+      expect(existsSync(dirname(path))).toBe(false);
+    } finally {
+      controller.abort();
+      peer?.destroy();
+      launcher.mockRestore();
+      mode.mockRestore();
+      vi.useRealTimers();
+    }
+  });
   it("authenticates a single peer without passing a nonce on the command line", async () => {
     let peer: Socket | undefined;
     let args: string[] = [],

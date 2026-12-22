@@ -4,6 +4,7 @@ import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -41,8 +42,7 @@ function readFrom(stream) {
     return bytes;
   };
 }
-function records(stream) {
-  const read = readFrom(stream);
+function records(stream, read = readFrom(stream)) {
   return async (expected) => {
     let text = "";
     for (let i = 0; i < 4096; i++) {
@@ -118,10 +118,10 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   after(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
-  function rendezvous(t) {
+  function rendezvous(t, socketName = "input.sock") {
     const folder = mkdtempSync(join(realpathSync("/tmp"), "da-native-"));
     t.after(() => rmSync(folder, { recursive: true, force: true }));
-    const socketPath = join(folder, "input.sock");
+    const socketPath = join(folder, socketName);
     const boot = join(folder, "bootstrap.json");
     const nonce = "ba".repeat(32);
     const prepare = (parentPid = process.pid) =>
@@ -283,13 +283,16 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await exit)[0], 1);
     assert.equal(output, "");
   });
-  it("exits on NOTE_EXIT even if a copy of the authenticated socket is still open", async (t) => {
-    const { socketPath, boot, nonce, prepare } = rendezvous(t);
-    const proxy = spawn(
-      process.execPath,
-      [
-        "-e",
-        `
+  for (const name of ["input", "bridge"]) {
+    it(
+      name + " exits on NOTE_EXIT even if a copy of the authenticated socket is still open",
+      async (t) => {
+        const { socketPath, boot, nonce, prepare } = rendezvous(t, name + ".sock");
+        const proxy = spawn(
+          process.execPath,
+          [
+            "-e",
+            `
       const server=require("node:net").createServer(socket=>{
         socket.once("data",chunk=>{
           socket.write("ready\\n");
@@ -301,23 +304,28 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
         process.send("listening");
       });
     `,
-        socketPath,
-      ],
-      { stdio: ["ignore", "ignore", "inherit", "ipc"] },
+            socketPath,
+          ],
+          { stdio: ["ignore", "ignore", "inherit", "ipc"] },
+        );
+        t.after(() => {
+          if (proxy.exitCode === null && !proxy.signalCode) proxy.kill();
+        });
+        assert.equal((await once(proxy, "message"))[0], "listening");
+        prepare(proxy.pid);
+        const connected = once(proxy, "message");
+        const { exit } = launch(t, name === "input" ? unicodeFixture : fixture, [
+          "--bootstrap",
+          boot,
+        ]);
+        const [hello, socket] = await Promise.race([connected, exit]);
+        assert.equal(hello, nonce + "\n");
+        t.after(() => socket.destroy());
+        proxy.kill("SIGTERM");
+        assert.equal((await exit)[0], 0);
+      },
     );
-    t.after(() => {
-      if (proxy.exitCode === null && !proxy.signalCode) proxy.kill();
-    });
-    assert.equal((await once(proxy, "message"))[0], "listening");
-    prepare(proxy.pid);
-    const connected = once(proxy, "message");
-    const { exit } = launch(t, unicodeFixture, ["--bootstrap", boot]);
-    const [hello, socket] = await Promise.race([connected, exit]);
-    assert.equal(hello, nonce + "\n");
-    t.after(() => socket.destroy());
-    proxy.kill("SIGTERM");
-    assert.equal((await exit)[0], 0);
-  });
+  }
   it("splits Unicode only between complete graphemes and preflights the whole edit", async (t) => {
     const { send, close } = await inputFixture(t);
     for (const glyph of ["🙂", "e\u0301", "👩‍👩‍👧‍👦", "🇨🇳", "👍🏽"]) {
@@ -435,8 +443,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("error")).header.code, "unsupported_server");
     assert.equal((await exit)[0], 1);
   });
-  function consoleFixture(t, initial = {}, args = []) {
-    const path = join(mkdtempSync(join(dir, "console-")), "console.json");
+  function consoleState(path, initial) {
     const set = (patch) => {
       writeFileSync(
         path + ".tmp",
@@ -451,12 +458,15 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       renameSync(path + ".tmp", path);
     };
     set(initial);
+    return set;
+  }
+  function consoleFixture(t, initial = {}, args = []) {
+    const path = join(mkdtempSync(join(dir, "console-")), "console.json");
+    const set = consoleState(path, initial);
     return { ...launch(t, fixture, [path, ...args]), set };
   }
-  async function handshake({ child, record }, result = 0, size = dimensions(640, 480)) {
-    const socket = child.stdio[4];
+  async function challenge(socket, record) {
     const read = readFrom(socket);
-    const command = (value) => child.stdin.write(JSON.stringify(value) + "\n");
     socket.write("RFB 003.889\n");
     assert.equal((await read(12)).toString(), "RFB 003.008\n");
     socket.write(Buffer.from([3, 1, 2, 30]));
@@ -465,8 +475,21 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     const challenge = await record("challenge");
     assert.equal(challenge.header.generator, 2);
     assert.equal(challenge.body.length, 256);
+    return read;
+  }
+  async function handshake(
+    { child, record, bridge, socket = child.stdio[4] },
+    result = 0,
+    size = dimensions(640, 480),
+  ) {
+    const command = (value) => (bridge ?? child.stdin).write(JSON.stringify(value) + "\n");
+    const read = await challenge(socket, record);
     // No real identity, password, system clipboard or screen is used.
-    child.stdio[3].end(Buffer.alloc(256, 7));
+    if (bridge) {
+      command({ type: "challenge_response", bytes: 256 });
+      bridge.write(Buffer.alloc(17, 7));
+      bridge.write(Buffer.alloc(239, 7));
+    } else child.stdio[3].end(Buffer.alloc(256, 7));
     assert.deepEqual(await read(256), Buffer.alloc(256, 7));
     socket.write(be(result));
     if (result) return;
@@ -475,7 +498,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await read(20))[0], 0);
     assert.equal((await read(20))[0], 2);
     const ready = (await record("ready")).header;
-    if (child.spawnargs.includes("--desktop-v2")) assert.equal(ready.consoleUUID, "console-A");
+    if (!child || child.spawnargs.includes("--desktop-v2"))
+      assert.equal(ready.consoleUUID, "console-A");
     else assert.equal(ready.consoleUUID, undefined);
     return { socket, read, command, ready };
   }
@@ -486,6 +510,235 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   const v3 = ["--desktop-v2", "--desktop-v3"];
   const updateRequest = (x, y, w, h, incremental = false) =>
     Buffer.concat([Buffer.from([3, Number(incremental)]), dimensions(x, y), dimensions(w, h)]);
+  async function bridgeFixture(t, greeting = "ready\n") {
+    const { socketPath, boot, nonce, prepare } = rendezvous(t, "bridge.sock");
+    const server = createServer();
+    t.after(() => server.close());
+    server.listen(socketPath);
+    await once(server, "listening");
+    chmodSync(socketPath, 0o600);
+    prepare();
+    const connected = once(server, "connection");
+    const ctx = consoleFixture(t, {}, [...v3, "--bootstrap", boot]);
+    const [bridge] = await Promise.race([connected, ctx.exit]);
+    assert.equal(typeof bridge, "object", "helper failed to connect: " + bridge);
+    t.after(() => bridge.destroy());
+    const read = readFrom(bridge);
+    assert.equal((await read(65)).toString(), nonce + "\n");
+    assert(!existsSync(boot));
+    server.close();
+    bridge.write(greeting);
+    return { ...ctx, bridge, record: records(bridge, read), socket: ctx.child.stdio[4] };
+  }
+
+  async function exerciseBridge(ctx) {
+    const { ready, socket, read, command } = await handshake(ctx);
+    assert.equal(ready.edge, 0);
+    assert.equal(ready.activeDisplayId, "all");
+    command({ type: "capture", generation: 1, edge: 0, hd: true, bitrate: 2200000 });
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
+    socket.write(fullImage());
+    assert.equal((await ctx.record("size")).header.sourceWidth, 640);
+    await ctx.record("configuration");
+    assert.equal((await ctx.record("frame")).header.keyframe, true);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480, true));
+    command({ type: "input", serial: 1, edge: 0, input: { kind: "key", keysym: 97, down: true } });
+    const ack = (await ctx.record("ack")).header;
+    assert(ack.ok && ack.serial === 1);
+    assert.deepEqual(await read(8), Buffer.from([4, 1, 0, 0, 0, 0, 0, 97]));
+    return read;
+  }
+
+  it("Aqua bootstrap rejects missing, duplicate, relative and conflicting arguments before consumption", (t) => {
+    const { boot, prepare } = rendezvous(t, "bridge.sock");
+    prepare();
+    for (const args of [
+      ["--bootstrap"],
+      ["--bootstrap", "relative/bootstrap.json"],
+      ["--bootstrap", boot, "--bootstrap", boot],
+      ["--desktop-v2", "--desktop-v2", "--bootstrap", boot],
+      ...["--probe", "--smoke", "--hardware-smoke", "--eof-smoke", "--unknown"].map((flag) => [
+        flag,
+        "--bootstrap",
+        boot,
+      ]),
+      ["--bootstrap", boot, "extra"],
+    ]) {
+      const { status, stdout } = spawnSync(fixture, args, { timeout: 2000 });
+      assert.equal(status, 1);
+      assert.equal(stdout.length, 0);
+      assert(existsSync(boot));
+    }
+  });
+
+  it("Aqua bootstrap validates ownership modes, file identity, nonce shape, socket and peer pid", async (t) => {
+    for (const kind of [
+      "dir-mode",
+      "dir-link",
+      "file-mode",
+      "file-link",
+      "hard-link",
+      "oversize",
+      "socket-mode",
+      "socket-path",
+      "nonce",
+      "pid",
+      "peer",
+    ]) {
+      const { folder, socketPath, boot, nonce, prepare } = rendezvous(t, "bridge.sock");
+      const server = createServer((socket) => {
+        socket.on("data", () => assert.fail("sent nonce to an unverified peer"));
+        socket.on("error", () => {});
+        t.after(() => socket.destroy());
+      });
+      t.after(() => server.close());
+      server.listen(socketPath);
+      await once(server, "listening");
+      chmodSync(socketPath, kind === "socket-mode" ? 0o666 : 0o600);
+      prepare(kind === "pid" ? 1 : kind === "peer" ? process.ppid : process.pid);
+      let path = boot;
+      if (kind === "dir-mode") chmodSync(folder, 0o755);
+      if (kind === "file-mode") chmodSync(boot, 0o644);
+      if (kind === "dir-link") {
+        const alias = folder + "-alias";
+        symlinkSync(folder, alias);
+        t.after(() => rmSync(alias, { force: true }));
+        path = join(alias, "bootstrap.json");
+      }
+      if (kind === "file-link") {
+        renameSync(boot, boot + ".old");
+        symlinkSync(boot + ".old", boot);
+      }
+      if (kind === "hard-link") linkSync(boot, boot + ".link");
+      if (kind === "oversize") writeFileSync(boot, "x".repeat(1025));
+      if (kind === "nonce" || kind === "socket-path")
+        writeFileSync(
+          boot,
+          JSON.stringify({
+            socketPath: kind === "socket-path" ? join(folder, "input.sock") : socketPath,
+            parentPid: process.pid,
+            nonce: kind === "nonce" ? nonce.toUpperCase() : nonce,
+          }),
+        );
+      const { exit } = launch(t, fixture, ["--bootstrap", path]);
+      assert.equal((await exit)[0], 1, kind);
+    }
+  });
+
+  it("Aqua requires the Proxy's exact ready line", async (t) => {
+    const ctx = await bridgeFixture(t, "wrong\n");
+    assert.equal((await ctx.exit)[0], 1);
+  });
+
+  it("Aqua challenge_response, capture and ordered input share the verified channel; EOF releases keys", async (t) => {
+    const ctx = await bridgeFixture(t);
+    const read = await exerciseBridge(ctx);
+    ctx.bridge.end();
+    assert.deepEqual(await read(8), Buffer.from([4, 0, 0, 0, 0, 0, 0, 97]));
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("Aqua rejects incorrect challenge_response types and lengths", async (t) => {
+    for (const bad of [
+      { type: "input", bytes: 256 },
+      { type: "challenge_response", bytes: 255 },
+      { type: "challenge_response", bytes: 257 },
+    ]) {
+      const ctx = await bridgeFixture(t);
+      await challenge(ctx.socket, ctx.record);
+      ctx.bridge.write(JSON.stringify(bad) + "\n");
+      assert.equal((await ctx.record("error")).header.code, "protocol");
+      assert.equal((await ctx.exit)[0], 1);
+    }
+  });
+  it("Aqua EOF interrupts a blocked RFB read, challenge header or partial binary response", async (t) => {
+    for (const phase of ["banner", "header", "payload", "result"]) {
+      const ctx = await bridgeFixture(t);
+      if (phase !== "banner") {
+        const read = await challenge(ctx.socket, ctx.record);
+        if (phase === "payload" || phase === "result") {
+          ctx.bridge.write('{"type":"challenge_response","bytes":256}\n');
+          ctx.bridge.write(Buffer.alloc(phase === "result" ? 256 : 1, 7));
+          if (phase === "result") await read(256);
+        }
+      }
+      const start = Date.now();
+      ctx.bridge.end();
+      assert.equal((await ctx.exit)[0], 0, phase);
+      assert(Date.now() - start < 1500, phase);
+    }
+  });
+  it("Aqua bounds an unterminated command and closes without waiting for RFB", async (t) => {
+    const ctx = await bridgeFixture(t);
+    await handshake(ctx);
+    ctx.bridge.write(Buffer.alloc(65537, 32));
+    assert.equal((await ctx.exit)[0], 0);
+  });
+  it(
+    "launchctl bootstraps the Aqua bridge in the current GUI and bootout works after plist removal",
+    { timeout: 20000 },
+    async (t) => {
+      const { tsImport } = await import("tsx/esm/api");
+      const { launchInAquaGui, hasAquaSession, toolEnv } = await tsImport(
+        "../../apps/proxy/src/serve/remote-desktop/mac-aqua-launch.ts",
+        import.meta.url,
+      );
+      const { openMacChannel } = await tsImport(
+        "../../apps/proxy/src/serve/remote-desktop/mac-private-channel.ts",
+        import.meta.url,
+      );
+      const uid = process.getuid();
+      if (!(await hasAquaSession(uid))) {
+        assert.notEqual(
+          spawnSync("/bin/launchctl", ["print", "gui/" + uid], { stdio: "ignore", timeout: 2000 })
+            .status,
+          0,
+        );
+        return t.skip("No logged-in GUI on this host");
+      }
+      const { folder } = rendezvous(t);
+      const path = join(folder, "console.json");
+      consoleState(path, { CGSSessionScreenIsLocked: true });
+      const rfb = createServer();
+      const signal = AbortSignal.timeout(12000);
+      rfb.listen(path + ".sock");
+      t.after(() => rfb.close());
+      await once(rfb, "listening", { signal });
+      chmodSync(path + ".sock", 0o600);
+      let job;
+      const connected = once(rfb, "connection", { signal });
+      t.after(async () => {
+        await job?.bootout();
+      });
+      const { socket: bridge } = await openMacChannel("bridge", signal, async (boot, opening) => {
+        job = await launchInAquaGui({
+          labelPrefix: "top.vita-tools.dev-anywhere.test",
+          programArguments: [fixture, path, ...v3, "--bootstrap", boot],
+          env: toolEnv,
+          signal: opening,
+        });
+        return job;
+      });
+      t.after(() => bridge.destroy());
+      const [socket] = await connected;
+      t.after(() => socket.destroy());
+      const target = "gui/" + uid + "/" + job.label;
+      const status = execFileSync("/bin/launchctl", ["print", target], {
+        encoding: "utf8",
+        timeout: 2000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const originalPath = status.match(/^\s*path = (.+\.plist)$/mu)?.[1];
+      assert(originalPath && !existsSync(originalPath), "launch plist should already be removed");
+      await exerciseBridge({ bridge, socket, record: records(bridge) });
+      await job.bootout();
+      const result = spawnSync("/bin/launchctl", ["print", target], {
+        timeout: 2000,
+        stdio: "ignore",
+      });
+      assert.equal(result.status, 113);
+    },
+  );
   it("v3 crops a Retina framebuffer, seals the old view and maps clicks to both edges and all screens", async (t) => {
     const ctx = consoleFixture(
       t,

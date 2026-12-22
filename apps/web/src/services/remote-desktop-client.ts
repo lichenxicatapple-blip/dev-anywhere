@@ -41,6 +41,7 @@ type Lease = Grant & {
 type Connection = Pick<RelayClient, "requestDesktop" | "fileDirect" | "onMessage">;
 const store = useRemoteDesktopStore.getState;
 const errors: Partial<Record<RemoteDesktopErrorCode, string>> = {
+  desktop_login_required: "开发机尚未登录桌面，请先在 Mac 上登录账户",
   auth_failed: "用户名或密码不正确，请确认该账户已开启屏幕共享权限",
   busy: "这台开发机已有远程桌面连接，请先断开原连接",
   rate_limited: "操作过于频繁，请稍后再试",
@@ -61,6 +62,7 @@ const setupReason = (code: RemoteDesktopErrorCode): DesktopSetupReason | null =>
   switch (code) {
     case "unsupported":
     case "insecure":
+    case "desktop_login_required":
     case "platform_unsupported":
     case "missing_tools":
     case "setup_required":

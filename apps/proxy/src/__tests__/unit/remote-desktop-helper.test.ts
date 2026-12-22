@@ -1,5 +1,8 @@
 import { createDecipheriv, createHash, getDiffieHellman } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { connect, type Socket } from "node:net";
+import { dirname } from "node:path";
 import { Duplex, PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MacUnicodeInput } from "#src/serve/remote-desktop/mac-unicode-input.js";
@@ -13,7 +16,16 @@ const native = vi.hoisted(() => ({
   warn: vi.fn(),
   launch: vi.fn(),
   install: vi.fn(),
+  needsAquaBridge: vi.fn(),
+  online: vi.fn(),
+  aqua: vi.fn(),
   bridge: "fixture",
+}));
+vi.mock("#src/serve/remote-desktop/mac-aqua-launch.js", () => ({
+  needsAquaBridge: native.needsAquaBridge,
+  hasAquaSession: native.online,
+  launchInAquaGui: native.aqua,
+  toolEnv: { PATH: "/usr/bin:/bin", HOME: "/test" },
 }));
 vi.mock("#src/serve/remote-desktop/mac-aux-app.js", () => ({ installUnicodeAux: native.install }));
 vi.mock("#src/serve/remote-desktop/mac-aux-channel.js", () => ({
@@ -203,6 +215,8 @@ describe("desktop tool initialization", () => {
   beforeEach(() => {
     Object.defineProperty(process, "platform", { value: "darwin" });
     native.bridge = "fixture";
+    native.needsAquaBridge.mockResolvedValue(false);
+    native.online.mockResolvedValue(true);
     native.install.mockResolvedValue("/fixture/DEV Anywhere Aux.app");
     native.execute.mockImplementation(async (_file: string, args: string[]) => ({
       stdout: args[0] === "--probe" ? '{"type":"probe"}' : "fixture",
@@ -215,6 +229,182 @@ describe("desktop tool initialization", () => {
     Object.defineProperty(process, "platform", platform);
     vi.resetAllMocks();
   });
+  it("requires a live GUI for system-mode probe and checks again before sign-in", async () => {
+    const adapter = new MacOsScreenSharingAdapter();
+    native.needsAquaBridge.mockResolvedValue(true);
+    native.online
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    await expect(adapter.probe()).resolves.toMatchObject({ state: "desktop_login_required" });
+    await expect(adapter.probe()).resolves.toMatchObject({ state: "ready" });
+    const credentials = { username: "fixture", password: "sample" };
+    await expect(
+      adapter.open(credentials, { packet: vi.fn(), event: vi.fn() }, new AbortController().signal),
+    ).rejects.toThrow("desktop_login_required");
+    expect(credentials).toEqual({ username: "", password: "" });
+    expect(native.online).toHaveBeenCalledTimes(3);
+    expect(native.aqua).not.toHaveBeenCalled();
+    expect(native.spawn).not.toHaveBeenCalled();
+    adapter.dispose();
+  });
+  it("keeps the RFB probe failure if screen sharing itself is disabled", async () => {
+    const adapter = new MacOsScreenSharingAdapter();
+    native.needsAquaBridge.mockResolvedValue(true);
+    native.execute.mockImplementation(async (_file, args) => {
+      if (args[0] === "--probe") throw new Error("service unavailable");
+      return { stdout: "fixture" };
+    });
+    await expect(adapter.probe()).resolves.toMatchObject({ state: "setup_required" });
+    expect(native.online).not.toHaveBeenCalled();
+    adapter.dispose();
+  });
+
+  it.skipIf(platform.value === "win32").each([1, 2, 3] as const)(
+    "uses one private v%s socket for ARD, commands and media and retires its GUI label",
+    async (version) => {
+      const adapter = new MacOsScreenSharingAdapter();
+      native.needsAquaBridge.mockResolvedValue(true);
+      let socket: Socket | undefined;
+      let file = "",
+        nonce = "";
+      const bootout = vi.fn(async () => {});
+      native.aqua.mockImplementation(async ({ programArguments }) => {
+        file = programArguments.at(-1);
+        const boot = JSON.parse(readFileSync(file, "utf8"));
+        nonce = boot.nonce;
+        expect(boot.socketPath).toBe(dirname(file) + "/bridge.sock");
+        expect(boot.parentPid).toBe(process.pid);
+        expect(nonce).toMatch(/^[0-9a-f]{64}$/u);
+        for (const path of [dirname(file), file, boot.socketPath]) {
+          expect(statSync(path).mode & 0o777).toBe(path === dirname(file) ? 0o700 : 0o600);
+        }
+        socket = connect(boot.socketPath);
+        socket.write(nonce.slice(0, 11));
+        socket.write(nonce.slice(11) + "\n");
+        return { bootout };
+      });
+      const credentials = { username: "fixture", password: "test-secret" };
+      const packet = vi.fn(),
+        event = vi.fn();
+      const abort = new AbortController();
+      const result = adapter.open(credentials, { packet, event }, abort.signal, version);
+      try {
+        await vi.waitFor(() => expect(socket).toBeDefined());
+        const peer = socket!;
+        const iterator = peer[Symbol.asyncIterator]();
+        let pending = Buffer.alloc(0);
+        const read = async (count: number) => {
+          while (pending.length < count) {
+            const data = await iterator.next();
+            if (data.done) throw new Error("unexpected EOF");
+            pending = Buffer.concat([pending, data.value]);
+          }
+          const part = pending.subarray(0, count);
+          pending = pending.subarray(count);
+          return part;
+        };
+        const line = async () => {
+          let text = "";
+          for (;;) {
+            const b = (await read(1))[0];
+            if (b === 10) return text;
+            text += String.fromCharCode(b);
+            expect(text.length).toBeLessThan(1024);
+          }
+        };
+        expect(await line()).toBe("ready");
+        expect(existsSync(dirname(file))).toBe(false);
+        const options = native.aqua.mock.calls[0]![0];
+        expect(options.programArguments).toEqual([
+          expect.stringMatching(/[a-f0-9]{64}$/u),
+          ...(version >= 2 ? ["--desktop-v2"] : []),
+          ...(version >= 3 ? ["--desktop-v3"] : []),
+          "--bootstrap",
+          file,
+        ]);
+        expect(JSON.stringify(options)).not.toContain(nonce);
+        expect(JSON.stringify(options)).not.toContain("test-secret");
+        expect(native.spawn).not.toHaveBeenCalled();
+        const record = (header: object, body: Buffer = Buffer.alloc(0)) => {
+          const line = JSON.stringify({ ...header, bytes: body.length }) + "\n";
+          peer.write(line.slice(0, 6));
+          peer.write(Buffer.concat([Buffer.from(line.slice(6)), body]));
+        };
+        const fixture = getDiffieHellman("modp14");
+        const prime = fixture.getPrime();
+        record(
+          { type: "challenge", generator: fixture.getGenerator()[0] },
+          Buffer.concat([prime, fixture.generateKeys()]),
+        );
+        expect(JSON.parse(await line())).toEqual({
+          type: "challenge_response",
+          bytes: 128 + prime.length,
+        });
+        const answer = await read(128 + prime.length);
+        expect(answer.includes("test-secret")).toBe(false);
+        expect(credentials).toEqual({ username: "", password: "" });
+        record({
+          type: "ready",
+          locked: true,
+          edge: 0,
+          utf8: true,
+          displays: [],
+          activeDisplayId: "all",
+          sourceWidth: 1280,
+          sourceHeight: 720,
+        });
+        const capture = await result;
+        expect(bootout).not.toHaveBeenCalled();
+        capture.capture(true);
+        expect(JSON.parse(await line())).toMatchObject({ type: "capture", generation: 1, edge: 0 });
+        const body = Buffer.from([0, 0, 0, 1, 101, 3]);
+        record({ type: "frame", keyframe: true, generation: 1, durationMs: 16 }, body);
+        await vi.waitFor(() =>
+          expect(packet).toHaveBeenCalledWith(expect.objectContaining({ annexB: body })),
+        );
+        const release = capture.input({ kind: "release" });
+        expect(JSON.parse(await line())).toMatchObject({
+          type: "input",
+          serial: 1,
+          input: { kind: "release" },
+        });
+        record({ type: "ack", serial: 1, ok: true });
+        await expect(release).resolves.toBe(true);
+        if (version === 1) capture.close();
+        else if (version === 2) abort.abort();
+        else adapter.dispose();
+        await vi.waitFor(() => expect(bootout).toHaveBeenCalledOnce());
+        expect((await iterator.next()).done).toBe(true);
+        expect(event.mock.calls).toHaveLength(version === 1 ? 0 : 1);
+        capture.close();
+        expect(bootout).toHaveBeenCalledOnce();
+      } finally {
+        socket?.destroy();
+        adapter.dispose();
+      }
+    },
+  );
+  it.skipIf(platform.value === "win32")(
+    "retires the Aqua job on disposal before authentication",
+    async () => {
+      native.needsAquaBridge.mockResolvedValue(true);
+      const bootout = vi.fn(async () => {});
+      let file = "";
+      native.aqua.mockImplementation(async ({ programArguments }) => {
+        file = programArguments.at(-1);
+        return { bootout };
+      });
+      const adapter = new MacOsScreenSharingAdapter();
+      const result = open(adapter);
+      await vi.waitFor(() => expect(file).not.toBe(""));
+      expect(existsSync(file)).toBe(true);
+      adapter.dispose();
+      await expect(result).rejects.toThrow("disconnected");
+      expect(bootout).toHaveBeenCalledOnce();
+      expect(existsSync(dirname(file))).toBe(false);
+    },
+  );
   it("opens from the on-disk cache after restart without requiring a probe, sharing the lookup", async () => {
     const adapter = new MacOsScreenSharingAdapter();
     const first = open(adapter);

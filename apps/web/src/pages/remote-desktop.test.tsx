@@ -1169,6 +1169,36 @@ describe("remote desktop page", () => {
     expect(within(slot("mobile-quality")).getAllByRole("button")).toHaveLength(3);
   });
 
+  it("requires a desktop login before accepting credentials and rechecks on demand", async () => {
+    request.mockResolvedValueOnce({
+      kind: "probe",
+      state: "desktop_login_required",
+      username: "dev",
+    });
+    page();
+    expect(await screen.findByRole("heading", { name: "开发机尚未登录桌面" })).toBeTruthy();
+    expect(slot("setup")).toHaveTextContent("请先在 Mac 上登录系统账户，再连接远程桌面。");
+    expect(slot("setup-back")).toBeNull();
+    expect(screen.queryByPlaceholderText("输入登录密码")).toBeNull();
+    expect(commands).toEqual([{ kind: "probe" }]);
+    fireEvent.click(slot("recheck"));
+    await screen.findByPlaceholderText("输入登录密码");
+    expect(commands).toEqual([{ kind: "probe" }, { kind: "probe" }]);
+  });
+  it("returns to the guide if the Mac logs out between the probe and authentication", async () => {
+    page();
+    const input = await screen.findByPlaceholderText("输入登录密码");
+    await waitFor(() => expect(input).toBeEnabled());
+    request.mockResolvedValueOnce({ kind: "error", code: "desktop_login_required" });
+    fireEvent.change(input, { target: { value: "test" } });
+    fireEvent.click(slot("auth-submit"));
+    await screen.findByText("开发机尚未登录桌面");
+    expect(slot("setup-back")).toBeNull();
+    expect(screen.queryByPlaceholderText("输入登录密码")).toBeNull();
+    expect(useRemoteDesktopStore.getState().byProxyId.mac?.authError).toBe(
+      "开发机尚未登录桌面，请先在 Mac 上登录账户",
+    );
+  });
   it("uses the real setup response, rechecks and never activates a query preset", async () => {
     request.mockResolvedValueOnce({ kind: "probe", state: "missing_tools", username: "dev" });
     page();

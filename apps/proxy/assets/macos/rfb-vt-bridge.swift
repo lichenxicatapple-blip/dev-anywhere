@@ -1,5 +1,5 @@
 // Local Apple Screen Sharing client. No host, port, user name or password in argv.
-// stdout = one JSON header per line followed by exactly "bytes" bytes of binary.
+// stdout or authenticated GUI socket = JSON line followed by "bytes" bytes of binary.
 #if !RFB_SOCKETPAIR_TEST
 import AppKit
 #endif
@@ -9,6 +9,210 @@ import Foundation
 import VideoToolbox
 import zlib
 
+// The LaunchDaemon cannot pass inherited descriptors through launchctl.
+// Authenticate the per-launch socket before reaching Screen or reading RFB.
+private func unixSocket(_ path: String) -> Int32 {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0, path.utf8.count < 100 else { _exit(1) }
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+    let result = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    var yes: Int32 = 1
+    guard result == 0, setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes,
+                                 socklen_t(MemoryLayout<Int32>.size)) == 0 else { _exit(1) }
+    return fd
+}
+
+private func writeExact(_ fd: Int32, _ bytes: UnsafeRawBufferPointer) -> Bool {
+    var offset = 0
+    while offset < bytes.count {
+        let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else { return false }
+        offset += n
+    }
+    return true
+}
+
+private final class AquaChannel {
+    private struct Bootstrap: Decodable {
+        let socketPath: String
+        let parentPid: pid_t
+        let nonce: String
+    }
+
+    static func openIfRequested() -> AquaChannel? {
+        var args = CommandLine.arguments.dropFirst()
+        guard args.contains("--bootstrap") else { return nil }
+#if RFB_SOCKETPAIR_TEST
+        // The test build alone accepts a synthetic console as the first argument.
+        if args.first?.hasPrefix("/") == true { args.removeFirst() }
+#endif
+        var path: String?
+        var modes = Set<String>()
+        while let arg = args.popFirst() {
+            if arg == "--bootstrap" {
+                guard path == nil, let value = args.popFirst(), value.hasPrefix("/") else { _exit(1) }
+                path = value
+            } else {
+                guard (arg == "--desktop-v2" || arg == "--desktop-v3"),
+                      modes.insert(arg).inserted else { _exit(1) }
+            }
+        }
+        alarm(5)
+        guard let path, let record = consume(path) else { _exit(1) }
+        let channel = AquaChannel(record)
+        alarm(0)
+        return channel
+    }
+
+    private static func owned(_ info: stat, _ kind: mode_t, _ mode: mode_t) -> Bool {
+        info.st_uid == getuid() && (info.st_mode & S_IFMT) == kind && (info.st_mode & 0o7777) == mode
+    }
+
+    private static func consume(_ path: String) -> Bootstrap? {
+        let name = "bootstrap.json"
+        guard path.hasSuffix("/" + name) else { return nil }
+        let directory = String(path.dropLast(name.count + 1))
+        let dir = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dir >= 0 else { return nil }
+        defer { close(dir) }
+        var info = stat()
+        guard fstat(dir, &info) == 0, owned(info, S_IFDIR, 0o700) else { return nil }
+        let file = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return nil }
+        defer { close(file) }
+        guard fstat(file, &info) == 0, owned(info, S_IFREG, 0o600), info.st_nlink == 1,
+              info.st_size > 0, info.st_size <= 1024 else { return nil }
+        var data = Data(count: Int(info.st_size))
+        guard data.withUnsafeMutableBytes({ read(file, $0.baseAddress, $0.count) }) == info.st_size,
+              unlinkat(dir, name, 0) == 0,
+              let b = try? JSONDecoder().decode(Bootstrap.self, from: data),
+              b.parentPid > 1, b.socketPath == directory + "/bridge.sock",
+              b.socketPath.utf8.count < 100, b.nonce.utf8.count == 64,
+              b.nonce.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              fstatat(dir, "bridge.sock", &info, AT_SYMLINK_NOFOLLOW) == 0,
+              owned(info, S_IFSOCK, 0o600) else { return nil }
+        return b
+    }
+
+    private let fd: Int32
+    private let lifetime = NSLock()
+    private var screen: Screen?
+
+    private init(_ b: Bootstrap) {
+        fd = unixSocket(b.socketPath)
+        var uid = uid_t(), gid = gid_t(), pid = pid_t()
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid(),
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0, pid == b.parentPid else { _exit(1) }
+        watchOwner(pid)
+        write(Data((b.nonce + "\n").utf8))
+        guard line(limit: 6) == Data("ready".utf8) else { _exit(1) }
+    }
+
+    private func stop() -> Never {
+        let current = lifetime.withLock { screen }
+        current?.stop()
+        _exit(0)
+    }
+
+    private func watchOwner(_ pid: pid_t) {
+        // Observe EOF even while the main thread is blocked in the RFB
+        // handshake or a framebuffer read. A duplicated fd cannot mask exit.
+        let queue = kqueue()
+        let changes = [
+            kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD),
+                   fflags: UInt32(NOTE_EXIT), data: 0, udata: nil),
+            kevent(ident: UInt(fd), filter: Int16(EVFILT_READ), flags: UInt16(EV_ADD | EV_CLEAR),
+                   fflags: 0, data: 0, udata: nil),
+        ]
+        guard queue >= 0, kevent(queue, changes, 2, nil, 0, nil) == 0, kill(pid, 0) == 0 else { _exit(1) }
+        Thread.detachNewThread { [self] in
+            var event = kevent()
+            while true {
+                let result = kevent(queue, nil, 0, &event, 1, nil)
+                if result < 0 && errno == EINTR { continue }
+                if result != 1 || event.filter == EVFILT_PROC || event.flags & UInt16(EV_EOF | EV_ERROR) != 0 {
+                    stop()
+                }
+            }
+        }
+    }
+
+    func write(_ data: Data) {
+        guard data.withUnsafeBytes({ writeExact(fd, $0) }) else { _exit(0) }
+    }
+
+    // Only the two short handshake lines are read bytewise. Do not read
+    // ahead into the binary challenge response or a later command.
+    private func line(limit: Int) -> Data {
+        var data = Data()
+        while data.count < limit {
+            var byte: UInt8 = 0
+            let n = Darwin.read(fd, &byte, 1)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { _exit(0) }
+            if byte == 10 { return data }
+            data.append(byte)
+        }
+        _exit(1)
+    }
+
+    func answer(_ count: Int) -> Data {
+        struct Response: Decodable {
+            let type: String
+            let bytes: Int
+        }
+        guard let response = try? JSONDecoder().decode(Response.self, from: line(limit: 256)),
+              response.type == "challenge_response", response.bytes == count else { fail("protocol") }
+        var answer = Data(count: count)
+        answer.withUnsafeMutableBytes { bytes in
+            // A partial response followed by EOF is a Proxy cancellation.
+            readExact(fd, bytes.baseAddress!, count, onEOF: { _exit(0) })
+        }
+        return answer
+    }
+
+    func observe(_ screen: Screen) {
+        lifetime.withLock { self.screen = screen }
+    }
+
+    // Exactly one reader owns the channel. Transfer ownership from
+    // authenticate() to the command thread only after emitting ready.
+    func startCommands(_ screen: Screen) {
+        Thread.detachNewThread { [self] in
+            var bytes = [UInt8](repeating: 0, count: 8192)
+            var pending = Data()
+            let limit = 64 * 1024
+            while true {
+                let n = Darwin.read(fd, &bytes, bytes.count)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { stop() }
+                pending.append(contentsOf: bytes.prefix(n))
+                while let end = pending.firstIndex(of: 10) {
+                    let line = pending[..<end]
+                    guard line.count <= limit else { stop() }
+                    pending.removeSubrange(...end)
+                    autoreleasepool {
+                        guard let value = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
+                        else { stop() }
+                        screen.command(value)
+                    }
+                }
+                if pending.count > limit { stop() }
+            }
+        }
+    }
+}
+
+private let aqua = AquaChannel.openIfRequested()
 private let desktopV3 = CommandLine.arguments.contains("--desktop-v3")
 private let desktopV2 = desktopV3 || CommandLine.arguments.contains("--desktop-v2")
 private let maxPacket = 2 * 1024 * 1024
@@ -21,6 +225,11 @@ private func emit(_ metadata: [String: Any], _ data: Data = Data()) {
     line.append(10)
     outputLock.lock()
     defer { outputLock.unlock() }
+    if let aqua {
+        aqua.write(line)
+        if !data.isEmpty { aqua.write(data) }
+        return
+    }
     do {
         try FileHandle.standardOutput.write(contentsOf: line)
         if !data.isEmpty { try FileHandle.standardOutput.write(contentsOf: data) }
@@ -48,12 +257,13 @@ private func number(_ bytes: Data, _ at: Int, _ count: Int) -> Int {
     for i in at..<(at + count) { value = value << 8 | Int(bytes[i]) }
     return value
 }
-private func readExact(_ fd: Int32, _ dest: UnsafeMutableRawPointer, _ size: Int) {
+private func readExact(_ fd: Int32, _ dest: UnsafeMutableRawPointer, _ size: Int,
+                       onEOF: () -> Never = { fail("disconnected") }) {
     var offset = 0
     while offset < size {
         let n = Darwin.read(fd, dest.advanced(by: offset), size - offset)
         if n < 0 && errno == EINTR { continue }
-        guard n > 0 else { fail("disconnected") }
+        guard n > 0 else { onEOF() }
         offset += n
     }
 }
@@ -602,7 +812,14 @@ private final class Screen {
         seenUnlocked = initial?.locked == false
         locked = initial?.locked ?? true
 #if RFB_SOCKETPAIR_TEST
-        fd = 4 // Inherited socketpair from the synthetic test driver. Never compiled for distribution.
+        // A real launchd job cannot inherit the synthetic fd 4 socketpair.
+        // Its synthetic RFB endpoint lives beside the console fixture.
+        if aqua != nil, let path = CommandLine.arguments.dropFirst().first, path.hasPrefix("/"),
+           FileManager.default.fileExists(atPath: path + ".sock") {
+            fd = unixSocket(path + ".sock")
+        } else {
+            fd = 4
+        }
 #else
         fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { fail("setup_required") }
@@ -685,15 +902,7 @@ private final class Screen {
     }
 
     private func send(_ bytes: [UInt8]) {
-        bytes.withUnsafeBytes { raw in
-            var offset = 0
-            while offset < raw.count {
-                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
-                if n < 0 && errno == EINTR { continue }
-                guard n > 0 else { fail("disconnected") }
-                offset += n
-            }
-        }
+        guard bytes.withUnsafeBytes({ writeExact(fd, $0) }) else { fail("disconnected") }
     }
 
     func authenticate(probe: Bool) {
@@ -710,14 +919,15 @@ private final class Screen {
         send([30])
         let generator = uint(2), length = uint(2)
         guard generator >= 2 && (64...512).contains(length) else { fail("unsupported_server") }
-        // Use the host's Node crypto implementation. Only the wire response
-        // (encrypted ARD credentials + public key) enters this one-shot pipe.
+        // The Proxy constructs the wire response. The GUI process never
+        // receives a password or private key.
         emit(["type": "challenge", "generator": generator], receive(2 * length))
-        var answer = readData(3, 128 + length)
-        Darwin.close(3)
+        var answer = aqua?.answer(128 + length) ?? readData(3, 128 + length)
+        if aqua == nil { Darwin.close(3) }
         commandLock.withLock { checkConsole() }
-        send(Array(answer))
+        let sent = answer.withUnsafeBytes { writeExact(fd, $0) }
         answer.resetBytes(in: 0..<answer.count)
+        guard sent else { fail("disconnected") }
         guard uint(4) == 0 else { fail("auth_failed") }
         send([1]) // shared ClientInit must not disconnect another screen-sharing user
         let w = uint(2), h = uint(2)
@@ -1329,24 +1539,28 @@ if mode == "--smoke" || mode == "--hardware-smoke" {
 } else if mode == "--probe" {
     Screen().authenticate(probe: true)
 } else {
-    // stdin is a lifetime pipe. Run its reader independently of both the
-    // framebuffer reader and encoder so an abruptly killed parent cannot orphan us.
-    let commands = DispatchQueue(label: "desktop.commands")
     let screen = mode == "--eof-smoke" ? nil : Screen()
     signal(SIGTERM, SIG_IGN)
     let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
     termination.setEventHandler { screen?.stop(); _exit(0) }
     termination.resume()
-    Thread.detachNewThread {
-        while let line = readLine() {
-            guard let value = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { _exit(1) }
-            commands.async { screen?.command(value) }
+    if let aqua, let screen {
+        aqua.observe(screen)
+    } else {
+        // Direct spawn retains the independent stdin lifetime pipe and fd 3.
+        let commands = DispatchQueue(label: "desktop.commands")
+        Thread.detachNewThread {
+            while let line = readLine() {
+                guard let value = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { _exit(1) }
+                commands.async { screen?.command(value) }
+            }
+            screen?.stop()
+            _exit(0)
         }
-        screen?.stop()
-        _exit(0)
     }
     if let screen {
         screen.authenticate(probe: false)
+        aqua?.startCommands(screen)
         screen.run()
     } else {
         emit(["type": "waiting"])

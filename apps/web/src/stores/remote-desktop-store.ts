@@ -23,6 +23,7 @@ export type RemoteDesktopTouchMode = "trackpad" | "direct";
 
 export type DesktopSetupReason =
   | "setup_required"
+  | "desktop_login_required"
   | "missing_tools"
   | "platform_unsupported"
   | "unsupported_server"

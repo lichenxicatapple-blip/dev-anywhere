@@ -15,6 +15,17 @@ const request = {
   action: { kind: "probe" },
 };
 describe("v5 desktop controls", () => {
+  it("carries a missing GUI session through both probe and sign-in responses", () => {
+    for (const result of [
+      { kind: "probe", username: "dev", state: "desktop_login_required" },
+      { kind: "error", code: "desktop_login_required" },
+    ]) {
+      const response = { type: "remote_desktop_response", requestId: "1", scope, result };
+      expect(RelayControlSchema.parse(response)).toEqual(response);
+      const reply = { ...response, type: "remote_desktop_result", clientId: "viewer" };
+      expect(RelayControlSchema.parse(reply)).toEqual(reply);
+    }
+  });
   it("keeps v5 for old registrations and advertises versions independently", () => {
     expect(RELAY_CONTROL_PROTOCOL_VERSION).toBe(5);
     for (const old of [
