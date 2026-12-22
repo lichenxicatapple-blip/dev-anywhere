@@ -309,13 +309,13 @@ Updating or restarting the Proxy preserves web-preview links, and simulator vide
 
 ### Remote desktop (macOS)
 
-Choose **New → Remote desktop** to connect to your Mac. The sidebar shows one remote desktop entry per development machine.
+The command line handles most day-to-day work, but when macOS shows a permission prompt, you need to click through a desktop app, or the Mac locks its screen, a terminal alone is not enough. Remote desktop lets you view and control the full macOS desktop directly from a computer or phone browser without walking back to your Mac.
 
-- Video uses P2P when available and automatically falls back to the Relay. Quality adapts to your network, and text and images sharpen when the screen is still.
-- Use your computer’s keyboard to type, including in Chinese. On a phone, use trackpad gestures or direct touch. Two-way clipboard sync is off by default. Your browser remembers your choice for each Mac.
-- Switching sessions or browser tabs pauses video and keeps the connection open for up to 15 minutes. If your Mac locks while the same user stays signed in, you can unlock it remotely from the macOS lock screen.
+On the Mac, open **System Settings → General → Sharing**, enable **Screen Sharing**, and allow access for your account. Then choose **New → Remote desktop** in DEV Anywhere and sign in with your Mac account and password. Use your keyboard and mouse on desktop, or touch gestures and the soft keyboard on mobile; turn on **Clipboard sync** in the toolbar whenever you need to copy and paste across devices.
 
-Install Xcode Command Line Tools on the Mac. In **System Settings → General → Sharing**, turn on **Screen Sharing** and allow access for your account. The Relay must use HTTPS/WSS and require separate tokens for the browser and Proxy. To type Chinese or emoji directly, grant **Accessibility** permission on the Mac when prompted after connecting.
+- Currently supports macOS development machines with Xcode Command Line Tools installed.
+- Requires a Relay configured with HTTPS and access authentication.
+- Follow the in-app prompt to grant **Accessibility** permission on the Mac.
 
 ### Approvals, search, and files
 
