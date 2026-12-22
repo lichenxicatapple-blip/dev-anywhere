@@ -674,14 +674,15 @@ describe("remote desktop page", () => {
     },
   );
   it.each([false, true])(
-    "keeps all ten shortcuts on phones and only seven in the PC menu (mobile=%s)",
+    "keeps nine shortcuts on phones and six in the PC menu without dead Force Quit (mobile=%s)",
     async (mobile) => {
       flags.mobile = mobile;
       await login();
       fireEvent.click(slot(mobile ? "mobile-shortcuts-trigger" : "shortcuts-trigger"));
       const shortcuts = within(slot(mobile ? "mobile-shortcuts-sheet" : "shortcuts-popover"));
-      const expectKeys = ["⌘ Tab", "⌘ Space", "⌃ ↑", "Esc", "⌘ W", "⌃ ⌘ Q", "⌘ ⌥ Esc"];
+      const expectKeys = ["⌘ Tab", "⌘ Space", "⌃ ↑", "Esc", "⌘ W", "⌃ ⌘ Q"];
       for (const key of expectKeys) expect(shortcuts.getByText(key)).toBeTruthy();
+      expect(shortcuts.queryByText("⌘ ⌥ Esc")).toBeNull();
       for (const key of ["⌘ C", "⌘ V", "⌘ A"])
         expect(Boolean(shortcuts.queryByText(key))).toBe(mobile);
       if (!mobile) expect(shortcuts.queryByText("常用编辑")).toBeNull();
@@ -689,14 +690,11 @@ describe("remote desktop page", () => {
       expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffeb, mobile ? 99 : 119] });
     },
   );
-  it.each([
-    ["⌃ ⌘ Q", [0xffe3, 0xffeb, 113]],
-    ["⌘ ⌥ Esc", [0xffeb, 0xffe9, 0xff1b]],
-  ] as const)("uses Super for Command in the %s shortcut", async (label, keys) => {
+  it("uses Super for Command in the ⌃ ⌘ Q lock shortcut", async () => {
     await login();
     fireEvent.click(slot("shortcuts-trigger"));
-    fireEvent.click(within(slot("shortcuts-popover")).getByText(label));
-    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys });
+    fireEvent.click(within(slot("shortcuts-popover")).getByText("⌃ ⌘ Q"));
+    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe3, 0xffeb, 113] });
   });
   it("keeps mobile sticky Command and Option distinct and clears them after one key", async () => {
     flags.mobile = true;

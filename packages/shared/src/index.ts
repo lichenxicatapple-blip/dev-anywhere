@@ -420,6 +420,7 @@ export {
   REMOTE_DESKTOP_VERSIONS,
   desktopVersion,
   desktopChannelId,
+  usesDesktopV4Input,
   validDesktopText,
   validDesktopTyping,
   needsUnicodeInput,

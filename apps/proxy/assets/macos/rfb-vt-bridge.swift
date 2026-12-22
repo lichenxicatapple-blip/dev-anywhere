@@ -2,6 +2,7 @@
 // stdout or authenticated GUI socket = JSON line followed by "bytes" bytes of binary.
 #if !RFB_SOCKETPAIR_TEST
 import AppKit
+import IOKit.pwr_mgt
 #endif
 import CoreGraphics
 import Darwin
@@ -784,7 +785,7 @@ private final class Screen {
     // threads retire its epoch, never mutate it under a blocked socket read.
     private var surface: CVPixelBuffer!
     private var captureLimit = CaptureLimit.smooth
-    private var paused = true, reset = false
+    private var paused = true, reset = false, needsWake = false
     private var captureGeneration = 0
     private var rate = Rate([:], limit: .smooth)
     private var activity = 0
@@ -805,6 +806,29 @@ private final class Screen {
     private var abandonedNotify = false
     private let initialUUID: String?
     private var seenUnlocked: Bool
+#if RFB_SOCKETPAIR_TEST
+    private static let fullFrameTimeout = 5.0
+#else
+    private static let fullFrameTimeout = 12.0
+    private var userActivity = IOPMAssertionID(0)
+#endif
+
+    // AppleVNCServer only declares user activity on initial connect or input.
+    // Declare remote user activity when resuming capture so sleeping displays wake.
+    private func wakeDisplay() {
+#if RFB_SOCKETPAIR_TEST
+        if CommandLine.arguments.contains("--trace-wake") { emit(["type": "fixtureWake"]) }
+#else
+        var id = userActivity
+        if IOPMAssertionDeclareUserActivity(
+            "DEV Anywhere remote desktop" as CFString,
+            kIOPMUserActiveRemote,
+            &id
+        ) == kIOReturnSuccess {
+            userActivity = id
+        }
+#endif
+    }
 
     init() {
         let initial = consoleState()
@@ -1241,10 +1265,15 @@ private final class Screen {
             captureGeneration = command["generation"] as? Int ?? captureGeneration + 1
             captureLimit = CaptureLimit.from(command)
             rate = Rate(command, limit: captureLimit)
-            if desktopV2 && paused { fullDeadline = now() + 5 }
+            if paused {
+                needsWake = true
+                if desktopV2 { fullDeadline = now() + Self.fullFrameTimeout }
+            }
             paused = false
             reset = true
-        case "resync": reset = true
+        case "resync":
+            if fullDeadline != nil { needsWake = true }
+            reset = true
         case "pause": suspend()
         case "input":
             guard let input = command["input"] as? [String: Any], let serial = command["serial"] as? Int else { return }
@@ -1258,8 +1287,21 @@ private final class Screen {
                 mouseX = view.x + Int((min(1, max(0,x)) * Double(view.w - 1)).rounded())
                 mouseY = view.y + Int((min(1, max(0,y)) * Double(view.h - 1)).rounded())
                 buttons = (input["buttons"] as? Int ?? 0) & 7
-                if let wheel = input["wheel"] as? Int, wheel != 0 { point(buttons | (wheel < 0 ? 8 : 16)) }
-                point(buttons)
+                let wheelY = input["wheel"] as? Int ?? 0
+                let wheelX = input["wheelX"] as? Int ?? 0
+                if wheelY != 0 || wheelX != 0 {
+                    let ySteps = min(abs(wheelY), 24)
+                    let xSteps = min(abs(wheelX), 24)
+                    let yMask = buttons | (wheelY < 0 ? 8 : 16)
+                    let xMask = buttons | (wheelX < 0 ? 32 : 64)
+                    // Move the cursor first: AppleVNCServer skips cursor positioning
+                    // on wheel pulses and dispatches vertical/horizontal bits exclusively.
+                    point(buttons)
+                    for _ in 0..<ySteps { point(yMask); point(buttons) }
+                    for _ in 0..<xSteps { point(xMask); point(buttons) }
+                } else {
+                    point(buttons)
+                }
             case "key":
                 guard let symbol = input["keysym"] as? Int else { ack(serial, false); return }
                 let down = input["down"] as? Bool == true
@@ -1405,9 +1447,12 @@ private final class Screen {
             let stopped = paused, limit = captureLimit, refresh = reset, generation = captureGeneration
             let current = refreshEpoch, revision = activity, budget = rate
             let view = layout.viewport(activeID)
+            let wake = !stopped && needsWake
+            if wake { needsWake = false }
             reset = false
             if let paste = pendingPaste, time >= paste.deadline { cancelPaste(.deadline) }
             commandLock.unlock()
+            if wake { wakeDisplay() }
 
             if epoch != current {
                 epoch = current
@@ -1516,7 +1561,7 @@ private final class Screen {
                                         view: !stopped && request?.epoch == current ? view : nil)
                 let fresh = commandLock.withLock { () -> Bool in
                     if desktopV2 { checkConsole() }
-                    if update.resized && desktopV2 && !paused && fullDeadline == nil { fullDeadline = now() + 5 }
+                    if update.resized && desktopV2 && !paused && fullDeadline == nil { fullDeadline = now() + Self.fullFrameTimeout }
                     guard let request, !paused && request.epoch == refreshEpoch else { return false }
                     if request.full && update.complete { fullDeadline = nil }
                     return true

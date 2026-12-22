@@ -8,6 +8,7 @@ import {
   RELAY_CONTROL_PROTOCOL_VERSION,
   REMOTE_DESKTOP_VERSIONS,
   RemoteDesktopActionSchema,
+  usesDesktopV4Input,
   type RemoteDesktopAction,
   type RemoteDesktopResult,
   type ControlMessage,
@@ -1445,7 +1446,10 @@ export class RelayClient {
         action.kind === "background" ||
         action.kind === "foreground" ||
         ("quality" in action && action.quality === "balanced")) &&
-        !this.desktopVersions.includes(3)) ||
+        !this.desktopVersions.some((v) => v >= 3)) ||
+      (action.kind === "input" &&
+        usesDesktopV4Input(action.input) &&
+        !this.desktopVersions.some((v) => v >= 4)) ||
       ("displayGeneration" in action &&
         action.displayGeneration !== undefined &&
         !this.desktopVersions.some((v) => v >= 2))

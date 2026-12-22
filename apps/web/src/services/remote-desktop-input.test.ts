@@ -7,14 +7,21 @@ import {
   type RemoteDesktopInputAck,
 } from "@dev-anywhere/shared";
 import { OrderedInputRoute } from "./device-preview-input-route";
-import { DesktopInputQueue } from "./remote-desktop-input";
+import { DesktopInputQueue, DesktopWheelAccumulator } from "./remote-desktop-input";
 
-const pointer = (x: number, buttons = 0, wheel?: 1 | -1) =>
-  ({ kind: "pointer", x, y: 0, buttons, wheel }) as const;
+const pointer = (x: number, buttons = 0, wheel?: number, wheelX?: number) =>
+  ({
+    kind: "pointer",
+    x,
+    y: 0,
+    buttons,
+    ...(wheel !== undefined ? { wheel } : {}),
+    ...(wheelX !== undefined ? { wheelX } : {}),
+  }) as const;
 const key = (down: boolean) => ({ kind: "key", keysym: 65, down }) as const;
 const release = { kind: "release" } as const;
 
-function fixture() {
+function fixture(multiWheel = false) {
   vi.useFakeTimers();
   const pending: ((code?: RemoteDesktopErrorCode) => void)[] = [];
   const failed = vi.fn();
@@ -22,7 +29,7 @@ function fixture() {
     (_input: RemoteDesktopInput, _reliable: boolean) =>
       new Promise<RemoteDesktopErrorCode | undefined>((resolve) => pending.push(resolve)),
   );
-  const queue = new DesktopInputQueue(send, failed);
+  const queue = new DesktopInputQueue(send, failed, multiWheel);
   return { pending, send, queue, failed };
 }
 
@@ -178,5 +185,41 @@ describe("desktop input admission", () => {
     await vi.advanceTimersByTimeAsync(900);
     expect(send).toHaveBeenCalledTimes(26);
     expect(failed).not.toHaveBeenCalled();
+  });
+  it("converts mouse notches, line/page units, slow trackpad glides and direction flips accurately", () => {
+    const acc = new DesktopWheelAccumulator();
+    expect(acc.consume(0, 100, 0, 1000)).toEqual({ wheel: 4 });
+    expect(acc.consume(0, -10, 0, 1020)).toEqual({ wheel: -1 });
+    expect(acc.consume(0, 3, 1, 1300)).toEqual({ wheel: 4 });
+    expect(acc.consume(0, 1, 2, 1600)).toEqual({ wheel: 16 });
+    expect(acc.consume(2, 6, 0, 2000)).toEqual({ wheel: 1 });
+    expect(acc.consume(0, 6, 0, 2016)).toEqual({});
+    expect(acc.consume(0, 6, 0, 2032)).toEqual({});
+    expect(acc.consume(0, 6, 0, 2048)).toEqual({});
+    expect(acc.consume(0, 6, 0, 2064)).toEqual({ wheel: 1 });
+    expect(acc.consume(-48, 0, 0, 2500)).toEqual({ wheelX: -2 });
+  });
+  it("coalesces multi-step vertical and horizontal scrolls on v4 and keeps legacy v1-v3 on ±1", async () => {
+    const { queue, send, pending } = fixture(true);
+    void queue.send(pointer(0.5, 0, 4));
+    void queue.send(pointer(0.5, 0, 6, -2));
+    void queue.send(pointer(0.6, 0, 8, -3));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenLastCalledWith(pointer(0.5, 0, 4), false);
+    await vi.advanceTimersByTimeAsync(16);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenLastCalledWith(pointer(0.6, 0, 14, -5), false);
+    // Direction reversal clears opposite-direction queued delta immediately.
+    for (let i = 0; i < 6; i++) void queue.send(pointer(0.6, 0, 10));
+    void queue.send(pointer(0.7, 0, -5));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(send).toHaveBeenLastCalledWith(pointer(0.7, 0, -5), false);
+    pending.forEach((ack) => ack());
+
+    const legacy = fixture(false);
+    void legacy.queue.send(pointer(0.3, 0, undefined, 4));
+    expect(legacy.send).not.toHaveBeenCalled();
+    void legacy.queue.send(pointer(0.3, 0, 5, 2));
+    expect(legacy.send).toHaveBeenCalledWith(pointer(0.3, 0, 1), false);
   });
 });

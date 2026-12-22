@@ -1089,6 +1089,28 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("error")).header.code, "timeout");
     assert.equal((await exit)[0], 1);
   });
+  it("declares remote user activity when starting and resuming capture after pause", async (t) => {
+    const ctx = consoleFixture(t, {}, ["--desktop-v2", "--trace-wake"]);
+    const { socket, read, command } = await handshake(ctx);
+    command({ type: "capture", edge: 0, generation: 1, hd: true, bitrate: 2200000 });
+    await ctx.record("fixtureWake");
+    assert.equal((await read(10))[1], 0);
+    socket.write(fullImage());
+    await ctx.record("size");
+    await ctx.record("configuration");
+    await ctx.record("frame");
+    assert.equal((await read(10))[1], 1);
+    // Steady-state re-capture does not re-declare activity; pause -> capture does.
+    command({ type: "capture", edge: 0, generation: 2, hd: true, bitrate: 4500000 });
+    await ctx.record("size");
+    await ctx.record("configuration");
+    await ctx.record("frame");
+    command({ type: "pause" });
+    command({ type: "capture", edge: 0, generation: 3, hd: true, bitrate: 2200000 });
+    await ctx.record("fixtureWake");
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
   it("v2 releases held modifiers before Unicode and cancels a late Extended Clipboard request across opt-ins", async (t) => {
     const { command, record, socket, read, child, exit } = await startDesktopV2(t);
     let serial = 0;
@@ -1479,6 +1501,16 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await input({ kind: "release" });
     assert.equal((await read(8))[1], 0);
     assert.equal((await read(6))[1], 0);
+    // Multi-step vertical and horizontal scrolls position the cursor first and
+    // emit separate vertical (buttons 4/5) and horizontal (buttons 6/7) pulses.
+    await input({ kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 3, wheelX: -2 });
+    const wheelBytes = await read(6 * (1 + 3 * 2 + 2 * 2));
+    const wheelMasks = Array.from({ length: 11 }, (_, i) => wheelBytes[i * 6 + 1]);
+    assert.deepEqual(wheelMasks, [0, 16, 0, 16, 0, 16, 0, 32, 0, 32, 0]);
+    await input({ kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: -2, wheelX: 2 });
+    const revBytes = await read(6 * (1 + 2 * 2 + 2 * 2));
+    const revMasks = Array.from({ length: 9 }, (_, i) => revBytes[i * 6 + 1]);
+    assert.deepEqual(revMasks, [0, 8, 0, 8, 0, 64, 0, 64, 0]);
 
     // No local paste is inferred from an unsolicited server clipboard update.
     const clipboardHeader = Buffer.from([3, 0, 0, 0]);

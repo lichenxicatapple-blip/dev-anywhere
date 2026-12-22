@@ -46,7 +46,6 @@ const shortcuts: Record<string, number[]> = {
   "cmd-a": [desktopModifiers.Meta, 97],
   "cmd-w": [desktopModifiers.Meta, 119],
   "ctrl-cmd-q": [desktopModifiers.Control, desktopModifiers.Meta, 113],
-  "cmd-opt-esc": [desktopModifiers.Meta, desktopModifiers.Alt, 0xff1b],
 };
 const unit = (x: number) => Math.min(1, Math.max(0, x));
 export function useDesktopSurface(
@@ -73,8 +72,16 @@ export function useDesktopSurface(
     canvasRef.current?.setAttribute("aria-label", proxyName + " 远程桌面画面");
   }, [client, proxyName]);
   const pointer = useCallback(
-    (x: number, y: number, buttons: number, wheel?: 1 | -1) => {
-      if (canControl) void client.send({ kind: "pointer", x: unit(x), y: unit(y), buttons, wheel });
+    (x: number, y: number, buttons: number, wheel?: number, wheelX?: number) => {
+      if (canControl)
+        void client.send({
+          kind: "pointer",
+          x: unit(x),
+          y: unit(y),
+          buttons,
+          ...(wheel ? { wheel } : {}),
+          ...(wheelX ? { wheelX } : {}),
+        });
     },
     [client, canControl],
   );

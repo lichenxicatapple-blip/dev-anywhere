@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
+import { DesktopWheelAccumulator } from "@/services/remote-desktop-input";
 import { focusDesktopKeyboard, RemoteDesktopKeyboard } from "./remote-desktop-keyboard";
 import { useDesktopSurface } from "./use-desktop-surface";
 import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
@@ -144,22 +145,29 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas || !canControl) return;
-      let last = -Infinity;
+      const acc = new DesktopWheelAccumulator();
       const wheel = (event: WheelEvent) => {
         event.preventDefault();
-        if (!event.deltaY || performance.now() - last < 16) return;
-        last = performance.now();
+        const { wheel: dy, wheelX: dx } = acc.consume(
+          event.deltaX,
+          event.deltaY,
+          event.deltaMode,
+          performance.now(),
+        );
+        if (!dy && !dx) return;
         const r = canvas.getBoundingClientRect();
         if (r.width && r.height)
           pointer(
             (event.clientX - r.left) / r.width,
             (event.clientY - r.top) / r.height,
             rfbButtons(event.buttons),
-            event.deltaY > 0 ? 1 : -1,
+            dy,
+            dx,
           );
       };
       canvas.addEventListener("wheel", wheel, { passive: false });
       return () => {
+        acc.reset();
         canvas.removeEventListener("wheel", wheel);
       };
     }, [canControl, pointer, canvasRef]);

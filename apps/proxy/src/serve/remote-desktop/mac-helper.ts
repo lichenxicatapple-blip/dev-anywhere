@@ -282,7 +282,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
   ): Promise<DesktopCapture> {
     signal = AbortSignal.any([signal, this.stop.signal]);
     const args = version >= 2 ? ["--desktop-v2"] : [];
-    if (version === 3) args.push("--desktop-v3");
+    if (version >= 3) args.push("--desktop-v3");
     let bridge: Awaited<ReturnType<typeof openMacChannel>> | undefined;
     let path: string;
     try {
@@ -397,7 +397,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           // A missing Extended Clipboard Request is an actual paste failure.
           // Other operations can hit a transient barrier during capture or paste.
           const transient =
-            version === 3 &&
+            version >= 3 &&
             (command.type === "prepare_unicode" ||
               (command.type === "input" &&
                 command.input?.kind !== "text" &&
@@ -424,7 +424,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           return layout;
         },
         selectDisplay: (displayId) =>
-          version === 3
+          version >= 3
             ? acknowledged({ type: "select_display", displayId })
             : Promise.resolve(false),
         get locked() {
@@ -494,7 +494,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           return;
         }
         if (h.type === "ready" && answered && !ready) {
-          if (version === 3) {
+          if (version >= 3) {
             layout = readLayout(h);
             if (!layout) return finish("protocol");
           }
@@ -550,7 +550,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
             break;
           case "displays": {
             const next = readLayout(h);
-            if (version !== 3 || !next || h.edge !== edge + 1) return finish("protocol");
+            if (version < 3 || !next || h.edge !== edge + 1) return finish("protocol");
             ++generation;
             edge = h.edge;
             layout = next;

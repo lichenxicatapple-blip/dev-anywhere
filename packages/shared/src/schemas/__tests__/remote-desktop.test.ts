@@ -61,8 +61,38 @@ describe("v5 desktop controls", () => {
     ])
       expect(RelayControlSchema.safeParse({ ...cmd, action }).success).toBe(false);
     expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 4, action: next }).success).toBe(
+      true,
+    );
+    expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 5, action: next }).success).toBe(
       false,
     );
+    for (const input of [
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 6 },
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: -24, wheelX: 24 },
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheelX: -3 },
+    ])
+      expect(
+        RelayControlSchema.safeParse({
+          ...cmd,
+          desktopVersion: 4,
+          action: { kind: "input", leaseId: "one", grantEpoch: 1, inputSeq: 1, input },
+        }).success,
+      ).toBe(true);
+    for (const input of [
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 0 },
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 25 },
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: -25 },
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 1.5 },
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheelX: 0 },
+      { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheelX: 25 },
+    ])
+      expect(
+        RelayControlSchema.safeParse({
+          ...cmd,
+          desktopVersion: 4,
+          action: { kind: "input", leaseId: "one", grantEpoch: 1, inputSeq: 1, input },
+        }).success,
+      ).toBe(false);
   });
   it("requires a current grant for selection and a bounded, unambiguous display list", () => {
     const panel = { id: "42", label: "显示器 1", width: 1920, height: 1080, primary: true };
@@ -111,6 +141,7 @@ describe("v5 desktop controls", () => {
       ).toBe(false);
   });
   it("negotiates a common desktop version without changing legacy wire data", () => {
+    expect(desktopVersion([1, 2, 3, 4], [1, 2, 3, 4, 5])).toBe(4);
     expect(desktopVersion([1, 2, 3], [1, 2, 3, 4])).toBe(3);
     expect(desktopVersion([1, 2, 3], [1, 2])).toBe(2);
     expect(desktopVersion([1], [1, 2, 3])).toBe(1);

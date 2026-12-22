@@ -2,7 +2,7 @@ import { z } from "zod";
 import { IdSchema } from "./id.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
 
-export const REMOTE_DESKTOP_VERSIONS = [1, 2, 3] as const;
+export const REMOTE_DESKTOP_VERSIONS = [1, 2, 3, 4] as const;
 export type DesktopVersion = (typeof REMOTE_DESKTOP_VERSIONS)[number];
 
 // A v1 request has no advertisement. Only send extensions after the current
@@ -59,6 +59,12 @@ export function desktopTextMode(text: string, utf8: boolean) {
     return utf8 ? "clipboard" : "unsupported";
   return text.length > 128 || /\p{Cc}/u.test(text) ? "clipboard" : "keys";
 }
+const wheelDelta = z
+  .number()
+  .int()
+  .min(-24)
+  .max(24)
+  .refine((n) => n !== 0);
 const input = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("key"), keysym: symbol, down: z.boolean() }),
   z.strictObject({ kind: z.literal("shortcut"), keys: z.array(symbol).min(1).max(5) }),
@@ -67,7 +73,8 @@ const input = z.discriminatedUnion("kind", [
     x: z.number().min(0).max(1),
     y: z.number().min(0).max(1),
     buttons: z.number().int().min(0).max(7),
-    wheel: z.union([z.literal(-1), z.literal(1)]).optional(),
+    wheel: wheelDelta.optional(),
+    wheelX: wheelDelta.optional(),
   }),
   z.strictObject({ kind: z.literal("release") }),
   z.strictObject({
@@ -271,7 +278,7 @@ export const RemoteDesktopResultSchema = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("authorized"),
-    desktopVersion: z.literal(3).optional(),
+    desktopVersion: z.union([z.literal(3), z.literal(4)]).optional(),
     ...lease,
     ...grant,
     utf8: z.boolean(),
@@ -322,6 +329,12 @@ export const RemoteDesktopInputAckSchema = z.strictObject({
 });
 
 export type RemoteDesktopInput = z.infer<typeof input>;
+export function usesDesktopV4Input(data: RemoteDesktopInput) {
+  return (
+    data.kind === "pointer" &&
+    (data.wheelX !== undefined || (data.wheel !== undefined && Math.abs(data.wheel) > 1))
+  );
+}
 export type RemoteDesktopDirectInput = z.infer<typeof RemoteDesktopDirectInputSchema>;
 export type RemoteDesktopInputAck = z.infer<typeof RemoteDesktopInputAckSchema>;
 export type RemoteDesktopAction = z.infer<typeof RemoteDesktopActionSchema>;

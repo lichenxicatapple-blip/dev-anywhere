@@ -130,14 +130,15 @@ export class RemoteDesktopClient {
       return;
     }
     if (e.kind === "held") {
-      if (v.desktopVersion === 3 && v.revision === e.revision && v.holdUntil) {
+      if ((v.desktopVersion ?? 1) >= 3 && v.revision === e.revision && v.holdUntil) {
         v.warmUntil = undefined;
         this.stopStream();
       }
       return;
     }
     if (e.kind === "displays") {
-      if (v.desktopVersion !== 3 || v.display?.displayGeneration !== e.displayGeneration) return;
+      if ((v.desktopVersion ?? 1) < 3 || v.display?.displayGeneration !== e.displayGeneration)
+        return;
       v.display.displays = e.displays;
       v.display.activeDisplayId = e.activeDisplayId;
       const panel = e.displays.find((d) => d.id === e.activeDisplayId);
@@ -151,7 +152,7 @@ export class RemoteDesktopClient {
     if (e.kind === "size") {
       if (
         e.displayGeneration !== undefined &&
-        (v.desktopVersion !== 3 ||
+        ((v.desktopVersion ?? 1) < 3 ||
           v.display?.displayGeneration !== e.displayGeneration ||
           v.display.activeDisplayId !== e.activeDisplayId)
       )
@@ -189,7 +190,7 @@ export class RemoteDesktopClient {
     }
     if (e.kind === "display") {
       if (!v.display || e.displayGeneration <= v.display.displayGeneration) return;
-      const switching = v.desktopVersion === 3 && !v.display.locked && !e.locked;
+      const switching = (v.desktopVersion ?? 1) >= 3 && !v.display.locked && !e.locked;
       this.clearPrivateInput();
       v.inputs.cancel();
       v.display = {
@@ -289,7 +290,7 @@ export class RemoteDesktopClient {
         locked: v.display.locked,
       };
     const response = await this.request(
-      v.desktopVersion === 3
+      (v.desktopVersion ?? 1) >= 3
         ? { kind: "foreground", leaseId: v.leaseId, revision: ++v.revision, continuity }
         : { kind: "resume", leaseId: v.leaseId },
     );
@@ -350,7 +351,7 @@ export class RemoteDesktopClient {
     ++this.generation;
     clearInterval(this.heartbeat);
     this.grant(v, { controller: false, grantEpoch: v.grantEpoch });
-    const v3 = v.desktopVersion === 3;
+    const v3 = (v.desktopVersion ?? 1) >= 3;
     const warm = v3 && !immediate;
     if (!warm) this.stopStream();
     this.update({ status: "paused", resuming: false });
@@ -459,8 +460,8 @@ export class RemoteDesktopClient {
       status: retained ? "streaming" : "reconnecting",
       reconnectAttempt: 0,
       errorMessage: null,
-      displays: v.desktopVersion === 3 ? (v.display?.displays ?? []) : [],
-      activeDisplayId: v.desktopVersion === 3 ? (v.display?.activeDisplayId ?? "all") : "all",
+      displays: (v.desktopVersion ?? 1) >= 3 ? (v.display?.displays ?? []) : [],
+      activeDisplayId: (v.desktopVersion ?? 1) >= 3 ? (v.display?.activeDisplayId ?? "all") : "all",
       supportsClipboardSync: !!v.display,
       locked: v.display?.locked ?? false,
     });
@@ -499,7 +500,7 @@ export class RemoteDesktopClient {
     this.mediaHost?.appendChild(canvas);
     // A desktop/mobile layout change can unmount the only keyboard without
     // leaving the route. Release pressed keys but retain the v3 decoder.
-    if (this.lease?.desktopVersion === 3) return this.release();
+    if ((this.lease?.desktopVersion ?? 1) >= 3) return this.release();
     if (this.lease?.display && this.stream && this.session?.status === "streaming") {
       this.disableSync();
       this.clearPrivateInput();
@@ -619,7 +620,8 @@ export class RemoteDesktopClient {
     const v = this.lease;
     if (
       !this.controllable ||
-      v?.desktopVersion !== 3 ||
+      !v ||
+      (v.desktopVersion ?? 1) < 3 ||
       !v.display ||
       !v.display.displays ||
       v.display.displays.length < 2 ||
@@ -648,7 +650,7 @@ export class RemoteDesktopClient {
   }
   async quality(quality: RemoteDesktopQuality) {
     const v = this.lease;
-    if (!this.visible || !v || (quality === "balanced" && v.desktopVersion !== 3)) return;
+    if (!this.visible || !v || (quality === "balanced" && (v.desktopVersion ?? 1) < 3)) return;
     const revision = ++this.qualityRequest;
     const result = await this.request({ kind: "quality", leaseId: v.leaseId, quality });
     if (this.lease !== v || revision !== this.qualityRequest) return;
@@ -670,6 +672,7 @@ export class RemoteDesktopClient {
     v.queue ??= new DesktopInputQueue(
       (intent, reliable) => this.dispatch(v, intent, reliable),
       (code) => this.inputFailure(v, code),
+      (v.desktopVersion ?? 1) >= 4,
     );
     if (input.kind !== "text" && this.ime && !v.queue.isMove(input)) {
       if (input.kind === "release") this.cancelCommit();

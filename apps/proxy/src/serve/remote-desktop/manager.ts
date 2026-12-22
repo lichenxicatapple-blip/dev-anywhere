@@ -2,6 +2,7 @@ import { nanoid } from "nanoid";
 import {
   desktopTextMode,
   desktopChannelId,
+  usesDesktopV4Input,
   validDesktopText,
   validDesktopTyping,
   needsUnicodeInput,
@@ -291,14 +292,14 @@ export class RemoteDesktopManager {
       controller: this.controller === v,
       utf8: this.utf8,
       resumable: this.canResume(v),
-      ...(v.version === 3 ? { desktopVersion: 3 as const } : {}),
+      ...(v.version >= 3 ? { desktopVersion: v.version as 3 | 4 } : {}),
       ...(v.displayGeneration
         ? {
             display: {
               displayGeneration: v.displayGeneration,
               locked: this.locked,
               unicodeInput: this.unicodeInput,
-              ...(v.version === 3 && this.layout
+              ...(v.version >= 3 && this.layout
                 ? {
                     displays: this.layout.displays,
                     activeDisplayId: this.layout.activeDisplayId,
@@ -437,7 +438,7 @@ export class RemoteDesktopManager {
               }
               if (event.kind === "clipboard") this.utf8 = event.utf8;
               for (const v of this.viewers.values()) {
-                if (event.kind === "size" && v.version === 3 && this.layout) {
+                if (event.kind === "size" && v.version >= 3 && this.layout) {
                   this.emit(v, {
                     ...event,
                     displayGeneration: v.displayGeneration,
@@ -455,7 +456,7 @@ export class RemoteDesktopManager {
           return fail("expired");
         }
         this.capture = capture;
-        if (version === 3 && capture.layout) this.setLayout(capture.layout);
+        if (version >= 3 && capture.layout) this.setLayout(capture.layout);
         this.locked = capture.locked ?? false;
         this.utf8 = capture.utf8 ?? this.utf8;
         this.gate = new InputGate(capture, () => {
@@ -558,7 +559,7 @@ export class RemoteDesktopManager {
         locked,
         unicodeInput: this.unicodeInput,
       });
-      if (layout && v.version === 3)
+      if (layout && v.version >= 3)
         this.emit(v, {
           kind: "displays",
           displayGeneration: v.displayGeneration,
@@ -595,9 +596,10 @@ export class RemoteDesktopManager {
       (e.input.kind === "release" ||
         (!this.selecting && v.media.active && (!v.displayGeneration || v.media.painted)));
     if (this.viewer(v, v.leaseId) !== v || !this.gate) return fail("forbidden");
+    if (v.version < 4 && usesDesktopV4Input(e.input)) return fail("protocol");
     if (!valid())
       return fail(
-        v.version === 3 &&
+        v.version >= 3 &&
           this.controller === v &&
           v.epoch === e.grantEpoch &&
           e.displayGeneration === v.displayGeneration
@@ -636,12 +638,12 @@ export class RemoteDesktopManager {
         if (gate === this.gate) this.closeAll("input_failed");
       });
   }
-  private release(v: Viewer) {
+  private release(v: Viewer, notify = true) {
     if (this.controller !== v) return Promise.resolve();
     this.stopSync(v);
     this.controller = undefined;
     v.epoch = ++this.epoch;
-    this.emit(v, { kind: "control", controller: false, grantEpoch: v.epoch });
+    if (notify) this.emit(v, { kind: "control", controller: false, grantEpoch: v.epoch });
     const gate = this.gate;
     return (
       gate?.release(true).catch(() => {
@@ -693,7 +695,8 @@ export class RemoteDesktopManager {
           action.kind === "background" ||
           action.kind === "foreground" ||
           ("quality" in action && action.quality === "balanced"))) ||
-      (version === 3 && (action.kind === "pause" || action.kind === "resume"))
+      (version >= 3 && (action.kind === "pause" || action.kind === "resume")) ||
+      (version < 4 && action.kind === "input" && usesDesktopV4Input(action.input))
     )
       return fail("protocol");
     if (action.kind === "probe") {
@@ -944,7 +947,7 @@ export class RemoteDesktopManager {
       : owner.media.relaying;
     if (!owner.displayGeneration) this.rate = undefined;
     else {
-      const version = (this.controller ?? owner).version === 3 ? 3 : 2;
+      const version = (this.controller ?? owner).version >= 3 ? 3 : 2;
       const sameProfile = this.rate?.quality === quality && this.rate.version === version;
       if (!sameProfile || this.rate?.relay !== relay) {
         this.rate = new DesktopRateControl(
@@ -1033,7 +1036,7 @@ export class RemoteDesktopManager {
   private remove(v: Viewer, reason?: RemoteDesktopErrorCode) {
     if (!this.viewers.delete(v.leaseId)) return;
     clearTimeout(v.expiry);
-    void this.release(v);
+    void this.release(v, false);
     if (reason) this.emit(v, { kind: "closed", code: reason });
     v.routes.abort();
     v.media.close();

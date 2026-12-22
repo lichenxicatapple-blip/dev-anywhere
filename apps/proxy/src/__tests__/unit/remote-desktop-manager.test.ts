@@ -39,7 +39,7 @@ function channel(open = true) {
 }
 const auth = { kind: "auth", quality: "auto", username: "user", password: "sample" } as const;
 const grants: RemoteDesktopManager[] = [];
-function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2: boolean | 3 = false) {
+function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2: boolean | 3 | 4 = false) {
   let hooks: DesktopCallbacks;
   const capture = {
     capture: vi.fn(),
@@ -87,7 +87,9 @@ function fixture(options: Partial<RemoteDesktopAdapter> = {}, v2: boolean | 3 = 
       type: "remote_desktop_command",
       ...identity(id),
       requestId,
-      ...(v2 ? { desktopVersion: v2 === 3 ? (3 as const) : (2 as const) } : {}),
+      ...(v2
+        ? { desktopVersion: v2 === 4 ? (4 as const) : v2 === 3 ? (3 as const) : (2 as const) }
+        : {}),
       action: { ...action },
     });
     return () => sent.find((m) => m.type === "remote_desktop_result" && m.requestId === requestId);
@@ -1055,5 +1057,84 @@ describe("desktop authority and capture lifetime", () => {
     expect(data.sendMessage).toHaveBeenCalledWith("pong");
     f.manager.dispose();
     expect(data.close).toHaveBeenCalledOnce();
+  });
+  it("accepts multi-step and horizontal wheel only on v4 and omits bogus control-lost on close", async () => {
+    const f3 = fixture({}, 3);
+    const g3 = await f3.login();
+    f3.attach(g3.leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    keyframe(f3);
+    expect(
+      await f3.send({
+        kind: "display_ack",
+        leaseId: g3.leaseId,
+        source: "p2p",
+        sequence: 2,
+        displayGeneration: 1,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect(
+      await f3.send({
+        kind: "input",
+        leaseId: g3.leaseId,
+        displayGeneration: 1,
+        grantEpoch: g3.grantEpoch,
+        inputSeq: 1,
+        input: { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 4 },
+      }),
+    ).toMatchObject({ code: "protocol" });
+    const d3 = f3.attach(g3.leaseId + ".1", "a", true);
+    d3.events.emit(
+      "message",
+      JSON.stringify({
+        displayGeneration: 1,
+        grantEpoch: g3.grantEpoch,
+        inputSeq: 2,
+        input: { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheelX: -2 },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(JSON.parse(d3.data.sendMessage.mock.calls.at(-1)![0])).toMatchObject({
+      success: false,
+      code: "protocol",
+    });
+
+    const f4 = fixture({}, 4);
+    const g4 = await f4.login();
+    expect(g4.desktopVersion).toBe(4);
+    f4.attach(g4.leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    keyframe(f4);
+    expect(
+      await f4.send({
+        kind: "display_ack",
+        leaseId: g4.leaseId,
+        source: "p2p",
+        sequence: 2,
+        displayGeneration: 1,
+      }),
+    ).toEqual({ kind: "ok" });
+    const scroll = { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 8, wheelX: -3 } as const;
+    expect(
+      await f4.send({
+        kind: "input",
+        leaseId: g4.leaseId,
+        displayGeneration: 1,
+        grantEpoch: g4.grantEpoch,
+        inputSeq: 1,
+        input: scroll,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect(f4.capture.input).toHaveBeenLastCalledWith(scroll);
+    const sentBeforeClose = f4.sent.length;
+    f4.hooks().event({ kind: "closed", code: "timeout" });
+    const closedEvents = f4.sent
+      .slice(sentBeforeClose)
+      .filter((m) => m.type === "remote_desktop_event");
+    expect(closedEvents).toEqual([
+      expect.objectContaining({
+        event: { kind: "closed", code: "timeout" },
+      }),
+    ]);
   });
 });

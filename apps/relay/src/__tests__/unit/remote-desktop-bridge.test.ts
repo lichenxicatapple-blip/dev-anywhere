@@ -43,7 +43,7 @@ function fixture(versions = [1], clientVersions?: number[]) {
         true,
       );
     }
-    const login = (v2: boolean | 3 = false) => {
+    const login = (v2: boolean | 3 | 4 = false) => {
       request({ kind: "auth", username: "demo", password: "only-here", quality: "auto" }, "auth");
       const sent = proxy.messages.at(-1);
       if (sent?.type !== "remote_desktop_command") throw Error("missing command");
@@ -60,7 +60,7 @@ function fixture(versions = [1], clientVersions?: number[]) {
             grantEpoch: 1,
             utf8: false,
             resumable: !!v2,
-            ...(v2 === 3 ? { desktopVersion: 3 as const } : {}),
+            ...(v2 === 3 || v2 === 4 ? { desktopVersion: v2 } : {}),
             ...(v2
               ? { display: { displayGeneration: 1, locked: false, unicodeInput: "ready" as const } }
               : {}),
@@ -507,5 +507,71 @@ describe("desktop binding cancellation", () => {
     expect(again.messages).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
     f.bridge.dispose();
+  });
+  it("gates multi-step and horizontal wheel inputs to v4 while keeping v3/v4 displays and held routing", () => {
+    const f3 = fixture([1, 2, 3], [1, 2, 3, 4]);
+    const c3 = f3.client("a");
+    c3.login(3)();
+    const base = {
+      kind: "input" as const,
+      leaseId: "leasea",
+      displayGeneration: 1,
+      grantEpoch: 1,
+    };
+    c3.request(
+      { ...base, inputSeq: 1, input: { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 4 } },
+      "w3-multi",
+    );
+    c3.request(
+      { ...base, inputSeq: 2, input: { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheelX: -2 } },
+      "w3-x",
+    );
+    expect(c3.messages.slice(-2)).toMatchObject([
+      { result: { code: "protocol" } },
+      { result: { code: "protocol" } },
+    ]);
+    f3.bridge.dispose();
+
+    const f4 = fixture([1, 2, 3, 4], [1, 2, 3, 4]);
+    const c4 = f4.client("b");
+    c4.login(4)();
+    expect(c4.messages.at(-1)).toMatchObject({ result: { desktopVersion: 4 } });
+    const bBase = {
+      kind: "input" as const,
+      leaseId: "leaseb",
+      displayGeneration: 1,
+      grantEpoch: 1,
+    };
+    c4.request(
+      {
+        ...bBase,
+        inputSeq: 1,
+        input: { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 6, wheelX: -3 },
+      },
+      "w4",
+    );
+    expect(f4.proxy.messages.at(-1)).toMatchObject({
+      desktopVersion: 4,
+      action: { input: { wheel: 6, wheelX: -3 } },
+    });
+    c4.confirm();
+    const before = c4.messages.length;
+    f4.bridge.fromProxy(f4.proxy.ws, {
+      type: "remote_desktop_event",
+      scope: c4.scope,
+      leaseId: "leaseb",
+      event: { kind: "displays", displayGeneration: 1, activeDisplayId: "all", displays: [] },
+    });
+    expect(c4.messages).toHaveLength(before + 1);
+    c4.request({ kind: "background", leaseId: "leaseb", revision: 1 }, "bg");
+    c4.confirm();
+    f4.bridge.fromProxy(f4.proxy.ws, {
+      type: "remote_desktop_event",
+      scope: c4.scope,
+      leaseId: "leaseb",
+      event: { kind: "held", revision: 1 },
+    });
+    expect(c4.messages.at(-1)).toMatchObject({ event: { kind: "held", revision: 1 } });
+    f4.bridge.dispose();
   });
 });

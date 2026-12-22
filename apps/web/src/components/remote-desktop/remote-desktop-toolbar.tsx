@@ -45,7 +45,6 @@ export const DESKTOP_SHORTCUTS: readonly DesktopShortcutAction[] = [
   { id: "cmd-a", label: "全选", keys: "⌘ A", group: "editing" },
   { id: "cmd-w", label: "关闭窗口", keys: "⌘ W", group: "navigation" },
   { id: "ctrl-cmd-q", label: "锁定屏幕", keys: "⌃ ⌘ Q", group: "system" },
-  { id: "cmd-opt-esc", label: "强制退出应用", keys: "⌘ ⌥ Esc", group: "system" },
 ];
 
 const SHORTCUT_GROUPS: ReadonlyArray<{ id: DesktopShortcutAction["group"]; label: string }> = [
@@ -70,7 +69,7 @@ const qualityV3: typeof legacyQuality = [
   legacyQuality[2],
 ];
 export function desktopQualityOptions(session: RemoteDesktopSession) {
-  return session.desktopVersion === 3 ? qualityV3 : legacyQuality;
+  return session.desktopVersion >= 3 ? qualityV3 : legacyQuality;
 }
 
 function toolbarActionClass(compact = false) {
@@ -97,7 +96,7 @@ export function DesktopDisplaySelector({
   onMobileSelect?: () => void;
 }) {
   const client = useRemoteDesktopClient();
-  if (session.desktopVersion !== 3 || session.displays.length < 2) return null;
+  if (session.desktopVersion < 3 || session.displays.length < 2) return null;
   const choices = [...session.displays, { id: "all", label: "全部屏幕" }];
   const disabled =
     session.locked || session.status !== "streaming" || session.controlMode !== "controlling";

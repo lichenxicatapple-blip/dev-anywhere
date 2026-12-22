@@ -5,6 +5,7 @@ import {
   decodeDevicePreviewH264ProxyPacket,
   encodeDevicePreviewH264HttpPacket,
   desktopVersion,
+  usesDesktopV4Input,
   serializeControl,
   type ControlMessage,
   type DesktopVersion,
@@ -191,7 +192,8 @@ export class RemoteDesktopBridge {
           action.kind === "background" ||
           action.kind === "foreground" ||
           ("quality" in action && action.quality === "balanced"))) ||
-      (version === 3 && (action.kind === "pause" || action.kind === "resume"))
+      (version >= 3 && (action.kind === "pause" || action.kind === "resume")) ||
+      (version < 4 && action.kind === "input" && usesDesktopV4Input(action.input))
     )
       return reply({ kind: "error", code: "protocol" });
     if (
@@ -368,9 +370,9 @@ export class RemoteDesktopBridge {
         event.kind === "displays" ||
         (event.kind === "size" && event.displayGeneration !== undefined)
       ) {
-        if (viewer.version !== 3 || event.displayGeneration !== viewer.displayGeneration) return;
+        if (viewer.version < 3 || event.displayGeneration !== viewer.displayGeneration) return;
       } else if (event.kind === "held") {
-        if (viewer.version !== 3 || !viewer.background || viewer.transition !== event.revision)
+        if (viewer.version < 3 || !viewer.background || viewer.transition !== event.revision)
           return;
         viewer.paused = true;
         viewer.sync = undefined;
@@ -455,8 +457,10 @@ export class RemoteDesktopBridge {
       if (result.kind === "authorized") {
         if (
           p.version >= 2 !== !!result.display ||
-          (p.version !== 3 && result.display?.displays !== undefined) ||
-          (p.version === 3) !== (result.desktopVersion === 3)
+          (p.version < 3 && result.display?.displays !== undefined) ||
+          (p.version >= 3
+            ? result.desktopVersion !== p.version
+            : result.desktopVersion !== undefined)
         ) {
           if (p.kind === "auth") this.revoke(p, result.leaseId);
           return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });

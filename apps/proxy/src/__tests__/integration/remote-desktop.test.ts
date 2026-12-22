@@ -143,7 +143,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         deviceKind: "desktop",
       }),
     );
-    expect((await registration).remoteDesktopVersions).toEqual([1, 2, 3]);
+    expect((await registration).remoteDesktopVersions).toEqual([1, 2, 3, 4]);
     const select = next(ws, "proxy_select_response");
     ws.send(serializeControl({ type: "proxy_select", proxyId }));
     const response = await select;
@@ -162,11 +162,13 @@ describe("desktop control and dedicated media via isolated Relay", () => {
             scope,
             requestId,
             action,
-            ...(version === 3
-              ? { remoteDesktopVersions: [1, 2, 3] }
-              : version === 2
-                ? { remoteDesktopVersions: [1, 2] }
-                : {}),
+            ...(version === 4
+              ? { remoteDesktopVersions: [1, 2, 3, 4] }
+              : version === 3
+                ? { remoteDesktopVersions: [1, 2, 3] }
+                : version === 2
+                  ? { remoteDesktopVersions: [1, 2] }
+                  : {}),
           }),
         );
         const reply = await answer;

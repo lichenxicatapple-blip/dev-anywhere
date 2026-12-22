@@ -445,9 +445,10 @@ export const RemoteDesktopMobileStage = forwardRef<
         });
       } else if (g.twoFingerKind === "scroll") {
         g.scrollAccum += dy;
-        if (Math.abs(g.scrollAccum) > 36) {
-          pointer(cursorRef.current.x, cursorRef.current.y, 0, g.scrollAccum > 0 ? 1 : -1);
-          g.scrollAccum = 0;
+        const steps = Math.trunc(g.scrollAccum / 24);
+        if (steps !== 0) {
+          g.scrollAccum -= steps * 24;
+          pointer(cursorRef.current.x, cursorRef.current.y, 0, Math.max(-24, Math.min(24, steps)));
         }
       }
       return;
@@ -1153,7 +1154,7 @@ export const RemoteDesktopMobileStage = forwardRef<
                   <div
                     className={cn(
                       "grid gap-1 rounded-lg bg-muted p-1",
-                      session.desktopVersion === 3 ? "grid-cols-4" : "grid-cols-3",
+                      session.desktopVersion >= 3 ? "grid-cols-4" : "grid-cols-3",
                     )}
                     data-slot="remote-desktop-mobile-quality"
                   >
