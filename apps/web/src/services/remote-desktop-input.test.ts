@@ -20,13 +20,15 @@ const pointer = (x: number, buttons = 0, wheel?: number, wheelX?: number) =>
   }) as const;
 const key = (down: boolean) => ({ kind: "key", keysym: 65, down }) as const;
 const release = { kind: "release" } as const;
+const pixels = (dy: number, dx = 0) =>
+  ({ kind: "wheel", x: 0.5, y: 0, buttons: 0, dy, dx }) as const;
 
 function fixture(multiWheel = false) {
   vi.useFakeTimers();
   const pending: ((code?: RemoteDesktopErrorCode) => void)[] = [];
   const failed = vi.fn();
   const send = vi.fn(
-    (_input: RemoteDesktopInput, _reliable: boolean) =>
+    (_input: RemoteDesktopInput, _reliable: boolean, _canRelay?: () => boolean) =>
       new Promise<RemoteDesktopErrorCode | undefined>((resolve) => pending.push(resolve)),
   );
   const queue = new DesktopInputQueue(send, failed, multiWheel);
@@ -77,7 +79,7 @@ describe("desktop input admission", () => {
     void queue.send(pointer(0.4, 0, -1));
     pending[0]();
     await vi.advanceTimersByTimeAsync(30);
-    expect(send).toHaveBeenLastCalledWith(pointer(0.4, 0, -1), false);
+    expect(send).toHaveBeenLastCalledWith(pointer(0.4, 0, -1), false, expect.any(Function));
     void queue.send(pointer(0.4, 1));
     void queue.send(pointer(0.5, 1));
     void queue.send(pointer(0.6, 1));
@@ -186,40 +188,178 @@ describe("desktop input admission", () => {
     expect(send).toHaveBeenCalledTimes(26);
     expect(failed).not.toHaveBeenCalled();
   });
-  it("converts mouse notches, line/page units, slow trackpad glides and direction flips accurately", () => {
+  it("uses symmetric rounding and signed remainders for pixels without changing line/page gain", () => {
     const acc = new DesktopWheelAccumulator();
-    expect(acc.consume(0, 100, 0, 1000)).toEqual({ wheel: 4 });
-    expect(acc.consume(0, -10, 0, 1020)).toEqual({ wheel: -1 });
-    expect(acc.consume(0, 3, 1, 1300)).toEqual({ wheel: 4 });
-    expect(acc.consume(0, 1, 2, 1600)).toEqual({ wheel: 16 });
-    expect(acc.consume(2, 6, 0, 2000)).toEqual({ wheel: 1 });
-    expect(acc.consume(0, 6, 0, 2016)).toEqual({});
-    expect(acc.consume(0, 6, 0, 2032)).toEqual({});
-    expect(acc.consume(0, 6, 0, 2048)).toEqual({});
-    expect(acc.consume(0, 6, 0, 2064)).toEqual({ wheel: 1 });
-    expect(acc.consume(-48, 0, 0, 2500)).toEqual({ wheelX: -2 });
+    expect(acc.consume(0, 240, 0, 10)).toEqual({ wheel: 17 });
+    expect(acc.consume(-7, -7, 0, 20)).toEqual({ wheel: -1, wheelX: -1 });
+    expect(acc.consume(-7, -7, 0, 30)).toEqual({});
+    expect(acc.consume(7, 7, 0, 40)).toEqual({ wheel: 1, wheelX: 1 });
+    expect(acc.consume(0, 3, 1, 50)).toEqual({ wheel: 4 });
+    expect(acc.consume(0, 1, 2, 60)).toEqual({ wheel: 16 });
+    expect(acc.consume(0, 1, 2, 70)).toEqual({ wheel: 17 });
+    expect(acc.consume(0, 1, 2, 80)).toEqual({ wheel: 17 });
+    expect(acc.consume(NaN, Infinity, 0, 90)).toEqual({});
+    expect(acc.consume(0, 6, 0, 100)).toEqual({});
+    expect(acc.consume(0, 6, 0, 300)).toEqual({});
+    expect(acc.consume(0, 6, 0, 310)).toEqual({ wheel: 1 });
   });
-  it("coalesces multi-step vertical and horizontal scrolls on v4 and keeps legacy v1-v3 on ±1", async () => {
+  it.each([10, 11, 12, -10, -12])("keeps each slow %ipx notch and integrates fast glides", (dy) => {
+    const acc = new DesktopWheelAccumulator();
+    for (let i = 0; i < 10; ++i) {
+      expect(acc.consume(0, dy, 0, i * 80)).toEqual({ wheel: Math.sign(dy) });
+    }
+    acc.reset();
+    let sum = 0;
+    for (let i = 0; i < 140; ++i) {
+      sum += acc.consume(0, dy, 0, i * 8).wheel ?? 0;
+      expect(Math.abs(sum * 14 - (i + 1) * dy)).toBeLessThanOrEqual(7);
+    }
+  });
+  it("preserves a 960px flick and splits only at the v4 packet boundary", async () => {
+    const { queue, send } = fixture(true);
+    void queue.send(pixels(960, -700));
+    expect(send).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(32);
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      pointer(0.5, 0, 24, -24),
+      pointer(0.5, 0, 24, -24),
+      pointer(0.5, 0, 21, -2),
+    ]);
+  });
+  it.each([150, 300])(
+    "preserves high-rate notches through %ims ACKs and bounds the pipeline",
+    async (rtt) => {
+      vi.useFakeTimers();
+      let outstanding = 0;
+      let peak = 0;
+      const ticks: number[] = [];
+      const queue = new DesktopInputQueue(
+        async (input) => {
+          if (input.kind === "pointer") ticks.push(input.wheel!);
+          peak = Math.max(peak, ++outstanding);
+          await new Promise((resolve) => setTimeout(resolve, rtt));
+          --outstanding;
+          return undefined;
+        },
+        vi.fn(),
+        true,
+      );
+      for (let i = 0; i < 10; i++) {
+        void queue.send(pixels(240));
+        await vi.advanceTimersByTimeAsync(16);
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(peak).toBe(8);
+      expect(outstanding).toBe(0);
+      expect(ticks.every((v) => v > 0 && v <= 24)).toBe(true);
+      expect(ticks.reduce((sum, n) => sum + n, 0)).toBe(Math.round(2400 / 14));
+    },
+  );
+  it("does not let fresh samples renew older queued ticks or delay releases", async () => {
     const { queue, send, pending } = fixture(true);
+    for (let i = 0; i < 8; ++i) {
+      void queue.send(pixels(14));
+      await vi.advanceTimersByTimeAsync(16);
+    }
+    void queue.send(pixels(98, 70));
+    await vi.advanceTimersByTimeAsync(100);
+    void queue.send(pixels(42));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send).toHaveBeenCalledTimes(8);
+    pending[0]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send.mock.calls[8]![0]).toEqual(pointer(0.5, 0, 3));
+    void queue.send(pixels(70));
+    void queue.send(release);
+    expect(send.mock.calls[9]![0]).toEqual(release);
+    pending.forEach((p) => p());
+    await vi.advanceTimersByTimeAsync(210);
+    expect(send).toHaveBeenCalledTimes(10);
+  });
+  it("limits the unsent tail to three packets even during a long flick", async () => {
+    const { queue, send } = fixture(true);
+    void queue.send(pixels(14));
+    for (let i = 0; i < 30; i++) void queue.send(pixels(336));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send.mock.calls.map(([e]) => e.kind === "pointer" && e.wheel)).toEqual([1, 24, 24, 24]);
+  });
+  it("uses the normal rate budget for wheels and keeps release capacity free", async () => {
+    vi.useFakeTimers();
+    const sent: RemoteDesktopInput[] = [];
+    const queue = new DesktopInputQueue(
+      async (input) => {
+        sent.push(input);
+        return undefined;
+      },
+      vi.fn(),
+      true,
+    );
+    for (let i = 0; i < 104; ++i) await queue.send(key(true));
+    void queue.send(pixels(28));
+    expect(sent).toHaveLength(104);
+    expect(await queue.send(key(false))).toBe(true);
+    expect(sent.at(-1)).toEqual(key(false));
+    await vi.advanceTimersByTimeAsync(900);
+    void queue.send(pixels(42));
+    await vi.advanceTimersByTimeAsync(99);
+    expect(sent).toHaveLength(105);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent.at(-1)).toEqual(pointer(0.5, 0, 3));
+  });
+  it("coalesces nearby samples and clears only the reversing axis, even before a full step", async () => {
+    const { queue, send } = fixture(true);
     void queue.send(pointer(0.5, 0, 4));
     void queue.send(pointer(0.5, 0, 6, -2));
-    void queue.send(pointer(0.6, 0, 8, -3));
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenLastCalledWith(pointer(0.5, 0, 4), false);
+    void queue.send(pointer(0.51, 0, 8, -3));
     await vi.advanceTimersByTimeAsync(16);
-    expect(send).toHaveBeenCalledTimes(2);
-    expect(send).toHaveBeenLastCalledWith(pointer(0.6, 0, 14, -5), false);
-    // Direction reversal clears opposite-direction queued delta immediately.
-    for (let i = 0; i < 6; i++) void queue.send(pointer(0.6, 0, 10));
-    void queue.send(pointer(0.7, 0, -5));
+    expect(send.mock.calls[1]![0]).toEqual(pointer(0.51, 0, 14, -5));
+    void queue.send(pixels(56, -42));
+    void queue.send(pixels(-1));
     await vi.advanceTimersByTimeAsync(16);
-    expect(send).toHaveBeenLastCalledWith(pointer(0.7, 0, -5), false);
-    pending.forEach((ack) => ack());
-
-    const legacy = fixture(false);
-    void legacy.queue.send(pointer(0.3, 0, undefined, 4));
-    expect(legacy.send).not.toHaveBeenCalled();
-    void legacy.queue.send(pointer(0.3, 0, 5, 2));
-    expect(legacy.send).toHaveBeenCalledWith(pointer(0.3, 0, 1), false);
+    expect(send.mock.calls[2]![0]).toEqual(pointer(0.5, 0, undefined, -3));
+    void queue.send(pixels(-6));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(send.mock.calls[3]![0]).toEqual(pointer(0.5, 0, -1));
+  });
+  it("keeps wheel bursts on the same target, gesture, button mask and modifier state", async () => {
+    const { queue, send } = fixture(true);
+    void queue.send(pixels(14));
+    void queue.send(pixels(28));
+    void queue.send({ ...pixels(42), modifiers: 1 });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send(pixels(56));
+    void queue.send({ ...pixels(70), x: 0.9 });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send({ ...pixels(84), x: 0.9 });
+    void queue.send({ ...pixels(14), x: 0.9, start: true });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send({ ...pixels(28), x: 0.9 });
+    void queue.send({ ...pixels(14), x: 0.9, buttons: 1 });
+    await vi.advanceTimersByTimeAsync(16);
+    void queue.send({ ...pixels(42), x: 0.9, buttons: 1 });
+    void queue.send(key(true));
+    await vi.advanceTimersByTimeAsync(16);
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      pointer(0.5, 0, 1),
+      pointer(0.5, 0, 3),
+      pointer(0.9, 0, 5),
+      pointer(0.9, 0, 1),
+      pointer(0.9, 1),
+      pointer(0.9, 1, 1),
+      key(true),
+    ]);
+  });
+  it("keeps v1–v3 vertical only, including a scroll that changes the button mask", async () => {
+    const { queue, send } = fixture();
+    void queue.send(pointer(0.3, 0, undefined, 4));
+    expect(send).not.toHaveBeenCalled();
+    void queue.send(pointer(0.3, 1, 5, 2));
+    await vi.advanceTimersByTimeAsync(52);
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      pointer(0.3, 1),
+      pointer(0.3, 1, 1),
+      pointer(0.3, 1, 1),
+      pointer(0.3, 1, 1),
+    ]);
   });
 });

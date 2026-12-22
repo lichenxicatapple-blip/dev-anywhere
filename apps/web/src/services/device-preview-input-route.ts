@@ -13,6 +13,7 @@ type Request<E, A> = {
   event: E;
   signal: AbortSignal;
   relay: () => Promise<A>;
+  canRelay?: () => boolean;
   resolve: (ack: A) => void;
   reject: (error: unknown) => void;
   cleanup: () => void;
@@ -85,7 +86,13 @@ export class OrderedInputRoute<
     });
   }
 
-  send(event: E, signal: AbortSignal, relay: () => Promise<A>, reliable = false): Promise<A> {
+  send(
+    event: E,
+    signal: AbortSignal,
+    relay: () => Promise<A>,
+    reliable = false,
+    canRelay?: () => boolean,
+  ): Promise<A> {
     if (this.closed || signal.aborted)
       return Promise.reject(signal.reason ?? new Error("控制连接已关闭"));
     if (this.pending.size + this.waiting.length + this.relaying >= MAX_PENDING)
@@ -93,7 +100,15 @@ export class OrderedInputRoute<
     if (event.grantEpoch !== this.authorized) return Promise.reject(new Error("设备控制权已失效"));
     this.lastSeq = event.inputSeq;
     return new Promise<A>((resolve, reject) => {
-      const request: Request<E, A> = { event, signal, relay, resolve, reject, cleanup: () => {} };
+      const request: Request<E, A> = {
+        event,
+        signal,
+        relay,
+        canRelay,
+        resolve,
+        reject,
+        cleanup: () => {},
+      };
       const channel = this.channel;
       if (
         reliable ||
@@ -130,6 +145,8 @@ export class OrderedInputRoute<
 
   private overRelay(request: Request<E, A>) {
     if (request.signal.aborted) return request.reject(request.signal.reason);
+    // Check at the actual handoff, including requests queued behind a route barrier.
+    if (request.canRelay && !request.canRelay()) return request.reject(new Error("输入已过期"));
     this.relaying++;
     try {
       void request

@@ -9,101 +9,125 @@ export const desktopModifiers = {
   Shift: 0xffe1,
 } as const;
 
-const WHEEL_STEP_PX = 24;
-const WHEEL_LINE_PX = 32;
-const WHEEL_PAGE_PX = 400;
+const PIXELS_PER_STEP = 14;
 const WHEEL_IDLE_MS = 180;
-const WHEEL_MIN_START_PX = 4;
 const WHEEL_MAX_PACKET = 24;
-const WHEEL_MAX_QUEUED = 48;
-
-function normalizeWheelDelta(delta: number, mode: number) {
-  if (!Number.isFinite(delta) || delta === 0) return 0;
-  if (mode === 1) return delta * WHEEL_LINE_PX;
-  if (mode === 2) return delta * WHEEL_PAGE_PX;
-  return delta;
-}
-
-function clampWheel(value: number, limit: number) {
-  return Math.max(-limit, Math.min(limit, value));
-}
-
-// Preserve sub-step trackpad remainders while converting full mouse notches
-// and fast flicks into proportional RFB wheel ticks without dropping events.
-export class DesktopWheelAccumulator {
-  private accX = 0;
-  private accY = 0;
-  private dirX = 0;
-  private dirY = 0;
-  private lastAt = -Infinity;
-
-  reset() {
-    this.accX = 0;
-    this.accY = 0;
-    this.dirX = 0;
-    this.dirY = 0;
-    this.lastAt = -Infinity;
-  }
-
-  private consumeAxis(acc: number, dir: number, delta: number, fresh: boolean) {
-    if (!delta) return { steps: 0, rest: acc, dir };
-    const nextDir = Math.sign(delta);
-    const startFresh = fresh || (dir !== 0 && nextDir !== dir);
-    let next = startFresh ? delta : acc + delta;
-    let steps = Math.trunc(next / WHEEL_STEP_PX);
-    if (steps !== 0) {
-      next -= steps * WHEEL_STEP_PX;
-      steps = clampWheel(steps, WHEEL_MAX_PACKET);
-      return { steps, rest: next, dir: nextDir };
-    }
-    if (startFresh && Math.abs(delta) >= WHEEL_MIN_START_PX) {
-      return { steps: nextDir, rest: 0, dir: nextDir };
-    }
-    return { steps: 0, rest: next, dir: nextDir };
-  }
-
-  consume(
-    deltaX: number,
-    deltaY: number,
-    deltaMode: number,
-    now = performance.now(),
-  ): { wheel?: number; wheelX?: number } {
-    const dx = normalizeWheelDelta(deltaX, deltaMode);
-    const dy = normalizeWheelDelta(deltaY, deltaMode);
-    if (!dx && !dy) return {};
-    const fresh = now - this.lastAt > WHEEL_IDLE_MS;
-    this.lastAt = now;
-    if (fresh) {
-      this.accX = 0;
-      this.accY = 0;
-      this.dirX = 0;
-      this.dirY = 0;
-    }
-    const y = this.consumeAxis(this.accY, this.dirY, dy, fresh);
-    const x = this.consumeAxis(this.accX, this.dirX, dx, fresh);
-    this.accY = y.rest;
-    this.dirY = y.dir;
-    this.accX = x.rest;
-    this.dirX = x.dir;
-    return {
-      ...(y.steps ? { wheel: y.steps } : {}),
-      ...(x.steps ? { wheelX: x.steps } : {}),
-    };
-  }
-}
+const WHEEL_TTL_MS = 200;
+const WHEEL_MAX_QUEUED = 3 * WHEEL_MAX_PACKET;
+const SLOW_NOTCH_MS = 50;
+const NORMAL_PENDING_LIMIT = 24;
+const NORMAL_RATE_LIMIT = 104;
 
 type Pointer = Extract<RemoteDesktopInput, { kind: "pointer" }>;
+type Point = Pick<Pointer, "x" | "y" | "buttons">;
+
+// Local samples only. The lease queue converts these to bounded RFB ticks
+// before a sequence is assigned, on both the direct and relay paths.
+export type WheelSample = {
+  dx: number;
+  dy: number;
+  mode?: number;
+  modifiers?: number;
+  start?: boolean;
+};
+type WheelIntent = { kind: "wheel" } & Point & WheelSample;
+export type DesktopInputIntent = RemoteDesktopInput | WheelIntent;
 type Dispatch = (
   input: RemoteDesktopInput,
   reliable: boolean,
+  canRelay?: () => boolean,
 ) => Promise<RemoteDesktopErrorCode | undefined>;
 
-function mergeAxis(queued: number, incoming: number | undefined) {
-  if (!incoming) return queued;
-  if (queued && Math.sign(queued) !== Math.sign(incoming)) {
-    return clampWheel(incoming, WHEEL_MAX_QUEUED);
+class WheelAxis {
+  private rest = 0;
+  private dir = 0;
+  private lastAt = -Infinity;
+
+  consume(delta: number, mode: number, now: number) {
+    if (!Number.isFinite(delta) || !delta) return 0;
+    const gap = now - this.lastAt;
+    const dir = Math.sign(delta);
+    const fresh = gap > WHEEL_IDLE_MS || dir !== this.dir;
+    if (fresh) this.rest = 0;
+    this.lastAt = now;
+    this.dir = dir;
+
+    // Line and page units keep their previous gains independently of pixel tuning.
+    if (mode === 1 || mode === 2) {
+      const distance = delta * (mode === 1 ? 32 : 400) + this.rest;
+      const count = Math.trunc(distance / 24);
+      this.rest = distance - count * 24;
+      if (!count && fresh && Math.abs(distance) >= 4) {
+        this.rest = 0;
+        return dir;
+      }
+      return count;
+    }
+
+    // Preserve individual slow 10–13px notches without amplifying every
+    // sample of a high-frequency gesture. Round ties away from zero.
+    if (
+      !fresh &&
+      gap >= SLOW_NOTCH_MS &&
+      Math.abs(delta) >= 10 &&
+      Math.abs(delta) < PIXELS_PER_STEP
+    )
+      return dir;
+    const distance = this.rest + delta;
+    const count = Math.sign(distance) * Math.round(Math.abs(distance) / PIXELS_PER_STEP);
+    this.rest = distance - count * PIXELS_PER_STEP;
+    return count;
   }
-  return clampWheel(queued + incoming, WHEEL_MAX_QUEUED);
+}
+
+export class DesktopWheelAccumulator {
+  private x = new WheelAxis();
+  private y = new WheelAxis();
+  private mode = 0;
+
+  reset() {
+    this.x = new WheelAxis();
+    this.y = new WheelAxis();
+  }
+
+  consume(dx: number, dy: number, mode: number, now = performance.now()) {
+    if (mode !== this.mode) this.reset();
+    this.mode = mode;
+    const wheel = this.y.consume(dy, mode, now);
+    const wheelX = this.x.consume(dx, mode, now);
+    return { ...(wheel ? { wheel } : {}), ...(wheelX ? { wheelX } : {}) };
+  }
+}
+
+// One expiry per unsent tick (at most three packets per axis). An arriving
+// sample can displace older ticks but never extend their original lifetime.
+class WheelTicks {
+  private readonly deadlines: number[] = [];
+  private sign = 0;
+
+  add(ticks: number, direction: number, until: number, cap: number) {
+    if (direction && Math.sign(direction) !== this.sign) {
+      this.deadlines.length = 0;
+      this.sign = Math.sign(direction);
+    }
+    const count = Math.min(cap, Math.abs(ticks));
+    const excess = this.deadlines.length + count - cap;
+    if (excess > 0) this.deadlines.splice(0, excess);
+    for (let i = 0; i < count; ++i) this.deadlines.push(until);
+  }
+
+  deadline(now: number) {
+    while (this.deadlines.length && this.deadlines[0]! <= now) this.deadlines.shift();
+    return this.deadlines[0] ?? Infinity;
+  }
+
+  take(limit: number) {
+    return this.sign * this.deadlines.splice(0, limit).length;
+  }
+}
+
+function movedAway(a: Point, b: Point) {
+  return Math.abs(a.x - b.x) > 0.05 || Math.abs(a.y - b.y) > 0.05;
 }
 
 // Coalesce before assigning a wire sequence. Keep the last eight slots of
@@ -114,7 +138,15 @@ export class DesktopInputQueue {
   private moving = false;
   private scrolling = 0;
   private latest?: Pointer;
-  private wheel?: { point: Pointer; wheel: number; wheelX: number; until: number };
+  private wheel?: {
+    anchor: Point;
+    point: Point;
+    modifiers: number;
+    mode: number;
+    accumulator: DesktopWheelAccumulator;
+    x: WheelTicks;
+    y: WheelTicks;
+  };
   private nextMove = 0;
   private nextWheel = 0;
   private timer?: ReturnType<typeof setTimeout>;
@@ -139,104 +171,119 @@ export class DesktopInputQueue {
     this.clearMotion();
   }
 
-  isMove(input: RemoteDesktopInput) {
+  isMove(input: DesktopInputIntent) {
     return (
       input.kind === "pointer" && !input.wheel && !input.wheelX && input.buttons === this.buttons
     );
   }
 
-  send(input: RemoteDesktopInput): Promise<boolean> {
+  send(input: DesktopInputIntent): Promise<boolean> {
     if (this.retired || this.recovering) return Promise.resolve(false);
-    let release = input.kind === "release" || (input.kind === "key" && !input.down);
-    if (input.kind === "pointer") {
+    if (input.kind === "pointer" || input.kind === "wheel") {
+      const { x, y, buttons } = input;
       const previous = this.buttons;
-      this.buttons = input.buttons;
-      release = !!(previous & ~input.buttons);
-      if (previous === input.buttons) {
-        if (input.wheel || input.wheelX) {
-          const base: Pointer = {
-            kind: "pointer",
-            x: input.x,
-            y: input.y,
-            buttons: input.buttons,
-          };
-          if (this.multiWheel) {
-            this.wheel = {
-              point: base,
-              wheel: mergeAxis(this.wheel?.wheel ?? 0, input.wheel),
-              wheelX: mergeAxis(this.wheel?.wheelX ?? 0, input.wheelX),
-              until: performance.now() + 180,
-            };
-          } else {
-            if (!input.wheel) return Promise.resolve(true);
-            const sign = Math.sign(input.wheel);
-            const add = Math.min(4, Math.abs(input.wheel));
-            const prev =
-              this.wheel && Math.sign(this.wheel.wheel) === sign ? Math.abs(this.wheel.wheel) : 0;
-            this.wheel = {
-              point: base,
-              wheel: sign * Math.min(4, prev + add),
-              wheelX: 0,
-              until: performance.now() + 180,
-            };
-          }
-          this.latest = undefined;
-        } else {
-          this.latest = input;
-        }
-        this.pump();
-        return Promise.resolve(true);
+      const changed = previous !== buttons;
+      if (changed || (this.wheel && movedAway(this.wheel.anchor, input))) this.clearMotion();
+      this.buttons = buttons;
+      // Never expire, merge or replay a button transition as part of a scroll.
+      const edge = changed
+        ? this.submit({ kind: "pointer", x, y, buttons }, !!(previous & ~buttons), false)
+        : undefined;
+      if (input.kind === "wheel" || input.wheel || input.wheelX) {
+        this.enqueueWheel(input);
+      } else if (!changed) {
+        this.latest = input;
       }
+      this.pump();
+      return edge ?? Promise.resolve(true);
     }
     this.clearMotion();
     if (input.kind === "release") {
       this.buttons = 0;
       ++this.revision;
     }
-    return this.submit(input, release, false);
+    return this.submit(
+      input,
+      input.kind === "release" || (input.kind === "key" && !input.down),
+      false,
+    );
+  }
+
+  private enqueueWheel(input: Pointer | WheelIntent) {
+    const { x, y, buttons } = input;
+    const point = { x, y, buttons };
+    const sample = input.kind === "wheel" ? input : undefined;
+    const modifiers = sample?.modifiers ?? 0;
+    const mode = sample?.mode ?? 0;
+    if (
+      !this.wheel ||
+      sample?.start ||
+      modifiers !== this.wheel.modifiers ||
+      mode !== this.wheel.mode
+    ) {
+      this.wheel = {
+        anchor: point,
+        point,
+        modifiers,
+        mode,
+        accumulator: new DesktopWheelAccumulator(),
+        x: new WheelTicks(),
+        y: new WheelTicks(),
+      };
+    }
+    const w = this.wheel;
+    const now = performance.now();
+    const { wheel = 0, wheelX = 0 } =
+      input.kind === "wheel" ? w.accumulator.consume(input.dx, input.dy, mode, now) : input;
+    const until = now + (this.multiWheel ? WHEEL_TTL_MS : WHEEL_IDLE_MS);
+    w.y.add(wheel, sample?.dy ?? wheel, until, this.multiWheel ? WHEEL_MAX_QUEUED : 4);
+    if (this.multiWheel) w.x.add(wheelX, sample?.dx ?? wheelX, until, WHEEL_MAX_QUEUED);
+    if (wheel || (this.multiWheel && wheelX)) {
+      w.point = point;
+      this.latest = undefined;
+    }
+  }
+
+  private pruneRateWindow(now: number) {
+    while (this.recent.length && now - this.recent[0]! >= 1000) this.recent.shift();
   }
 
   private pump() {
     clearTimeout(this.timer);
     this.timer = undefined;
-    if (this.retired || this.recovering || this.pending >= 24) return;
+    if (this.retired || this.recovering || this.pending >= NORMAL_PENDING_LIMIT) return;
     const now = performance.now();
-    if (this.wheel && now >= this.wheel.until) this.wheel = undefined;
-    const scroll = this.wheel;
-    const maxScrolling = this.multiWheel ? 4 : 3;
+    const w = this.wheel;
+    const until = w ? Math.min(w.x.deadline(now), w.y.deadline(now)) : Infinity;
+    const scroll = until !== Infinity;
+    const maxScrolling = this.multiWheel ? 8 : 3;
     if (scroll ? this.scrolling >= maxScrolling : !this.latest || this.moving) return;
-    const wait = (scroll ? this.nextWheel : this.nextMove) - now;
+    this.pruneRateWindow(now);
+    const nextSlot = this.recent.length >= NORMAL_RATE_LIMIT ? this.recent[0]! + 1000 : now;
+    const wait = Math.max(nextSlot, scroll ? this.nextWheel : this.nextMove) - now;
     if (wait > 0) {
       this.timer = setTimeout(() => this.pump(), Math.ceil(wait));
       return;
     }
-    if (scroll) {
-      let packet: Pointer;
-      if (this.multiWheel) {
-        this.nextWheel = now + 16;
-        const sendY = clampWheel(scroll.wheel, WHEEL_MAX_PACKET);
-        const sendX = clampWheel(scroll.wheelX, WHEEL_MAX_PACKET);
-        scroll.wheel -= sendY;
-        scroll.wheelX -= sendX;
-        if (!scroll.wheel && !scroll.wheelX) this.wheel = undefined;
-        packet = {
-          ...scroll.point,
-          ...(sendY ? { wheel: sendY } : {}),
-          ...(sendX ? { wheelX: sendX } : {}),
-        };
-      } else {
-        this.nextWheel = now + 26;
-        const step = Math.sign(scroll.wheel);
-        scroll.wheel -= step;
-        if (!scroll.wheel) this.wheel = undefined;
-        packet = { ...scroll.point, wheel: step };
-      }
+    if (w && scroll) {
+      this.nextWheel = now + (this.multiWheel ? 16 : 26);
+      const wheel = w.y.take(this.multiWheel ? WHEEL_MAX_PACKET : 1);
+      const wheelX = w.x.take(WHEEL_MAX_PACKET);
+      const packet: Pointer = {
+        kind: "pointer",
+        ...w.point,
+        ...(wheel ? { wheel } : {}),
+        ...(wheelX ? { wheelX } : {}),
+      };
       ++this.scrolling;
-      void this.submit(packet, false, true).finally(() => {
+      // Already sequenced input keeps its original target and order on a
+      // prompt fallback. Never start a second lifetime at the route switch.
+      const canRelay = () => !this.retired && !this.recovering && performance.now() < until;
+      void this.submit(packet, false, true, canRelay).finally(() => {
         --this.scrolling;
         this.pump();
       });
-      if (this.wheel && this.scrolling < maxScrolling) this.pump();
+      if (this.scrolling < maxScrolling) this.pump();
     } else if (this.latest) {
       const point = this.latest;
       this.latest = undefined;
@@ -249,18 +296,28 @@ export class DesktopInputQueue {
     }
   }
 
-  private async submit(input: RemoteDesktopInput, release: boolean, motion: boolean) {
+  private async submit(
+    input: RemoteDesktopInput,
+    release: boolean,
+    motion: boolean,
+    canRelay?: () => boolean,
+  ) {
     const revision = this.revision;
     const now = performance.now();
-    while (this.recent.length && now - this.recent[0] >= 1000) this.recent.shift();
+    this.pruneRateWindow(now);
     let error: RemoteDesktopErrorCode | undefined;
-    if (this.pending >= (release ? 31 : 24) || this.recent.length >= (release ? 118 : 104)) {
+    if (
+      this.pending >= (release ? 31 : NORMAL_PENDING_LIMIT) ||
+      this.recent.length >= (release ? 118 : NORMAL_RATE_LIMIT)
+    ) {
       error = "rate_limited";
     } else {
       ++this.pending;
       this.recent.push(now);
       try {
-        error = await this.dispatch(input, false);
+        error = canRelay
+          ? await this.dispatch(input, false, canRelay)
+          : await this.dispatch(input, false);
       } catch {
         error = "input_failed";
       } finally {

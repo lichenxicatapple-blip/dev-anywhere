@@ -17,6 +17,7 @@ import { RemoteDesktopBinding } from "@/components/remote-desktop/remote-desktop
 import { RemoteDesktopSection } from "@/components/remote-desktop/remote-desktop-row";
 import { RemoteDesktopPage } from "./remote-desktop";
 
+const attachInput = vi.hoisted(() => vi.fn<(channel: RTCDataChannel) => void>());
 const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = vi.hoisted(() => ({
   commands: [] as RemoteDesktopAction[],
   handlers: new Set<(message: InboundMessage) => void>(),
@@ -25,6 +26,7 @@ const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = 
     unicodeInput: "ready" as RemoteDesktopUnicodeInput,
     v2: false,
     v3: false,
+    v4: false,
     multi: false,
     mobile: false,
     landscape: false,
@@ -52,9 +54,11 @@ vi.mock("@/components/toast", () => ({ toast: { error: warn, success: vi.fn(), i
 vi.mock("@/services/remote-desktop-stream", () => ({
   RemoteDesktopStream: class {
     constructor(options: {
+      input: (channel: RTCDataChannel) => void;
       paint: (path: string, w: number, h: number) => void;
       reconnecting: () => void;
     }) {
+      attachInput.mockImplementation(options.input);
       paint.mockImplementation((source = "p2p", width = 1280, height = 800) =>
         options.paint(source, width, height),
       );
@@ -174,7 +178,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   flags.unicodeInput = "ready";
   localStorage.removeItem(preference);
-  flags.v2 = flags.v3 = flags.multi = false;
+  flags.v2 = flags.v3 = flags.v4 = flags.multi = false;
   flags.mobile = false;
   flags.landscape = false;
   flags.utf8 = true;
@@ -190,8 +194,12 @@ beforeEach(() => {
         grantEpoch: action.kind === "foreground" ? 3 : 1,
         utf8: flags.utf8,
         resumable: flags.resumable,
-        ...(flags.v3 ? { desktopVersion: 3 as const } : {}),
-        ...(flags.v2 || flags.v3
+        ...(flags.v4
+          ? { desktopVersion: 4 as const }
+          : flags.v3
+            ? { desktopVersion: 3 as const }
+            : {}),
+        ...(flags.v2 || flags.v3 || flags.v4
           ? {
               display: {
                 displayGeneration:
@@ -1557,6 +1565,143 @@ describe("remote desktop page", () => {
     expect(slot("page").dataset.status).toBe("streaming");
     expect(commands.some((a) => a.kind === "pause")).toBe(false);
     expect(inputs().filter((i) => i.kind === "text")).toHaveLength(0);
+  });
+  it.each([false, true])(
+    "keeps two-finger travel before the scroll threshold (pinch=%s)",
+    async (pinch) => {
+      flags.v4 = flags.mobile = true;
+      await login();
+      const surface = slot("gesture-surface");
+      const touches = (y: number, distance = 80) => ({
+        touches: [
+          { clientX: 150 - distance / 2, clientY: y },
+          { clientX: 150 + distance / 2, clientY: y },
+        ],
+      });
+      fireEvent.touchStart(surface, touches(100));
+      fireEvent.touchMove(surface, touches(112));
+      expect(inputs()).toHaveLength(0);
+      fireEvent.touchMove(surface, touches(128, pinch ? 120 : 80));
+      fireEvent.touchEnd(surface, { touches: [] });
+      expect(inputs()).toEqual(
+        pinch ? [] : [expect.objectContaining({ kind: "pointer", wheel: 2 })],
+      );
+    },
+  );
+  describe("desktop wheel delivery", () => {
+    beforeEach(async () => {
+      flags.v4 = true;
+      await login();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      vi.spyOn(slot("canvas"), "getBoundingClientRect").mockReturnValue(
+        new DOMRect(100, 30, 640, 400),
+      );
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const wheel = (dy: number, buttons = 0) =>
+      fireEvent.wheel(slot("canvas"), { clientX: 420, clientY: 230, deltaY: dy, buttons });
+    function directChannel() {
+      const channel = Object.assign(new EventTarget(), {
+        readyState: "open",
+        send: vi.fn<(data: string) => void>(),
+        close: vi.fn(),
+      });
+      attachInput(channel as unknown as RTCDataChannel);
+      return channel;
+    }
+    it("reads the browser's units first and puts only v4 fields on the wire", () => {
+      let modeRead = false;
+      const event = new WheelEvent("wheel", { cancelable: true, clientX: 420, clientY: 230 });
+      Object.defineProperties(event, {
+        deltaMode: {
+          get: () => {
+            modeRead = true;
+            return 1;
+          },
+        },
+        deltaY: { get: () => (modeRead ? 3 : 96) },
+        deltaX: { get: () => (modeRead ? -3 : -96) },
+      });
+      expect(fireEvent(slot("canvas"), event)).toBe(false);
+      expect(inputs()).toEqual([
+        { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 4, wheelX: -4 },
+      ]);
+    });
+    it.each(["display", "control"] as const)(
+      "clears the queued tail on a %s change",
+      async (kind) => {
+        wheel(960);
+        if (kind === "display")
+          emit({ kind, displayGeneration: 2, locked: false, unicodeInput: "ready" });
+        else emit({ kind, controller: false, grantEpoch: 2 });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        expect(inputs().filter((i) => i.kind === "pointer")).toEqual([
+          { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 24 },
+        ]);
+      },
+    );
+    it("expires a wheel waiting behind text without skipping text or key-up", async () => {
+      const channel = directChannel();
+      const keyboard = slot("keyboard-proxy");
+      fireEvent.keyDown(keyboard, { key: "a", code: "KeyA" });
+      compose(keyboard, "字");
+      wheel(28);
+      fireEvent.keyUp(keyboard, { key: "a", code: "KeyA" });
+      expect(channel.send).toHaveBeenCalledOnce();
+      expect(inputs()).toHaveLength(0);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+        channel.dispatchEvent(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              scope,
+              leaseId: "one",
+              inputSeq: 1,
+              grantEpoch: 1,
+              success: true,
+            }),
+          }),
+        );
+      });
+      expect(inputs()).toEqual([
+        { kind: "text", text: "字", clipboard: false },
+        { kind: "key", keysym: 97, down: false },
+      ]);
+      expect(warn).not.toHaveBeenCalled();
+    });
+    it.each([100, 850])(
+      "filters only expired wheel samples on direct fallback after %ims",
+      async (ms) => {
+        const channel = directChannel();
+        wheel(28, 1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(16);
+        });
+        wheel(28, 0);
+        const keyboard = slot("keyboard-proxy");
+        fireEvent.keyDown(keyboard, { key: "a", code: "KeyA" });
+        fireEvent.keyUp(keyboard, { key: "a", code: "KeyA" });
+        expect(channel.send).toHaveBeenCalledTimes(6);
+        expect(inputs()).toHaveLength(0);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(ms - 16);
+          if (ms < 850) channel.dispatchEvent(new Event("close"));
+        });
+        const direct = channel.send.mock.calls.map(([data]) => JSON.parse(data));
+        const relayed = commands.filter((a) => a.kind === "input");
+        expect(relayed.map((a) => a.inputSeq)).toEqual(
+          ms === 100 ? [1, 2, 3, 4, 5, 6] : [1, 3, 5, 6],
+        );
+        relayed.forEach(({ kind: _kind, leaseId: _lease, ...event }) =>
+          expect(event).toEqual(direct[event.inputSeq - 1]),
+        );
+        expect(warn).not.toHaveBeenCalled();
+      },
+    );
   });
   describe("desktop pointer edges", () => {
     beforeEach(async () => {

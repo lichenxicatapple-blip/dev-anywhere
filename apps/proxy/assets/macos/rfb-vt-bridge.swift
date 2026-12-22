@@ -797,7 +797,11 @@ private final class Screen {
     private let clipboard = LocalClipboard()
     private var monitor: DispatchSourceTimer?
     private var keys = Set<Int>()
-    private var mouseX = 0, mouseY = 0, buttons = 0
+    private struct Pointer: Equatable {
+        let x, y, buttons: Int
+        var bytes: [UInt8] { [5, UInt8(buttons)] + word(x) + word(y) }
+    }
+    private var lastPointer: Pointer?
     private var textLimit: Int?
     private var canNotify = false
     private var pendingPaste: (serial: Int, data: [UInt8], deadline: Double, hash: Int, syncID: Int?)?
@@ -927,6 +931,11 @@ private final class Screen {
 
     private func send(_ bytes: [UInt8]) {
         guard bytes.withUnsafeBytes({ writeExact(fd, $0) }) else { fail("disconnected") }
+#if RFB_SOCKETPAIR_TEST
+        if bytes.first == 5 && CommandLine.arguments.contains("--trace-pointer") {
+            emit(["type": "fixturePointerWrite", "length": bytes.count])
+        }
+#endif
     }
 
     func authenticate(probe: Bool) {
@@ -1053,13 +1062,31 @@ private final class Screen {
 #endif
     }()
 
-    private func point(_ mask: Int) {
-        send([5, UInt8(mask)] + word(mouseX) + word(mouseY))
+    private func point(_ target: Pointer, wheel: Int, horizontal: Bool) {
+        // AppleVNCServer ignores positioning on wheel pulses and treats
+        // buttons 6/7 as ordinary pointer input, not horizontal scrolling.
+        let base = target.bytes
+        let scrolling = wheel != 0 || horizontal
+        var bytes = scrolling && target == lastPointer ? [] : base
+        if wheel != 0 {
+            let count = abs(max(-24, min(24, wheel)))
+            var pressed = base
+            pressed[1] |= wheel < 0 ? 8 : 16
+            bytes.reserveCapacity(bytes.count + count * 12)
+            for _ in 0..<count {
+                bytes += pressed
+                bytes += base
+            }
+        }
+        guard !bytes.isEmpty else { return }
+        send(bytes)
+        lastPointer = target
     }
 
     private func release() {
         for k in Array(keys) { key(k, down: false) }
-        if buttons != 0 { buttons = 0; point(0) }
+        if let p = lastPointer, p.buttons != 0 { send(Pointer(x: p.x, y: p.y, buttons: 0).bytes) }
+        lastPointer = nil
         cancelPaste()
     }
 
@@ -1284,24 +1311,13 @@ private final class Screen {
             case "pointer":
                 let x = input["x"] as? Double ?? 0, y = input["y"] as? Double ?? 0
                 let view = layout.viewport(activeID)
-                mouseX = view.x + Int((min(1, max(0,x)) * Double(view.w - 1)).rounded())
-                mouseY = view.y + Int((min(1, max(0,y)) * Double(view.h - 1)).rounded())
-                buttons = (input["buttons"] as? Int ?? 0) & 7
-                let wheelY = input["wheel"] as? Int ?? 0
-                let wheelX = input["wheelX"] as? Int ?? 0
-                if wheelY != 0 || wheelX != 0 {
-                    let ySteps = min(abs(wheelY), 24)
-                    let xSteps = min(abs(wheelX), 24)
-                    let yMask = buttons | (wheelY < 0 ? 8 : 16)
-                    let xMask = buttons | (wheelX < 0 ? 32 : 64)
-                    // Move the cursor first: AppleVNCServer skips cursor positioning
-                    // on wheel pulses and dispatches vertical/horizontal bits exclusively.
-                    point(buttons)
-                    for _ in 0..<ySteps { point(yMask); point(buttons) }
-                    for _ in 0..<xSteps { point(xMask); point(buttons) }
-                } else {
-                    point(buttons)
-                }
+                let target = Pointer(
+                    x: view.x + Int((min(1, max(0,x)) * Double(view.w - 1)).rounded()),
+                    y: view.y + Int((min(1, max(0,y)) * Double(view.h - 1)).rounded()),
+                    buttons: (input["buttons"] as? Int ?? 0) & 7
+                )
+                point(target, wheel: input["wheel"] as? Int ?? 0,
+                      horizontal: (input["wheelX"] as? Int ?? 0) != 0)
             case "key":
                 guard let symbol = input["keysym"] as? Int else { ack(serial, false); return }
                 let down = input["down"] as? Bool == true

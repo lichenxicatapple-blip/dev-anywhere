@@ -7,7 +7,7 @@ import {
   type RefObject,
 } from "react";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
-import { desktopModifiers } from "@/services/remote-desktop-input";
+import { desktopModifiers, type WheelSample } from "@/services/remote-desktop-input";
 import type { DesktopShortcutAction } from "./remote-desktop-toolbar";
 import type { RemoteDesktopStageHandle } from "./remote-desktop-stage";
 
@@ -72,16 +72,12 @@ export function useDesktopSurface(
     canvasRef.current?.setAttribute("aria-label", proxyName + " 远程桌面画面");
   }, [client, proxyName]);
   const pointer = useCallback(
-    (x: number, y: number, buttons: number, wheel?: number, wheelX?: number) => {
-      if (canControl)
-        void client.send({
-          kind: "pointer",
-          x: unit(x),
-          y: unit(y),
-          buttons,
-          ...(wheel ? { wheel } : {}),
-          ...(wheelX ? { wheelX } : {}),
-        });
+    (x: number, y: number, buttons: number, wheel?: WheelSample) => {
+      if (!canControl) return;
+      const point = { x: unit(x), y: unit(y), buttons };
+      void client.send(
+        wheel ? { kind: "wheel", ...point, ...wheel } : { kind: "pointer", ...point },
+      );
     },
     [client, canControl],
   );

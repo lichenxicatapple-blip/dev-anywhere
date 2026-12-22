@@ -10,7 +10,6 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
-import { DesktopWheelAccumulator } from "@/services/remote-desktop-input";
 import { focusDesktopKeyboard, RemoteDesktopKeyboard } from "./remote-desktop-keyboard";
 import { useDesktopSurface } from "./use-desktop-surface";
 import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
@@ -145,31 +144,27 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas || !canControl) return;
-      const acc = new DesktopWheelAccumulator();
       const wheel = (event: WheelEvent) => {
         event.preventDefault();
-        const { wheel: dy, wheelX: dx } = acc.consume(
-          event.deltaX,
-          event.deltaY,
-          event.deltaMode,
-          performance.now(),
-        );
-        if (!dy && !dx) return;
+        // Some browsers choose delta units on first access to deltaMode.
+        const { deltaMode: mode, deltaX: dx, deltaY: dy } = event;
+        if (!dx && !dy) return;
+        const modifiers =
+          Number(event.shiftKey) |
+          (Number(event.ctrlKey) << 1) |
+          (Number(event.altKey) << 2) |
+          (Number(event.metaKey) << 3);
         const r = canvas.getBoundingClientRect();
         if (r.width && r.height)
           pointer(
             (event.clientX - r.left) / r.width,
             (event.clientY - r.top) / r.height,
             rfbButtons(event.buttons),
-            dy,
-            dx,
+            { dx, dy, mode, modifiers },
           );
       };
       canvas.addEventListener("wheel", wheel, { passive: false });
-      return () => {
-        acc.reset();
-        canvas.removeEventListener("wheel", wheel);
-      };
+      return () => canvas.removeEventListener("wheel", wheel);
     }, [canControl, pointer, canvasRef]);
 
     return (

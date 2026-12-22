@@ -816,6 +816,16 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     socket.write(Buffer.concat([rect(1280, 480), both]));
     await expectPixels(41, 82);
     assert.deepEqual(await read(10), updateRequest(0, 0, 1280, 480, true));
+    // Same physical RFB coordinates as on the old screen. Selection invalidates
+    // the last position, even when no button was down during the transition.
+    command({
+      type: "input",
+      edge: 2,
+      serial: 16,
+      input: { kind: "pointer", x: 639 / 1279, y: 1, buttons: 0, wheel: 1 },
+    });
+    assert((await record("ack")).header.ok);
+    assert.deepEqual(await read(18), wirePointers(639, 479, [0, 16, 0]));
     pointer(2, 1, 1);
     assert((await record("ack")).header.ok);
     assert.deepEqual(await read(6), Buffer.concat([Buffer.from([5, 0]), dimensions(1279, 479)]));
@@ -935,6 +945,42 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("configuration")).header.generation, 3);
     const frame = (await record("frame")).header;
     assert(frame.keyframe && frame.generation === 3);
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+  function wirePointers(x, y, masks) {
+    return Buffer.concat(
+      masks.map((mask) => Buffer.concat([Buffer.from([5, mask]), dimensions(x, y)])),
+    );
+  }
+  it("batches vertical wheel pairs once and never emits horizontal button bits to Apple", async (t) => {
+    const { command, record, read, child, exit } = await startDesktopV2(t, ["--trace-pointer"]);
+    let serial = 0;
+    async function input(input, masks, x = 320, y = 240) {
+      command({ type: "input", edge: 0, serial: ++serial, input });
+      if (masks.length) {
+        const expected = wirePointers(x, y, masks);
+        assert.equal((await record("fixturePointerWrite")).header.length, expected.length);
+        assert.deepEqual(await read(expected.length), expected);
+      }
+      const { header } = await record("ack");
+      assert.equal(header.serial, serial);
+      assert.equal(header.ok, true);
+    }
+    const center = { kind: "pointer", x: 0.5, y: 0.5, buttons: 0 };
+    await input({ ...center, wheel: 3, wheelX: -2 }, [0, 16, 0, 16, 0, 16, 0]);
+    await input({ ...center, wheel: -2, wheelX: 2 }, [8, 0, 8, 0]);
+    await input({ ...center, wheelX: 24 }, []);
+    await input({ ...center, wheelX: -24 }, []);
+    await input({ ...center, buttons: 1, wheel: 1 }, [1, 17, 1]);
+    await input({ ...center, buttons: 1, wheel: -1 }, [9, 1]);
+    await input({ kind: "release" }, [0]);
+    await input({ ...center, wheel: 1 }, [0, 16, 0]);
+    await input({ kind: "release" }, []);
+    await input({ ...center, wheel: -1 }, [0, 8, 0]);
+    await input({ ...center, x: 1, wheel: 1 }, [0, 16, 0], 639);
+    await input(center, [0]);
+    await input({ ...center, wheel: 24 }, Array.from({ length: 24 }, () => [16, 0]).flat());
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   });
@@ -1501,16 +1547,11 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await input({ kind: "release" });
     assert.equal((await read(8))[1], 0);
     assert.equal((await read(6))[1], 0);
-    // Multi-step vertical and horizontal scrolls position the cursor first and
-    // emit separate vertical (buttons 4/5) and horizontal (buttons 6/7) pulses.
+    // The first wheel positions the cursor. Reversing in place only needs the pulses.
     await input({ kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 3, wheelX: -2 });
-    const wheelBytes = await read(6 * (1 + 3 * 2 + 2 * 2));
-    const wheelMasks = Array.from({ length: 11 }, (_, i) => wheelBytes[i * 6 + 1]);
-    assert.deepEqual(wheelMasks, [0, 16, 0, 16, 0, 16, 0, 32, 0, 32, 0]);
+    assert.deepEqual(await read(42), wirePointers(240, 320, [0, 16, 0, 16, 0, 16, 0]));
     await input({ kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: -2, wheelX: 2 });
-    const revBytes = await read(6 * (1 + 2 * 2 + 2 * 2));
-    const revMasks = Array.from({ length: 9 }, (_, i) => revBytes[i * 6 + 1]);
-    assert.deepEqual(revMasks, [0, 8, 0, 8, 0, 64, 0, 64, 0]);
+    assert.deepEqual(await read(24), wirePointers(240, 320, [8, 0, 8, 0]));
 
     // No local paste is inferred from an unsolicited server clipboard update.
     const clipboardHeader = Buffer.from([3, 0, 0, 0]);

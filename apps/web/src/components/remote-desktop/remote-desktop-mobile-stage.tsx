@@ -291,7 +291,6 @@ export const RemoteDesktopMobileStage = forwardRef<
     pinchStartMidY: number;
     pinchLastMidX: number;
     pinchLastMidY: number;
-    scrollAccum: number;
   }>({
     mode: "none",
     twoFingerKind: "undecided",
@@ -312,7 +311,6 @@ export const RemoteDesktopMobileStage = forwardRef<
     pinchStartMidY: 0,
     pinchLastMidX: 0,
     pinchLastMidY: 0,
-    scrollAccum: 0,
   });
 
   function clearVpLongPress() {
@@ -379,7 +377,6 @@ export const RemoteDesktopMobileStage = forwardRef<
       g.pinchLastMidY = (t0.clientY + t1.clientY) / 2;
       g.pinchStartMidX = g.pinchLastMidX;
       g.pinchStartMidY = g.pinchLastMidY;
-      g.scrollAccum = 0;
       g.moved = false;
       return;
     }
@@ -425,7 +422,8 @@ export const RemoteDesktopMobileStage = forwardRef<
       g.pinchLastMidX = midX;
       g.pinchLastMidY = midY;
 
-      if (g.twoFingerKind === "undecided") {
+      const deciding = g.twoFingerKind === "undecided";
+      if (deciding) {
         const movedSinceStart = Math.hypot(midX - g.pinchStartMidX, midY - g.pinchStartMidY);
         if (Math.abs(scaleRatio - 1) > 0.08) {
           g.twoFingerKind = "pinch";
@@ -444,12 +442,12 @@ export const RemoteDesktopMobileStage = forwardRef<
           ty: transformRef.current.ty + dy,
         });
       } else if (g.twoFingerKind === "scroll") {
-        g.scrollAccum += dy;
-        const steps = Math.trunc(g.scrollAccum / 24);
-        if (steps !== 0) {
-          g.scrollAccum -= steps * 24;
-          pointer(cursorRef.current.x, cursorRef.current.y, 0, Math.max(-24, Math.min(24, steps)));
-        }
+        // Count the whole displacement that qualified this gesture as a scroll.
+        pointer(cursorRef.current.x, cursorRef.current.y, 0, {
+          dx: 0,
+          dy: deciding ? midY - g.pinchStartMidY : dy,
+          start: deciding,
+        });
       }
       return;
     }

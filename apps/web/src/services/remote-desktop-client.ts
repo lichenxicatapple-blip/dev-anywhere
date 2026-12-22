@@ -20,7 +20,11 @@ import {
 } from "@/stores/remote-desktop-store";
 import { OrderedInputRoute } from "./device-preview-input-route";
 import { readStorageValue, writeStorageValue, STORAGE_KEYS } from "@/lib/storage-keys";
-import { DesktopInputQueue, desktopModifiers } from "./remote-desktop-input";
+import {
+  DesktopInputQueue,
+  desktopModifiers,
+  type DesktopInputIntent,
+} from "./remote-desktop-input";
 import { DesktopClipboard } from "./remote-desktop-clipboard";
 import { RemoteDesktopStream } from "./remote-desktop-stream";
 import { samePreviewScope, type PreviewScope } from "./preview-scope";
@@ -660,7 +664,7 @@ export class RemoteDesktopClient {
   release() {
     if (this.lease?.controller && this.visible) void this.send({ kind: "release" });
   }
-  async send(input: RemoteDesktopInput): Promise<boolean> {
+  async send(input: DesktopInputIntent): Promise<boolean> {
     const v = this.lease;
     if (!this.visible || !v?.controller || this.session?.status !== "streaming") return false;
     if (
@@ -670,7 +674,7 @@ export class RemoteDesktopClient {
     )
       return false;
     v.queue ??= new DesktopInputQueue(
-      (intent, reliable) => this.dispatch(v, intent, reliable),
+      (intent, reliable, canRelay) => this.dispatch(v, intent, reliable, canRelay),
       (code) => this.inputFailure(v, code),
       (v.desktopVersion ?? 1) >= 4,
     );
@@ -680,7 +684,12 @@ export class RemoteDesktopClient {
     }
     return v.queue.send(input);
   }
-  private async dispatch(v: Lease, input: RemoteDesktopInput, reliable: boolean) {
+  private async dispatch(
+    v: Lease,
+    input: RemoteDesktopInput,
+    reliable: boolean,
+    canRelay?: () => boolean,
+  ) {
     const { grantEpoch, leaseId } = v;
     const event = {
       grantEpoch,
@@ -704,6 +713,7 @@ export class RemoteDesktopClient {
         };
       },
       reliable,
+      canRelay,
     );
     return ack.success ? undefined : (ack.code ?? "input_failed");
   }
