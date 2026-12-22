@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { it, describe, expect, beforeEach, afterEach, vi } from "vitest";
 import type { RemoteDesktopAction, RemoteDesktopResult } from "@dev-anywhere/shared";
@@ -7,14 +7,16 @@ import { useAppStore } from "@/stores/app-store";
 import { useRemoteDesktopStore } from "@/stores/remote-desktop-store";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { RemoteDesktopBinding } from "@/components/remote-desktop/remote-desktop-binding";
+import { RemoteDesktopSection } from "@/components/remote-desktop/remote-desktop-row";
 import { RemoteDesktopPage } from "./remote-desktop";
 
-const { commands, request, handlers, flags, paint, stop, warn } = vi.hoisted(() => ({
+const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = vi.hoisted(() => ({
   commands: [] as RemoteDesktopAction[],
   handlers: new Set<(message: InboundMessage) => void>(),
   request: vi.fn<(action: RemoteDesktopAction) => Promise<RemoteDesktopResult>>(),
-  flags: { mobile: false, utf8: true, resumable: false },
-  paint: vi.fn<() => void>(),
+  flags: { mobile: false, landscape: false, utf8: true, resumable: false },
+  paint: vi.fn<(source?: "p2p" | "relay") => void>(),
+  reconnecting: vi.fn<() => void>(),
   stop: vi.fn(),
   warn: vi.fn(),
 }));
@@ -33,8 +35,12 @@ vi.mock("@/hooks/use-relay-setup", () => ({
 vi.mock("@/components/toast", () => ({ toast: { error: warn, success: vi.fn(), info: vi.fn() } }));
 vi.mock("@/services/remote-desktop-stream", () => ({
   RemoteDesktopStream: class {
-    constructor(options: { paint: (path: string, w: number, h: number) => void }) {
-      paint.mockImplementation(() => options.paint("p2p", 1280, 800));
+    constructor(options: {
+      paint: (path: string, w: number, h: number) => void;
+      reconnecting: () => void;
+    }) {
+      paint.mockImplementation((source = "p2p") => options.paint(source, 1280, 800));
+      reconnecting.mockImplementation(options.reconnecting);
     }
     start() {}
     close() {
@@ -43,7 +49,10 @@ vi.mock("@/services/remote-desktop-stream", () => ({
   },
 }));
 vi.mock("@/hooks/use-media-query", () => ({
-  useMediaQuery: (query: string) => !flags.mobile && query === "(min-width: 768px)",
+  useMediaQuery: (query: string) =>
+    query.includes("orientation: landscape")
+      ? flags.landscape
+      : !flags.mobile && query === "(min-width: 768px)",
 }));
 const scope = { proxyId: "mac", bindingId: "bound" };
 const grant = {
@@ -54,11 +63,12 @@ const grant = {
   utf8: true,
   resumable: false,
 } as const;
-function page() {
+function page(sidebar = false) {
   return render(
     <MemoryRouter initialEntries={["/remote-desktop?state=p2p"]}>
       <TooltipProvider>
         <RemoteDesktopBinding scope={scope}>
+          {sidebar ? <RemoteDesktopSection /> : null}
           <RemoteDesktopPage />
         </RemoteDesktopBinding>
       </TooltipProvider>
@@ -68,7 +78,7 @@ function page() {
 const slot = (name: string) =>
   document.querySelector<HTMLElement>(`[data-slot="remote-desktop-${name}"]`)!;
 const inputs = () => commands.flatMap((action) => (action.kind === "input" ? [action.input] : []));
-async function submitLogin() {
+async function waitForPicture() {
   const password = await screen.findByPlaceholderText<HTMLInputElement>("输入登录密码");
   await waitFor(() => expect(password.disabled).toBe(false));
   expect(screen.getByPlaceholderText<HTMLInputElement>("macOS 账户名").value).toBe("testuser");
@@ -79,6 +89,9 @@ async function submitLogin() {
   await waitFor(() => expect(slot("canvas")).toBeTruthy());
   expect(slot("page").dataset.status).toBe("reconnecting");
   expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("sample-secret");
+}
+async function submitLogin() {
+  await waitForPicture();
   act(() => paint());
   expect(slot("page").dataset.status).toBe("streaming");
 }
@@ -102,6 +115,7 @@ function compose(target: HTMLElement, text: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   flags.mobile = false;
+  flags.landscape = false;
   flags.utf8 = true;
   flags.resumable = false;
   commands.length = 0;
@@ -120,6 +134,105 @@ afterEach(() => {
   expect(handlers.size).toBe(0);
 });
 describe("remote desktop page", () => {
+  it.each([false, true])(
+    "offers only cancel while waiting for the first picture (mobile=%s)",
+    async (mobile) => {
+      flags.mobile = mobile;
+      page(true);
+      await waitForPicture();
+      const overlay = within(slot("reconnecting-overlay"));
+      expect(overlay.getByRole("status").textContent).toBe("正在连接远程桌面");
+      expect(overlay.getAllByRole("button").map((button) => button.textContent)).toEqual(["取消"]);
+      expect(slot("row-select")).toHaveTextContent("连接中");
+      expect(slot("disconnect")).toBeNull();
+      expect(slot("mobile-more-trigger")).toBeNull();
+      fireEvent.click(overlay.getByRole("button", { name: "取消" }));
+      expect(commands.at(-1)).toEqual({ kind: "disconnect", leaseId: "one" });
+      expect(stop).toHaveBeenCalledOnce();
+      expect(slot("canvas")).toBeNull();
+    },
+  );
+
+  it.each([false, true])(
+    "shows the retry count and keeps the last canvas during reconnect (mobile=%s)",
+    async (mobile) => {
+      flags.mobile = mobile;
+      await login();
+      const canvas = slot("canvas");
+      act(() => reconnecting());
+      act(() => reconnecting());
+      const overlay = within(slot("reconnecting-overlay"));
+      expect(overlay.getByText("正在重新连接")).toBeTruthy();
+      expect(overlay.getByText("第 2 次尝试")).toBeTruthy();
+      expect(overlay.getByRole("button", { name: "断开" })).toBeTruthy();
+      fireEvent.click(overlay.getByRole("button", { name: "立即重试" }));
+      expect(stop).toHaveBeenCalledOnce();
+      act(() => paint("relay"));
+      expect(slot("canvas")).toBe(canvas);
+      expect(slot("reconnecting-overlay")).toBeNull();
+    },
+  );
+
+  it("keeps the header, sidebar and fullscreen toolbar free of transport details across routes", async () => {
+    page(true);
+    await submitLogin();
+    for (const source of ["p2p", "relay"] as const) {
+      act(() => paint(source));
+      expect(slot("row-select").textContent).toBe("Mac屏幕共享已连接");
+      expect(slot("transport-pill")).toBeNull();
+      expect(within(slot("header")).getByText("Mac")).toBeTruthy();
+      expect(slot("header").textContent).not.toMatch(/直连|中继|Mbps|fps| ms|·/u);
+    }
+    fireEvent.click(slot("fullscreen-trigger"));
+    const bar = slot("fullscreen-bar");
+    expect(bar.firstElementChild).toBe(slot("shortcuts-trigger"));
+    expect(bar.textContent).not.toMatch(/直连|中继|Mbps|fps| ms|·/u);
+    fireEvent.click(slot("exit-fullscreen"));
+    fireEvent.click(slot("quality-select"));
+    const options = await screen.findAllByRole("option");
+    expect(options.map((o) => o.textContent)).toEqual([
+      "自动随网络调节",
+      "高清画面更清晰",
+      "流畅更省流量",
+    ]);
+  });
+
+  it("switches mobile quality in one row and preserves the guide and disconnect controls", async () => {
+    flags.mobile = true;
+    await login();
+    fireEvent.click(slot("mobile-more-trigger"));
+    const sheet = slot("mobile-more-sheet");
+    expect(sheet.textContent).not.toMatch(/直连|中继|Mbps|fps| ms|·|触控手势/u);
+    const quality = slot("mobile-quality");
+    expect(quality).toHaveClass("grid-cols-3");
+    const choices = within(quality).getAllByRole("button");
+    expect(choices.map((b) => b.textContent)).toEqual(["自动", "高清", "流畅"]);
+    expect(choices[0]).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(within(quality).getByRole("button", { name: "流畅" }));
+    expect(commands.at(-1)).toEqual({ kind: "quality", leaseId: "one", quality: "smooth" });
+    await waitFor(() => expect(slot("mobile-more-sheet")).toBeNull());
+    fireEvent.click(slot("mobile-more-trigger"));
+    expect(within(slot("mobile-quality")).getByRole("button", { pressed: true })).toHaveTextContent(
+      "流畅",
+    );
+    fireEvent.click(slot("open-gesture-guide"));
+    expect(slot("gesture-guide")).toBeTruthy();
+    fireEvent.click(slot("guide-back"));
+    fireEvent.click(slot("mobile-disconnect"));
+    expect(commands.at(-1)).toEqual({ kind: "disconnect", leaseId: "one" });
+  });
+
+  it("offers the same compact controls from the landscape icon", async () => {
+    flags.landscape = true;
+    await login();
+    const trigger = slot("landscape-fab");
+    expect(trigger.children).toHaveLength(1);
+    expect(trigger.firstElementChild?.tagName).toBe("svg");
+    fireEvent.click(trigger);
+    fireEvent.click(within(slot("landscape-controls")).getByRole("button", { name: "更多" }));
+    expect(within(slot("mobile-quality")).getAllByRole("button")).toHaveLength(3);
+  });
+
   it("uses the real setup response, rechecks and never activates a query preset", async () => {
     request.mockResolvedValueOnce({ kind: "probe", state: "missing_tools", username: "dev" });
     page();

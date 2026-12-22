@@ -22,8 +22,16 @@ private func emit(_ metadata: [String: Any], _ data: Data = Data()) {
     } catch { _exit(0) }
 }
 
-private func fail(_ reason: String) -> Never {
-    emit(["type": "error", "code": reason])
+private enum EncoderStage: String {
+    case create, checked, encode, packetize
+    case idrTimeout = "idr_timeout"
+}
+
+private func fail(_ reason: String, stage: EncoderStage? = nil, osStatus: OSStatus? = nil) -> Never {
+    var header: [String: Any] = ["type": "error", "code": reason]
+    if let stage { header["stage"] = stage.rawValue }
+    if let osStatus { header["osStatus"] = osStatus }
+    emit(header)
     _exit(1)
 }
 
@@ -50,8 +58,8 @@ private func readData(_ fd: Int32, _ size: Int) -> Data {
     if size > 0 { data.withUnsafeMutableBytes { readExact(fd, $0.baseAddress!, size) } }
     return data
 }
-private func checked(_ status: OSStatus) {
-    if status != noErr { fail("encoder_unavailable") }
+private func checked(_ status: OSStatus, stage: EncoderStage = .checked) {
+    if status != noErr { fail("encoder_unavailable", stage: stage, osStatus: status) }
 }
 
 private func consoleState() -> (uuid: String, locked: Bool)? {
@@ -80,32 +88,61 @@ private func buffer(_ width: Int, _ height: Int, _ type: OSType) -> CVPixelBuffe
     var image: CVPixelBuffer?
     let options = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
     checked(CVPixelBufferCreate(nil, width, height, type, options, &image))
-    guard let image else { fail("encoder_unavailable") }
+    guard let image else { fail("encoder_unavailable", stage: .create) }
     return image
 }
 
+private enum EncodeResult: Equatable {
+    case emitted, dropped, failed(OSStatus)
+}
+
+private struct EncoderRecovery {
+    private(set) var needsIDR = true
+    private var failures = 0
+    private var droppedIDRSince: Double?
+
+    mutating func record(_ result: EncodeResult, requestedIDR: Bool, at time: Double) {
+        // Preserve an outstanding request, but never turn a missed P frame
+        // into a costly forced IDR while rate control is already saturated.
+        needsIDR = requestedIDR && result != .emitted
+        switch result {
+        case .emitted:
+            failures = 0
+            droppedIDRSince = nil
+        case .dropped:
+            failures = 0
+            guard requestedIDR else { return }
+            let since = droppedIDRSince ?? time
+            droppedIDRSince = since
+            if time - since >= 5 {
+                fail("encoder_unavailable", stage: .idrTimeout, osStatus: noErr)
+            }
+        case .failed(let status):
+            failures += 1
+            if failures >= 3 { fail("encoder_unavailable", stage: .encode, osStatus: status) }
+        }
+    }
+}
+
 private final class Encoder {
+    private static let frameRate = 60
     private let session: VTCompressionSession
     private let transfer: VTPixelTransferSession
     private let image: CVPixelBuffer
     let generation: Int
-    private let profile: Bool
     private let hardware: Bool
     private let width: Int
     private let height: Int
     private var last = 0.0
-    private var idr = false
-    private var failures = 0
     private var pts: Int64 = 0
-    private var needsIDR = true
-    var interval: Double { 1 / (profile ? 60.0 : 45.0) }
+    private var recovery = EncoderRecovery()
+    var interval: Double { 1 / Double(Self.frameRate) }
 
     init(_ w: Int, _ h: Int, hd: Bool, generation: Int = 0, smoke: Bool = false) {
         self.generation = generation
         let ratio = min(1, min((hd ? 1920.0 : 1280.0) / Double(max(w,h)), (hd ? 1080.0 : 720.0) / Double(min(w,h))))
         width = max(2, Int(Double(w) * ratio) & ~1)
         height = max(2, Int(Double(h) * ratio) & ~1)
-        profile = hd
         image = buffer(width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         var converter: VTPixelTransferSession?
         checked(VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &converter))
@@ -125,8 +162,8 @@ private final class Encoder {
         }
         // A virtual CI runner may have no hardware. Never silently use software in production.
         let status = create(width, height, settings as CFDictionary)
-        if status != noErr && smoke { checked(create(width, height, nil)) }
-        else { checked(status) }
+        if status != noErr && smoke { checked(create(width, height, nil), stage: .create) }
+        else { checked(status, stage: .create) }
         session = encoder!
 
         func set(_ key: CFString, _ value: CFTypeRef) {
@@ -135,8 +172,10 @@ private final class Encoder {
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: hd ? 3_500_000 : 1_500_000))
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: hd ? 60 : 45))
-        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: hd ? 120 : 90))
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: Self.frameRate))
+        // Route changes and slow receivers explicitly request fresh keyframes.
+        // Keep a finite GOP for MSE eviction without a burst every two seconds.
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Self.frameRate * 10))
         checked(VTCompressionSessionPrepareToEncodeFrames(encoder!))
         // Apple's low-latency RTVC encoder can return kVTPropertyNotSupportedErr
         // for UsingHardwareAcceleratedVideoEncoder. Check the selected encoder ID too.
@@ -154,38 +193,72 @@ private final class Encoder {
         hardware = (property(kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder) as? Bool)
             ?? (descriptor?[kVTVideoEncoderList_IsHardwareAccelerated as String] as? Bool)
             ?? (status == noErr)
-        if !hardware && !smoke { fail("encoder_unavailable") }
+        if !hardware && !smoke { fail("encoder_unavailable", stage: .create) }
         emit(["type": "size", "generation": generation, "width": width, "height": height, "sourceWidth": w, "sourceHeight": h, "hardware": hardware])
+#if RFB_SOCKETPAIR_TEST
+        if CommandLine.arguments.contains("--trace-encoder") {
+            emit([
+                "type": "settings", "interval": interval,
+                "fps": property(kVTCompressionPropertyKey_ExpectedFrameRate) as? NSNumber ?? -1,
+                "gop": property(kVTCompressionPropertyKey_MaxKeyFrameInterval) as? NSNumber ?? -1,
+                "bitrate": property(kVTCompressionPropertyKey_AverageBitRate) as? NSNumber ?? -1
+            ])
+        }
+#endif
     }
 
-    func encode(_ source: CVPixelBuffer, force: Bool) -> Bool {
+    func encode(_ source: CVPixelBuffer, force: Bool) -> EncodeResult {
         checked(VTPixelTransferSessionTransferImage(transfer, from: source, to: image))
         let start = now()
         let duration = last == 0 ? Int(interval * 1000) : max(1, min(66, Int(((start-last)*1000).rounded())))
         last = start
         pts += Int64(duration)
-        let requestIDR = force || needsIDR
-        let options = [kVTEncodeFrameOptionKey_ForceKeyFrame: requestIDR] as CFDictionary
-        idr = false
-        var delivered = false
-        checked(VTCompressionSessionEncodeFrame(session, imageBuffer: image,
-            presentationTimeStamp: CMTime(value: pts, timescale: 1000),
-            duration: CMTime(value: Int64(duration), timescale: 1000),
-            frameProperties: options, infoFlagsOut: nil) { [self] status, _, sample in
-                guard status == noErr, let sample else { return }
-                idr = packet(sample, duration: duration, needIDR: requestIDR)
-                delivered = true
-            })
-        checked(VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid))
-        needsIDR = !delivered || (requestIDR && !idr)
-        failures = needsIDR ? failures + 1 : 0
-        if failures >= 3 { fail("encoder_unavailable") }
-        return !needsIDR
+        let requestIDR = force || recovery.needsIDR
+        let result = compress(duration: duration, requestIDR: requestIDR)
+        recovery.record(result, requestedIDR: requestIDR, at: start)
+#if RFB_SOCKETPAIR_TEST
+        if CommandLine.arguments.contains("--trace-encoder") {
+            emit(["type": "attempt", "requestedIDR": requestIDR, "dropped": result == .dropped])
+        }
+#endif
+        return result
     }
 
-    private func packet(_ sample: CMSampleBuffer, duration: Int, needIDR: Bool) -> Bool {
+    // One callback per submission. CompleteFrames drains it before the caller
+    // reads the result or reuses the pixel buffer.
+    private final class Output {
+        var status: OSStatus = noErr
+        var dropped = false
+        var sample: CMSampleBuffer?
+    }
+
+    private func compress(duration: Int, requestIDR: Bool) -> EncodeResult {
+        let options = [kVTEncodeFrameOptionKey_ForceKeyFrame: requestIDR] as CFDictionary
+        let output = Output()
+        var flags: VTEncodeInfoFlags = []
+        let submitted = VTCompressionSessionEncodeFrame(session, imageBuffer: image,
+            presentationTimeStamp: CMTime(value: pts, timescale: 1000),
+            duration: CMTime(value: Int64(duration), timescale: 1000),
+            frameProperties: options, infoFlagsOut: &flags) { status, info, sample in
+                output.status = status
+                output.dropped = info.contains(.frameDropped)
+                output.sample = sample
+            }
+        guard submitted == noErr else { return .failed(submitted) }
+        let completed = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        guard completed == noErr else { return .failed(completed) }
+        guard output.status == noErr else { return .failed(output.status) }
+        if output.dropped || flags.contains(.frameDropped) { return .dropped }
+        guard let sample = output.sample, emitPacket(sample, duration: duration, needIDR: requestIDR)
+        else { return .failed(noErr) }
+        return .emitted
+    }
+
+    private func emitPacket(_ sample: CMSampleBuffer, duration: Int, needIDR: Bool) -> Bool {
+        // Once VT has emitted a sample, future frames may reference it. Never
+        // skip malformed output and carry on with a broken reference chain.
         guard let format = CMSampleBufferGetFormatDescription(sample),
-              let block = CMSampleBufferGetDataBuffer(sample) else { fail("encoder_unavailable") }
+              let block = CMSampleBufferGetDataBuffer(sample) else { fail("protocol", stage: .packetize) }
         var sets = 0
         var prefix: Int32 = 0
         checked(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0,
@@ -212,6 +285,7 @@ private final class Encoder {
             }
             index += n
         }
+        guard !frame.isEmpty else { fail("protocol", stage: .packetize) }
         if needIDR && !key { return false }
         if key {
             var config = Data()
@@ -227,7 +301,7 @@ private final class Encoder {
             emit(["type": "configuration", "generation": generation], config)
         }
         emit(["type": "frame", "generation": generation, "keyframe": key, "durationMs": duration], frame)
-        return key
+        return true
     }
 
     deinit {
@@ -577,9 +651,11 @@ private final class Screen {
                     if needFull { needFull = false; hasSurface = false; dirty = false; nextFrame = time }
                 }
                 if (dirty || force) && time >= nextFrame && hasSurface {
-                    let delivered = encoder!.encode(surface, force: force)
-                    force = !delivered
-                    dirty = !delivered
+                    let result = encoder!.encode(surface, force: force)
+                    // Encoder retains any outstanding IDR request. Retry the latest
+                    // surface even if this was the last change before a static screen.
+                    force = false
+                    dirty = result != .emitted
                     // Pace against the previous deadline, not the late poll wake.
                     // Reset after an idle period instead of sending catch-up bursts.
                     let step = encoder!.interval
@@ -616,13 +692,32 @@ private final class Screen {
 
 signal(SIGPIPE, SIG_IGN)
 private let mode = CommandLine.arguments.dropFirst().first
+#if RFB_SOCKETPAIR_TEST
+// Deterministic policy checks also run on CI hosts without a hardware encoder.
+if mode == "--test-recovery" {
+    var recovery = EncoderRecovery()
+    for (second, step) in CommandLine.arguments.dropFirst(2).enumerated() {
+        let requestIDR = recovery.needsIDR || step == "resync"
+        let result: EncodeResult = step == "frame" ? .emitted : step == "error" ? .failed(kVTInvalidSessionErr) : .dropped
+        recovery.record(result, requestedIDR: requestIDR, at: Double(second))
+        emit(["type": "recovery", "needsIDR": recovery.needsIDR])
+    }
+    _exit(0)
+}
+#endif
 if mode == "--smoke" || mode == "--hardware-smoke" {
     let image = buffer(1280, 800, kCVPixelFormatType_32BGRA)
     checked(CVPixelBufferLockBaseAddress(image, []))
     memset(CVPixelBufferGetBaseAddress(image), 128, CVPixelBufferGetBytesPerRow(image)*800)
     checked(CVPixelBufferUnlockBaseAddress(image, []))
     let enc = Encoder(1280, 800, hd: true, smoke: mode == "--smoke")
-    guard enc.encode(image, force: true), enc.encode(image, force: false), enc.encode(image, force: true) else { fail("encoder_unavailable") }
+    for force in [true, false, true] {
+        let deadline = now() + 5
+        while enc.encode(image, force: force) != .emitted {
+            if now() >= deadline { fail("encoder_unavailable", stage: .encode) }
+            Thread.sleep(forTimeInterval: enc.interval)
+        }
+    }
     emit(["type": "complete"])
 } else if mode == "--probe" {
     Screen().authenticate(probe: true)

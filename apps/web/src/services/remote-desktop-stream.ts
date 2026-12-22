@@ -27,9 +27,7 @@ interface StreamOptions {
   canvas: HTMLCanvasElement;
   request: (action: RemoteDesktopAction, signal?: AbortSignal) => Promise<RemoteDesktopResult>;
   input: (channel: RTCDataChannel) => void;
-  rtt: (ms: number) => void;
   paint: (transport: Source, width: number, height: number) => void;
-  telemetry: (fps: number, bitrateKbps: number) => void;
   failed: (code: RemoteDesktopErrorCode) => void;
   reconnecting: () => void;
 }
@@ -56,24 +54,9 @@ export class RemoteDesktopStream {
   private fallback?: ReturnType<typeof setTimeout>;
   private decoderTimer?: ReturnType<typeof setTimeout>;
   private resyncTimer?: ReturnType<typeof setTimeout>;
-  private telemetry?: ReturnType<typeof setInterval>;
-  private frames = 0;
-  private bytes = 0;
   constructor(private readonly options: StreamOptions) {}
   start() {
-    const { route, leaseId, input, rtt } = this.options;
-    let time = performance.now();
-    this.telemetry = setInterval(() => {
-      const now = performance.now(),
-        elapsed = Math.max(1, now - time);
-      this.options.telemetry(
-        Math.round((1000 * this.frames) / elapsed),
-        Math.round((8 * this.bytes) / elapsed),
-      );
-      this.bytes = 0;
-      this.frames = 0;
-      time = now;
-    }, 2000);
+    const { route, leaseId, input } = this.options;
     if (route.ready) this.fallback = setTimeout(() => this.openHttp(), 1500);
     else this.openHttp();
     watchDirectMedia(
@@ -81,7 +64,6 @@ export class RemoteDesktopStream {
       {
         leaseId,
         onInputChannel: input,
-        onRtt: rtt,
         onRoute: (id, active) => {
           if (active) this.peer = id;
           else if (id === this.peer) {
@@ -140,7 +122,6 @@ export class RemoteDesktopStream {
       }
       if (!config && packet.sequence !== this.high + 1) throw new Error("Incomplete desktop GOP");
       this.high = packet.sequence;
-      this.bytes += packet.data.length + (config?.data.length ?? 0);
       if (config) this.player?.feed(config);
       this.player?.feed(packet);
     }
@@ -163,7 +144,6 @@ export class RemoteDesktopStream {
       this.player = desktopPlayback(canvas, this.useWebCodecs, {
         paint: () => {
           if (!live()) return;
-          this.frames++;
           if (!this.painted) {
             this.painted = true;
             clearTimeout(this.decoderTimer);
@@ -275,7 +255,6 @@ export class RemoteDesktopStream {
     this.http?.abort();
     this.http = undefined;
     clearTimeout(this.fallback);
-    clearInterval(this.telemetry);
     this.resetPlayer();
     const { canvas } = this.options;
     canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);

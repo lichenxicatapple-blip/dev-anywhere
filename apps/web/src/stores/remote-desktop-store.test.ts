@@ -6,13 +6,11 @@ describe("remote desktop display state", () => {
   beforeEach(() => {
     useRemoteDesktopStore.setState({ byProxyId: {} });
   });
-  it("waits for the probe and never fabricates a user or live metrics", () => {
+  it("waits for the probe and keeps the selected input mode across visits", () => {
     state().open("a");
     expect(session()).toMatchObject({
       status: "connecting",
       username: "",
-      fps: 0,
-      bitrateKbps: 0,
       controlMode: "view_only",
       touchMode: "trackpad",
     });

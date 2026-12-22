@@ -59,9 +59,9 @@ export const QUALITY_OPTIONS: ReadonlyArray<{
   label: string;
   description: string;
 }> = [
-  { value: "auto", label: "自动", description: "按网络动态调节" },
-  { value: "hd", label: "高清", description: "1080p · 60 fps" },
-  { value: "smooth", label: "流畅", description: "720p · 45 fps" },
+  { value: "auto", label: "自动", description: "随网络调节" },
+  { value: "hd", label: "高清", description: "画面更清晰" },
+  { value: "smooth", label: "流畅", description: "更省流量" },
 ];
 
 interface RemoteDesktopToolbarProps {
@@ -93,31 +93,9 @@ export function RemoteDesktopHeader({
 }: RemoteDesktopToolbarProps) {
   const isLiveStage =
     session.status === "streaming" ||
-    session.status === "reconnecting" ||
+    (session.status === "reconnecting" && session.reconnectAttempt > 0) ||
     session.status === "error";
   const canControl = session.status === "streaming" && session.controlMode === "controlling";
-
-  const statusDotClass =
-    session.status === "streaming"
-      ? session.transport === "p2p"
-        ? "bg-[var(--color-status-success)]"
-        : "bg-[var(--color-status-working)]"
-      : session.status === "reconnecting"
-        ? "bg-[var(--color-status-warning)] animate-pulse"
-        : session.status === "error"
-          ? "bg-[var(--color-status-error)]"
-          : "bg-muted-foreground/60";
-
-  const transportText =
-    session.status === "streaming"
-      ? session.transport === "p2p"
-        ? "局域网直连"
-        : "Relay 中继"
-      : session.status === "reconnecting"
-        ? "正在重连"
-        : session.status === "error"
-          ? "连接已中断"
-          : null;
 
   return (
     <header
@@ -132,50 +110,8 @@ export function RemoteDesktopHeader({
       <Monitor className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
 
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
-          <p className="truncate text-sm font-medium leading-tight text-foreground">远程桌面</p>
-          {transportText ? (
-            <Tooltip delayDuration={300}>
-              <TooltipTrigger asChild>
-                <span
-                  className="hidden shrink-0 items-center gap-1.5 rounded-full border border-border/80 bg-muted/60 px-2 py-0.5 text-[11px] leading-4 text-muted-foreground sm:inline-flex"
-                  data-slot="remote-desktop-transport-pill"
-                >
-                  <span
-                    className={cn("size-1.5 rounded-full", statusDotClass)}
-                    aria-hidden="true"
-                  />
-                  <span className="text-foreground/85">{transportText}</span>
-                  {session.status === "streaming" ? (
-                    <span className="tabular-nums text-muted-foreground">{session.rttMs} ms</span>
-                  ) : null}
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="bottom" className="text-xs">
-                <span className="tabular-nums">
-                  H.264 硬编 · {session.resolution.width}×{session.resolution.height} ·{" "}
-                  {session.fps} fps · {(session.bitrateKbps / 1000).toFixed(1)} Mbps
-                </span>
-              </TooltipContent>
-            </Tooltip>
-          ) : null}
-        </div>
-        <p className="flex items-center gap-1.5 truncate text-xs leading-tight text-muted-foreground">
-          <span className="truncate">{proxyName}</span>
-          {session.status === "streaming" ? (
-            <>
-              <span className="inline-flex shrink-0 items-center gap-1 tabular-nums sm:hidden">
-                <span className={cn("size-1.5 rounded-full", statusDotClass)} aria-hidden="true" />
-                <span>{session.transport === "p2p" ? "直连" : "中继"}</span>
-                <span>{session.rttMs} ms</span>
-              </span>
-              <span className="hidden shrink-0 tabular-nums lg:inline">
-                · {session.resolution.height}p · {session.fps} fps
-                {session.controlMode === "view_only" ? " · 仅查看" : ""}
-              </span>
-            </>
-          ) : null}
-        </p>
+        <p className="truncate text-sm font-medium leading-tight text-foreground">远程桌面</p>
+        <p className="truncate text-xs leading-tight text-muted-foreground">{proxyName}</p>
       </div>
 
       {isLiveStage ? (
@@ -311,12 +247,6 @@ export function RemoteDesktopFullscreenBar({
   onDisconnect: () => void;
 }) {
   const canControl = session.status === "streaming" && session.controlMode === "controlling";
-  const dotColor =
-    session.status === "streaming"
-      ? session.transport === "p2p"
-        ? "bg-[var(--color-status-success)]"
-        : "bg-[var(--color-status-working)]"
-      : "bg-[var(--color-status-warning)] animate-pulse";
 
   return (
     <div
@@ -331,14 +261,6 @@ export function RemoteDesktopFullscreenBar({
       role="toolbar"
       aria-label="全屏远程桌面工具栏"
     >
-      <span className="inline-flex items-center gap-1.5 px-2 text-xs">
-        <span className={cn("size-2 rounded-full", dotColor)} aria-hidden="true" />
-        <span className="font-medium">{session.transport === "p2p" ? "直连" : "中继"}</span>
-        <span className="tabular-nums text-muted-foreground">{session.rttMs} ms</span>
-      </span>
-
-      <span className="mx-0.5 h-4 w-px bg-border/80" aria-hidden="true" />
-
       <RemoteDesktopShortcutsPopover
         disabled={!canControl}
         compact

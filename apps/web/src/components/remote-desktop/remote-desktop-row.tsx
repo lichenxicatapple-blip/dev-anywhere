@@ -72,15 +72,12 @@ export function RemoteDesktopSection() {
 
   if (!selectedProxyId || !session) return null;
 
-  const statusKey = session.status as Exclude<RemoteDesktopStatus, "idle">;
+  const statusKey =
+    session.status === "reconnecting" && !session.reconnectAttempt
+      ? "connecting"
+      : (session.status as Exclude<RemoteDesktopStatus, "idle">);
   const style = STATUS_STYLE[statusKey];
   const hostLabel = selectedProxyName ?? selectedProxyId;
-  const transportLabel =
-    session.status === "streaming" || session.status === "paused"
-      ? session.transport === "p2p"
-        ? "局域网直连"
-        : "Relay 中继"
-      : "屏幕共享";
 
   function handleOpen() {
     if (!selectedProxyId) return;
@@ -144,11 +141,8 @@ export function RemoteDesktopSection() {
             </span>
             <span className="flex h-5 w-full min-w-0 items-center gap-1 overflow-hidden pr-7 text-xs leading-5">
               <Monitor className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span className="min-w-0 truncate text-muted-foreground">{transportLabel}</span>
-              <span className="shrink-0 text-muted-foreground/60" aria-hidden="true">
-                ·
-              </span>
-              <span className={cn("shrink-0", style.text)}>{style.label}</span>
+              <span className="min-w-0 truncate text-muted-foreground">屏幕共享</span>
+              <span className={cn("ml-1 shrink-0", style.text)}>{style.label}</span>
             </span>
           </button>
 

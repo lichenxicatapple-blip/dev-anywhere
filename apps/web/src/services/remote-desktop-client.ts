@@ -145,9 +145,6 @@ export class RemoteDesktopClient {
         authError: code ? errorText(code) : null,
         controlMode: "view_only",
         errorMessage: null,
-        fps: 0,
-        bitrateKbps: 0,
-        rttMs: 0,
       });
     else store().disconnect(this.scope.proxyId);
   }
@@ -197,7 +194,7 @@ export class RemoteDesktopClient {
     clearInterval(this.heartbeat);
     this.grant(v, { controller: false, grantEpoch: v.grantEpoch });
     this.stopStream();
-    this.update({ status: "paused", fps: 0, bitrateKbps: 0 });
+    this.update({ status: "paused" });
     const generation = this.generation;
     this.expiry = setTimeout(() => {
       if (this.lease === v) this.reset("expired", true);
@@ -275,13 +272,10 @@ export class RemoteDesktopClient {
     this.update({ status: "reconnecting", reconnectAttempt: 0, errorMessage: null });
     const generation = this.generation;
     const ping = () => {
-      const start = performance.now();
       void this.request({ kind: "ping", leaseId: v.leaseId }, v.signal.signal).then((result) => {
         if (this.lease !== v || generation !== this.generation) return;
         if (result.kind !== "ok")
           return this.reset(result.kind === "error" ? result.code : "disconnected", true);
-        if (this.session?.transport !== "p2p" || !this.session.rttMs)
-          this.update({ rttMs: Math.round(performance.now() - start) });
       });
     };
     this.heartbeat = setInterval(ping, 12_000);
@@ -313,7 +307,6 @@ export class RemoteDesktopClient {
       canvas,
       request: (action, signal) => this.request(action, signal),
       input: (channel) => v.inputs.attach(channel),
-      rtt: (ms) => this.update({ rttMs: Math.round(ms) }),
       paint: (transport, width, height) => {
         const session = this.session;
         if (
@@ -331,7 +324,6 @@ export class RemoteDesktopClient {
             reconnectAttempt: 0,
           });
       },
-      telemetry: (fps, bitrateKbps) => this.update({ fps, bitrateKbps }),
       reconnecting: () => {
         this.pendingPrompt?.answer(false);
         this.release();
@@ -394,7 +386,6 @@ export class RemoteDesktopClient {
     const { grantEpoch, leaseId } = v;
     const event = { grantEpoch, inputSeq: ++v.seq, input };
     const signal = v.signal.signal;
-    const start = performance.now();
     const ack = await v.inputs
       .send(event, signal, async () => {
         const result = await this.request({ kind: "input", leaseId, ...event }, signal);
@@ -410,17 +401,7 @@ export class RemoteDesktopClient {
       .catch(() => null);
     if (this.lease !== v || !v.controller || v.grantEpoch !== grantEpoch || !this.visible)
       return false;
-    if (ack?.success) {
-      if (
-        this.session?.transport === "p2p" &&
-        input.kind !== "text" &&
-        performance.now() - this.lastRtt > 1000
-      ) {
-        this.lastRtt = performance.now();
-        this.update({ rttMs: Math.round(this.lastRtt - start) });
-      }
-      return true;
-    }
+    if (ack?.success) return true;
     // A dropped button-up must never strand a held key. Release has no text
     // and always uses a newer sequence, so a delayed press cannot undo it.
     if (releases) this.emergencyRelease(v);
@@ -430,7 +411,6 @@ export class RemoteDesktopClient {
     }
     return false;
   }
-  private lastRtt = -Infinity;
   private releasing = false;
   private emergencyRelease(v: Lease) {
     if (this.releasing) return;

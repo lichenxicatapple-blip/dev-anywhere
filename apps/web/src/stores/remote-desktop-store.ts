@@ -38,9 +38,6 @@ export interface RemoteDesktopSession {
   authError: string | null;
   errorMessage: string | null;
   reconnectAttempt: number;
-  fps: number;
-  rttMs: number;
-  bitrateKbps: number;
   resolution: { width: number; height: number };
 }
 
@@ -57,9 +54,6 @@ function createSession(): RemoteDesktopSession {
     authError: null,
     errorMessage: null,
     reconnectAttempt: 0,
-    fps: 0,
-    rttMs: 0,
-    bitrateKbps: 0,
     resolution: { width: 1, height: 1 },
   };
 }

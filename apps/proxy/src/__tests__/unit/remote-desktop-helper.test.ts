@@ -1,10 +1,13 @@
 import { createDecipheriv, createHash, getDiffieHellman } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ardResponse, MacOsScreenSharingAdapter } from "#src/serve/remote-desktop/mac-helper.js";
 
 // Exercise the cache hit without consulting the developer's toolchain or
 // launching a screen-sharing connection on any test platform.
-const native = vi.hoisted(() => ({ execute: vi.fn(), spawn: vi.fn() }));
+const native = vi.hoisted(() => ({ execute: vi.fn(), spawn: vi.fn(), warn: vi.fn() }));
+vi.mock("#src/common/logger.js", () => ({ serviceLogger: { warn: native.warn } }));
 vi.mock("node:child_process", async (original) => {
   const { promisify } = await import("node:util");
   return {
@@ -73,6 +76,41 @@ describe("desktop tool initialization", () => {
     await expect(open(adapter)).rejects.toThrow("fixture reached spawn");
     adapter.dispose();
   });
+  it.each([
+    ["encoder_unavailable", "encode", -12903, "encoder_unavailable", "encode", -12903],
+    ["encoder_unavailable", "idr_timeout", 0, "encoder_unavailable", "idr_timeout", 0],
+    ["unknown raw message", "untrusted stage", "raw text", "protocol", undefined, undefined],
+    ["protocol", "packetize", 2 ** 31, "protocol", "packetize", undefined],
+  ])(
+    "only logs safe diagnostics for %s / %s",
+    async (code, stage, osStatus, expectedCode, expectedStage, expectedStatus) => {
+      const adapter = new MacOsScreenSharingAdapter();
+      native.spawn.mockImplementationOnce(() => {
+        const proc = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stdio: [null, null, null, new PassThrough()],
+          kill: vi.fn(),
+          exitCode: null,
+          signalCode: null,
+        });
+        queueMicrotask(() => {
+          const header = { type: "error", bytes: 0, code, stage, osStatus, text: "private" };
+          proc.stdout.write(JSON.stringify(header) + "\n");
+          proc.emit("close");
+        });
+        return proc;
+      });
+      await expect(open(adapter)).rejects.toThrow(expectedCode);
+      expect(native.warn.mock.calls).toStrictEqual([
+        [
+          { code: expectedCode, stage: expectedStage, osStatus: expectedStatus },
+          "Remote desktop helper failed",
+        ],
+      ]);
+      adapter.dispose();
+    },
+  );
   it("never spawns after cancellation during initialization or on other platforms", async () => {
     const adapter = new MacOsScreenSharingAdapter();
     const abort = new AbortController();

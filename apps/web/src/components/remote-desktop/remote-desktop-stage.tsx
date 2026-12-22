@@ -6,12 +6,13 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { AlertTriangle, Eye, Keyboard, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, Eye, Keyboard, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
 import { desktopKeysym, useDesktopSurface } from "./use-desktop-surface";
+import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
 import { RemoteDesktopFullscreenBar, type DesktopShortcutAction } from "./remote-desktop-toolbar";
 
 function rfbButtons(buttons: number) {
@@ -332,54 +333,14 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
             </div>
           ) : null}
 
-          {/* Non-flashing Reconnecting Overlay over preserved last frame */}
           {session.status === "reconnecting" ? (
-            <div
-              className="absolute inset-0 z-30 flex items-center justify-center bg-black/45 p-6 backdrop-blur-[2px]"
-              data-slot="remote-desktop-reconnecting-overlay"
-              role="status"
-              aria-live="polite"
-            >
-              <div className="w-full max-w-xs space-y-3.5 rounded-xl border border-border bg-card/95 p-5 text-center shadow-xl backdrop-blur-md">
-                <div className="mx-auto flex size-10 items-center justify-center rounded-full bg-muted text-primary">
-                  <Loader2 className="size-5 animate-spin" aria-hidden="true" />
-                </div>
-                <div className="space-y-1">
-                  <p className="text-sm font-medium text-foreground">
-                    {session.reconnectAttempt ? "网络波动，正在恢复画面" : "正在连接远程桌面"}
-                  </p>
-                  <p className="text-xs tabular-nums text-muted-foreground">
-                    {session.reconnectAttempt
-                      ? `第 ${session.reconnectAttempt} 次重连 · 保持当前登录会话不断开`
-                      : "正在等待首帧"}
-                  </p>
-                </div>
-                <div className="flex items-center justify-center gap-2 pt-1">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={onRetryConnection}
-                    data-slot="remote-desktop-reconnect-now"
-                  >
-                    <RefreshCw className="size-3.5" aria-hidden="true" />
-                    立即重试
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="text-muted-foreground hover:text-destructive"
-                    onClick={onDisconnect}
-                  >
-                    断开
-                  </Button>
-                </div>
-              </div>
-            </div>
+            <RemoteDesktopConnectionOverlay
+              attempt={session.reconnectAttempt}
+              onRetry={onRetryConnection}
+              onDisconnect={onDisconnect}
+            />
           ) : null}
 
-          {/* Interrupted / Error Overlay */}
           {session.status === "error" ? (
             <div
               className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-6 backdrop-blur-[3px]"

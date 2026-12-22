@@ -16,7 +16,9 @@ import {
   RemoteDesktopFailure,
   type RemoteDesktopInput,
 } from "@dev-anywhere/shared";
+import { z } from "zod";
 import { PROXY_PACKAGE_ROOT } from "../../version.js";
+import { serviceLogger } from "../../common/logger.js";
 import { APP_DIR } from "../../common/paths.js";
 import {
   DesktopError,
@@ -123,12 +125,21 @@ export function ardResponse(
   }
 }
 
+// Never log raw helper headers, text, credentials or binary payloads.
+const helperFailure = z.object({
+  code: RemoteDesktopFailure.catch("protocol"),
+  stage: z
+    .enum(["create", "checked", "encode", "packetize", "idr_timeout"])
+    .optional()
+    .catch(undefined),
+  osStatus: z.int32().optional().catch(undefined),
+});
+
 type Header = {
   type: string;
   bytes: number;
   generator: number;
   generation: number;
-  code: string;
   serial: number;
   ok: boolean;
   utf8: boolean;
@@ -292,8 +303,11 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
       };
       const handle = (h: Header, body: Buffer) => {
         if (closed) return;
-        if (h.type === "error")
-          return finish(RemoteDesktopFailure.safeParse(h.code).data ?? "protocol");
+        if (h.type === "error") {
+          const { code, stage, osStatus } = helperFailure.parse(h);
+          serviceLogger.warn({ code, stage, osStatus }, "Remote desktop helper failed");
+          return finish(code);
+        }
         if (h.type === "challenge" && !answered && !ready) {
           answered = true;
           const response = ardResponse(credentials, h.generator, body);

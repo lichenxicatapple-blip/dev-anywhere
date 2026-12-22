@@ -16,14 +16,12 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
-  Check,
   ChevronRight,
   CircleHelp,
   Command,
   Eye,
   Hand,
   Keyboard,
-  Loader2,
   MousePointer2,
   Power,
   RefreshCw,
@@ -47,6 +45,7 @@ import {
   QUALITY_OPTIONS,
   type DesktopShortcutAction,
 } from "./remote-desktop-toolbar";
+import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
 import type { RemoteDesktopStageHandle } from "./remote-desktop-stage";
 
 const MIN_ZOOM = 1;
@@ -151,6 +150,7 @@ export const RemoteDesktopMobileStage = forwardRef<
   const [moreSheetView, setMoreSheetView] = useState<"main" | "guide">("main");
 
   const canControl = session.status === "streaming" && session.controlMode === "controlling";
+  const connecting = session.status === "reconnecting" && !session.reconnectAttempt;
   const isTrackpad = session.touchMode === "trackpad";
 
   const { pointer, triggerShortcut, release } = useDesktopSurface(
@@ -823,7 +823,7 @@ export const RemoteDesktopMobileStage = forwardRef<
         ) : null}
 
         {/* Landscape floating corner trigger & expandable capsule */}
-        {landscape ? (
+        {landscape && !connecting ? (
           <div
             className="absolute right-[max(0.75rem,env(safe-area-inset-right))] top-[max(0.5rem,env(safe-area-inset-top))] z-30 flex items-center gap-1.5"
             data-slot="remote-desktop-landscape-controls"
@@ -909,50 +909,18 @@ export const RemoteDesktopMobileStage = forwardRef<
                 onClick={() => setLandscapeMenuOpen(true)}
                 className="flex size-11 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white/90 shadow-lg backdrop-blur-md active:scale-95"
               >
-                <span className="relative flex items-center justify-center">
-                  <SlidersHorizontal className="size-4" aria-hidden="true" />
-                  <span
-                    className={cn(
-                      "absolute -right-1.5 -top-1.5 size-2 rounded-full ring-1 ring-black/60",
-                      session.transport === "p2p"
-                        ? "bg-[var(--color-status-success)]"
-                        : "bg-[var(--color-status-working)]",
-                    )}
-                    aria-hidden="true"
-                  />
-                </span>
+                <SlidersHorizontal className="size-4" aria-hidden="true" />
               </button>
             )}
           </div>
         ) : null}
 
-        {/* Reconnecting & Error overlays */}
         {session.status === "reconnecting" ? (
-          <div
-            className="absolute inset-0 z-30 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]"
-            data-slot="remote-desktop-reconnecting-overlay"
-            role="status"
-          >
-            <div className="w-full max-w-[260px] space-y-3 rounded-xl border border-border bg-card/95 p-4 text-center shadow-xl">
-              <Loader2 className="mx-auto size-5 animate-spin text-primary" aria-hidden="true" />
-              <div className="space-y-0.5">
-                <p className="text-sm font-medium text-foreground">
-                  {session.reconnectAttempt ? "正在恢复画面" : "正在连接远程桌面"}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {session.reconnectAttempt ? "保持登录会话不断开" : "正在等待首帧"}
-                </p>
-              </div>
-              <div className="flex justify-center gap-2">
-                <Button type="button" size="sm" variant="outline" onClick={onRetryConnection}>
-                  立即重试
-                </Button>
-                <Button type="button" size="sm" variant="ghost" onClick={onDisconnect}>
-                  断开
-                </Button>
-              </div>
-            </div>
-          </div>
+          <RemoteDesktopConnectionOverlay
+            attempt={session.reconnectAttempt}
+            onRetry={onRetryConnection}
+            onDisconnect={onDisconnect}
+          />
         ) : null}
 
         {session.status === "error" ? (
@@ -1047,7 +1015,7 @@ export const RemoteDesktopMobileStage = forwardRef<
       ) : null}
 
       {/* Clean 3-action Portrait Bottom Thumb Bar */}
-      {!landscape && !keyboardOpen ? (
+      {!landscape && !keyboardOpen && !connecting ? (
         <div
           className="grid shrink-0 grid-cols-3 gap-1 border-t border-border bg-background px-2 pt-1.5 pb-[calc(env(safe-area-inset-bottom)+0.375rem)]"
           data-slot="remote-desktop-mobile-bar"
@@ -1123,7 +1091,8 @@ export const RemoteDesktopMobileStage = forwardRef<
       >
         <SheetContent
           side="bottom"
-          className="inset-x-2 max-h-[82dvh] w-auto overflow-y-auto rounded-t-xl border border-border/80 bg-background px-4 pb-[max(theme(spacing.4),env(safe-area-inset-bottom))] pt-3"
+          className="inset-x-2 max-h-[82dvh] w-auto gap-3 overflow-y-auto rounded-t-xl border border-border/80 bg-background px-4 pb-[max(theme(spacing.4),env(safe-area-inset-bottom))] pt-3"
+          aria-describedby={undefined}
           data-slot="remote-desktop-mobile-more-sheet"
         >
           {moreSheetView === "guide" ? (
@@ -1157,56 +1126,40 @@ export const RemoteDesktopMobileStage = forwardRef<
             </>
           ) : (
             <>
-              <SheetHeader className="px-0 pb-2 pt-0 text-left">
+              <SheetHeader className="p-0 text-left">
                 <SheetTitle>更多</SheetTitle>
               </SheetHeader>
-              <div className="space-y-3 pb-1">
-                <div className="flex items-center justify-between rounded-lg border border-border bg-muted/35 px-3.5 py-2.5 text-xs">
-                  <span className="inline-flex items-center gap-2 font-medium text-foreground">
-                    <span
-                      className={cn(
-                        "size-2 rounded-full",
-                        session.transport === "p2p"
-                          ? "bg-[var(--color-status-success)]"
-                          : "bg-[var(--color-status-working)]",
-                      )}
-                      aria-hidden="true"
-                    />
-                    {session.transport === "p2p" ? "局域网直连" : "Relay 中继"}
-                  </span>
-                  <span className="tabular-nums text-muted-foreground">
-                    {session.rttMs} ms · {session.resolution.height}p · {session.fps} fps
-                  </span>
-                </div>
-
-                <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-                  {QUALITY_OPTIONS.map((opt) => {
-                    const selected = session.quality === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => {
-                          onQualityChange(opt.value);
-                          onMoreSheetOpenChange(false);
-                        }}
-                        className="flex min-h-12 w-full items-center justify-between px-3.5 py-2.5 text-left active:bg-accent"
-                      >
-                        <span>
-                          <span className="block text-sm font-medium text-foreground">
-                            {opt.label}
-                          </span>
-                          <span className="block text-xs text-muted-foreground">
-                            {opt.description}
-                          </span>
-                        </span>
-                        {selected ? (
-                          <Check className="size-4 text-primary" aria-hidden="true" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="space-y-2.5">
+                <fieldset className="min-w-0">
+                  <legend className="mb-1.5 text-xs font-medium text-muted-foreground">画质</legend>
+                  <div
+                    className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1"
+                    data-slot="remote-desktop-mobile-quality"
+                  >
+                    {QUALITY_OPTIONS.map(({ value, label }) => {
+                      const selected = session.quality === value;
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => {
+                            onQualityChange(value);
+                            onMoreSheetOpenChange(false);
+                          }}
+                          className={cn(
+                            "min-h-11 rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            selected
+                              ? "bg-background text-foreground shadow-sm"
+                              : "text-muted-foreground active:text-foreground",
+                          )}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </fieldset>
 
                 <button
                   type="button"
@@ -1218,10 +1171,7 @@ export const RemoteDesktopMobileStage = forwardRef<
                     <CircleHelp className="size-4 text-muted-foreground" aria-hidden="true" />
                     操作说明
                   </span>
-                  <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                    <span>触控手势</span>
-                    <ChevronRight className="size-4" aria-hidden="true" />
-                  </span>
+                  <ChevronRight className="size-4 text-muted-foreground" aria-hidden="true" />
                 </button>
 
                 <Button

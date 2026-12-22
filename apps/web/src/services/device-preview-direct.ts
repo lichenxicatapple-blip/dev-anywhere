@@ -37,7 +37,7 @@ export function watchDirectDevicePreview(
 
 export function watchDirectMedia(
   watch: DirectFileRoute["watchDesktop"],
-  direct: Omit<DirectDevicePreview, "route"> & { onRtt?: (ms: number) => void },
+  direct: Omit<DirectDevicePreview, "route">,
   signal: AbortSignal,
   createReader: Parameters<typeof watchDirectDevicePreview>[2],
 ) {
@@ -53,7 +53,6 @@ export function watchDirectMedia(
     let reportedBytes = 0;
     let lastActivity = performance.now();
     let lastReport = lastActivity;
-    let pingAt: number | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let syncedMedia = false;
     let input: RTCDataChannel | undefined;
@@ -103,10 +102,7 @@ export function watchDirectMedia(
       heartbeat = setInterval(() => {
         const silent = performance.now() - lastActivity;
         if (channel.readyState !== "open" || silent >= 6_000) unreachable();
-        else if (silent >= 2_000) {
-          pingAt ??= performance.now();
-          send(DEVICE_PREVIEW_DIRECT_PING);
-        }
+        else if (silent >= 2_000) send(DEVICE_PREVIEW_DIRECT_PING);
       }, 2_000);
     };
     if (peerId !== direct.peerId && direct.onRoute && !direct.onRoute(peerId, true)) return stop();
@@ -121,8 +117,6 @@ export function watchDirectMedia(
         if (signal.aborted || previous !== channel) return;
         if (data === DEVICE_PREVIEW_DIRECT_PONG) {
           lastActivity = performance.now();
-          if (pingAt !== undefined) direct.onRtt?.(lastActivity - pingAt);
-          pingAt = undefined;
           noteActivity();
           return;
         }

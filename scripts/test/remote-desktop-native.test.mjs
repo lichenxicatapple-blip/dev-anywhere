@@ -28,7 +28,7 @@ function readFrom(stream) {
 }
 function records(stream) {
   const read = readFrom(stream);
-  return async (type) => {
+  return async (expected) => {
     let text = "";
     for (let i = 0; i < 4096; i++) {
       const c = (await read(1))[0];
@@ -36,7 +36,8 @@ function records(stream) {
       text += String.fromCharCode(c);
     }
     const header = JSON.parse(text);
-    assert.equal(header.type, type, JSON.stringify(header));
+    const { type } = header;
+    if (expected) assert.equal(type, expected, JSON.stringify(header));
     assert(header.bytes <= max);
     const body = await read(header.bytes);
     const nals = Array.from(
@@ -109,6 +110,47 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await record("complete");
     assert.equal((await exit)[0], 0);
   });
+  it("never promotes missed P frames and fails only on consecutive encoder errors", async (t) => {
+    const steps = [
+      "frame",
+      ...Array(7).fill("drop"),
+      "error",
+      "error",
+      "drop",
+      "error",
+      "error",
+      "frame",
+      "error",
+      "error",
+      "error",
+    ];
+    const { record, exit } = launch(t, fixture, ["--test-recovery", ...steps]);
+    for (let i = 0; i < steps.length - 1; i++) {
+      assert.equal((await record("recovery")).header.needsIDR, false);
+    }
+    const { header } = await record("error");
+    assert.equal(header.code, "encoder_unavailable");
+    assert.equal(header.stage, "encode");
+    assert.equal(header.osStatus, -12903);
+    assert.equal((await exit)[0], 1);
+  });
+  it("allows five seconds of IDR drops and resets the budget after an emitted IDR", async (t) => {
+    const { record, exit } = launch(t, fixture, [
+      "--test-recovery",
+      ...Array(4).fill("drop"),
+      "frame",
+      "resync",
+      ...Array(5).fill("drop"),
+    ]);
+    for (let second = 0; second < 10; second++) {
+      assert.equal((await record("recovery")).header.needsIDR, second !== 4);
+    }
+    const { header } = await record("error");
+    assert.equal(header.code, "encoder_unavailable");
+    assert.equal(header.stage, "idr_timeout");
+    assert.equal(header.osStatus, 0);
+    assert.equal((await exit)[0], 1);
+  });
   it("exits on parent EOF even when the frame reader is blocked", async (t) => {
     const { child, record, exit } = launch(t, file, ["--eof-smoke"]);
     await record("waiting");
@@ -124,7 +166,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("error")).header.code, "unsupported_server");
     assert.equal((await exit)[0], 1);
   });
-  function consoleFixture(t, initial = {}) {
+  function consoleFixture(t, initial = {}, args = []) {
     const path = join(mkdtempSync(join(dir, "console-")), "console.json");
     const set = (patch) => {
       writeFileSync(
@@ -140,9 +182,9 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       renameSync(path + ".tmp", path);
     };
     set(initial);
-    return { ...launch(t, fixture, [path]), set };
+    return { ...launch(t, fixture, [path, ...args]), set };
   }
-  async function handshake({ child, record }, result = 0) {
+  async function handshake({ child, record }, result = 0, size = dimensions(640, 480)) {
     const socket = child.stdio[4];
     const read = readFrom(socket);
     const command = (value) => child.stdin.write(JSON.stringify(value) + "\n");
@@ -160,11 +202,77 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     socket.write(be(result));
     if (result) return;
     assert.equal((await read(1))[0], 1);
-    socket.write(Buffer.concat([dimensions(640, 480), Buffer.alloc(20)]));
+    socket.write(Buffer.concat([size, Buffer.alloc(20)]));
     assert.equal((await read(20))[0], 0);
     assert.equal((await read(20))[0], 2);
     await record("ready");
     return { socket, read, command };
+  }
+  for (const hd of [false, true]) {
+    it(`delivers the last static update after a high-detail 1080p burst (hd=${hd})`, async (t) => {
+      const ctx = consoleFixture(t, {}, ["--trace-encoder"]);
+      const { socket, read, command } = await handshake(ctx, 0, dimensions(1920, 1080));
+      command({ type: "capture", hd, generation: 1 });
+      const { header: size } = await ctx.record("size");
+      if (!size.hardware) {
+        ctx.child.stdin.end();
+        await ctx.exit;
+        return t.skip("VideoToolbox hardware rate control unavailable");
+      }
+      assert.deepEqual([size.width, size.height], hd ? [1920, 1080] : [1280, 720]);
+      const { header: settings } = await ctx.record("settings");
+      assert.equal(settings.interval, 1 / 60);
+      assert.equal(settings.fps, 60);
+      assert.equal(settings.gop, 600);
+      assert.equal(settings.bitrate, hd ? 3_500_000 : 1_500_000);
+      const pixels = Buffer.alloc(1920 * 1080 * 4, 128);
+      const words = new Uint32Array(pixels.buffer, pixels.byteOffset, 1920 * 1080);
+      const header = rect(1920, 1080);
+      async function picture(requestedIDR) {
+        let packet = await ctx.record();
+        let drops = 0;
+        while (packet.header.type === "attempt") {
+          assert.equal(packet.header.requestedIDR, requestedIDR);
+          assert(packet.header.dropped);
+          drops++;
+          packet = await ctx.record();
+        }
+        const config = packet.header.type === "configuration";
+        const output = config ? await ctx.record("frame") : packet;
+        assert.equal(output.header.type, "frame", JSON.stringify(output.header));
+        assert.equal(output.header.keyframe, config);
+        assert.equal((await ctx.record("attempt")).header.requestedIDR, requestedIDR);
+        if (requestedIDR) assert(config);
+        return drops;
+      }
+      let totalDrops = 0;
+      for (let frame = 0; frame < 24; frame++) {
+        assert.deepEqual((await read(10)).subarray(0, 2), Buffer.from([3, frame ? 1 : 0]));
+        // Switch from a plain lock screen to deterministic, changing BGRA detail.
+        if (frame) {
+          let seed = frame;
+          for (let i = 0; i < words.length; i++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            words[i] = 0xff000000 | (seed >>> 8);
+          }
+        }
+        socket.write(header);
+        socket.write(pixels);
+        // No more input until this surface is actually emitted. A rate-control
+        // drop must retry even when the last desktop update is followed by silence.
+        const drops = await picture(frame === 0);
+        if (frame) totalDrops += drops;
+        if (frame >= 12 && drops && totalDrops >= 3) {
+          t.diagnostic(`Delivered ${frame} updates through ${totalDrops} rate-control drops`);
+          break;
+        }
+      }
+      // On a static screen an explicit resync must still produce a fresh pair.
+      command({ type: "resync" });
+      await picture(true);
+      ctx.child.stdin.end();
+      assert.equal((await ctx.exit)[0], 0);
+    });
   }
   it("requires real ARD acceptance even for an already locked console", async (t) => {
     const ctx = consoleFixture(t, { CGSSessionScreenIsLocked: true });

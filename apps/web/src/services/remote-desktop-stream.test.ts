@@ -86,8 +86,6 @@ function fixture(ready: boolean) {
     input,
     failed,
     reconnecting: vi.fn(),
-    telemetry: vi.fn(),
-    rtt: vi.fn(),
   });
   streams.push(stream);
   stream.start();
