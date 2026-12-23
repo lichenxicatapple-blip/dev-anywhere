@@ -402,7 +402,12 @@ export class RemoteDesktopClient {
     }
     const generation = ++this.generation;
     this.listen();
-    const action = { kind: "auth" as const, username, password, quality: "auto" as const };
+    const action = {
+      kind: "auth" as const,
+      username,
+      password,
+      quality: this.session?.quality ?? "auto",
+    };
     this.update({ status: "connecting", username, authError: null });
     this.authenticating = true;
     const pending = this.request(action);
@@ -432,10 +437,7 @@ export class RemoteDesktopClient {
         inputs: new OrderedInputRoute(this.scope, result.leaseId, RemoteDesktopInputAckSchema),
       };
       this.lease = v;
-      this.update({
-        quality: "auto",
-        resuming: false,
-      });
+      this.update({ resuming: false });
       this.grant(v, result);
       this.live(v);
     });

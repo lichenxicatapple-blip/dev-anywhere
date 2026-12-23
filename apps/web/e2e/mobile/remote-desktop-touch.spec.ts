@@ -74,6 +74,7 @@ async function openDesktop(page: Page) {
         "readystatechange",
         () => {
           localStorage.setItem("dev_anywhere_proxyId", "proxy-1");
+          localStorage.removeItem("dev_anywhere_desktopPreferences:proxy-1");
           const proto = WebSocket.prototype as WebSocket & {
             emitJson(message: FakeRelayMessage): void;
           };

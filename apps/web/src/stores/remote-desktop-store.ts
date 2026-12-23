@@ -1,5 +1,11 @@
 import type { RemoteDesktopDisplay, RemoteDesktopQuality } from "@dev-anywhere/shared";
 import { create } from "zustand";
+import {
+  readStorageValue,
+  removeStorageValue,
+  STORAGE_KEYS,
+  writeStorageValue,
+} from "@/lib/storage-keys";
 
 export type RemoteDesktopStatus =
   | "idle"
@@ -53,24 +59,70 @@ export interface RemoteDesktopSession {
   sourceResolution: { width: number; height: number } | null;
 }
 
-function createSession(): RemoteDesktopSession {
+type DesktopPreferences = Pick<RemoteDesktopSession, "quality" | "scaleMode" | "touchMode">;
+
+const defaultPreferences: DesktopPreferences = {
+  quality: "auto",
+  scaleMode: "fit",
+  touchMode: "trackpad",
+};
+
+function readPreferences(proxyId: string): DesktopPreferences {
+  const raw = readStorageValue("local", STORAGE_KEYS.desktopPreferences(proxyId));
+  if (!raw) return defaultPreferences;
+  try {
+    const saved: unknown = JSON.parse(raw);
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return defaultPreferences;
+    const { quality, scaleMode, touchMode } = saved as Record<string, unknown>;
+    return {
+      quality:
+        quality === "hd" || quality === "balanced" || quality === "smooth"
+          ? quality
+          : defaultPreferences.quality,
+      scaleMode: scaleMode === "actual" ? scaleMode : defaultPreferences.scaleMode,
+      touchMode: touchMode === "direct" ? touchMode : defaultPreferences.touchMode,
+    };
+  } catch {
+    return defaultPreferences;
+  }
+}
+
+function samePreferences(a: DesktopPreferences, b: DesktopPreferences) {
+  return a.quality === b.quality && a.scaleMode === b.scaleMode && a.touchMode === b.touchMode;
+}
+
+function savePreferences(proxyId: string, session: RemoteDesktopSession) {
+  const key = STORAGE_KEYS.desktopPreferences(proxyId);
+  if (samePreferences(session, defaultPreferences)) {
+    removeStorageValue("local", key);
+    return;
+  }
+  const { quality, scaleMode, touchMode } = session;
+  writeStorageValue("local", key, JSON.stringify({ quality, scaleMode, touchMode }));
+}
+
+function createSession(
+  proxyId: string,
+  preferences = readPreferences(proxyId),
+): RemoteDesktopSession {
+  const { quality, scaleMode, touchMode } = preferences;
   return {
     status: "connecting",
     setupReason: null,
     transport: "relay",
-    quality: "auto",
+    quality,
     displays: [],
     activeDisplayId: "all",
     resuming: false,
     unicodeRequested: false,
-    scaleMode: "fit",
+    scaleMode,
     controlMode: "view_only",
     clipboardSync: false,
     clipboardPending: false,
     clipboardStarting: false,
     unicodeNotice: false,
     locked: false,
-    touchMode: "trackpad",
+    touchMode,
     username: "",
     authError: null,
     errorMessage: null,
@@ -95,25 +147,24 @@ export const useRemoteDesktopStore = create<RemoteDesktopStoreState>((set) => ({
     set((state) =>
       selectRemoteDesktopSession(state, id)
         ? state
-        : { byProxyId: { ...state.byProxyId, [id]: createSession() } },
+        : { byProxyId: { ...state.byProxyId, [id]: createSession(id) } },
     ),
   update: (id, patch) =>
     set((state) => {
       const current = state.byProxyId[id];
-      return current
-        ? { byProxyId: { ...state.byProxyId, [id]: { ...current, ...patch } } }
-        : state;
+      if (!current || !Object.hasOwn(state.byProxyId, id)) return state;
+      const next = { ...current, ...patch };
+      if (!samePreferences(current, next)) savePreferences(id, next);
+      return { byProxyId: { ...state.byProxyId, [id]: next } };
     }),
   returnToAuth: (id, error) =>
     set((state) => {
       const current = selectRemoteDesktopSession(state, id);
       if (!current) return state;
       // Preserve only presentation preferences and the sign-in identity.
-      const next = createSession();
+      const next = createSession(id, current);
       next.status = "auth";
       next.username = current.username;
-      next.scaleMode = current.scaleMode;
-      next.touchMode = current.touchMode;
       next.authError = error ?? current.authError;
       return { byProxyId: { ...state.byProxyId, [id]: next } };
     }),

@@ -137,6 +137,7 @@ function expectDesktopNotice(notice: HTMLElement, action: string, dismiss: strin
   expect(fireEvent.pointerDown(close)).toBe(false);
 }
 const preference = STORAGE_KEYS.desktopClipboardSync(scope.proxyId);
+const desktopPreferences = STORAGE_KEYS.desktopPreferences(scope.proxyId);
 function emit(event: RemoteDesktopEvent) {
   act(() =>
     handlers.forEach((handler) =>
@@ -184,6 +185,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   flags.unicodeInput = "ready";
   localStorage.removeItem(preference);
+  localStorage.removeItem(desktopPreferences);
   flags.precise = flags.multi = false;
   flags.mobile = false;
   flags.landscape = false;
@@ -215,6 +217,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.removeItem(preference);
+  localStorage.removeItem(desktopPreferences);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   expect(handlers.size).toBe(0);
@@ -284,6 +287,55 @@ describe("remote desktop page", () => {
       fireEvent.click(choices[2]);
     }
     expect(commands.at(-1)).toEqual({ kind: "quality", leaseId: "one", quality: "balanced" });
+  });
+  it("authenticates at the selected quality on re-login and after disconnect and reload", async () => {
+    const view = page();
+    await submitLogin();
+    fireEvent.click(slot("scale-toggle"));
+    fireEvent.click(slot("quality-select"));
+    fireEvent.click(await screen.findByRole("option", { name: /高清/ }));
+    await waitFor(() => expect(slot("quality-select")).toHaveTextContent("高清"));
+
+    emit({ kind: "closed", code: "expired" });
+    await submitLogin();
+    expect(slot("quality-select")).toHaveTextContent("高清");
+    fireEvent.click(slot("disconnect"));
+    expect(useRemoteDesktopStore.getState().byProxyId.mac).toBeUndefined();
+    view.unmount();
+
+    await login();
+    expect(commands.filter((a) => a.kind === "auth").map((a) => a.quality)).toEqual([
+      "auto",
+      "hd",
+      "hd",
+    ]);
+    expect(commands.filter((a) => a.kind === "quality")).toHaveLength(1);
+    expect(slot("quality-select")).toHaveTextContent("高清");
+    expect(slot("scale-toggle")).toHaveTextContent("1:1 原始");
+  });
+  it("restores direct touch on the first mobile picture after a reload", async () => {
+    flags.mobile = true;
+    const view = page();
+    await submitLogin();
+    fireEvent.click(slot("mode-toggle"));
+    expect(slot("mobile-stage")).toHaveAttribute("data-touch-mode", "direct");
+    view.unmount();
+    useRemoteDesktopStore.setState({ byProxyId: {} });
+    await login();
+    expect(slot("mobile-stage")).toHaveAttribute("data-touch-mode", "direct");
+  });
+  it("keeps the last confirmed preferences when a quality change is refused", async () => {
+    const saved = JSON.stringify({ quality: "hd", scaleMode: "fit", touchMode: "direct" });
+    localStorage.setItem(desktopPreferences, saved);
+    await login();
+    fireEvent.click(slot("quality-select"));
+    const smooth = await screen.findByRole("option", { name: /^流畅/ });
+    request.mockResolvedValueOnce({ kind: "error", code: "forbidden" });
+    fireEvent.click(smooth);
+    await waitFor(() => expect(warn).toHaveBeenCalledOnce());
+    expect(commands.at(-1)).toMatchObject({ kind: "quality", quality: "smooth" });
+    expect(slot("quality-select")).toHaveTextContent("高清");
+    expect(localStorage.getItem(desktopPreferences)).toBe(saved);
   });
   it("distinguishes transient refusals, blur and authoritative control revocation", async () => {
     await login();
