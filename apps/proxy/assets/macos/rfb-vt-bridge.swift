@@ -1857,7 +1857,10 @@ private final class Screen {
                     if !armed {
                         commandLock.withLock {
                             guard !paused && refreshEpoch == current else { return }
-                            sendAutoUpdate(view, interval: 16)
+                            // Apple's 0x09 interval is in microseconds and compared against a
+                            // 32-bit unsigned clock without wrap arithmetic; 0 takes its fast
+                            // path while nextFrame paces encoding locally.
+                            sendAutoUpdate(view, interval: 0)
                             autoUpdateView = view
                             pending = Request(epoch: current, view: view, framebuffer: framebuffer,
                                               first: nil, mode: .automatic)

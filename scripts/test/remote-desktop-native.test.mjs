@@ -551,7 +551,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   const left = { id: 7, x: -320, y: 0, w: 320, h: 240 };
   const updateRequest = (x, y, w, h, incremental = false) =>
     Buffer.concat([Buffer.from([3, Number(incremental)]), dimensions(x, y), dimensions(w, h)]);
-  const autoUpdate = (x, y, w, h, interval = 16) =>
+  const autoUpdate = (x, y, w, h, interval = 0) =>
     Buffer.concat([be(0x09000000), be(interval), dimensions(x, y), dimensions(w, h)]);
   async function expectDisplayQuery(read) {
     assert.deepEqual(
@@ -1007,7 +1007,10 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   // Model the combined-desktop dirty queue on the *other* end of the RFB
   // socket. One dirty rectangle consumes a pull even when no bytes are sent.
   function appleFrameServer({ socket, read }, panels) {
-    let subscription, request;
+    let subscription,
+      request,
+      nowUs = 0,
+      lastSendUs = 0;
     function intersect([x, y, w, h], [a, b, width, height]) {
       const l = Math.max(x, a),
         t = Math.max(y, b);
@@ -1016,14 +1019,21 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       return l < r && t < bottom ? [l, t, r - l, bottom - t] : null;
     }
     return {
+      clock(us) {
+        nowUs = us >>> 0;
+      },
       async receive(expected) {
         const type = await read(1);
         assert.equal(type[0], expected[0]);
         const packet = Buffer.concat([type, await read(expected.length - 1)]);
         assert.deepEqual(packet, expected);
         const area = [8, 6, 4, 2].map((n) => packet.readUInt16BE(packet.length - n));
-        if (packet[0] === 9) subscription = packet.readInt32BE(4) === -1 ? null : area;
-        else request = { area, incremental: !!packet[1] };
+        if (packet[0] === 9) {
+          const interval = packet.readInt32BE(4);
+          subscription = interval === -1 ? null : { area, interval: interval >>> 0 };
+        } else {
+          request = { area, incremental: !!packet[1] };
+        }
       },
       metadata(packet) {
         request = subscription = null;
@@ -1038,15 +1048,30 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
         for (const panel of panels) {
           const topShift = Math.min(2, Math.max(0, panel[1] - Math.max(0, y - 2)));
           const area = intersect([x - 2, y - 2, w + x + 4, h + 4 + topShift], panel);
-          if (area) socket.write(rawUpdate([...area, value]));
+          if (area) {
+            socket.write(rawUpdate([...area, value]));
+            lastSendUs = nowUs;
+          }
         }
       },
       dirty(rect, value) {
-        const area = request?.incremental ? request.area : subscription;
-        request = null;
+        nowUs = (nowUs + 16_667) >>> 0;
+        let area;
+        if (request?.incremental) {
+          area = request.area;
+          request = null;
+        } else if (subscription) {
+          // Apple's ShouldAutoUpdate skips the clock check only when interval == 0;
+          // any non-zero interval compares 32-bit unsigned microseconds without modular diff.
+          if (subscription.interval !== 0 && nowUs < (lastSendUs + subscription.interval) >>> 0) {
+            return false;
+          }
+          area = subscription.area;
+        }
         const changed = area && intersect(rect, area);
         if (!changed) return false;
         socket.write(rawUpdate([...changed, value]));
+        lastSendUs = nowUs;
         return true;
       },
     };
@@ -1097,6 +1122,13 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       }
     }
     await capture(1, primary, 25);
+    // Natural 60 Hz ticks crossing the 71.58-minute 32-bit microsecond wrap
+    // (0xffffffff -> 0) freeze Apple's non-modular clock compare if interval != 0.
+    server.clock(0xffff_9000);
+    assert(server.dirty([2624, 0, 32, 32], 37));
+    await expectSurface(ctx.record, 1, [37, 25, 25], false);
+    assert(server.dirty([2624, 0, 32, 32], 38));
+    await expectSurface(ctx.record, 1, [38, 25, 25], false);
     for (const metadata of [
       info,
       rect(6464, 2160, -223),
