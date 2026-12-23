@@ -1074,14 +1074,18 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert((await record("ack")).header.ok);
     await capture(2, 2624, 1696);
     assert.deepEqual(await read(10), updateRequest(0, 325, 1, 1));
-    socket.write(rawUpdate([0, 325, 3, 3, 88]));
+    // When clipping top from 323 up to display.top 325, screensharingd adds
+    // that 2px delta to bottom too (325..330, height 5). Height 6 is still too tall.
+    socket.write(rawUpdate([0, 325, 3, 6, 87]));
+    await expectWaiting({ ...ctx, ...io }, 2);
+    socket.write(rawUpdate([0, 325, 3, 5, 88]));
     assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696));
     // The two-pixel overscan on the right can arrive as its own update.
     const neighbor = rawUpdate([2624, 323, 2, 1700, 99]);
     socket.write(neighbor);
     await expectWaiting({ ...ctx, ...io }, 2);
     socket.write(
-      together(info, rawUpdate([0, 325, 2624, 1696, 52]), neighbor, rawUpdate([0, 325, 3, 3, 89])),
+      together(info, rawUpdate([0, 325, 2624, 1696, 52]), neighbor, rawUpdate([0, 325, 3, 5, 89])),
     );
     await expectSurface(record, 2, [52, 52, 52]);
     assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696, true));

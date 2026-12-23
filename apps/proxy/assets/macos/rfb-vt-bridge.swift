@@ -662,9 +662,9 @@ private struct PixelRect: Equatable {
     }
 }
 
-// Both Apple servers pad Raw updates by two pixels and can add the
-// request's x a second time to the right edge, even on RFB 3.8. Each
-// display then clips the result. Only the slice over the probe is a fence.
+// Both Apple servers pad Raw updates by two pixels, can add the
+// request's x a second time to the right edge, and shift bottom down
+// when clipping top to a display's upper edge, even on RFB 3.8.
 private struct DrainProbe {
     let rect: PixelRect
     private let bounds: PixelRect
@@ -672,8 +672,9 @@ private struct DrainProbe {
     init(_ rect: PixelRect, in framebuffer: PixelRect) {
         self.rect = rect
         let left = max(0, rect.x - 2), top = max(0, rect.y - 2)
+        let topShift = rect.y - top
         let right = min(framebuffer.w, rect.x + rect.w + rect.x + 2)
-        let bottom = min(framebuffer.h, rect.y + rect.h + 2)
+        let bottom = min(framebuffer.h, rect.y + rect.h + 2 + topShift)
         bounds = PixelRect(x: left, y: top, w: right - left, h: bottom - top)
     }
 
@@ -853,12 +854,12 @@ private struct DisplayLayout: Equatable {
                 width = full.w
             }
         }
-        // Keep consecutive five-row reply bands apart, including on wrap.
+        // Keep consecutive seven-row reply bands apart, including on wrap.
         var offset = 0
         if let previous {
             let last = previous.rect.y - target.y
             offset = max(0, last + 8) % target.h
-            if abs(offset - last) < 5 {
+            if abs(offset - last) < 7 {
                 offset = last < target.h / 2 ? target.h - 1 : 0
             }
         }
