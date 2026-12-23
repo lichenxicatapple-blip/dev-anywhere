@@ -29,7 +29,7 @@ type Leg = {
 interface StreamOptions {
   route: Pick<DirectFileRoute, "watchDesktop" | "ready">;
   leaseId: string;
-  displayGeneration?: number;
+  displayGeneration: number;
   rtt?: () => number;
   canvas: HTMLCanvasElement;
   mediaHost?: HTMLElement;
@@ -156,7 +156,7 @@ export class RemoteDesktopStream {
         if (!config) continue;
         // A Relay → direct upgrade within this display keeps the presented
         // pixels and input grant alive until the direct decoder takes over.
-        if (!upgrade && this.active && this.options.displayGeneration) this.options.reconnecting();
+        if (!upgrade && this.active) this.options.reconnecting();
         this.resetPlayer(upgrade);
         this.active = path;
         this.install(path, packet.sequence);
@@ -175,7 +175,7 @@ export class RemoteDesktopStream {
       this.playerGeneration === generation && this.active === path && !this.life.signal.aborted;
     const accept = () => {
       if (path.source === "p2p") {
-        // In v2 the Proxy must move its displayed route before either the
+        // The Proxy must move its displayed route before either the
         // DataChannel ACK or HTTP abort can retire the previous grant.
         path.ack?.(first);
         if (!live()) return; // An ACK send failure can start a new HTTP leg.
@@ -185,7 +185,7 @@ export class RemoteDesktopStream {
       }
       authorized = true;
       this.confirmedFirst = first;
-      if (displayGeneration !== undefined) this.report(path, displayGeneration);
+      this.report(path, displayGeneration);
       this.options.paint(path.source, canvas.width, canvas.height);
     };
     const fail = () => {
@@ -212,7 +212,6 @@ export class RemoteDesktopStream {
               clearTimeout(this.decoderTimer);
               clearTimeout(this.resyncTimer);
               this.retry = 0;
-              if (displayGeneration === undefined) return accept();
               void this.options
                 .request(
                   {
@@ -299,7 +298,7 @@ export class RemoteDesktopStream {
     clearTimeout(this.resyncTimer);
     this.player?.close();
     this.player = undefined;
-    if (this.options.displayGeneration && !keepPicture) this.clearCanvas();
+    if (!keepPicture) this.clearCanvas();
   }
   private openHttp(failedPeerId?: string) {
     if (this.life.signal.aborted || (this.active?.source === "p2p" && this.painted)) return;
@@ -332,9 +331,7 @@ export class RemoteDesktopStream {
         kind: "relay",
         leaseId,
         failedPeerId,
-        ...(this.options.displayGeneration
-          ? { displayGeneration: this.options.displayGeneration }
-          : {}),
+        displayGeneration: this.options.displayGeneration,
       },
       signal,
     );
@@ -378,7 +375,6 @@ export class RemoteDesktopStream {
     this.http = undefined;
     clearTimeout(this.fallback);
     this.resetPlayer();
-    if (!this.options.displayGeneration) this.clearCanvas();
   }
   private clearCanvas() {
     const { canvas } = this.options;

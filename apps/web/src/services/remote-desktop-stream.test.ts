@@ -45,7 +45,7 @@ function gop(seq: number) {
   return records;
 }
 const streams: RemoteDesktopStream[] = [];
-function fixture(ready: boolean, displayGeneration?: number, background?: () => boolean) {
+function fixture(ready: boolean, displayGeneration = 1, background?: () => boolean) {
   let open!: Parameters<DirectFileRoute["watchDesktop"]>[2];
   const http: ReadableStreamDefaultController<Uint8Array>[] = [];
   const fetchMock = vi.fn(async (_url: string, opts: RequestInit) => {
@@ -134,7 +134,7 @@ describe("desktop route handoff", () => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
-  it("v2 binds the paint barrier and cumulative feedback to the current display only", async () => {
+  it("binds the paint barrier and cumulative feedback to the current display only", async () => {
     const f = fixture(true, 9);
     const channel = f.direct();
     const data = gop(41);
@@ -174,7 +174,7 @@ describe("desktop route handoff", () => {
     expect(f.request).toHaveBeenCalledTimes(2);
   });
   it.each([false, true])(
-    "keeps the v2 Relay picture and lease until the direct display is acknowledged (leg lost=%s)",
+    "keeps the Relay picture and lease until the direct display is acknowledged (leg lost=%s)",
     async (lost) => {
       const f = fixture(false, 9);
       await tick();
@@ -304,16 +304,19 @@ describe("desktop route handoff", () => {
     expect(f.input).toHaveBeenCalledOnce();
     expect(channel.send).not.toHaveBeenCalledWith("ack:2");
     f.decoder(0).paint();
+    await tick();
     expect(channel.send).toHaveBeenCalledWith("ack:2");
     await vi.advanceTimersByTimeAsync(4500);
     expect(channel.send).toHaveBeenCalledWith("ping");
     channel.receive("pong");
-    expect(f.request).not.toHaveBeenCalled();
+    expect(
+      f.request.mock.calls.every(([a]) => a.kind === "display_ack" || a.kind === "feedback"),
+    ).toBe(true);
     expect(f.fetchMock).not.toHaveBeenCalled();
     channel.close();
     await tick();
     expect(f.request).toHaveBeenCalledWith(
-      { kind: "relay", leaseId: "lease", failedPeerId: "peer" },
+      { kind: "relay", leaseId: "lease", failedPeerId: "peer", displayGeneration: 1 },
       expect.anything(),
     );
     f.http[0]!.enqueue(packet(3, "delta"));
@@ -322,7 +325,9 @@ describe("desktop route handoff", () => {
     f.http[0]!.enqueue(gop(4));
     await tick();
     f.decoder(1).paint();
+    await tick();
     expect(f.paint).toHaveBeenLastCalledWith("relay", expect.any(Number), expect.any(Number));
+    f.clear.mockClear();
     f.stream.close();
     expect(f.clear).toHaveBeenCalledOnce();
   });
@@ -336,6 +341,8 @@ describe("desktop route handoff", () => {
     f.http[0]!.enqueue(gop(4));
     await tick();
     f.decoder(0).paint();
+    await tick();
+    f.clear.mockClear();
     const direct = f.direct();
     direct.receive(gop(2).buffer);
     await tick();
@@ -358,6 +365,8 @@ describe("desktop route handoff", () => {
     f.http[0]!.enqueue(gop(4));
     await tick();
     f.decoder(0).paint();
+    await tick();
+    f.clear.mockClear();
     const direct = f.direct();
     direct.receive(gop(4).buffer);
     await tick();

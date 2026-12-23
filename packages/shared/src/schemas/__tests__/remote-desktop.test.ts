@@ -2,6 +2,8 @@ import { it, expect, describe } from "vitest";
 import { RelayControlSchema, RELAY_CONTROL_PROTOCOL_VERSION } from "../relay-control.js";
 import {
   desktopVersion,
+  REMOTE_DESKTOP_VERSIONS,
+  supportsDesktopInput,
   RemoteDesktopDirectInputSchema,
   validDesktopText,
   validDesktopTyping,
@@ -30,18 +32,29 @@ describe("v5 desktop controls", () => {
     expect(RELAY_CONTROL_PROTOCOL_VERSION).toBe(5);
     for (const old of [
       { type: "proxy_register", protocolVersion: 5, proxyId: "a", proxyVersion: "0.19.5" },
+      {
+        type: "client_register",
+        protocolVersion: 5,
+        clientId: "web",
+        browserName: "test",
+        osName: "test",
+        deviceKind: "desktop",
+      },
       { type: "client_register_response", protocolVersion: 5, status: "new" },
+      request,
     ]) {
       expect(RelayControlSchema.safeParse(old).success).toBe(true);
-      const current = { ...old, remoteDesktopVersions: [1] };
-      expect(RelayControlSchema.parse(current)).toMatchObject(current);
+      for (const remoteDesktopVersions of [[1, 2, 3, 4], [1, 2, 3, 4, 5], [5], [6, 7]]) {
+        const packet = { ...old, remoteDesktopVersions };
+        expect(RelayControlSchema.parse(packet)).toMatchObject(packet);
+      }
       expect(RelayControlSchema.safeParse({ ...old, remoteDesktopVersions: [-1] }).success).toBe(
         false,
       );
     }
   });
-  it("validates v3 revisions and the media proof without opening arbitrary control fields", () => {
-    const cmd = { ...request, type: "remote_desktop_command", clientId: "c", desktopVersion: 3 };
+  it("validates visibility revisions and the media proof without opening arbitrary control fields", () => {
+    const cmd = { ...request, type: "remote_desktop_command", clientId: "c", desktopVersion: 5 };
     const next = {
       kind: "foreground",
       leaseId: "one",
@@ -60,15 +73,14 @@ describe("v5 desktop controls", () => {
       { ...next, continuity: { ...next.continuity, first: -1 } },
     ])
       expect(RelayControlSchema.safeParse({ ...cmd, action }).success).toBe(false);
-    expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 4, action: next }).success).toBe(
-      true,
-    );
-    expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 5, action: next }).success).toBe(
-      true,
-    );
-    expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion: 6, action: next }).success).toBe(
-      false,
-    );
+    for (const desktopVersion of [undefined, 1, 2, 3, 4, 6])
+      expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion, action: next }).success).toBe(
+        false,
+      );
+    for (const kind of ["pause", "resume"])
+      expect(
+        RelayControlSchema.safeParse({ ...request, action: { kind, leaseId: "one" } }).success,
+      ).toBe(false);
     for (const input of [
       { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: 6 },
       { kind: "pointer", x: 0.5, y: 0.5, buttons: 0, wheel: -24, wheelX: 24 },
@@ -77,8 +89,14 @@ describe("v5 desktop controls", () => {
       expect(
         RelayControlSchema.safeParse({
           ...cmd,
-          desktopVersion: 4,
-          action: { kind: "input", leaseId: "one", grantEpoch: 1, inputSeq: 1, input },
+          action: {
+            kind: "input",
+            leaseId: "one",
+            grantEpoch: 1,
+            displayGeneration: 1,
+            inputSeq: 1,
+            input,
+          },
         }).success,
       ).toBe(true);
     for (const input of [
@@ -92,19 +110,30 @@ describe("v5 desktop controls", () => {
       expect(
         RelayControlSchema.safeParse({
           ...cmd,
-          desktopVersion: 4,
-          action: { kind: "input", leaseId: "one", grantEpoch: 1, inputSeq: 1, input },
+          action: {
+            kind: "input",
+            leaseId: "one",
+            grantEpoch: 1,
+            displayGeneration: 1,
+            inputSeq: 1,
+            input,
+          },
         }).success,
       ).toBe(false);
   });
   it("bounds signed pixel vectors identically on the direct and relayed paths", () => {
-    const scroll = { kind: "scroll", x: 0, y: 1, buttons: 7, dx: -480, dy: 480 };
+    const scroll = { kind: "scroll", x: 0, y: 1, buttons: 7, dx: -480, dy: 480 } as const;
     const valid = (input: object, expected: boolean, displayGeneration: number | undefined = 1) => {
       const event = { inputSeq: 1, grantEpoch: 1, displayGeneration, input };
       const action = { kind: "input", leaseId: "one", ...event };
       expect(RemoteDesktopDirectInputSchema.safeParse(event).success).toBe(expected);
       expect(RelayControlSchema.safeParse({ ...request, action }).success).toBe(expected);
     };
+    expect(supportsDesktopInput(scroll)).toBe(false);
+    expect(supportsDesktopInput(scroll, true)).toBe(true);
+    expect(supportsDesktopInput({ kind: "pointer", x: 0, y: 0, buttons: 0, wheel: 3 }, false)).toBe(
+      true,
+    );
     valid(scroll, true);
     valid({ ...scroll, dx: 1, dy: 0 }, true);
     valid({ ...scroll, dx: 0, dy: -1 }, true);
@@ -136,7 +165,13 @@ describe("v5 desktop controls", () => {
       desktopVersion: 5,
       controller: true,
       grantEpoch: 1,
-      display: { displayGeneration: 1, locked: false, unicodeInput: "ready" },
+      display: {
+        displayGeneration: 1,
+        locked: false,
+        unicodeInput: "ready",
+        displays: [],
+        activeDisplayId: "all",
+      },
       utf8: true,
       resumable: true,
     };
@@ -150,11 +185,15 @@ describe("v5 desktop controls", () => {
       { desktopVersion: 4 },
       { desktopVersion: undefined },
       { display: undefined },
+      { display: { ...result.display, activeDisplayId: undefined } },
+      { display: { ...result.display, displays: undefined } },
+      { display: { ...result.display, displayGeneration: undefined } },
       { preciseScroll: false },
     ])
-      expect(
-        RelayControlSchema.safeParse({ ...response, result: { ...precise, ...bad } }).success,
-      ).toBe(false);
+      for (const grant of [result, precise])
+        expect(
+          RelayControlSchema.safeParse({ ...response, result: { ...grant, ...bad } }).success,
+        ).toBe(false);
   });
   it("requires a current grant for selection and a bounded, unambiguous display list", () => {
     const panel = { id: "42", label: "显示器 1", width: 1920, height: 1080, primary: true };
@@ -202,20 +241,53 @@ describe("v5 desktop controls", () => {
         RelayControlSchema.safeParse({ ...request, action: { ...action, ...bad } }).success,
       ).toBe(false);
   });
-  it("negotiates a common desktop version without changing legacy wire data", () => {
-    expect(desktopVersion([1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 6])).toBe(5);
-    expect(desktopVersion([1, 2, 3, 4, 5], [1, 2, 3, 4])).toBe(4);
-    expect(desktopVersion([1, 2, 3, 4], [1, 2, 3, 4, 5])).toBe(4);
-    expect(desktopVersion([1, 2, 3], [1, 2, 3, 4])).toBe(3);
-    expect(desktopVersion([1, 2, 3], [1, 2])).toBe(2);
-    expect(desktopVersion([1], [1, 2, 3])).toBe(1);
-    expect(desktopVersion([1, 2])).toBe(1);
-    expect(desktopVersion([1], [1, 2])).toBe(1);
-    expect(desktopVersion([1, 2], [1, 2, 9])).toBe(2);
-    expect(desktopVersion([1], [2])).toBeUndefined();
-    expect(desktopVersion(undefined, [1, 2])).toBeUndefined();
-    const current = { ...request, remoteDesktopVersions: [1, 2] };
-    expect(RelayControlSchema.parse(current)).toEqual(current);
+  it("requires the current display on both the stream and size messages", () => {
+    const relay = { kind: "relay", leaseId: "lease" };
+    const stream = {
+      type: "remote_desktop_stream_start",
+      scope,
+      leaseId: "lease",
+      streamId: "stream",
+      connectionId: "conn",
+      ticket: "ticket",
+      clientId: "client",
+    };
+    const size = {
+      kind: "size",
+      width: 1024,
+      height: 768,
+      sourceWidth: 1024,
+      sourceHeight: 768,
+      activeDisplayId: "all",
+    };
+    const event = { type: "remote_desktop_event", scope, leaseId: "lease", event: size };
+    for (const displayGeneration of [1, undefined, 0]) {
+      for (const packet of [
+        { ...request, action: { ...relay, displayGeneration } },
+        { ...stream, displayGeneration },
+        { ...event, event: { ...size, displayGeneration } },
+      ])
+        expect(RelayControlSchema.safeParse(packet).success).toBe(displayGeneration === 1);
+    }
+    expect(
+      RelayControlSchema.safeParse({
+        ...event,
+        event: { ...size, displayGeneration: 1, activeDisplayId: undefined },
+      }).success,
+    ).toBe(false);
+  });
+  it("requires both peers to advertise desktop 5, including during a rolling upgrade", () => {
+    expect(REMOTE_DESKTOP_VERSIONS).toEqual([5]);
+    expect(desktopVersion([5])).toBeUndefined();
+    for (const peer of [[1, 2, 3, 4, 5], [5], [5, 6]]) {
+      expect(desktopVersion(peer, [5])).toBe(5);
+      expect(desktopVersion([5], peer)).toBe(5);
+    }
+    for (const peer of [undefined, [], [1, 2, 3, 4], [6]]) {
+      expect(desktopVersion(peer, [5])).toBeUndefined();
+      expect(desktopVersion([5], peer)).toBeUndefined();
+    }
+    const current = { ...request, remoteDesktopVersions: [5] };
     const receipt = {
       kind: "display_ack",
       source: "relay",
@@ -233,7 +305,7 @@ describe("v5 desktop controls", () => {
       expect(validDesktopText(value)).toBe(false);
   });
 
-  it("keeps typed Unicode single-line and binds only v2 clipboard pastes to a sync id", () => {
+  it("keeps typed Unicode single-line and binds clipboard pastes to a sync id", () => {
     expect(needsUnicodeInput("Hello~ ")).toBe(false);
     for (const text of ["é", "ok中文", "👨‍👨‍👧", "e\u0301"]) expect(needsUnicodeInput(text)).toBe(true);
     expect(validDesktopTyping("🙂".repeat(256))).toBe(true);
@@ -251,8 +323,13 @@ describe("v5 desktop controls", () => {
       "a".repeat(513),
     ])
       expect(validDesktopTyping(text)).toBe(false);
-    const wire = (input: unknown, v2 = true) => {
-      const data = { grantEpoch: 1, inputSeq: 3, input, ...(v2 ? { displayGeneration: 2 } : {}) };
+    const wire = (input: unknown, displayGeneration: number | null = 2) => {
+      const data = {
+        grantEpoch: 1,
+        inputSeq: 3,
+        input,
+        displayGeneration: displayGeneration ?? undefined,
+      };
       const parsed = RemoteDesktopDirectInputSchema.safeParse(data).success;
       expect(
         RelayControlSchema.safeParse({
@@ -269,8 +346,8 @@ describe("v5 desktop controls", () => {
     expect(wire({ ...typed, syncId: 1 })).toBe(false);
     expect(wire(pasted)).toBe(false);
     expect(wire({ ...pasted, syncId: 1 })).toBe(true);
-    expect(wire({ ...pasted, syncId: 1 }, false)).toBe(false);
-    expect(wire(pasted, false)).toBe(true);
+    expect(wire({ ...pasted, syncId: 1 }, null)).toBe(false);
+    expect(wire(typed, null)).toBe(false);
     expect(wire({ ...pasted, text: "中".repeat(6000), syncId: 1 })).toBe(false);
   });
 
@@ -325,7 +402,7 @@ describe("v5 desktop controls", () => {
   });
   it("bounds input coordinates, chords and sequence numbers", () => {
     const pointer = { kind: "pointer", x: 0, y: 1, buttons: 2 };
-    const event = { grantEpoch: 1, inputSeq: 1, input: pointer };
+    const event = { grantEpoch: 1, displayGeneration: 1, inputSeq: 1, input: pointer };
     expect(RemoteDesktopDirectInputSchema.parse(event)).toEqual(event);
     for (const input of [
       { ...pointer, y: 1.01 },

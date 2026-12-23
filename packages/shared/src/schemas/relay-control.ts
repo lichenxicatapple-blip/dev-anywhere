@@ -900,7 +900,7 @@ const relayControlDefinitions = [
     action: RemoteDesktopActionSchema,
   }),
   strictControl("remote_desktop_command", {
-    desktopVersion: z.literal([2, 3, 4, 5]).optional(),
+    desktopVersion: z.literal(5),
     ...RequiredRequestIdShape,
     scope: PreviewScopeSchema,
     clientId: IdSchema,
@@ -923,7 +923,7 @@ const relayControlDefinitions = [
     event: RemoteDesktopEventSchema,
   }),
   strictControl("remote_desktop_stream_start", {
-    displayGeneration: z.number().int().positive().safe().optional(),
+    displayGeneration: z.number().int().positive().safe(),
     scope: PreviewScopeSchema,
     clientId: IdSchema,
     leaseId: IdSchema,
@@ -1531,6 +1531,7 @@ const relayControlDefinitions = [
 
   // 客户端注册协议
   control("client_register", {
+    remoteDesktopVersions: RemoteDesktopVersions.optional(),
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
     clientId: IdSchema,
     allowDistinctClientId: z.boolean().optional(),

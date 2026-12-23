@@ -11,7 +11,6 @@ import {
   RemoteDesktopDisplaysSchema,
   validDesktopText,
   type RemoteDesktopInput,
-  type DesktopVersion,
 } from "@dev-anywhere/shared";
 import { z } from "zod";
 import { PROXY_PACKAGE_ROOT } from "../../version.js";
@@ -224,7 +223,6 @@ class NativeReader {
 
 export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
   readonly resumable = true;
-  readonly legacyResumable = false;
   private readonly stop = new AbortController();
   private tool?: Promise<string>;
   private unicodeTool?: Promise<string>;
@@ -279,12 +277,8 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     credentials: DesktopCredentials,
     callbacks: DesktopCallbacks,
     signal: AbortSignal,
-    version: DesktopVersion = 1,
   ): Promise<DesktopCapture> {
     signal = AbortSignal.any([signal, this.stop.signal]);
-    const args = version >= 2 ? ["--desktop-v2"] : [];
-    if (version >= 3) args.push("--desktop-v3");
-    if (version >= 5) args.push("--desktop-v5");
     let bridge: Awaited<ReturnType<typeof openMacChannel>> | undefined;
     let path: string;
     try {
@@ -301,7 +295,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         bridge = await openMacChannel("bridge", signal, (bootstrap, opening) =>
           launchInAquaGui({
             labelPrefix: "top.vita-tools.dev-anywhere.desktop",
-            programArguments: [path, ...args, "--bootstrap", bootstrap],
+            programArguments: [path, "--bootstrap", bootstrap],
             env: toolEnv,
             signal: opening,
           }),
@@ -318,7 +312,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     return new Promise((resolve, reject) => {
       const proc = bridge
         ? undefined
-        : spawn(path, args, {
+        : spawn(path, [], {
             env: toolEnv,
             stdio: ["pipe", "pipe", "ignore", "pipe"],
           });
@@ -400,11 +394,10 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           // A missing Extended Clipboard Request is an actual paste failure.
           // Other operations can hit a transient barrier during capture or paste.
           const transient =
-            version >= 3 &&
-            (command.type === "prepare_unicode" ||
-              (command.type === "input" &&
-                command.input?.kind !== "text" &&
-                command.input?.kind !== "release"));
+            command.type === "prepare_unicode" ||
+            (command.type === "input" &&
+              command.input?.kind !== "text" &&
+              command.input?.kind !== "release");
           pending.set(id, {
             timer,
             op: command.type,
@@ -429,10 +422,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
         get layout() {
           return layout;
         },
-        selectDisplay: (displayId) =>
-          version >= 3
-            ? acknowledged({ type: "select_display", displayId })
-            : Promise.resolve(false),
+        selectDisplay: (displayId) => acknowledged({ type: "select_display", displayId }),
         get locked() {
           return locked;
         },
@@ -450,14 +440,13 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           if (closed || current !== edge || locked || !valid()) return false;
           return unicode.type(text);
         },
-        capture: (hd, settings) => {
+        capture: (settings) => {
           if (!closed && !locked) unicode?.resume();
           write({
             type: "capture",
-            hd,
             generation: ++generation,
             edge,
-            ...(version >= 2 ? settings : undefined),
+            ...settings,
           });
         },
         tune: (rate) => write({ type: "bitrate", generation, ...rate }),
@@ -500,28 +489,24 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           return;
         }
         if (h.type === "ready" && answered && !ready) {
-          preciseScroll = version >= 5 && h.preciseScroll === true;
-          if (version >= 3) {
-            layout = readLayout(h);
-            if (!layout) return finish("protocol");
-          }
-          if (version >= 2) {
-            if (typeof h.locked !== "boolean" || h.edge !== 0 || typeof h.utf8 !== "boolean")
-              return finish("protocol");
-            locked = h.locked;
-            utf8 = h.utf8;
-            if (h.consoleUUID && typeof h.consoleUUID === "string" && h.consoleUUID.length <= 128) {
-              unicode = new MacUnicodeInput(
-                () => this.ensureUnicodeTool(),
-                h.consoleUUID,
-                (state) => {
-                  if (!closed && !locked)
-                    callbacks.event({ kind: "unicode_input", unicodeInput: state });
-                },
-              );
-              this.inputs.add(unicode);
-              if (!locked) unicode.resume();
-            }
+          preciseScroll = h.preciseScroll === true;
+          layout = readLayout(h);
+          if (!layout) return finish("protocol");
+          if (typeof h.locked !== "boolean" || h.edge !== 0 || typeof h.utf8 !== "boolean")
+            return finish("protocol");
+          locked = h.locked;
+          utf8 = h.utf8;
+          if (h.consoleUUID && typeof h.consoleUUID === "string" && h.consoleUUID.length <= 128) {
+            unicode = new MacUnicodeInput(
+              () => this.ensureUnicodeTool(),
+              h.consoleUUID,
+              (state) => {
+                if (!closed && !locked)
+                  callbacks.event({ kind: "unicode_input", unicodeInput: state });
+              },
+            );
+            this.inputs.add(unicode);
+            if (!locked) unicode.resume();
           }
           ready = true;
           clearTimeout(authTimer);
@@ -557,7 +542,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
             break;
           case "displays": {
             const next = readLayout(h);
-            if (version < 3 || !next || h.edge !== edge + 1) return finish("protocol");
+            if (!next || h.edge !== edge + 1) return finish("protocol");
             ++generation;
             edge = h.edge;
             layout = next;
@@ -566,12 +551,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
             break;
           }
           case "lock":
-            if (
-              version === 1 ||
-              typeof h.locked !== "boolean" ||
-              h.locked === locked ||
-              h.edge !== edge + 1
-            )
+            if (typeof h.locked !== "boolean" || h.locked === locked || h.edge !== edge + 1)
               return finish("protocol");
             ++generation;
             locked = h.locked;
@@ -582,7 +562,6 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
           case "clipboard_text": {
             try {
               if (
-                version === 1 ||
                 locked ||
                 h.edge !== edge ||
                 !Number.isSafeInteger(h.syncId) ||

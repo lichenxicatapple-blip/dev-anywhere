@@ -2,21 +2,17 @@ import { z } from "zod";
 import { IdSchema } from "./id.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
 
-export const REMOTE_DESKTOP_VERSIONS = [1, 2, 3, 4, 5] as const;
+export const REMOTE_DESKTOP_VERSIONS = [5] as const;
 export type DesktopVersion = (typeof REMOTE_DESKTOP_VERSIONS)[number];
 
-// A v1 request has no advertisement. Only send extensions after the current
-// Relay and the current Proxy have both advertised the requested version.
 export function desktopVersion(
   relayOrProxy: readonly number[] | undefined,
-  client: readonly number[] = [1],
-) {
-  return REMOTE_DESKTOP_VERSIONS.filter((v) => relayOrProxy?.includes(v) && client.includes(v)).at(
-    -1,
-  );
+  client?: readonly number[],
+): DesktopVersion | undefined {
+  return relayOrProxy?.includes(5) && client?.includes(5) ? 5 : undefined;
 }
-export function desktopChannelId(leaseId: string, displayGeneration?: number) {
-  return displayGeneration === undefined ? leaseId : leaseId + "." + displayGeneration;
+export function desktopChannelId(leaseId: string, displayGeneration: number) {
+  return leaseId + "." + displayGeneration;
 }
 
 const unicodeInput = z.enum(["ready", "permission_required", "unavailable"]);
@@ -41,6 +37,7 @@ export function validDesktopText(s: string) {
     utf8.encode(s).length <= 16384
   );
 }
+// These DataChannel labels identify the framing shared with deployed desktop 5 peers.
 export const REMOTE_DESKTOP_MEDIA_PREFIX = "remote-desktop-v1:";
 export const REMOTE_DESKTOP_INPUT_PREFIX = "remote-desktop-input-v1:";
 export const RemoteDesktopVersions = z.array(z.number().int().min(1).max(65535)).max(16);
@@ -53,12 +50,6 @@ const username = z
   .max(255)
   .regex(/^\P{Cc}+$/u);
 
-/** Legacy v1 only. v2 never infers a paste from the contents of an edit. */
-export function desktopTextMode(text: string, utf8: boolean) {
-  if (Array.from(text).some((c) => c.codePointAt(0)! > 255))
-    return utf8 ? "clipboard" : "unsupported";
-  return text.length > 128 || /\p{Cc}/u.test(text) ? "clipboard" : "keys";
-}
 const wheelDelta = z
   .number()
   .int()
@@ -66,7 +57,7 @@ const wheelDelta = z
   .max(24)
   .refine((n) => n !== 0);
 // The v5 wire unit is always a signed CSS pixel. Only the viewer knows the
-// browser's deltaMode. Legacy pointer.wheel remains a count of RFB pulses.
+// browser's deltaMode. The pointer fallback counts RFB wheel pulses.
 export const DESKTOP_SCROLL_LIMIT = 480;
 const pixelDelta = z.number().int().min(-DESKTOP_SCROLL_LIMIT).max(DESKTOP_SCROLL_LIMIT);
 const pointerPosition = {
@@ -97,17 +88,9 @@ const input = z.discriminatedUnion("kind", [
   }),
 ]);
 
-function validInput({
-  input: data,
-  displayGeneration,
-}: {
-  input: z.infer<typeof input>;
-  displayGeneration?: number;
-}) {
-  if (data.kind === "scroll")
-    return displayGeneration !== undefined && (data.dx !== 0 || data.dy !== 0);
+function validInput({ input: data }: { input: z.infer<typeof input> }) {
+  if (data.kind === "scroll") return data.dx !== 0 || data.dy !== 0;
   if (data.kind !== "text") return true;
-  if (displayGeneration === undefined) return data.syncId === undefined;
   return data.clipboard
     ? data.syncId !== undefined && validDesktopText(data.text)
     : data.syncId === undefined && validDesktopTyping(data.text);
@@ -115,7 +98,7 @@ function validInput({
 
 export const RemoteDesktopDirectInputSchema = z
   .strictObject({
-    displayGeneration: epoch.optional(),
+    displayGeneration: epoch,
     inputSeq: epoch,
     grantEpoch: epoch,
     input,
@@ -154,16 +137,7 @@ function validLayout({
 }
 export const RemoteDesktopDisplaysSchema = z.strictObject(layout).refine(validLayout);
 export type RemoteDesktopDisplays = z.infer<typeof RemoteDesktopDisplaysSchema>;
-const grantedDisplay = display
-  .extend({
-    displays: layout.displays.optional(),
-    activeDisplayId: displayId.optional(),
-  })
-  .refine(({ displays, activeDisplayId }) =>
-    displays === undefined
-      ? activeDisplayId === undefined
-      : activeDisplayId !== undefined && validLayout({ displays, activeDisplayId }),
-  );
+const grantedDisplay = display.extend(layout).refine(validLayout);
 
 const source = z.enum(["p2p", "relay"]);
 const count = z.number().int().min(0).safe();
@@ -210,7 +184,7 @@ export const RemoteDesktopActionSchema = z.discriminatedUnion("kind", [
     kind: z.literal("relay"),
     ...lease,
     failedPeerId: IdSchema.optional(),
-    displayGeneration: epoch.optional(),
+    displayGeneration: epoch,
   }),
   z.strictObject({
     kind: z.literal("background"),
@@ -267,7 +241,7 @@ export const RemoteDesktopActionSchema = z.discriminatedUnion("kind", [
     .strictObject({ kind: z.literal("input"), ...lease, ...RemoteDesktopDirectInputSchema.shape })
     .refine(validInput),
   z.strictObject({ kind: z.literal("quality"), ...lease, quality }),
-  ...(["pause", "resume", "claim", "disconnect", "resync", "ping"] as const).map((kind) =>
+  ...(["claim", "disconnect", "resync", "ping"] as const).map((kind) =>
     z.strictObject({ kind: z.literal(kind), ...lease }),
   ),
 ]);
@@ -286,18 +260,16 @@ export const RemoteDesktopResultSchema = z.discriminatedUnion("kind", [
       "unsupported_server",
     ]),
   }),
-  z
-    .strictObject({
-      kind: z.literal("authorized"),
-      desktopVersion: z.literal([3, 4, 5]).optional(),
-      preciseScroll: z.literal(true).optional(),
-      ...lease,
-      ...grant,
-      utf8: z.boolean(),
-      resumable: z.boolean(),
-      display: grantedDisplay.optional(),
-    })
-    .refine((g) => !g.preciseScroll || (g.desktopVersion === 5 && !!g.display)),
+  z.strictObject({
+    kind: z.literal("authorized"),
+    desktopVersion: z.literal(5),
+    preciseScroll: z.literal(true).optional(),
+    ...lease,
+    ...grant,
+    utf8: z.boolean(),
+    resumable: z.boolean(),
+    display: grantedDisplay,
+  }),
   z.strictObject({ kind: z.literal("relay"), streamId: IdSchema, ticket: IdSchema }),
   z.strictObject({ kind: z.literal("ok") }),
 ]);
@@ -318,19 +290,15 @@ export const RemoteDesktopEventSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("closed"), code: RemoteDesktopFailure }),
   z.strictObject({ kind: z.literal("control"), ...grant }),
   z.strictObject({ kind: z.literal("clipboard"), utf8: z.boolean() }),
-  z
-    .strictObject({
-      kind: z.literal("size"),
-      width: epoch,
-      height: epoch,
-      sourceWidth: epoch,
-      sourceHeight: epoch,
-      displayGeneration: epoch.optional(),
-      activeDisplayId: displayId.optional(),
-    })
-    .refine(
-      (size) => (size.displayGeneration === undefined) === (size.activeDisplayId === undefined),
-    ),
+  z.strictObject({
+    kind: z.literal("size"),
+    width: epoch,
+    height: epoch,
+    sourceWidth: epoch,
+    sourceHeight: epoch,
+    displayGeneration: epoch,
+    activeDisplayId: displayId,
+  }),
 ]);
 export const RemoteDesktopInputAckSchema = z.strictObject({
   scope: PreviewScopeSchema,
@@ -342,19 +310,8 @@ export const RemoteDesktopInputAckSchema = z.strictObject({
 });
 
 export type RemoteDesktopInput = z.infer<typeof input>;
-export function usesDesktopV4Input(data: RemoteDesktopInput) {
-  return (
-    data.kind === "pointer" &&
-    (data.wheelX !== undefined || (data.wheel !== undefined && Math.abs(data.wheel) > 1))
-  );
-}
-export function supportsDesktopInput(
-  input: RemoteDesktopInput,
-  version: DesktopVersion,
-  preciseScroll?: boolean,
-) {
-  if (input.kind === "scroll") return version >= 5 && preciseScroll === true;
-  return version >= 4 || !usesDesktopV4Input(input);
+export function supportsDesktopInput(input: RemoteDesktopInput, preciseScroll?: boolean) {
+  return input.kind !== "scroll" || preciseScroll === true;
 }
 export type RemoteDesktopDirectInput = z.infer<typeof RemoteDesktopDirectInputSchema>;
 export type RemoteDesktopInputAck = z.infer<typeof RemoteDesktopInputAckSchema>;

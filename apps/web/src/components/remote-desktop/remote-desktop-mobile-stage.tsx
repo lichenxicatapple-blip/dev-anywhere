@@ -44,7 +44,7 @@ import { desktopModifiers } from "@/services/remote-desktop-input";
 import { desktopKeysym, useDesktopSurface } from "./use-desktop-surface";
 import {
   DESKTOP_SHORTCUTS,
-  desktopQualityOptions,
+  DESKTOP_QUALITY_OPTIONS,
   DesktopClipboardSwitch,
   DesktopDisplaySelector,
   type DesktopShortcutAction,
@@ -657,12 +657,7 @@ export const RemoteDesktopMobileStage = forwardRef<
     compositionEcho.current = null;
     if (!composingRef.current) {
       if (client.acceptsLocalPaste) client.paste(event.clipboardData.getData("text/plain"));
-      else if (
-        canControl &&
-        !session.locked &&
-        session.supportsClipboardSync &&
-        !session.clipboardSync
-      )
+      else if (canControl && !session.locked && !session.clipboardSync)
         toast.info("请先开启剪贴板同步", { id: "remote-desktop-clipboard-sync", duration: 1800 });
     }
     resetKeyboardProxy();
@@ -1150,13 +1145,10 @@ export const RemoteDesktopMobileStage = forwardRef<
                 <fieldset className="min-w-0">
                   <legend className="mb-1.5 text-xs font-medium text-muted-foreground">画质</legend>
                   <div
-                    className={cn(
-                      "grid gap-1 rounded-lg bg-muted p-1",
-                      session.desktopVersion >= 3 ? "grid-cols-4" : "grid-cols-3",
-                    )}
+                    className="grid grid-cols-4 gap-1 rounded-lg bg-muted p-1"
                     data-slot="remote-desktop-mobile-quality"
                   >
-                    {desktopQualityOptions(session).map(({ value, label }) => {
+                    {DESKTOP_QUALITY_OPTIONS.map(({ value, label }) => {
                       const selected = session.quality === value;
                       return (
                         <button

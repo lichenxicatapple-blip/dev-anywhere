@@ -52,25 +52,16 @@ const SHORTCUT_GROUPS: ReadonlyArray<{ id: DesktopShortcutAction["group"]; label
   { id: "system", label: "系统操作" },
 ];
 
-const legacyQuality: ReadonlyArray<{
+export const DESKTOP_QUALITY_OPTIONS: ReadonlyArray<{
   value: RemoteDesktopQuality;
   label: string;
   description: string;
 }> = [
+  { value: "auto", label: "自动", description: "随网络调节" },
   { value: "hd", label: "高清", description: "画面最清晰" },
-  { value: "auto", label: "均衡", description: "画质与流畅平衡" },
+  { value: "balanced", label: "均衡", description: "画质与流畅平衡" },
   { value: "smooth", label: "流畅", description: "更省流量" },
 ];
-
-const qualityV3: typeof legacyQuality = [
-  { value: "auto", label: "自动", description: "随网络调节" },
-  legacyQuality[0],
-  { ...legacyQuality[1], value: "balanced" },
-  legacyQuality[2],
-];
-export function desktopQualityOptions(session: RemoteDesktopSession) {
-  return session.desktopVersion >= 3 ? qualityV3 : legacyQuality;
-}
 
 function toolbarActionClass(compact = false) {
   return cn(
@@ -96,7 +87,7 @@ export function DesktopDisplaySelector({
   onMobileSelect?: () => void;
 }) {
   const client = useRemoteDesktopClient();
-  if (session.desktopVersion < 3 || session.displays.length < 2) return null;
+  if (session.displays.length < 2) return null;
   const choices = [...session.displays, { id: "all", label: "全部屏幕" }];
   const disabled =
     session.locked || session.status !== "streaming" || session.controlMode !== "controlling";
@@ -172,7 +163,6 @@ export function DesktopClipboardSwitch({
   onRestoreKeyboard?: (event?: Event) => void;
 }) {
   const client = useRemoteDesktopClient();
-  if (!session.supportsClipboardSync) return null;
   const Icon = session.clipboardSync ? ClipboardCheck : Clipboard;
   return (
     <button
@@ -343,7 +333,7 @@ export function RemoteDesktopHeader({
                 align="end"
                 className="min-w-52"
               >
-                {desktopQualityOptions(session).map((opt) => (
+                {DESKTOP_QUALITY_OPTIONS.map((opt) => (
                   <SelectItem
                     key={opt.value}
                     value={opt.value}
@@ -483,7 +473,7 @@ export function RemoteDesktopFullscreenBar({
           align="center"
           className="min-w-52"
         >
-          {desktopQualityOptions(session).map((opt) => (
+          {DESKTOP_QUALITY_OPTIONS.map((opt) => (
             <SelectItem
               key={opt.value}
               value={opt.value}

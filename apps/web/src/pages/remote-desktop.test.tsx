@@ -24,10 +24,6 @@ const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = 
   request: vi.fn<(action: RemoteDesktopAction) => Promise<RemoteDesktopResult>>(),
   flags: {
     unicodeInput: "ready" as RemoteDesktopUnicodeInput,
-    v2: false,
-    v3: false,
-    v4: false,
-    v5: false,
     precise: false,
     multi: false,
     mobile: false,
@@ -93,7 +89,15 @@ const grant = {
   controller: true,
   utf8: true,
   resumable: false,
-} as const;
+  desktopVersion: 5,
+  display: {
+    displayGeneration: 1,
+    locked: false,
+    unicodeInput: "ready",
+    displays: [],
+    activeDisplayId: "all",
+  },
+} satisfies Extract<RemoteDesktopResult, { kind: "authorized" }>;
 function page(sidebar = false) {
   const tree = (live: boolean, bindingId = scope.bindingId) => (
     <MemoryRouter initialEntries={["/remote-desktop?state=p2p"]}>
@@ -180,7 +184,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   flags.unicodeInput = "ready";
   localStorage.removeItem(preference);
-  flags.v2 = flags.v3 = flags.v4 = flags.v5 = flags.precise = flags.multi = false;
+  flags.precise = flags.multi = false;
   flags.mobile = false;
   flags.landscape = false;
   flags.utf8 = true;
@@ -190,33 +194,20 @@ beforeEach(() => {
   useRemoteDesktopStore.setState({ byProxyId: {} });
   request.mockReset().mockImplementation(async (action) => {
     if (action.kind === "probe") return { kind: "probe", username: "testuser", state: "ready" };
-    if (action.kind === "resume" || action.kind === "auth" || action.kind === "foreground")
+    if (action.kind === "auth" || action.kind === "foreground")
       return {
         ...grant,
         grantEpoch: action.kind === "foreground" ? 3 : 1,
         utf8: flags.utf8,
         resumable: flags.resumable,
         ...(flags.precise ? { preciseScroll: true as const } : {}),
-        ...(flags.v5
-          ? { desktopVersion: 5 as const }
-          : flags.v4
-            ? { desktopVersion: 4 as const }
-            : flags.v3
-              ? { desktopVersion: 3 as const }
-              : {}),
-        ...(flags.v2 || flags.v3 || flags.v4 || flags.v5
-          ? {
-              display: {
-                displayGeneration:
-                  action.kind === "resume" || (action.kind === "foreground" && !action.continuity)
-                    ? 2
-                    : 1,
-                locked: false,
-                unicodeInput: flags.unicodeInput,
-                ...(flags.multi ? { displays: panels, activeDisplayId: "42" } : {}),
-              },
-            }
-          : {}),
+        display: {
+          displayGeneration: action.kind === "foreground" && !action.continuity ? 2 : 1,
+          locked: false,
+          unicodeInput: flags.unicodeInput,
+          displays: flags.multi ? panels : [],
+          activeDisplayId: flags.multi ? "42" : "all",
+        },
       };
     return { kind: "ok" };
   });
@@ -268,37 +259,33 @@ describe("remote desktop page", () => {
     },
   );
 
-  it.each([false, true])(
-    "offers four qualities only after the final v3 grant (mobile=%s)",
-    async (mobile) => {
-      flags.v3 = flags.resumable = true;
-      flags.mobile = mobile;
-      await login();
-      expect(commands.find((c) => c.kind === "auth")).toMatchObject({ quality: "auto" });
-      if (mobile) {
-        fireEvent.click(slot("mobile-more-trigger"));
-        const group = slot("mobile-quality");
-        expect(group).toHaveClass("grid-cols-4");
-        const choices = within(group).getAllByRole("button");
-        expect(choices.map((b) => b.textContent)).toEqual(["自动", "高清", "均衡", "流畅"]);
-        fireEvent.click(choices[2]);
-      } else {
-        expect(slot("quality-select")).toHaveTextContent("自动");
-        fireEvent.click(slot("quality-select"));
-        const choices = await screen.findAllByRole("option");
-        expect(choices.map((o) => o.textContent)).toEqual([
-          "自动随网络调节",
-          "高清画面最清晰",
-          "均衡画质与流畅平衡",
-          "流畅更省流量",
-        ]);
-        fireEvent.click(choices[2]);
-      }
-      expect(commands.at(-1)).toEqual({ kind: "quality", leaseId: "one", quality: "balanced" });
-    },
-  );
+  it.each([false, true])("offers four qualities after login (mobile=%s)", async (mobile) => {
+    flags.resumable = true;
+    flags.mobile = mobile;
+    await login();
+    expect(commands.find((c) => c.kind === "auth")).toMatchObject({ quality: "auto" });
+    if (mobile) {
+      fireEvent.click(slot("mobile-more-trigger"));
+      const group = slot("mobile-quality");
+      expect(group).toHaveClass("grid-cols-4");
+      const choices = within(group).getAllByRole("button");
+      expect(choices.map((b) => b.textContent)).toEqual(["自动", "高清", "均衡", "流畅"]);
+      fireEvent.click(choices[2]);
+    } else {
+      expect(slot("quality-select")).toHaveTextContent("自动");
+      fireEvent.click(slot("quality-select"));
+      const choices = await screen.findAllByRole("option");
+      expect(choices.map((o) => o.textContent)).toEqual([
+        "自动随网络调节",
+        "高清画面最清晰",
+        "均衡画质与流畅平衡",
+        "流畅更省流量",
+      ]);
+      fireEvent.click(choices[2]);
+    }
+    expect(commands.at(-1)).toEqual({ kind: "quality", leaseId: "one", quality: "balanced" });
+  });
   it("distinguishes transient refusals, blur and authoritative control revocation", async () => {
-    flags.v2 = true;
     await login();
     request.mockResolvedValueOnce({ kind: "error", code: "forbidden" });
     fireEvent.keyDown(slot("keyboard-proxy"), { key: "a", code: "KeyA" });
@@ -312,7 +299,7 @@ describe("remote desktop page", () => {
     expect(toast.info).toHaveBeenCalledExactlyOnceWith("桌面控制权已变更");
   });
   it("reports uncertain user input once without blaming a control change or replaying it", async () => {
-    flags.v3 = flags.resumable = true;
+    flags.resumable = true;
     await login();
     request.mockResolvedValueOnce({ kind: "error", code: "timeout" });
     await act(async () => fireEvent.keyDown(slot("keyboard-proxy"), { key: "a", code: "KeyA" }));
@@ -320,8 +307,8 @@ describe("remote desktop page", () => {
     expect(inputs().filter((i) => i.kind === "key")).toHaveLength(1);
     expect(toast.info).not.toHaveBeenCalled();
   });
-  it("parks one v3 surface and restores sync only after foreground proof, never showing auth", async () => {
-    flags.v3 = flags.resumable = true;
+  it("parks one surface and restores sync only after foreground proof, never showing auth", async () => {
+    flags.resumable = true;
     localStorage.setItem(preference, "1");
     await login();
     await waitFor(() => expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "true"));
@@ -352,7 +339,7 @@ describe("remote desktop page", () => {
     expect(stop).not.toHaveBeenCalled();
   });
   it("keeps the bound media element across route unmounts and handles pagehide away from the desktop", async () => {
-    flags.v3 = flags.resumable = true;
+    flags.resumable = true;
     const view = page(true);
     await submitLogin();
     const canvas = slot("canvas");
@@ -375,7 +362,7 @@ describe("remote desktop page", () => {
     expect(canvas.isConnected).toBe(false);
   });
   it("seals a superseded foreground proof before revealing pixels or restoring input", async () => {
-    flags.v3 = flags.resumable = true;
+    flags.resumable = true;
     await login();
     const canvas = slot("canvas");
     visibilityChange("hidden");
@@ -392,9 +379,7 @@ describe("remote desktop page", () => {
     const late = {
       ...grant,
       grantEpoch: 3,
-      desktopVersion: 3,
       resumable: true,
-      display: { displayGeneration: 1, locked: false, unicodeInput: "ready" },
     } as const;
     await act(async () => resolve(late));
     emit({ kind: "control", controller: true, grantEpoch: 3 });
@@ -410,9 +395,9 @@ describe("remote desktop page", () => {
     expect(warn).not.toHaveBeenCalled();
   });
   it.each(["freeze", "pagehide", "held", "lock"])(
-    "clears a parked v3 stream on %s, hides old paints and delays the cold overlay",
+    "clears a parked stream on %s, hides old paints and delays the cold overlay",
     async (cause) => {
-      flags.v3 = flags.resumable = true;
+      flags.resumable = true;
       await login();
       const late = paint.getMockImplementation()!;
       visibilityChange("hidden");
@@ -460,56 +445,66 @@ describe("remote desktop page", () => {
     expect(bar.firstElementChild).toBe(slot("shortcuts-trigger"));
     expect(bar.textContent).not.toMatch(/直连|中继|Mbps|fps| ms|·/u);
     fireEvent.click(slot("exit-fullscreen"));
-    expect(slot("quality-select")).toHaveTextContent("均衡");
+    expect(slot("quality-select")).toHaveTextContent("自动");
     fireEvent.click(slot("quality-select"));
     const options = await screen.findAllByRole("option");
     expect(options.map((o) => o.textContent)).toEqual([
+      "自动随网络调节",
       "高清画面最清晰",
       "均衡画质与流畅平衡",
       "流畅更省流量",
     ]);
   });
 
-  it.each([false, true])(
-    "keeps 1:1 at the source dimensions across quality changes (v2=%s)",
-    async (v2) => {
-      flags.v2 = v2;
-      await login();
-      const desktop = () => useRemoteDesktopStore.getState().byProxyId.mac!;
-      const canvas = slot("canvas");
-      const frame = canvas.parentElement!;
-      fireEvent.blur(slot("keyboard-proxy"));
-      expect(slot("focus-hint")).toBeNull();
-      expect(desktop().sourceResolution).toBeNull();
-      fireEvent.click(slot("scale-toggle"));
-      expect(frame).toHaveClass("m-auto", "shrink-0");
-      expect(frame).toHaveStyle({ width: "1280px", height: "800px" });
-      expect(slot("viewport")).toHaveClass("overflow-auto");
-      const source = { sourceWidth: 2560, sourceHeight: 1440 };
-      emit({ kind: "size", ...source, width: 1920, height: 1080 });
-      act(() => paint("relay", 1920, 1080));
-      expect(frame).toHaveStyle({ width: "2560px", height: "1440px" });
-      fireEvent.click(slot("quality-select"));
-      fireEvent.click(await screen.findByRole("option", { name: /流畅/ }));
-      await waitFor(() => expect(desktop().quality).toBe("smooth"));
-      emit({ kind: "size", ...source, width: 1280, height: 720 });
-      expect(desktop().resolution).toEqual({ width: 1920, height: 1080 });
-      act(() => paint("relay", 1280, 720));
-      expect(desktop().resolution).toEqual({ width: 1280, height: 720 });
-      expect(slot("canvas")).toBe(canvas);
-      expect(frame).toHaveStyle({ width: "2560px", height: "1440px" });
-      emit({ kind: "size", width: 720, height: 1280, sourceWidth: 1080, sourceHeight: 1920 });
-      expect(frame).toHaveStyle({ width: "1080px", height: "1920px" });
-      fireEvent.click(slot("scale-toggle"));
-      expect(frame).not.toHaveClass("m-auto");
-      expect(frame.style.height).toBe("");
-      emit({ kind: "closed", code: "disconnected" });
-      expect(desktop().sourceResolution).toBeNull();
-    },
-  );
+  it("keeps 1:1 at the source dimensions across quality changes", async () => {
+    await login();
+    const desktop = () => useRemoteDesktopStore.getState().byProxyId.mac!;
+    const canvas = slot("canvas");
+    const frame = canvas.parentElement!;
+    fireEvent.blur(slot("keyboard-proxy"));
+    expect(slot("focus-hint")).toBeNull();
+    expect(desktop().sourceResolution).toBeNull();
+    fireEvent.click(slot("scale-toggle"));
+    expect(frame).toHaveClass("m-auto", "shrink-0");
+    expect(frame).toHaveStyle({ width: "1280px", height: "800px" });
+    expect(slot("viewport")).toHaveClass("overflow-auto");
+    const source = {
+      displayGeneration: 1,
+      activeDisplayId: "all",
+      sourceWidth: 2560,
+      sourceHeight: 1440,
+    };
+    emit({ kind: "size", ...source, width: 1920, height: 1080 });
+    act(() => paint("relay", 1920, 1080));
+    expect(frame).toHaveStyle({ width: "2560px", height: "1440px" });
+    fireEvent.click(slot("quality-select"));
+    fireEvent.click(await screen.findByRole("option", { name: /流畅/ }));
+    await waitFor(() => expect(desktop().quality).toBe("smooth"));
+    emit({ kind: "size", ...source, width: 1280, height: 720 });
+    expect(desktop().resolution).toEqual({ width: 1920, height: 1080 });
+    act(() => paint("relay", 1280, 720));
+    expect(desktop().resolution).toEqual({ width: 1280, height: 720 });
+    expect(slot("canvas")).toBe(canvas);
+    expect(frame).toHaveStyle({ width: "2560px", height: "1440px" });
+    emit({
+      kind: "size",
+      displayGeneration: 1,
+      activeDisplayId: "all",
+      width: 720,
+      height: 1280,
+      sourceWidth: 1080,
+      sourceHeight: 1920,
+    });
+    expect(frame).toHaveStyle({ width: "1080px", height: "1920px" });
+    fireEvent.click(slot("scale-toggle"));
+    expect(frame).not.toHaveClass("m-auto");
+    expect(frame.style.height).toBe("");
+    emit({ kind: "closed", code: "disconnected" });
+    expect(desktop().sourceResolution).toBeNull();
+  });
 
   it("keeps the sidebar connected while the desktop is paused in the background", async () => {
-    flags.v2 = flags.resumable = true;
+    flags.resumable = true;
     page(true);
     await submitLogin();
     visibilityChange("hidden");
@@ -521,7 +516,7 @@ describe("remote desktop page", () => {
   it.each(["expired", "disconnected"] as const)(
     "retains the waiting entry after a background %s, until explicit disconnect",
     async (code) => {
-      flags.v3 = flags.multi = flags.resumable = true;
+      flags.multi = flags.resumable = true;
       const view = page(true);
       await submitLogin();
       view.route(false);
@@ -538,7 +533,6 @@ describe("remote desktop page", () => {
         sourceResolution: null,
         controlMode: "view_only",
         clipboardSync: false,
-        supportsClipboardSync: false,
       });
       view.route(true);
       await waitFor(() => expect(slot("auth-error")).toHaveTextContent("重新验证"));
@@ -550,7 +544,7 @@ describe("remote desktop page", () => {
     },
   );
   it("retires the old binding in the background without deleting the row or creating rows for idle bindings", async () => {
-    flags.v3 = flags.multi = flags.resumable = true;
+    flags.multi = flags.resumable = true;
     const view = page(true);
     await submitLogin();
     const canvas = slot("canvas");
@@ -580,7 +574,7 @@ describe("remote desktop page", () => {
     expect(slot("row")).toBeNull();
   });
   it("keeps an expired background desktop addressable when its local holding deadline passes", async () => {
-    flags.v3 = flags.resumable = true;
+    flags.resumable = true;
     const view = page(true);
     await submitLogin();
     vi.useFakeTimers();
@@ -596,9 +590,9 @@ describe("remote desktop page", () => {
   });
 
   it.each(["header", "fullscreen", "mobile"])(
-    "exposes only identified displays to the v3 controller in %s",
+    "exposes only identified displays to the controller in %s",
     async (surface) => {
-      flags.v3 = flags.multi = true;
+      flags.multi = true;
       flags.mobile = surface === "mobile";
       await login();
       if (flags.mobile) {
@@ -671,21 +665,15 @@ describe("remote desktop page", () => {
       }
     },
   );
-  it.each([1, 2, 3])(
-    "hides display controls until an eligible v3 list exists (v%s)",
-    async (version) => {
-      flags.v2 = version === 2;
-      flags.v3 = version === 3;
-      await login();
-      expect(slot("display-select")).toBeNull();
-      emit({ kind: "displays", displayGeneration: 1, displays: panels, activeDisplayId: "42" });
-      if (version !== 3) return expect(slot("display-select")).toBeNull();
-      expect(slot("display-select")).toBeEnabled();
-      emit({ kind: "display", locked: true, displayGeneration: 2, unicodeInput: "unavailable" });
-      act(() => paint());
-      expect(slot("display-select")).toBeDisabled();
-    },
-  );
+  it("hides display controls until an eligible display list exists", async () => {
+    await login();
+    expect(slot("display-select")).toBeNull();
+    emit({ kind: "displays", displayGeneration: 1, displays: panels, activeDisplayId: "42" });
+    expect(slot("display-select")).toBeEnabled();
+    emit({ kind: "display", locked: true, displayGeneration: 2, unicodeInput: "unavailable" });
+    act(() => paint());
+    expect(slot("display-select")).toBeDisabled();
+  });
   it.each([false, true])(
     "keeps nine shortcuts on phones and six in the PC menu without dead Force Quit (mobile=%s)",
     async (mobile) => {
@@ -724,7 +712,6 @@ describe("remote desktop page", () => {
     ]);
   });
   it("keeps the clipboard switch accessible in both desktop toolbars", async () => {
-    flags.v2 = true;
     await login();
     const toggle = screen.getByRole("switch", { name: "剪贴板同步" });
     expect(toggle).toBe(slot("clipboard-sync"));
@@ -853,7 +840,6 @@ describe("remote desktop page", () => {
 
   it("offers opt-in in the mobile sheet and closes it when the grant is lost", async () => {
     flags.mobile = true;
-    flags.v2 = true;
     await login();
     fireEvent.click(slot("mobile-more-trigger"));
     const toggle = within(slot("mobile-more-sheet")).getByRole("switch", { name: "剪贴板同步" });
@@ -874,20 +860,15 @@ describe("remote desktop page", () => {
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(toggle).toBeDisabled();
   });
-  it.each([
-    { v2: false, mobile: false },
-    { v2: true, mobile: false },
-    { v2: true, mobile: true },
-  ])(
-    "keeps keyboard focus and the current edit across Relay to direct handoff (v2=$v2 mobile=$mobile)",
-    async ({ v2, mobile }) => {
-      flags.v2 = v2;
+  it.each([false, true])(
+    "keeps keyboard focus and the current edit across Relay to direct handoff (mobile=%s)",
+    async (mobile) => {
       flags.mobile = mobile;
       page();
       await waitForPicture();
       act(() => paint("relay"));
       if (mobile) fireEvent.click(slot("keyboard-trigger"));
-      else if (v2) await act(async () => fireEvent.click(slot("clipboard-sync")));
+      else await act(async () => fireEvent.click(slot("clipboard-sync")));
       const proxy = slot("keyboard-proxy");
       act(() => proxy.focus());
       fireEvent.compositionStart(proxy);
@@ -895,7 +876,7 @@ describe("remote desktop page", () => {
       expect(slot("keyboard-proxy")).toBe(proxy);
       expect(document.activeElement).toBe(proxy);
       expect(slot("reconnecting-overlay")).toBeNull();
-      if (v2 && !mobile) expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "true");
+      if (!mobile) expect(slot("clipboard-sync")).toHaveAttribute("aria-checked", "true");
       fireEvent.compositionEnd(proxy, { data: "test" });
       expect(inputs()).toEqual([{ kind: "text", text: "test", clipboard: false }]);
     },
@@ -912,7 +893,6 @@ describe("remote desktop page", () => {
   ])(
     "forwards the complete $platform $modifiers + V chord (sync=$sync)",
     async ({ platform, modifiers, sync }) => {
-      flags.v2 = true;
       vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
       await login();
       if (sync) await act(async () => fireEvent.click(slot("clipboard-sync")));
@@ -1012,7 +992,6 @@ describe("remote desktop page", () => {
     ]);
   });
   it("restores Command after native paste even while the user holds it down", async () => {
-    flags.v2 = true;
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     await login();
     await act(async () => fireEvent.click(slot("clipboard-sync")));
@@ -1033,7 +1012,6 @@ describe("remote desktop page", () => {
     ]);
   });
   it("returns focus after toolbar actions and menus but respects an independent local editor", async () => {
-    flags.v2 = true;
     await login();
     vi.stubGlobal(
       "ResizeObserver",
@@ -1128,7 +1106,7 @@ describe("remote desktop page", () => {
       expect(slot("keyboard-proxy")).toBeNull();
     });
     it("keeps native menus in the fullscreen tree and stops locking on hide", async () => {
-      flags.v3 = flags.resumable = true;
+      flags.resumable = true;
       await enter();
       fireEvent.click(slot("shortcuts-trigger"));
       expect(slot("page")).toContainElement(slot("shortcuts-popover"));
@@ -1159,7 +1137,6 @@ describe("remote desktop page", () => {
     );
   });
   it("keeps Mac Command-C/V on the remote machine until the user explicitly enables sync", async () => {
-    flags.v2 = true;
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     await login();
     const proxy = slot("keyboard-proxy");
@@ -1191,10 +1168,10 @@ describe("remote desktop page", () => {
     const sheet = slot("mobile-more-sheet");
     expect(sheet.textContent).not.toMatch(/直连|中继|Mbps|fps| ms|·|触控手势/u);
     const quality = slot("mobile-quality");
-    expect(quality).toHaveClass("grid-cols-3");
+    expect(quality).toHaveClass("grid-cols-4");
     const choices = within(quality).getAllByRole("button");
-    expect(choices.map((b) => b.textContent)).toEqual(["高清", "均衡", "流畅"]);
-    expect(choices[1]).toHaveAttribute("aria-pressed", "true");
+    expect(choices.map((b) => b.textContent)).toEqual(["自动", "高清", "均衡", "流畅"]);
+    expect(choices[0]).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(within(quality).getByRole("button", { name: "流畅" }));
     expect(commands.at(-1)).toEqual({ kind: "quality", leaseId: "one", quality: "smooth" });
     await waitFor(() => expect(slot("mobile-more-sheet")).toBeNull());
@@ -1217,7 +1194,7 @@ describe("remote desktop page", () => {
     expect(trigger.firstElementChild?.tagName).toBe("svg");
     fireEvent.click(trigger);
     fireEvent.click(within(slot("landscape-controls")).getByRole("button", { name: "更多" }));
-    expect(within(slot("mobile-quality")).getAllByRole("button")).toHaveLength(3);
+    expect(within(slot("mobile-quality")).getAllByRole("button")).toHaveLength(4);
   });
 
   it("requires a desktop login before accepting credentials and rechecks on demand", async () => {
@@ -1358,8 +1335,7 @@ describe("remote desktop page", () => {
     await waitFor(() => expect(commands.at(-1)).toEqual({ kind: "disconnect", leaseId: "one" }));
     expect(useRemoteDesktopStore.getState().byProxyId.mac?.status).toBe("auth");
   });
-  it("does not read local paste data in v2 privacy mode, and never replays cancelled compositions", async () => {
-    flags.v2 = true;
+  it("does not read local paste data in privacy mode, and never replays cancelled compositions", async () => {
     await login();
     const proxy = slot("keyboard-proxy");
     const data = vi.fn();
@@ -1389,7 +1365,6 @@ describe("remote desktop page", () => {
   ] as const)(
     "clears local clipboard state on an unsuccessful disable without dropping a safe session (%s)",
     async (code) => {
-      flags.v2 = true;
       await login();
       const toggle = slot("clipboard-sync");
       await act(async () => fireEvent.click(toggle));
@@ -1409,8 +1384,7 @@ describe("remote desktop page", () => {
       }
     },
   );
-  it("keeps v2 clipboard opt-in local to the displayed grant, and never pastes stale local text over a new remote copy", async () => {
-    flags.v2 = true;
+  it("keeps clipboard opt-in local to the displayed grant, and never pastes stale local text over a new remote copy", async () => {
     const writeText = vi.fn().mockRejectedValue(new Error("gesture required"));
     const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -1495,7 +1469,6 @@ describe("remote desktop page", () => {
     }
   });
   it("commits the same IME edit twice only if there were two distinct edits", async () => {
-    flags.v2 = true;
     await login();
     await act(async () => fireEvent.click(slot("clipboard-sync")));
     const proxy = slot("keyboard-proxy");
@@ -1512,7 +1485,7 @@ describe("remote desktop page", () => {
     expect(inputs().filter((i) => i.kind === "text")).toHaveLength(1);
   });
   it("serializes a rapid hide / show / hide and ignores late paints, old grants and clipboard changes", async () => {
-    flags.v2 = flags.resumable = true;
+    flags.resumable = true;
     await login();
     const oldPaint = paint.getMockImplementation()!;
     await act(async () => fireEvent.click(slot("clipboard-sync")));
@@ -1527,14 +1500,15 @@ describe("remote desktop page", () => {
     visibilityChange("visible");
     visibilityChange("hidden");
     act(() => oldPaint());
-    expect(commands.filter((c) => c.kind === "pause")).toHaveLength(1);
-    expect(commands.filter((c) => c.kind === "resume")).toHaveLength(0);
+    expect(commands.filter((c) => c.kind === "background")).toHaveLength(1);
+    expect(commands.filter((c) => c.kind === "foreground")).toHaveLength(0);
     expect(slot("page").dataset.status).toBe("paused");
     expect(slot("canvas")).toBeNull();
     expect(useRemoteDesktopStore.getState().byProxyId.mac?.clipboardSync).toBe(false);
     visibilityChange("visible");
+    emit({ kind: "held", revision: 1 });
     await act(async () => finishPause({ kind: "ok" }));
-    expect(commands.filter((c) => c.kind === "resume")).toHaveLength(1);
+    expect(commands.filter((c) => c.kind === "foreground")).toHaveLength(1);
     expect(slot("page").dataset.status).toBe("reconnecting");
     act(() => oldPaint());
     expect(slot("keyboard-proxy")).toBeNull();
@@ -1546,18 +1520,17 @@ describe("remote desktop page", () => {
     expect(commands.at(-1)).toMatchObject({ kind: "input", displayGeneration: 2 });
   });
   it("does not resume the previous display generation or extend the absolute deadline", async () => {
-    flags.v2 = flags.resumable = true;
+    flags.resumable = true;
     await login();
     visibilityChange("hidden");
     const now = Date.now();
-    vi.spyOn(Date, "now").mockReturnValue(now + 15 * 60 * 1000 + 1);
+    vi.spyOn(Date, "now").mockReturnValue(now + (2 + 15) * 60 * 1000 + 1);
     visibilityChange("visible");
     await waitFor(() => expect(slot("page").dataset.status).toBe("auth"));
-    expect(commands.some((a) => a.kind === "resume")).toBe(false);
+    expect(commands.some((a) => a.kind === "foreground")).toBe(false);
     expect(slot("canvas")).toBeNull();
   });
   it("releases all desktop keys on blur without suspending the active picture", async () => {
-    flags.v2 = true;
     await login();
     const proxy = slot("keyboard-proxy");
     fireEvent.keyDown(proxy, { key: "Shift", code: "ShiftLeft" });
@@ -1568,20 +1541,17 @@ describe("remote desktop page", () => {
     fireEvent.keyUp(proxy, { key: "Shift", code: "ShiftLeft" });
     expect(inputs().at(-1)).toMatchObject({ kind: "release" });
     expect(slot("page").dataset.status).toBe("streaming");
-    expect(commands.some((a) => a.kind === "pause")).toBe(false);
+    expect(commands.some((a) => a.kind === "background")).toBe(false);
     expect(inputs().filter((i) => i.kind === "text")).toHaveLength(0);
   });
   it.each([
-    [4, false, false],
-    [4, false, true],
-    [5, false, false],
-    [5, true, false],
-    [5, true, true],
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
   ] as const)(
-    "keeps both axes of two-finger travel before the scroll threshold (v%i, precise=%s, pinch=%s)",
-    async (version, precise, pinch) => {
-      flags.v4 = version === 4;
-      flags.v5 = version === 5;
+    "keeps both axes of two-finger travel before the scroll threshold (precise=%s, pinch=%s)",
+    async (precise, pinch) => {
       flags.precise = precise;
       flags.mobile = true;
       await login();
@@ -1608,14 +1578,8 @@ describe("remote desktop page", () => {
       );
     },
   );
-  describe.each([
-    [4, false],
-    [5, false],
-    [5, true],
-  ] as const)("desktop wheel delivery (v%i, precise=%s)", (version, precise) => {
+  describe.each([false, true])("desktop wheel delivery (precise=%s)", (precise) => {
     beforeEach(async () => {
-      flags.v4 = version === 4;
-      flags.v5 = version === 5;
       flags.precise = precise;
       await login();
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
@@ -1872,8 +1836,8 @@ describe("remote desktop page", () => {
     expect(slot("auth-error").textContent).toContain("锁屏");
     expect(stop).toHaveBeenCalledOnce();
   });
-  it("hints without reading a v2 mobile paste when sync is off, even after using direct IME input", async () => {
-    flags.mobile = flags.v2 = true;
+  it("hints without reading a mobile paste when sync is off, even after using direct IME input", async () => {
+    flags.mobile = true;
     await login();
     fireEvent.click(slot("keyboard-trigger"));
     const proxy = slot("keyboard-proxy");
@@ -1893,8 +1857,8 @@ describe("remote desktop page", () => {
     expect(inputs()).toEqual([{ kind: "text", text: "中文", clipboard: false }]);
     expect(commands.some((a) => a.kind === "clipboard_sync")).toBe(false);
   });
-  it("accepts one v2 mobile paste when sync is on and refuses clipboard access after locking", async () => {
-    flags.mobile = flags.v2 = true;
+  it("accepts one mobile paste when sync is on and refuses clipboard access after locking", async () => {
+    flags.mobile = true;
     await login();
     fireEvent.click(slot("mobile-more-trigger"));
     await act(async () => fireEvent.click(slot("clipboard-sync")));
@@ -1931,7 +1895,6 @@ describe("remote desktop page", () => {
   it.each([false, true])(
     "keeps permission guidance inside the desktop without replaying a blocked IME edit (mobile=%s)",
     async (mobile) => {
-      flags.v2 = true;
       flags.mobile = mobile;
       flags.unicodeInput = "permission_required";
       await login();
@@ -1988,7 +1951,6 @@ describe("remote desktop page", () => {
     },
   );
   it("handles an authorization change on the actual write, even when sync is enabled", async () => {
-    flags.v2 = true;
     await login();
     await act(async () => fireEvent.click(slot("clipboard-sync")));
     request.mockResolvedValueOnce({ kind: "error", code: "permission_required" });
@@ -2006,7 +1968,7 @@ describe("remote desktop page", () => {
   it.each(["lock", "pause", "disconnect"])(
     "clears the authorization hint on %s",
     async (reason) => {
-      flags.v2 = flags.resumable = true;
+      flags.resumable = true;
       flags.unicodeInput = "permission_required";
       await login();
       compose(slot("keyboard-proxy"), "测试");
@@ -2021,7 +1983,6 @@ describe("remote desktop page", () => {
     },
   );
   it("never uses the clipboard as a fallback for unavailable or malformed typed text", async () => {
-    flags.v2 = true;
     flags.unicodeInput = "unavailable";
     await login();
     const proxy = slot("keyboard-proxy");
@@ -2033,26 +1994,20 @@ describe("remote desktop page", () => {
     expect(inputs()).toEqual([{ kind: "key", keysym: 0xff0d, down: true }]);
     expect(slot("unicode-notice")).toBeNull();
   });
-  it("keeps literal v1 key input available without exposing new fields or silently pasting", async () => {
-    localStorage.setItem(preference, "1");
+  it("keeps ASCII typing available when native Unicode input is unavailable", async () => {
+    flags.unicodeInput = "unavailable";
     await login();
     const proxy = slot("keyboard-proxy");
-    const getData = vi.fn();
     compose(proxy, "abc");
     compose(proxy, "文字");
-    fireEvent.paste(proxy, { clipboardData: { getData } });
-    expect(getData).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("升级"));
+    expect(warn).toHaveBeenCalledWith("开发机暂不支持直接输入中文");
     expect(inputs()).toEqual([{ kind: "text", text: "abc", clipboard: false }]);
-    expect(
-      commands.some((a) => a.kind === "clipboard_sync" || a.kind === "request_unicode_access"),
-    ).toBe(false);
-    expect(slot("clipboard-sync")).toBeNull();
+    expect(commands.at(-1)).toMatchObject({ kind: "input", displayGeneration: 1 });
+    expect(syncs()).toHaveLength(0);
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
   it("remembers only explicit switches per proxy and restores once after each new live grant", async () => {
-    flags.v2 = true;
     const other = STORAGE_KEYS.desktopClipboardSync("other");
     localStorage.setItem(other, "1");
     try {
@@ -2099,7 +2054,7 @@ describe("remote desktop page", () => {
     }
   });
   it("re-reads an opt-out from another tab before restoring a paused session", async () => {
-    flags.v2 = flags.resumable = true;
+    flags.resumable = true;
     await login();
     await act(async () => fireEvent.click(slot("clipboard-sync")));
     expect(localStorage.getItem(preference)).toBe("1");
@@ -2113,7 +2068,6 @@ describe("remote desktop page", () => {
     expect(localStorage.getItem(preference)).toBe("0");
   });
   it("requires a confirmed sync ID and discards a delayed enable across revocation", async () => {
-    flags.v2 = true;
     await login();
     let enable!: (value: RemoteDesktopResult) => void;
     request.mockImplementationOnce(
@@ -2139,7 +2093,6 @@ describe("remote desktop page", () => {
   it.each(["forbidden", "timeout", "input_failed"] as const)(
     "keeps the session and stored preference after a failed automatic restore (%s)",
     async (code) => {
-      flags.v2 = true;
       localStorage.setItem(preference, "1");
       page();
       await waitForPicture();
@@ -2165,10 +2118,10 @@ describe("remote desktop page", () => {
       await login();
       act(() => window.dispatchEvent(new Event("pagehide")));
       expect(stop).toHaveBeenCalledOnce();
-      expect(commands.at(-1)?.kind).toBe(resumable ? "pause" : "disconnect");
+      expect(commands.at(-1)?.kind).toBe(resumable ? "background" : "disconnect");
       act(() => window.dispatchEvent(new Event("pageshow")));
       await waitFor(() =>
-        expect(commands.some((a) => a.kind === (resumable ? "resume" : "probe"))).toBe(true),
+        expect(commands.some((a) => a.kind === (resumable ? "foreground" : "probe"))).toBe(true),
       );
       if (!resumable) expect(commands.filter((c) => c.kind === "probe")).toHaveLength(2);
     },

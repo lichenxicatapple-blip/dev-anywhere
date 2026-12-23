@@ -62,19 +62,17 @@ export class DesktopRateControl {
   constructor(
     readonly quality: RemoteDesktopQuality,
     readonly relay: boolean,
-    readonly version: 2 | 3 = 3,
     source?: Source,
     previousHeight?: DesktopHeight,
   ) {
-    const profile = (this.profile =
-      version === 2 && quality === "auto" ? profiles.balanced : profiles[quality]);
-    this.maxHeight = previousHeight ?? profile.height;
-    this.bitrate = relay ? profile.relay : profile.direct;
+    this.profile = profiles[quality];
+    this.maxHeight = previousHeight ?? this.profile.height;
+    this.bitrate = relay ? this.profile.relay : this.profile.direct;
     this.setSource(source);
   }
   setSource(source?: Source) {
     if (this.quality !== "auto") return;
-    this.levels = this.version === 2 ? [1080, 720] : ladder(source);
+    this.levels = ladder(source);
     // If two caps collapse after hotplug, their effective output is identical.
     this.maxHeight =
       this.levels.filter((limit) => limit >= this.maxHeight).at(-1) ?? this.levels[0];

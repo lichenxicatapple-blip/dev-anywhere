@@ -1,8 +1,4 @@
-import type {
-  DesktopVersion,
-  RemoteDesktopDisplay,
-  RemoteDesktopQuality,
-} from "@dev-anywhere/shared";
+import type { RemoteDesktopDisplay, RemoteDesktopQuality } from "@dev-anywhere/shared";
 import { create } from "zustand";
 
 export type RemoteDesktopStatus =
@@ -37,14 +33,12 @@ export interface RemoteDesktopSession {
   setupReason: DesktopSetupReason | null;
   transport: RemoteDesktopTransport;
   quality: RemoteDesktopQuality;
-  desktopVersion: DesktopVersion;
   displays: RemoteDesktopDisplay[];
   activeDisplayId: string;
   resuming: boolean;
   unicodeRequested: boolean;
   scaleMode: RemoteDesktopScaleMode;
   controlMode: RemoteDesktopControlMode;
-  supportsClipboardSync: boolean;
   clipboardSync: boolean;
   clipboardPending: boolean;
   clipboardStarting: boolean;
@@ -65,14 +59,12 @@ function createSession(): RemoteDesktopSession {
     setupReason: null,
     transport: "relay",
     quality: "auto",
-    desktopVersion: 1,
     displays: [],
     activeDisplayId: "all",
     resuming: false,
     unicodeRequested: false,
     scaleMode: "fit",
     controlMode: "view_only",
-    supportsClipboardSync: false,
     clipboardSync: false,
     clipboardPending: false,
     clipboardStarting: false,

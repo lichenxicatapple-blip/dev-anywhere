@@ -1,5 +1,4 @@
 import {
-  desktopTextMode,
   needsUnicodeInput,
   validDesktopTyping,
   validDesktopText,
@@ -134,15 +133,14 @@ export class RemoteDesktopClient {
       return;
     }
     if (e.kind === "held") {
-      if ((v.desktopVersion ?? 1) >= 3 && v.revision === e.revision && v.holdUntil) {
+      if (v.revision === e.revision && v.holdUntil) {
         v.warmUntil = undefined;
         this.stopStream();
       }
       return;
     }
     if (e.kind === "displays") {
-      if ((v.desktopVersion ?? 1) < 3 || v.display?.displayGeneration !== e.displayGeneration)
-        return;
+      if (v.display.displayGeneration !== e.displayGeneration) return;
       v.display.displays = e.displays;
       v.display.activeDisplayId = e.activeDisplayId;
       const panel = e.displays.find((d) => d.id === e.activeDisplayId);
@@ -155,10 +153,8 @@ export class RemoteDesktopClient {
     }
     if (e.kind === "size") {
       if (
-        e.displayGeneration !== undefined &&
-        ((v.desktopVersion ?? 1) < 3 ||
-          v.display?.displayGeneration !== e.displayGeneration ||
-          v.display.activeDisplayId !== e.activeDisplayId)
+        v.display.displayGeneration !== e.displayGeneration ||
+        v.display.activeDisplayId !== e.activeDisplayId
       )
         return;
       // Source pixels define the 1:1 viewport. Only paint updates the decoded dimensions.
@@ -167,7 +163,7 @@ export class RemoteDesktopClient {
     }
     if (e.kind === "unicode_input") {
       if (
-        v.display?.displayGeneration === e.displayGeneration &&
+        v.display.displayGeneration === e.displayGeneration &&
         !v.display.locked &&
         !v.holdUntil
       ) {
@@ -185,7 +181,7 @@ export class RemoteDesktopClient {
         v.controller &&
         this.session?.status === "streaming" &&
         e.grantEpoch === v.grantEpoch &&
-        v.display?.displayGeneration === e.displayGeneration &&
+        v.display.displayGeneration === e.displayGeneration &&
         !v.display.locked &&
         this.clipboard?.id === e.syncId
       )
@@ -193,8 +189,8 @@ export class RemoteDesktopClient {
       return;
     }
     if (e.kind === "display") {
-      if (!v.display || e.displayGeneration <= v.display.displayGeneration) return;
-      const switching = (v.desktopVersion ?? 1) >= 3 && !v.display.locked && !e.locked;
+      if (e.displayGeneration <= v.display.displayGeneration) return;
+      const switching = !v.display.locked && !e.locked;
       this.clearPrivateInput();
       v.inputs.cancel();
       v.display = {
@@ -287,38 +283,33 @@ export class RemoteDesktopClient {
     v.pausing = undefined;
     const parked = this.stream;
     const proof = v.warmUntil && Date.now() < v.warmUntil ? parked?.continuity() : undefined;
-    const continuity = proof &&
-      v.display && {
-        ...proof,
-        displayGeneration: v.display.displayGeneration,
-        locked: v.display.locked,
-      };
-    const response = await this.request(
-      (v.desktopVersion ?? 1) >= 3
-        ? { kind: "foreground", leaseId: v.leaseId, revision: ++v.revision, continuity }
-        : { kind: "resume", leaseId: v.leaseId },
-    );
+    const continuity = proof && {
+      ...proof,
+      displayGeneration: v.display.displayGeneration,
+      locked: v.display.locked,
+    };
+    const response = await this.request({
+      kind: "foreground",
+      leaseId: v.leaseId,
+      revision: ++v.revision,
+      continuity,
+    });
     if (generation !== this.generation || this.lease !== v) return;
     const hot =
       !!continuity &&
       response.kind === "authorized" &&
-      response.display?.displayGeneration === continuity.displayGeneration &&
+      response.display.displayGeneration === continuity.displayGeneration &&
       response.display.locked === continuity.locked &&
-      v.display?.displayGeneration === continuity.displayGeneration;
+      v.display.displayGeneration === continuity.displayGeneration;
     if (
       response.kind !== "authorized" ||
-      response.desktopVersion !== v.desktopVersion ||
       response.preciseScroll !== v.preciseScroll ||
       response.leaseId !== v.leaseId ||
-      !!v.display !== !!response.display ||
-      (!hot && response.display && response.display.displayGeneration <= (v.heldDisplay ?? 0)) ||
+      (!hot && response.display.displayGeneration <= (v.heldDisplay ?? 0)) ||
       Date.now() >= (v.holdUntil ?? 0)
     )
       return this.reset("expired", true);
-    if (
-      response.display &&
-      (!v.display || response.display.displayGeneration >= v.display.displayGeneration)
-    )
+    if (response.display.displayGeneration >= v.display.displayGeneration)
       v.display = response.display;
     v.utf8 = response.utf8;
     v.holdUntil = undefined;
@@ -356,12 +347,11 @@ export class RemoteDesktopClient {
     ++this.generation;
     clearInterval(this.heartbeat);
     this.grant(v, { controller: false, grantEpoch: v.grantEpoch });
-    const v3 = (v.desktopVersion ?? 1) >= 3;
-    const warm = v3 && !immediate;
+    const warm = !immediate;
     if (!warm) this.stopStream();
     this.update({ status: "paused", resuming: false });
     if (v.pausing && !immediate) return;
-    v.heldDisplay = v.display?.displayGeneration;
+    v.heldDisplay = v.display.displayGeneration;
     const now = Date.now();
     v.warmUntil = warm ? (v.warmUntil ?? now + 120_000) : undefined;
     v.holdUntil = (v.warmUntil ?? now) + 15 * 60_000;
@@ -369,16 +359,12 @@ export class RemoteDesktopClient {
     this.expiry = setTimeout(() => {
       if (this.lease === v) this.reset("expired", true);
     }, v.holdUntil - now);
-    const pending = (v.pausing = this.request(
-      v3
-        ? {
-            kind: "background",
-            leaseId: v.leaseId,
-            revision: ++v.revision,
-            ...(immediate ? { immediate: true as const } : {}),
-          }
-        : { kind: "pause", leaseId: v.leaseId },
-    ));
+    const pending = (v.pausing = this.request({
+      kind: "background",
+      leaseId: v.leaseId,
+      revision: ++v.revision,
+      ...(immediate ? { immediate: true as const } : {}),
+    }));
     void pending.then((result) => {
       if (this.lease === v && v.pausing === pending && result.kind !== "ok")
         this.reset("expired", true);
@@ -447,7 +433,6 @@ export class RemoteDesktopClient {
       };
       this.lease = v;
       this.update({
-        desktopVersion: v.desktopVersion ?? (v.display ? 2 : 1),
         quality: "auto",
         resuming: false,
       });
@@ -465,10 +450,9 @@ export class RemoteDesktopClient {
       status: retained ? "streaming" : "reconnecting",
       reconnectAttempt: 0,
       errorMessage: null,
-      displays: (v.desktopVersion ?? 1) >= 3 ? (v.display?.displays ?? []) : [],
-      activeDisplayId: (v.desktopVersion ?? 1) >= 3 ? (v.display?.activeDisplayId ?? "all") : "all",
-      supportsClipboardSync: !!v.display,
-      locked: v.display?.locked ?? false,
+      displays: v.display.displays,
+      activeDisplayId: v.display.activeDisplayId,
+      locked: v.display.locked,
     });
     const generation = this.generation;
     const ping = () => {
@@ -504,15 +488,8 @@ export class RemoteDesktopClient {
     delete canvas.dataset.slot;
     this.mediaHost?.appendChild(canvas);
     // A desktop/mobile layout change can unmount the only keyboard without
-    // leaving the route. Release pressed keys but retain the v3 decoder.
-    if ((this.lease?.desktopVersion ?? 1) >= 3) return this.release();
-    if (this.lease?.display && this.stream && this.session?.status === "streaming") {
-      this.disableSync();
-      this.clearPrivateInput();
-      this.release();
-      this.update({ status: "reconnecting", reconnectAttempt: 0 });
-    } else this.release();
-    this.stopStream();
+    // leaving the route. Release pressed keys but retain the decoder.
+    this.release();
   }
   private stopStream() {
     const stream = this.stream;
@@ -534,7 +511,7 @@ export class RemoteDesktopClient {
       return;
     const stream: RemoteDesktopStream = new RemoteDesktopStream({
       route: this.relay.fileDirect,
-      displayGeneration: v.display?.displayGeneration,
+      displayGeneration: v.display.displayGeneration,
       rtt: () => this.rttMs,
       leaseId: v.leaseId,
       canvas,
@@ -615,13 +592,12 @@ export class RemoteDesktopClient {
     if (
       result.kind !== "authorized" ||
       result.leaseId !== v.leaseId ||
-      result.desktopVersion !== v.desktopVersion ||
       result.preciseScroll !== v.preciseScroll
     ) {
       this.warn(errorText(result.kind === "error" ? result.code : "forbidden"));
       return false;
     }
-    if (v.display && result.display?.displayGeneration === v.display.displayGeneration)
+    if (result.display.displayGeneration === v.display.displayGeneration)
       v.display.unicodeInput = result.display.unicodeInput;
     this.grant(v, result);
     return v.controller;
@@ -631,9 +607,6 @@ export class RemoteDesktopClient {
     if (
       !this.controllable ||
       !v ||
-      (v.desktopVersion ?? 1) < 3 ||
-      !v.display ||
-      !v.display.displays ||
       v.display.displays.length < 2 ||
       v.display.activeDisplayId === displayId ||
       (displayId !== "all" && !v.display.displays.some((d) => d.id === displayId))
@@ -652,7 +625,7 @@ export class RemoteDesktopClient {
     if (
       this.lease === v &&
       this.controllable &&
-      displayGeneration === v.display?.displayGeneration &&
+      displayGeneration === v.display.displayGeneration &&
       grantEpoch === v.grantEpoch &&
       result.kind === "error"
     )
@@ -660,7 +633,7 @@ export class RemoteDesktopClient {
   }
   async quality(quality: RemoteDesktopQuality) {
     const v = this.lease;
-    if (!this.visible || !v || (quality === "balanced" && (v.desktopVersion ?? 1) < 3)) return;
+    if (!this.visible || !v) return;
     const revision = ++this.qualityRequest;
     const result = await this.request({ kind: "quality", leaseId: v.leaseId, quality });
     if (this.lease !== v || revision !== this.qualityRequest) return;
@@ -671,7 +644,7 @@ export class RemoteDesktopClient {
     if (this.lease?.controller && this.visible) void this.send({ kind: "release" });
   }
   get preciseScroll() {
-    return this.lease?.desktopVersion === 5 && this.lease.preciseScroll === true;
+    return this.lease?.preciseScroll === true;
   }
   async send(input: DesktopInputIntent): Promise<boolean> {
     const v = this.lease;
@@ -685,7 +658,7 @@ export class RemoteDesktopClient {
     v.queue ??= new DesktopInputQueue(
       (intent, reliable, canRelay) => this.dispatch(v, intent, reliable, canRelay),
       (code) => this.inputFailure(v, code),
-      this.preciseScroll ? "pixel" : (v.desktopVersion ?? 1) >= 4 ? "batch" : "single",
+      this.preciseScroll ? "pixel" : "batch",
     );
     if (input.kind !== "text" && this.ime && !v.queue.isMove(input)) {
       if (input.kind === "release") this.cancelCommit();
@@ -704,7 +677,7 @@ export class RemoteDesktopClient {
       grantEpoch,
       inputSeq: ++v.seq,
       input,
-      ...(v.display ? { displayGeneration: v.display.displayGeneration } : {}),
+      displayGeneration: v.display.displayGeneration,
     };
     const signal = v.signal.signal;
     const ack = await v.inputs.send(
@@ -729,7 +702,7 @@ export class RemoteDesktopClient {
   private inputFailure(v: Lease, code: RemoteDesktopErrorCode) {
     if (this.lease !== v || !v.controller || !this.visible || this.session?.status !== "streaming")
       return;
-    if (code === "permission_required" && v.display && !v.display.locked) {
+    if (code === "permission_required" && !v.display.locked) {
       v.display.unicodeInput = "permission_required";
       this.showUnicodeNotice();
       return;
@@ -751,7 +724,6 @@ export class RemoteDesktopClient {
     return (
       this.visible &&
       !!v?.controller &&
-      !!v.display &&
       !v.holdUntil &&
       !v.display.locked &&
       this.session?.status === "streaming" &&
@@ -780,13 +752,7 @@ export class RemoteDesktopClient {
     if (this.clipboard || this.startingSync) void this.changeSync(false);
   }
   private restoreSync() {
-    if (
-      !this.controllable ||
-      !this.session?.supportsClipboardSync ||
-      this.clipboard ||
-      this.startingSync
-    )
-      return;
+    if (!this.controllable || this.clipboard || this.startingSync) return;
     // The user may have turned sync off in another tab while this one was
     // paused. A failed local write must not re-enable an old opt-in either.
     if (
@@ -807,7 +773,7 @@ export class RemoteDesktopClient {
   }
   private async changeSync(enabled: boolean, restoring = false) {
     const v = this.lease;
-    if (!v?.display || !this.controllable) return;
+    if (!v || !this.controllable) return;
     this.clearClipboard();
     const syncId = ++this.syncId;
     const grantEpoch = v.grantEpoch;
@@ -895,7 +861,7 @@ export class RemoteDesktopClient {
     const v = this.lease;
     if (
       !this.controllable ||
-      !v?.display ||
+      !v ||
       v.display.unicodeInput !== "permission_required" ||
       !this.session?.unicodeNotice ||
       performance.now() - this.lastAccessRequest < 3000
@@ -933,12 +899,8 @@ export class RemoteDesktopClient {
       this.warn("输入过长或含无效字符");
       return;
     }
-    if (!v.display || !needsUnicodeInput(text)) {
+    if (!needsUnicodeInput(text)) {
       this.flushCommit();
-      if (!v.display && desktopTextMode(text, false) !== "keys") {
-        this.warn("请升级开发机以支持直接输入中文");
-        return;
-      }
       void this.send({ kind: "text", text, clipboard: false });
       return;
     }
@@ -960,7 +922,7 @@ export class RemoteDesktopClient {
   private flushCommit() {
     const text = this.ime;
     this.cancelCommit();
-    if (text && this.controllable && this.lease?.display?.unicodeInput === "ready")
+    if (text && this.controllable && this.lease?.display.unicodeInput === "ready")
       void this.send({ kind: "text", text, clipboard: false });
   }
 }

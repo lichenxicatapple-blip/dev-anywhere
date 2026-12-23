@@ -1,6 +1,5 @@
 import { nanoid } from "nanoid";
 import {
-  desktopTextMode,
   desktopChannelId,
   supportsDesktopInput,
   validDesktopText,
@@ -8,7 +7,6 @@ import {
   needsUnicodeInput,
   serializeControl,
   type ControlMessage,
-  type DesktopVersion,
   type DevicePreviewH264Packet,
   type RemoteDesktopResult,
   type RemoteDesktopEvent,
@@ -36,14 +34,13 @@ type Command = ControlMessage<"remote_desktop_command">;
 type Identity = { scope: PreviewScope; clientId: string };
 type Viewer = Identity & {
   leaseId: string;
-  displayGeneration?: number;
+  displayGeneration: number;
   sync?: { id: number; nativeId: number; confirmed: boolean };
   lastSyncId: number;
   quality: RemoteDesktopQuality;
   media: DesktopMedia;
   routes: AbortController;
   epoch: number;
-  version: DesktopVersion;
   revision: number;
   warmUntil?: number;
   holdUntil?: number;
@@ -120,12 +117,7 @@ class InputGate {
         const current = () => this.generation === generation && valid();
         if (!current()) return fail("forbidden");
         const input = e.input;
-        if (
-          e.displayGeneration &&
-          input.kind === "text" &&
-          !input.clipboard &&
-          needsUnicodeInput(input.text)
-        ) {
+        if (input.kind === "text" && !input.clipboard && needsUnicodeInput(input.text)) {
           if (this.capture.unicodeInput === "permission_required")
             return fail("permission_required");
           if (this.capture.unicodeInput !== "ready" || !this.capture.typeUnicode)
@@ -232,7 +224,7 @@ export class RemoteDesktopManager {
     v: Viewer,
     action: Extract<Command["action"], { kind: "background" | "foreground" }>,
   ): Promise<RemoteDesktopResult> {
-    if (!this.canResume(v) || action.revision <= v.revision) return fail("expired");
+    if (!this.adapter.resumable || action.revision <= v.revision) return fail("expired");
     v.revision = action.revision;
     // Seal the grant synchronously. A newer revision can supersede an
     // in-flight foreground while its all-up barrier is still draining.
@@ -259,7 +251,7 @@ export class RemoteDesktopManager {
     if (!hot) {
       this.detach(v);
       v.routes = new AbortController();
-      v.displayGeneration = (v.displayGeneration ?? 0) + 1;
+      v.displayGeneration++;
     }
     v.warmUntil = v.holdUntil = undefined;
     this.arm(v);
@@ -276,11 +268,6 @@ export class RemoteDesktopManager {
         }),
       );
   }
-  private canResume(v: Viewer) {
-    return v.displayGeneration !== undefined
-      ? this.adapter.resumable
-      : (this.adapter.legacyResumable ?? this.adapter.resumable);
-  }
   private get unicodeInput() {
     return this.locked ? ("unavailable" as const) : (this.capture?.unicodeInput ?? "unavailable");
   }
@@ -291,46 +278,34 @@ export class RemoteDesktopManager {
       grantEpoch: v.epoch,
       controller: this.controller === v,
       utf8: this.utf8,
-      resumable: this.canResume(v),
-      ...(v.version === 1 || v.version === 2 ? {} : { desktopVersion: v.version }),
-      ...(v.version >= 5 && this.capture?.preciseScroll ? { preciseScroll: true } : {}),
-      ...(v.displayGeneration
-        ? {
-            display: {
-              displayGeneration: v.displayGeneration,
-              locked: this.locked,
-              unicodeInput: this.unicodeInput,
-              ...(v.version >= 3 && this.layout
-                ? {
-                    displays: this.layout.displays,
-                    activeDisplayId: this.layout.activeDisplayId,
-                  }
-                : {}),
-            },
-          }
-        : {}),
+      resumable: this.adapter.resumable,
+      desktopVersion: 5,
+      ...(this.capture?.preciseScroll ? { preciseScroll: true } : {}),
+      display: {
+        displayGeneration: v.displayGeneration,
+        locked: this.locked,
+        unicodeInput: this.unicodeInput,
+        displays: this.layout?.displays ?? [],
+        activeDisplayId: this.layout?.activeDisplayId ?? "all",
+      },
     };
   }
-  private add(identity: Identity, quality: RemoteDesktopQuality, version: DesktopVersion) {
+  private add(identity: Identity, quality: RemoteDesktopQuality) {
     const leaseId = nanoid(32);
     const v: Viewer = {
       clientId: identity.clientId,
       scope: identity.scope,
       leaseId,
       routes: new AbortController(),
-      version,
       revision: 0,
-      displayGeneration: version >= 2 ? 1 : undefined,
+      displayGeneration: 1,
       lastSyncId: 0,
       epoch: ++this.epoch,
       quality,
       expiresAt: 0,
       media: new DesktopMedia({
         changed: () => {
-          if (
-            (!v.media.active || (v.displayGeneration && !v.media.painted)) &&
-            this.controller === v
-          ) {
+          if ((!v.media.active || !v.media.painted) && this.controller === v) {
             this.stopSync(v);
             if (!v.media.active) this.releaseInputs(v);
           }
@@ -358,9 +333,6 @@ export class RemoteDesktopManager {
     )
       return fail("busy");
     if (this.capture && (!this.adapter.verifyViewer || this.user !== action.username))
-      return fail("busy");
-    const version = request.desktopVersion ?? 1;
-    if ([...this.viewers.values()].some((v) => !!v.displayGeneration !== version >= 2))
       return fail("busy");
     const origin = this.failures.get(clientId);
     if (Date.now() < Math.max(this.global.next, origin?.next ?? 0)) return fail("rate_limited");
@@ -401,7 +373,7 @@ export class RemoteDesktopManager {
               }
               if (event.kind === "unicode_input") {
                 for (const v of this.viewers.values()) {
-                  if (v.displayGeneration && !this.locked && !v.holdUntil && !this.expired(v))
+                  if (!this.locked && !v.holdUntil && !this.expired(v))
                     this.emit(v, { ...event, displayGeneration: v.displayGeneration });
                 }
                 return;
@@ -411,7 +383,6 @@ export class RemoteDesktopManager {
                 if (
                   v?.sync?.confirmed &&
                   v.sync.nativeId === event.syncId &&
-                  v.displayGeneration &&
                   !this.locked &&
                   !this.expired(v) &&
                   !v.holdUntil &&
@@ -439,25 +410,24 @@ export class RemoteDesktopManager {
               }
               if (event.kind === "clipboard") this.utf8 = event.utf8;
               for (const v of this.viewers.values()) {
-                if (event.kind === "size" && v.version >= 3 && this.layout) {
+                if (event.kind === "size") {
                   this.emit(v, {
                     ...event,
                     displayGeneration: v.displayGeneration,
-                    activeDisplayId: this.layout.activeDisplayId,
+                    activeDisplayId: this.layout?.activeDisplayId ?? "all",
                   });
                 } else this.emit(v, event);
               }
             },
           },
           signal,
-          version,
         );
         if (signal.aborted || this.attempt !== attempt.abort) {
           capture.close();
           return fail("expired");
         }
         this.capture = capture;
-        if (version >= 3 && capture.layout) this.setLayout(capture.layout);
+        if (capture.layout) this.setLayout(capture.layout);
         this.locked = capture.locked ?? false;
         this.utf8 = capture.utf8 ?? this.utf8;
         this.gate = new InputGate(capture, () => {
@@ -467,7 +437,7 @@ export class RemoteDesktopManager {
       }
       this.failures.delete(clientId);
       this.global = { attempts: 0, next: 0 };
-      return this.add(attempt, action.quality, version);
+      return this.add(attempt, action.quality);
     } catch (error) {
       const code = error instanceof DesktopError ? error.code : "disconnected";
       if (code === "auth_failed") {
@@ -503,7 +473,6 @@ export class RemoteDesktopManager {
   ): Promise<RemoteDesktopResult> {
     const capture = this.capture;
     if (
-      !v.displayGeneration ||
       this.controller !== v ||
       this.locked ||
       action.grantEpoch !== v.epoch ||
@@ -547,7 +516,6 @@ export class RemoteDesktopManager {
     this.locked = locked;
     this.config = undefined;
     for (const v of this.viewers.values()) {
-      if (v.displayGeneration === undefined) return this.closeAll("locked");
       this.stopSync(v);
       this.releaseInputs(v);
       v.displayGeneration++;
@@ -560,7 +528,7 @@ export class RemoteDesktopManager {
         locked,
         unicodeInput: this.unicodeInput,
       });
-      if (layout && v.version >= 3)
+      if (layout)
         this.emit(v, {
           kind: "displays",
           displayGeneration: v.displayGeneration,
@@ -594,15 +562,12 @@ export class RemoteDesktopManager {
       this.controller === v &&
       e.grantEpoch === v.epoch &&
       e.displayGeneration === v.displayGeneration &&
-      (e.input.kind === "release" ||
-        (!this.selecting && v.media.active && (!v.displayGeneration || v.media.painted)));
+      (e.input.kind === "release" || (!this.selecting && v.media.active && v.media.painted));
     if (this.viewer(v, v.leaseId) !== v || !this.gate) return fail("forbidden");
-    if (!supportsDesktopInput(e.input, v.version, this.capture?.preciseScroll))
-      return fail("protocol");
+    if (!supportsDesktopInput(e.input, this.capture?.preciseScroll)) return fail("protocol");
     if (!valid())
       return fail(
-        v.version >= 3 &&
-          this.controller === v &&
+        this.controller === v &&
           v.epoch === e.grantEpoch &&
           e.displayGeneration === v.displayGeneration
           ? "busy"
@@ -610,11 +575,7 @@ export class RemoteDesktopManager {
       );
     if (e.input.kind !== "text") return this.gate.send(e, valid);
     const { clipboard, text, syncId } = e.input;
-    if (!v.displayGeneration) {
-      const mode = desktopTextMode(text, this.utf8);
-      if (syncId !== undefined || mode === "unsupported" || (!clipboard && mode !== "keys"))
-        return fail("text_unsupported");
-    } else if (clipboard) {
+    if (clipboard) {
       if (!validDesktopText(text) || this.locked) return fail("text_unsupported");
       const sync = v.sync;
       if (!sync?.confirmed || syncId !== sync.id) return fail("forbidden");
@@ -690,18 +651,7 @@ export class RemoteDesktopManager {
   }
   private async run(request: Command): Promise<RemoteDesktopResult> {
     const action = request.action;
-    const version = request.desktopVersion ?? 1;
-    if (
-      (version < 3 &&
-        (action.kind === "select_display" ||
-          action.kind === "background" ||
-          action.kind === "foreground" ||
-          ("quality" in action && action.quality === "balanced"))) ||
-      (version >= 3 && (action.kind === "pause" || action.kind === "resume")) ||
-      (action.kind === "input" &&
-        !supportsDesktopInput(action.input, version, this.capture?.preciseScroll))
-    )
-      return fail("protocol");
+    if (request.desktopVersion !== 5) return fail("unsupported");
     if (action.kind === "probe") {
       this.lastProbe ??= this.adapter.probe().finally(() => {
         this.lastProbe = undefined;
@@ -712,11 +662,7 @@ export class RemoteDesktopManager {
     if (action.kind === "cancel_auth") return fail("protocol"); // Consumed at Relay.
     const v = this.viewer(request, action.leaseId);
     if (!v) return fail("expired");
-    if (
-      version !== v.version ||
-      ("displayGeneration" in action &&
-        (!v.displayGeneration || action.displayGeneration !== v.displayGeneration))
-    )
+    if ("displayGeneration" in action && action.displayGeneration !== v.displayGeneration)
       return fail("forbidden");
     switch (action.kind) {
       case "disconnect":
@@ -725,28 +671,6 @@ export class RemoteDesktopManager {
       case "background":
       case "foreground":
         return this.visibility(v, action);
-      case "pause": {
-        if (!this.canResume(v)) {
-          this.remove(v, "expired");
-          return fail("expired");
-        }
-        if (!v.holdUntil) {
-          const released = this.release(v);
-          this.hold(v, Date.now() + HOLD_MS);
-          await released;
-        }
-        return { kind: "ok" };
-      }
-      case "resume": {
-        if (!this.canResume(v)) return fail("expired");
-        if (v.holdUntil) {
-          v.routes = new AbortController();
-          if (v.displayGeneration) v.displayGeneration++;
-        }
-        v.holdUntil = undefined;
-        this.arm(v);
-        return this.claim(v, false);
-      }
     }
     if (v.holdUntil) return fail("expired");
     if (v.warmUntil) {
@@ -804,7 +728,6 @@ export class RemoteDesktopManager {
       case "request_unicode_access": {
         const capture = this.capture;
         if (
-          !v.displayGeneration ||
           v.epoch !== action.grantEpoch ||
           this.controller !== v ||
           this.locked ||
@@ -936,8 +859,7 @@ export class RemoteDesktopManager {
       this.maxHeight = undefined;
       // During a direct-to-Relay handoff the old leg can close before the
       // HTTP offer arrives. Carry the chosen step, not the old path's budget.
-      if (this.rate?.version !== 3 || ![...this.viewers.values()].some((v) => !v.holdUntil))
-        this.rate = undefined;
+      if (![...this.viewers.values()].some((v) => !v.holdUntil)) this.rate = undefined;
       this.applied = undefined;
       this.config = undefined;
       clearTimeout(this.resyncTimer);
@@ -948,30 +870,18 @@ export class RemoteDesktopManager {
     const relay = owner.media.displayedSource
       ? owner.media.displayedSource === "relay"
       : owner.media.relaying;
-    if (!owner.displayGeneration) this.rate = undefined;
-    else {
-      const version = (this.controller ?? owner).version >= 3 ? 3 : 2;
-      const sameProfile = this.rate?.quality === quality && this.rate.version === version;
-      if (!sameProfile || this.rate?.relay !== relay) {
-        this.rate = new DesktopRateControl(
-          quality,
-          relay,
-          version,
-          this.source,
-          sameProfile ? this.rate?.maxHeight : undefined,
-        );
-      }
+    const sameProfile = this.rate?.quality === quality;
+    if (!this.rate || !sameProfile || this.rate.relay !== relay) {
+      this.rate = new DesktopRateControl(
+        quality,
+        relay,
+        this.source,
+        sameProfile ? this.rate?.maxHeight : undefined,
+      );
     }
-    // Only legacy viewers use the original two fixed capture profiles.
-    const maxHeight =
-      this.rate?.maxHeight ??
-      (quality === "hd" ||
-      (quality === "auto" && ![...this.viewers.values()].some((v) => v.media.relaying))
-        ? 1080
-        : 720);
-    const settings = this.rate?.settings();
+    const maxHeight = this.rate.maxHeight;
+    const settings = this.rate.settings();
     if (
-      settings &&
       [...this.viewers.values()].every((v) => v.holdUntil || !v.media.active || v.media.blocked)
     ) {
       settings.blocked = true;
@@ -981,17 +891,15 @@ export class RemoteDesktopManager {
     // resize may make today's equivalent caps distinct.
     const sameSize =
       maxHeight === this.maxHeight ||
-      (this.rate?.version === 3 &&
-        this.source &&
+      (this.source &&
         this.maxHeight &&
         outputSize(maxHeight, this.source) === outputSize(this.maxHeight, this.source));
-    if (sameSize && !!settings === !!this.applied) {
+    if (sameSize && this.applied) {
       if (
-        settings &&
-        (settings.bitrate !== this.applied?.bitrate ||
-          settings.fps !== this.applied?.fps ||
-          settings.blocked !== this.applied?.blocked ||
-          settings.refineBitrate !== this.applied?.refineBitrate)
+        settings.bitrate !== this.applied.bitrate ||
+        settings.fps !== this.applied.fps ||
+        settings.blocked !== this.applied.blocked ||
+        settings.refineBitrate !== this.applied.refineBitrate
       ) {
         this.capture.tune?.(settings);
         this.applied = settings;
@@ -1002,8 +910,7 @@ export class RemoteDesktopManager {
     this.maxHeight = maxHeight;
     this.config = undefined;
     this.lastKeyRequest = performance.now();
-    if (settings) this.capture.capture(maxHeight > 720, { ...settings, maxHeight });
-    else this.capture.capture(maxHeight > 720);
+    this.capture.capture({ ...settings, maxHeight });
   }
   private resync() {
     if (!this.capture || this.resyncTimer) return;

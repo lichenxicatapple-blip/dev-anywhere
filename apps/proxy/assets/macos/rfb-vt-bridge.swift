@@ -55,19 +55,10 @@ private final class AquaChannel {
         // The test build alone accepts a synthetic console as the first argument.
         if args.first?.hasPrefix("/") == true { args.removeFirst() }
 #endif
-        var path: String?
-        var modes = Set<String>()
-        while let arg = args.popFirst() {
-            if arg == "--bootstrap" {
-                guard path == nil, let value = args.popFirst(), value.hasPrefix("/") else { _exit(1) }
-                path = value
-            } else {
-                guard ["--desktop-v2", "--desktop-v3", "--desktop-v5"].contains(arg),
-                      modes.insert(arg).inserted else { _exit(1) }
-            }
-        }
+        guard args.count == 2, args.first == "--bootstrap",
+              let path = args.last, path.hasPrefix("/") else { _exit(1) }
         alarm(5)
-        guard let path, let record = consume(path) else { _exit(1) }
+        guard let record = consume(path) else { _exit(1) }
         let channel = AquaChannel(record)
         alarm(0)
         return channel
@@ -214,9 +205,6 @@ private final class AquaChannel {
 }
 
 private let aqua = AquaChannel.openIfRequested()
-private let desktopV5 = CommandLine.arguments.contains("--desktop-v5")
-private let desktopV3 = desktopV5 || CommandLine.arguments.contains("--desktop-v3")
-private let desktopV2 = desktopV3 || CommandLine.arguments.contains("--desktop-v2")
 private let maxPacket = 2 * 1024 * 1024
 private let outputLock = NSLock()
 private let commandLock = NSLock()
@@ -344,13 +332,6 @@ private struct EncoderRecovery {
 
 private enum CaptureLimit: Int {
     case smooth = 720, balanced = 1080, hd = 1440
-
-    static func from(_ command: [String: Any]) -> CaptureLimit {
-        if desktopV2, let height = command["maxHeight"] as? Int, let limit = CaptureLimit(rawValue: height) {
-            return limit
-        }
-        return command["hd"] as? Bool == true ? .balanced : .smooth
-    }
 
     var defaultBitrate: Int { self == .smooth ? 1_500_000 : 3_500_000 }
 
@@ -720,7 +701,6 @@ private struct DisplayLayout: Equatable {
     static func resolve(_ width: Int, _ height: Int) -> DisplayLayout {
         let full = PixelRect(x: 0, y: 0, w: width, h: height)
         let single = DisplayLayout(full: full, displays: [])
-        guard desktopV3 else { return single }
         let panels = active()
         guard (2...8).contains(panels.count), panels.filter({ $0.primary }).count == 1,
               Set(panels.map(\.id)).count == panels.count else { return single }
@@ -812,12 +792,11 @@ private final class Screen {
     private var lastPointer: Pointer?
     private var textLimit: Int?
     private var canNotify = false
-    private var pendingPaste: (serial: Int, data: [UInt8], deadline: Double, hash: Int, syncID: Int?)?
+    private var pendingPaste: (serial: Int, data: [UInt8], deadline: Double, hash: Int, syncID: Int)?
     // RFB clipboard requests have no id. After cancellation an old response
     // must not consume a new paste; use the local board for that case.
     private var abandonedNotify = false
     private let initialUUID: String?
-    private var seenUnlocked: Bool
 #if RFB_SOCKETPAIR_TEST
     private static let fullFrameTimeout = 5.0
 #else
@@ -845,7 +824,6 @@ private final class Screen {
     init() {
         let initial = consoleState()
         initialUUID = initial?.uuid
-        seenUnlocked = initial?.locked == false
         locked = initial?.locked ?? true
 #if RFB_SOCKETPAIR_TEST
         // A real launchd job cannot inherit the synthetic fd 4 socketpair.
@@ -885,13 +863,9 @@ private final class Screen {
     // even if pause and resume both arrived during a single blocked read.
     private func checkConsole() {
         guard let current = consoleState(), current.uuid == initialUUID else { fail("locked") }
-        if !desktopV2 {
-            if current.locked && seenUnlocked { fail("locked") }
-            if !current.locked { seenUnlocked = true }
-        }
         guard locked != current.locked else { return }
         locked = current.locked
-        if ready && desktopV2 {
+        if ready {
             edge += 1
             suspend()
             emit(["type": "lock", "locked": locked, "edge": edge])
@@ -910,19 +884,19 @@ private final class Screen {
     // the old grant, release keys and stop clipboard observation independently.
     private func observeConsole() {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(desktopV2 ? 150 : 500))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(150))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             autoreleasepool {
                 commandLock.withLock {
                     self.checkConsole()
-                    if desktopV3 && !self.paused && now() >= self.nextLayoutCheck {
+                    if !self.paused && now() >= self.nextLayoutCheck {
                         self.refreshLayout()
                     }
                     // No RFB data is guaranteed to arrive after Notify.
                     if let paste = self.pendingPaste, now() >= paste.deadline { self.cancelPaste(.deadline) }
                     if let deadline = self.fullDeadline, now() >= deadline { fail("timeout") }
-                    if desktopV2 { self.pollClipboard() }
+                    self.pollClipboard()
                 }
             }
         }
@@ -949,7 +923,7 @@ private final class Screen {
     func authenticate(probe: Bool) {
         guard let version = String(data: receive(12), encoding: .ascii),
               ["RFB 003.889\n", "RFB 003.008\n"].contains(version) else { fail("unsupported_server") }
-        appleRFB = !probe && desktopV5 && version == "RFB 003.889\n"
+        appleRFB = !probe && version == "RFB 003.889\n"
         send(Array((appleRFB ? version : "RFB 003.008\n").utf8))
         let types = receive(uint(1))
         guard types.contains(30) else { fail("unsupported_server") }
@@ -975,19 +949,26 @@ private final class Screen {
         let w = uint(2), h = uint(2)
         _ = receive(16)
         // The length already includes the extension: reserved(2), flags(4),
-        // MSB-first command bitmap(16), then the name. Command 23 is bit 0 of byte 2.
+        // MSB-first command bitmap(16), then the name.
         let payload = receive(uint(4))
-        supportsAppleScroll = appleRFB && payload.count >= 22 && payload[0] == 0 &&
-            payload[1] == 0 && (payload[8] & 1) != 0
+        let hasAppleCommands = appleRFB && payload.count >= 22 && payload[0] == 0 && payload[1] == 0
+        supportsAppleScroll = hasAppleCommands && (payload[8] & 0x01) != 0
         resize(w, h)
         send([0,0,0,0,32,24,0,1,0,255,0,255,0,255,16,8,0,0,0,0])
         send([2,0,0,4] + long(0) + long(-223) + long(-224) + long(0xc0a1e5ce))
+        if hasAppleCommands && (payload[7] & 0x40) != 0 {
+            // Make screensharingd recheck capture after SetEncodings. The -1 interval
+            // disables automatic updates so only our viewport requests pull frames.
+            let size = word(min(w, 0xffff)) + word(min(h, 0xffff))
+            send([0x09, 0, 0, 0] + long(-1) + long(0) + size)
+        }
         commandLock.withLock {
             checkConsole()
             ready = true
-            var header: [String: Any] = ["type": "ready", "edge": edge, "locked": locked, "utf8": desktopV2]
-            if desktopV2 { header["consoleUUID"] = initialUUID }
-            if desktopV3 { layout.describe(activeID, in: &header) }
+            var header: [String: Any] = ["type": "ready", "edge": edge, "locked": locked,
+                                         "utf8": true]
+            header["consoleUUID"] = initialUUID
+            layout.describe(activeID, in: &header)
             if supportsAppleScroll { header["preciseScroll"] = true }
             emit(header)
         }
@@ -1014,7 +995,7 @@ private final class Screen {
         if next.displays.isEmpty || (selected != "all" && !next.displays.contains { $0.id == selected }) {
             selected = nil
         }
-        if ready && desktopV3 { changeViewport() }
+        if ready { changeViewport() }
     }
 
     private func changeViewport() {
@@ -1051,9 +1032,8 @@ private final class Screen {
     }
 
     private func isLockShortcut(_ symbols: [Int]) -> Bool {
-        // Check before mapping Alt to Meta. Older clients sent Meta for Command.
         symbols.count == 3 && symbols.contains(0xffe3) &&
-            (symbols.contains(0xffeb) || symbols.contains(0xffe7)) &&
+            symbols.contains(0xffeb) &&
             (symbols.contains(0x71) || symbols.contains(0x51))
     }
 
@@ -1132,7 +1112,7 @@ private final class Screen {
 
     private func cancelPaste(_ reason: Rejection = .paste) {
         guard let paste = pendingPaste else { return }
-        if desktopV2 { abandonedNotify = true }
+        abandonedNotify = true
         pendingPaste = nil
         ack(paste.serial, false, reason)
     }
@@ -1163,8 +1143,8 @@ private final class Screen {
         return .invalid
     }
 
-    private func cut(_ bytes: [UInt8], extended: Bool) {
-        send([6,0,0,0] + long(extended ? -bytes.count : bytes.count) + bytes)
+    private func sendExtendedClipboard(_ bytes: [UInt8]) {
+        send([6,0,0,0] + long(-bytes.count) + bytes)
     }
 
     // The RFB path consumes only capability/request bits. ServerCutText has
@@ -1204,15 +1184,15 @@ private final class Screen {
             canNotify = flags & 0x08000000 != 0
             textLimit = flags & 0x10000001 == 0x10000001 ? limit : nil
             // Caps advertises actions we will *receive*: text requests only.
-            cut(long(0x03000001) + long(0), extended: true)
-            emit(["type":"clipboard", "utf8": desktopV2 || (textLimit != nil && (textLimit! > 0 || canNotify))])
+            sendExtendedClipboard(long(0x03000001) + long(0))
+            emit(["type":"clipboard", "utf8": true])
         } else if flags == 0x02000001, signed == -4, let paste = pendingPaste {
             guard now() < paste.deadline, !paused, !locked,
-                  !desktopV2 || (paste.syncID != nil && paste.syncID == clipboard.syncID)
+                  paste.syncID == clipboard.syncID
             else { cancelPaste(now() >= paste.deadline ? .deadline : .paste); return }
             pendingPaste = nil
             clipboard.expectEcho(paste.hash)
-            cut(paste.data, extended: true)
+            sendExtendedClipboard(paste.data)
             submitPaste(paste.serial)
         }
     }
@@ -1223,16 +1203,14 @@ private final class Screen {
         chord([0xffeb, 0x76])
         // Keep subsequent input behind the paste. This is never a retry and
         // we don't read, back up or restore the previous clipboard.
-        if desktopV2 {
-            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(65)) {
-                self.ack(serial, true)
-            }
-        } else { ack(serial, true) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(65)) {
+            self.ack(serial, true)
+        }
     }
 
-    private func paste(_ text: String, serial: Int) {
-        guard !locked, !text.isEmpty, !text.utf8.contains(0),
-              !desktopV2 || text.utf8.count <= 16384 else { ack(serial, false, locked ? .locked : .invalid); return }
+    private func paste(_ text: String, serial: Int, syncID: Int) {
+        guard !locked, !text.isEmpty, !text.utf8.contains(0), text.utf8.count <= 16384
+        else { ack(serial, false, locked ? .locked : .invalid); return }
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of:"\r",with:"\n")
         if let limit = textLimit, (canNotify && !abandonedNotify) || normalized.utf8.count + normalized.utf8.filter({ $0 == 10 }).count + 1 <= limit {
             let utf8 = Array(normalized.replacingOccurrences(of: "\n", with: "\r\n").utf8) + [UInt8(0)]
@@ -1243,20 +1221,17 @@ private final class Screen {
             let body = long(0x10000001) + Array(compressed.prefix(Int(size)))
             if utf8.count > limit {
                 guard canNotify && pendingPaste == nil else { ack(serial, false, .paste); return }
-                pendingPaste = (serial, body, now() + 1.0, normalized.hashValue, clipboard.syncID)
-                cut(long(0x08000001), extended: true)
+                pendingPaste = (serial, body, now() + 1.0, normalized.hashValue, syncID)
+                sendExtendedClipboard(long(0x08000001))
                 return
             }
             checkConsole()
             guard !paused && !locked else { ack(serial, false, locked ? .locked : .paused); return }
             clipboard.expectEcho(normalized.hashValue)
-            cut(body, extended: true)
-        } else if desktopV2 {
+            sendExtendedClipboard(body)
+        } else {
             checkConsole()
             guard !paused && !locked && clipboard.write(normalized) else { ack(serial, false, locked ? .locked : .paste); return }
-        } else {
-            guard let latin = normalized.data(using: .isoLatin1) else { ack(serial, false); return }
-            cut(Array(latin), extended: false)
         }
         submitPaste(serial)
     }
@@ -1273,11 +1248,11 @@ private final class Screen {
         commandLock.lock()
         defer { commandLock.unlock() }
         checkConsole()
-        if ready && desktopV3 && (command["type"] as? String == "select_display" ||
-                                  (paused && command["type"] as? String == "capture")) {
+        if ready && (command["type"] as? String == "select_display" ||
+                     (paused && command["type"] as? String == "capture")) {
             refreshLayout()
         }
-        let current = !desktopV2 || command["edge"] as? Int == edge
+        let current = command["edge"] as? Int == edge
         switch command["type"] as? String {
 #if RFB_SOCKETPAIR_TEST
         case "fixtureClipboard":
@@ -1287,7 +1262,7 @@ private final class Screen {
 #endif
         case "select_display":
             guard let serial = command["serial"] as? Int else { return }
-            guard desktopV3, ready, current, !locked, !paused, fullDeadline == nil,
+            guard ready, current, !locked, !paused, fullDeadline == nil,
                   let id = command["displayId"] as? String, layout.displays.count > 1,
                   id == "all" || layout.displays.contains(where: { $0.id == id })
             else { ack(serial, false, rejection(current: current)); return }
@@ -1297,7 +1272,7 @@ private final class Screen {
             }
             ack(serial, true)
         case "prepare_unicode":
-            guard desktopV2, let serial = command["serial"] as? Int else { return }
+            guard let serial = command["serial"] as? Int else { return }
             guard ready, current, !locked, !paused, fullDeadline == nil, pendingPaste == nil else {
                 ack(serial, false, rejection(current: current))
                 return
@@ -1308,7 +1283,7 @@ private final class Screen {
             activity += 1
             ack(serial, true)
         case "clipboard_sync":
-            guard desktopV2, let serial = command["serial"] as? Int else { return }
+            guard let serial = command["serial"] as? Int else { return }
             guard let id = command["syncId"] as? Int else {
                 cancelPaste()
                 clipboard.observe(nil)
@@ -1320,17 +1295,19 @@ private final class Screen {
             clipboard.observe(id)
             ack(serial, true)
         case "bitrate":
-            if desktopV2 && !paused && command["generation"] as? Int == captureGeneration {
+            if !paused && command["generation"] as? Int == captureGeneration {
                 rate = Rate(command, limit: captureLimit)
             }
         case "capture":
-            guard current && ready else { return }
-            captureGeneration = command["generation"] as? Int ?? captureGeneration + 1
-            captureLimit = CaptureLimit.from(command)
+            guard current, ready, let generation = command["generation"] as? Int,
+                  let height = command["maxHeight"] as? Int, let limit = CaptureLimit(rawValue: height)
+            else { return }
+            captureGeneration = generation
+            captureLimit = limit
             rate = Rate(command, limit: captureLimit)
             if paused {
                 needsWake = true
-                if desktopV2 { fullDeadline = now() + Self.fullFrameTimeout }
+                fullDeadline = now() + Self.fullFrameTimeout
             }
             paused = false
             reset = true
@@ -1387,18 +1364,15 @@ private final class Screen {
             case "text":
                 guard let text = input["text"] as? String else { ack(serial, false); return }
                 if input["clipboard"] as? Bool == true {
-                    if desktopV2 {
-                        guard let id = input["syncId"] as? Int, id == clipboard.syncID else {
-                            ack(serial, false, locked ? .locked : .paste)
-                            return
-                        }
+                    guard let id = input["syncId"] as? Int, id == clipboard.syncID else {
+                        ack(serial, false, locked ? .locked : .paste)
+                        return
                     }
-                    paste(text, serial: serial)
+                    paste(text, serial: serial, syncID: id)
                     return
                 }
-                guard (!desktopV2 || text.utf16.count <= 512), text.unicodeScalars.allSatisfy({
-                    (32...126).contains($0.value) || (!desktopV2 && (160...255).contains($0.value))
-                }) else { ack(serial, false); return }
+                guard text.utf16.count <= 512, text.unicodeScalars.allSatisfy({ (32...126).contains($0.value) })
+                else { ack(serial, false); return }
                 if locked && text.unicodeScalars.contains(where: { blocksPaste([Int($0.value)]) }) {
                     ack(serial, false, .locked)
                     return
@@ -1543,7 +1517,7 @@ private final class Screen {
                     encoder!.permitsOutput = { [weak self] in
                         guard let self else { return false }
                         return commandLock.withLock {
-                            if desktopV2 { self.checkConsole() }
+                            self.checkConsole()
                             return !self.paused && self.refreshEpoch == current && self.captureGeneration == generation
                         }
                     }
@@ -1583,7 +1557,7 @@ private final class Screen {
                                  budget.refinement > budget.bitrate && !dirty && !force
                     if dirty || force || refine {
                         let allowed = commandLock.withLock {
-                            if desktopV2 { checkConsole() }
+                            checkConsole()
                             return !paused && !rate.blocked && refreshEpoch == current && generation == captureGeneration &&
                                    (!refine || (revision == activity && rate.refinement == budget.refinement))
                         }
@@ -1624,8 +1598,8 @@ private final class Screen {
                 let update = readUpdate(full: request?.full == true,
                                         view: !stopped && request?.epoch == current ? view : nil)
                 let fresh = commandLock.withLock { () -> Bool in
-                    if desktopV2 { checkConsole() }
-                    if update.resized && desktopV2 && !paused && fullDeadline == nil { fullDeadline = now() + Self.fullFrameTimeout }
+                    checkConsole()
+                    if update.resized && !paused && fullDeadline == nil { fullDeadline = now() + Self.fullFrameTimeout }
                     guard let request, !paused && request.epoch == refreshEpoch else { return false }
                     if request.full && update.complete { fullDeadline = nil }
                     return true
@@ -1637,7 +1611,7 @@ private final class Screen {
                     hasSurface = false
                     dirty = false
                     remaining = 0
-                } else if fresh && desktopV2 && request?.full == true && !update.complete {
+                } else if fresh && request?.full == true && !update.complete {
                     // A coalesced drain can also produce a separate tiny update.
                     // Retain the outstanding full request; never stitch partial
                     // replies into a "new" framebuffer. The monitor bounds this wait.
@@ -1651,7 +1625,7 @@ private final class Screen {
                     if update.dirty {
                         dirty = true
                         hasSurface = true
-                        remaining = desktopV2 ? 2 : 0
+                        remaining = 2
                         refineAfter = now() + 0.35
                     } else if !dirty && !force {
                         nextFrame = max(nextFrame, now() + (encoder?.interval ?? 0.1))

@@ -471,9 +471,13 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     return { ...launch(t, fixture, [path, ...args]), set };
   }
   const appleExtension = Buffer.from("000000000001bff6e7ebfc0000000000000000000000", "hex");
-  const appleRfb = { apple: true, payload: Buffer.concat([appleExtension, Buffer.from("Mac")]) };
-  it("keeps probe on 3.8 and stops before authentication even with a v5 flag", async (t) => {
-    const { child, record, exit } = launch(t, fixture, ["--probe", "--desktop-v5"]);
+  const appleRfb = {
+    apple: true,
+    payload: Buffer.concat([appleExtension, Buffer.from("Mac")]),
+    expectCaptureInit: true,
+  };
+  it("keeps probe on 3.8 and stops before authentication even with a 3.889 banner", async (t) => {
+    const { child, record, exit } = launch(t, fixture, ["--probe"]);
     const socket = child.stdio[4];
     const read = readFrom(socket);
     socket.write("RFB 003.889\n");
@@ -483,7 +487,11 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await exit)[0], 0);
     assert.equal(socket.bytesRead, 12);
   });
-  async function challenge(socket, record, { banner = "RFB 003.889\n", apple = false } = {}) {
+  async function challenge(
+    socket,
+    record,
+    { apple = false, banner = apple ? "RFB 003.889\n" : "RFB 003.008\n" } = {},
+  ) {
     const read = readFrom(socket);
     socket.write(banner);
     assert.equal((await read(12)).toString(), apple ? "RFB 003.889\n" : "RFB 003.008\n");
@@ -515,23 +523,34 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await read(1))[0], rfb.apple ? 0x81 : 1);
     const payload = rfb.payload ?? Buffer.alloc(0);
     socket.write(Buffer.concat([size, Buffer.alloc(16), be(payload.length), payload]));
-    assert.equal((await read(20))[0], 0);
-    assert.equal((await read(20))[0], 2);
+    assert.deepEqual(
+      await read(20),
+      Buffer.from("000000002018000100ff00ff00ff100800000000", "hex"),
+    );
+    assert.deepEqual(
+      await read(20),
+      Buffer.from("0200000400000000ffffff21ffffff20c0a1e5ce", "hex"),
+    );
+    if (rfb.expectCaptureInit) {
+      // AutoFrameBufferUpdate must follow SetEncodings, disable push and cover all of ServerInit.
+      assert.deepEqual(
+        await read(16),
+        Buffer.concat([Buffer.from("09000000ffffffff00000000", "hex"), size]),
+      );
+    }
     const ready = (await record("ready")).header;
-    if (!child || child.spawnargs.includes("--desktop-v2"))
-      assert.equal(ready.consoleUUID, "console-A");
-    else assert.equal(ready.consoleUUID, undefined);
+    assert.equal(ready.consoleUUID, "console-A");
+    assert(Array.isArray(ready.displays));
+    assert(ready.activeDisplayId);
     return { socket, read, command, ready };
   }
   const fullImage = (value = 73) =>
     Buffer.concat([rect(640, 480), Buffer.alloc(640 * 480 * 4, value)]);
   const main = { id: 42, primary: true, x: 0, y: 0, w: 320, h: 240 };
   const left = { id: 7, x: -320, y: 0, w: 320, h: 240 };
-  const v3 = ["--desktop-v2", "--desktop-v3"];
-  const v5 = [...v3, "--desktop-v5"];
   const updateRequest = (x, y, w, h, incremental = false) =>
     Buffer.concat([Buffer.from([3, Number(incremental)]), dimensions(x, y), dimensions(w, h)]);
-  async function bridgeFixture(t, greeting = "ready\n", flags = v3) {
+  async function bridgeFixture(t, greeting = "ready\n") {
     const { socketPath, boot, nonce, prepare } = rendezvous(t, "bridge.sock");
     const server = createServer();
     t.after(() => server.close());
@@ -540,7 +559,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     chmodSync(socketPath, 0o600);
     prepare();
     const connected = once(server, "connection");
-    const ctx = consoleFixture(t, {}, [...flags, "--bootstrap", boot]);
+    const ctx = consoleFixture(t, {}, ["--bootstrap", boot]);
     const [bridge] = await Promise.race([connected, ctx.exit]);
     assert.equal(typeof bridge, "object", "helper failed to connect: " + bridge);
     t.after(() => bridge.destroy());
@@ -556,7 +575,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     const { ready, socket, read, command } = await handshake(ctx);
     assert.equal(ready.edge, 0);
     assert.equal(ready.activeDisplayId, "all");
-    command({ type: "capture", generation: 1, edge: 0, hd: true, bitrate: 2200000 });
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080, bitrate: 2200000 });
     assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
     socket.write(fullImage());
     assert.equal((await ctx.record("size")).header.sourceWidth, 640);
@@ -577,8 +596,6 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       ["--bootstrap"],
       ["--bootstrap", "relative/bootstrap.json"],
       ["--bootstrap", boot, "--bootstrap", boot],
-      ["--desktop-v2", "--desktop-v2", "--bootstrap", boot],
-      ["--desktop-v5", "--desktop-v5", "--bootstrap", boot],
       ...["--probe", "--smoke", "--hardware-smoke", "--eof-smoke", "--unknown"].map((flag) => [
         flag,
         "--bootstrap",
@@ -735,7 +752,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       const { socket: bridge } = await openMacChannel("bridge", signal, async (boot, opening) => {
         job = await launchInAquaGui({
           labelPrefix: "top.vita-tools.dev-anywhere.test",
-          programArguments: [fixture, path, ...v3, "--bootstrap", boot],
+          programArguments: [fixture, path, "--bootstrap", boot],
           env: toolEnv,
           signal: opening,
         });
@@ -761,11 +778,11 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       assert.equal(result.status, 113);
     },
   );
-  it("v3 crops a Retina framebuffer, seals the old view and maps clicks to both edges and all screens", async (t) => {
+  it("crops a Retina framebuffer, seals the old view and maps clicks to both edges and all screens", async (t) => {
     const ctx = consoleFixture(
       t,
       { displays: [left, { ...main, id: 81, primary: false, mirrored: true }, main] },
-      [...v3, "--trace-viewport"],
+      ["--trace-viewport"],
     );
     const { ready, command, socket, read } = await handshake(ctx, 0, dimensions(1280, 480));
     const { record } = ctx;
@@ -774,7 +791,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       { id: "42", primary: true, width: 640, height: 480, label: "显示器 1" },
       { id: "7", primary: false, width: 640, height: 480, label: "显示器 2" },
     ]);
-    const capture = (edge) => command({ type: "capture", hd: true, generation: edge + 1, edge });
+    const capture = (edge) =>
+      command({ type: "capture", maxHeight: 1080, generation: edge + 1, edge });
     const select = (edge, displayId) =>
       command({ type: "select_display", edge, displayId, serial: 14 });
     const pointer = (edge, x, y, buttons = 0) =>
@@ -849,12 +867,12 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
-  it("v3 handles a monitor above the main screen, rejects a locked switch and falls back on hotplug", async (t) => {
+  it("handles a monitor above the main screen, rejects a locked switch and falls back on hotplug", async (t) => {
     const above = { ...left, x: 0, y: -240 };
-    const ctx = consoleFixture(t, { displays: [above, main] }, v3);
+    const ctx = consoleFixture(t, { displays: [above, main] });
     const { ready, read, socket, command } = await handshake(ctx, 0, dimensions(320, 480));
     assert.equal(ready.activeDisplayId, "42");
-    command({ type: "capture", edge: 0, generation: 1 });
+    command({ type: "capture", edge: 0, generation: 1, maxHeight: 1080 });
     await ctx.record("size");
     assert.deepEqual(await read(10), updateRequest(0, 240, 320, 240));
     // Vertical overscan exercises clipped leading rows.
@@ -865,7 +883,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     command({ type: "select_display", displayId: "7", edge: 0, serial: 1 });
     assert.equal((await ctx.record("displays")).header.activeDisplayId, "7");
     assert((await ctx.record("ack")).header.ok);
-    command({ type: "capture", edge: 1, generation: 2 });
+    command({ type: "capture", edge: 1, generation: 2, maxHeight: 1080 });
     await ctx.record("size");
     await read(10);
     socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
@@ -898,42 +916,33 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       [main, ...Array.from({ length: 8 }, (_, i) => ({ ...left, id: i + 1, x: -320 * (i + 1) }))],
     ],
   ]) {
-    it("v3 stays on the full desktop for " + label, async (t) => {
-      const ctx = consoleFixture(t, { displays: panels }, v3);
+    it("stays on the full desktop for " + label, async (t) => {
+      const ctx = consoleFixture(t, { displays: panels });
       const { ready, read, command } = await handshake(ctx, 0, dimensions(640, 240));
       assert.deepEqual(ready.displays, []);
       assert.equal(ready.activeDisplayId, "all");
-      command({ type: "capture", edge: 0, generation: 1 });
+      command({ type: "capture", edge: 0, generation: 1, maxHeight: 1080 });
       assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
       ctx.child.stdin.end();
       assert.equal((await ctx.exit)[0], 0);
     });
   }
-  it("v2 stays on the full framebuffer even with two valid physical screens", async (t) => {
-    const ctx = consoleFixture(t, { displays: [main, left] }, ["--desktop-v2"]);
-    const { ready, command, read } = await handshake(ctx, 0, dimensions(640, 240));
-    assert.equal(ready.displays, undefined);
-    command({ type: "capture", edge: 0, generation: 1 });
-    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
-    ctx.child.stdin.end();
-    assert.equal((await ctx.exit)[0], 0);
-  });
-  async function startDesktopV2(t, flags = [], rfb = {}) {
-    const ctx = consoleFixture(t, {}, ["--desktop-v2", ...flags]);
+  async function startDesktop(t, flags = [], rfb = {}) {
+    const ctx = consoleFixture(t, {}, flags);
     const io = await handshake(ctx, 0, undefined, rfb);
-    io.command({ type: "capture", generation: 1, edge: 0, hd: true, bitrate: 2200000 });
-    assert.equal((await io.read(10))[1], 0);
+    io.command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080, bitrate: 2200000 });
+    assert.deepEqual(await io.read(10), updateRequest(0, 0, 640, 480));
     io.socket.write(fullImage());
     await ctx.record("size");
     await ctx.record("configuration");
     assert.equal((await ctx.record("frame")).header.keyframe, true);
-    assert.equal((await io.read(10))[1], 1);
+    assert.deepEqual(await io.read(10), updateRequest(0, 0, 640, 480, true));
     return { ...ctx, ...io };
   }
-  it("v2 drains a stale incremental, rejects incomplete overlapping updates and resumes on full coverage", async (t) => {
-    const { command, record, socket, read, child, exit } = await startDesktopV2(t);
+  it("drains a stale incremental, rejects incomplete overlapping updates and resumes on full coverage", async (t) => {
+    const { command, record, socket, read, child, exit } = await startDesktop(t);
     command({ type: "pause" });
-    command({ type: "capture", generation: 3, edge: 0, hd: true });
+    command({ type: "capture", generation: 3, edge: 0, maxHeight: 1080 });
     assert.equal((await record("size")).header.generation, 3);
     assert.deepEqual(await read(10), Buffer.from([3, 0, 0, 0, 0, 0, 0, 1, 0, 1]));
     // An entire old desktop may still be in the pipe. It can't prime the new encoder.
@@ -988,14 +997,14 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   }
   const zeroAxis = [0, 0, 0];
   it("negotiates v5 over the Aqua channel and accepts the exact 22-byte capability header", async (t) => {
-    const ctx = await bridgeFixture(t, "ready\n", v5);
+    const ctx = await bridgeFixture(t);
     assert.equal(appleExtension.length, 22);
     const { ready, socket, read, command } = await handshake(ctx, 0, undefined, {
-      apple: true,
+      ...appleRfb,
       payload: appleExtension,
     });
     assert.equal(ready.preciseScroll, true);
-    command({ type: "capture", generation: 1, edge: 0, hd: true });
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
     assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
     socket.write(fullImage());
     await ctx.record("size");
@@ -1023,8 +1032,47 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.bridge.end();
     assert.equal((await ctx.exit)[0], 0);
   });
+  it("resumes .889 on the lock screen using only explicit framebuffer requests", async (t) => {
+    const { command, set, read, socket, record, child, exit } = await startDesktop(t, [], appleRfb);
+    command({ type: "pause" });
+    set({ CGSSessionScreenIsLocked: true });
+    const lock = (await record("lock")).header;
+    assert.equal(lock.locked, true);
+    command({ type: "capture", generation: 2, edge: lock.edge, maxHeight: 1080 });
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
+    socket.write(fullImage());
+    await record("configuration");
+    assert.equal((await record("frame")).header.generation, 2);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480, true));
+    child.stdin.end();
+    assert.equal((await exit)[0], 0);
+  });
+  it("primes screensharingd once for the full Retina desktop and pulls only the selected display", async (t) => {
+    const displays = [
+      { ...left, x: -1920, w: 1920, h: 1080 },
+      { ...main, w: 1920, h: 1080 },
+    ];
+    const ctx = consoleFixture(t, { displays });
+    const { command, read, socket } = await handshake(ctx, 0, dimensions(7680, 2160), {
+      ...appleRfb,
+      payload: Buffer.from("000000000001bff6e723ec0000000000000000000000", "hex"),
+    });
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(3840, 0, 3840, 2160));
+    socket.write(rect(3840, 1080, -223));
+    const changed = (await ctx.record("displays")).header;
+    command({ type: "capture", generation: 2, edge: changed.edge, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(1920, 0, 1920, 1080));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
   it("sends exact continuous X/Y deltas at cropped Retina coordinates in a single write", async (t) => {
-    const ctx = consoleFixture(t, { displays: [left, main] }, [...v5, "--trace-pointer"]);
+    const ctx = consoleFixture(t, { displays: [left, main] }, ["--trace-pointer"]);
     const { ready, command, read, socket } = await handshake(
       ctx,
       0,
@@ -1033,7 +1081,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     );
     assert.equal(ready.preciseScroll, true);
     assert.equal(ready.activeDisplayId, "42");
-    command({ type: "capture", generation: 1, edge: 0, hd: true });
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
     await ctx.record("size");
     assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480));
     socket.write(Buffer.concat([rect(1280, 480), Buffer.alloc(1280 * 480 * 4, 42)]));
@@ -1091,29 +1139,26 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
+  const noCaptureInit = Buffer.from(appleExtension);
+  noCaptureInit[7] &= ~0x40;
   const noScroll = Buffer.from(appleExtension);
   noScroll[8] &= 0xfe;
   const invalidExtension = Buffer.from(appleExtension);
   invalidExtension[1] = 1;
-  for (const [name, flags, rfb, precise] of [
-    ["pre-v5 client", ["--desktop-v3"], { payload: appleExtension }, false],
-    ["3.8 server", ["--desktop-v5"], { banner: "RFB 003.008\n", payload: appleExtension }, false],
-    [
-      "3.889 short",
-      ["--desktop-v5"],
-      { apple: true, payload: appleExtension.subarray(0, 21) },
-      false,
-    ],
-    ["3.889 malformed", ["--desktop-v5"], { apple: true, payload: invalidExtension }, false],
-    ["3.889 without bit 23", ["--desktop-v5"], { apple: true, payload: noScroll }, false],
-    ["3.889 with bit 23", ["--desktop-v5"], appleRfb, true],
+  for (const [name, rfb, precise] of [
+    ["3.8 server", { banner: "RFB 003.008\n", payload: appleExtension }, false],
+    ["3.889 short", { apple: true, payload: appleExtension.subarray(0, 21) }, false],
+    ["3.889 malformed", { apple: true, payload: invalidExtension }, false],
+    ["3.889 without bit 9", { apple: true, payload: noCaptureInit }, true],
+    ["3.889 without bit 23", { ...appleRfb, payload: noScroll }, false],
+    ["3.889 with bits 9 and 23", appleRfb, true],
   ]) {
     it(
       "maps every button by negotiated banner independently of scroll support: " + name,
       async (t) => {
-        const { command, ready, read, record, child, exit } = await startDesktopV2(
+        const { command, ready, read, record, child, exit } = await startDesktop(
           t,
-          [...flags, "--trace-pointer"],
+          ["--trace-pointer"],
           rfb,
         );
         assert.equal(ready.preciseScroll, precise ? true : undefined);
@@ -1151,7 +1196,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     );
   }
   it("batches vertical wheel pairs once and never emits horizontal button bits to Apple", async (t) => {
-    const { command, record, read, child, exit } = await startDesktopV2(t, ["--trace-pointer"]);
+    const { command, record, read, child, exit } = await startDesktop(t, ["--trace-pointer"]);
     let serial = 0;
     async function input(input, masks, x = 320, y = 240) {
       command({ type: "input", edge: 0, serial: ++serial, input });
@@ -1190,7 +1235,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ]);
 
   it("translates Option on the RFB wire, preserves Command and releases the exact held keys", async (t) => {
-    const { command, record, read, child, exit } = await startDesktopV2(t);
+    const { command, record, read, child, exit } = await startDesktop(t);
     let serial = 0;
     async function input(input) {
       command({ type: "input", serial: ++serial, edge: 0, input });
@@ -1224,7 +1269,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   });
 
   it("releases keyboard and mouse before requesting the system lock for exact Ctrl-Command-Q chords", async (t) => {
-    const { command, record, read, child, exit } = await startDesktopV2(t);
+    const { command, record, read, child, exit } = await startDesktop(t);
     const send = (serial, input) => command({ type: "input", edge: 0, serial, input });
     send(1, { kind: "key", keysym: 0xffe9, down: true });
     send(2, { kind: "pointer", buttons: 1, x: 0, y: 0 });
@@ -1236,18 +1281,15 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(6), Buffer.from([5, 0, 0, 0, 0, 0]));
     await record("fixtureLock");
     assert.equal((await record("ack")).header.ok, true);
-    for (const keys of [
-      [81, 0xffeb, 0xffe3],
-      [0xffe3, 0xffe7, 113],
-    ]) {
-      send(4, { kind: "shortcut", keys });
-      await record("fixtureLock");
-      assert.equal((await record("ack")).header.ok, true);
-    }
-    // Real Option-Q and extra modifiers cannot turn into the lock shortcut.
-    send(5, { kind: "shortcut", keys: [0xffe3, 0xffe9, 113] });
+    send(4, { kind: "shortcut", keys: [81, 0xffeb, 0xffe3] });
+    await record("fixtureLock");
     assert.equal((await record("ack")).header.ok, true);
-    assert.deepEqual(await read(48), wireChord([0xffe3, 0xffe7, 113]));
+    // Neither Alt nor a raw Meta keysym may trigger the lock shortcut.
+    for (const modifier of [0xffe9, 0xffe7]) {
+      send(5, { kind: "shortcut", keys: [0xffe3, modifier, 113] });
+      assert.equal((await record("ack")).header.ok, true);
+      assert.deepEqual(await read(48), wireChord([0xffe3, 0xffe7, 113]));
+    }
     const extra = [0xffe3, 0xffeb, 0xffe1, 81];
     send(6, { kind: "shortcut", keys: extra });
     assert.equal((await record("ack")).header.ok, true);
@@ -1256,7 +1298,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await exit)[0], 0);
   });
   it("falls back to one RFB lock chord if the system lock symbol is unavailable", async (t) => {
-    const { command, record, read, child, exit } = await startDesktopV2(t, ["--no-lock-symbol"]);
+    const { command, record, read, child, exit } = await startDesktop(t, ["--no-lock-symbol"]);
     const keys = [0xffe3, 0xffeb, 113];
     command({ type: "input", serial: 1, edge: 0, input: { kind: "shortcut", keys } });
     assert.equal((await record("ack")).header.ok, true);
@@ -1265,13 +1307,13 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await exit)[0], 0);
   });
 
-  it("v2 seals both lock edges, blocks stale commands and pastes but permits physical keys on a fresh lock screen", async (t) => {
-    const { set, command, record, socket, read, exit } = await startDesktopV2(t);
+  it("seals both lock edges, blocks stale commands and pastes but permits physical keys on a fresh lock screen", async (t) => {
+    const { set, command, record, socket, read, exit } = await startDesktop(t);
     set({ CGSSessionScreenIsLocked: true });
     const locked = (await record("lock")).header;
     assert(locked.locked && locked.edge === 1);
-    command({ type: "capture", generation: 2, edge: 0, hd: true });
-    command({ type: "capture", generation: 3, edge: 1, hd: true });
+    command({ type: "capture", generation: 2, edge: 0, maxHeight: 1080 });
+    command({ type: "capture", generation: 3, edge: 1, maxHeight: 1080 });
     assert.equal((await record("size")).header.generation, 3);
     assert.deepEqual((await read(10)).subarray(6), dimensions(1, 1));
     socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
@@ -1324,18 +1366,18 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("error")).header.code, "locked");
     assert.equal((await exit)[0], 1);
   });
-  it("v2 fails closed if a fresh framebuffer never arrives after an edge", async (t) => {
-    const { command, record, exit } = await startDesktopV2(t);
+  it("fails closed if a fresh framebuffer never arrives after an edge", async (t) => {
+    const { command, record, exit } = await startDesktop(t);
     command({ type: "pause" });
-    command({ type: "capture", edge: 0, generation: 2 });
+    command({ type: "capture", edge: 0, generation: 2, maxHeight: 1080 });
     await record("size");
     assert.equal((await record("error")).header.code, "timeout");
     assert.equal((await exit)[0], 1);
   });
   it("declares remote user activity when starting and resuming capture after pause", async (t) => {
-    const ctx = consoleFixture(t, {}, ["--desktop-v2", "--trace-wake"]);
+    const ctx = consoleFixture(t, {}, ["--trace-wake"]);
     const { socket, read, command } = await handshake(ctx);
-    command({ type: "capture", edge: 0, generation: 1, hd: true, bitrate: 2200000 });
+    command({ type: "capture", edge: 0, generation: 1, maxHeight: 1080, bitrate: 2200000 });
     await ctx.record("fixtureWake");
     assert.equal((await read(10))[1], 0);
     socket.write(fullImage());
@@ -1344,18 +1386,18 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await ctx.record("frame");
     assert.equal((await read(10))[1], 1);
     // Steady-state re-capture does not re-declare activity; pause -> capture does.
-    command({ type: "capture", edge: 0, generation: 2, hd: true, bitrate: 4500000 });
+    command({ type: "capture", edge: 0, generation: 2, maxHeight: 1080, bitrate: 4500000 });
     await ctx.record("size");
     await ctx.record("configuration");
     await ctx.record("frame");
     command({ type: "pause" });
-    command({ type: "capture", edge: 0, generation: 3, hd: true, bitrate: 2200000 });
+    command({ type: "capture", edge: 0, generation: 3, maxHeight: 1080, bitrate: 2200000 });
     await ctx.record("fixtureWake");
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
-  it("v2 releases held modifiers before Unicode and cancels a late Extended Clipboard request across opt-ins", async (t) => {
-    const { command, record, socket, read, child, exit } = await startDesktopV2(t);
+  it("releases held modifiers before Unicode and cancels a late Extended Clipboard request across opt-ins", async (t) => {
+    const { command, record, socket, read, child, exit } = await startDesktop(t);
     let serial = 0;
     const request = (type, params = {}) => command({ type, edge: 0, serial: ++serial, ...params });
     const ack = async (id, ok = true) => {
@@ -1397,8 +1439,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   });
-  it("v2 expires a paste without a server Request or any new screen data", async (t) => {
-    const { command, record, socket, read, child, exit } = await startDesktopV2(t);
+  it("expires a paste without a server Request or any new screen data", async (t) => {
+    const { command, record, socket, read, child, exit } = await startDesktop(t);
     command({ type: "clipboard_sync", syncId: 99, serial: 1, edge: 0 });
     assert.equal((await record("ack")).header.ok, true);
     socket.write(Buffer.concat([be(0x03000000), be(-8), be(0x19000001), be(0)]));
@@ -1421,8 +1463,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   });
-  it("v2 only shares new, non-sensitive UTF-8 changes after opt-in, excludes its own writes, and seals on lock", async (t) => {
-    const { set, command, record, child, read, exit } = await startDesktopV2(t);
+  it("only shares new, non-sensitive UTF-8 changes after opt-in, excludes its own writes, and seals on lock", async (t) => {
+    const { set, command, record, child, read, exit } = await startDesktop(t);
     const plain = "public.utf8-plain-text";
     const fixture = (text, types = [plain]) =>
       command({ type: "fixtureClipboard", text, types, serial: 21 });
@@ -1469,15 +1511,15 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     child.stdin.end();
     assert.equal((await exit)[0], 0);
   });
-  it("v2 switches capture limits on the same source and starts each size with a fresh GOP", async (t) => {
-    const ctx = consoleFixture(t, {}, ["--desktop-v2"]);
+  it("switches capture limits on the same source and starts each size with a fresh GOP", async (t) => {
+    const ctx = consoleFixture(t);
     const { command, socket, read } = await handshake(ctx, 0, dimensions(3200, 1800));
     for (const [generation, width, maxHeight, bitrate] of [
       [1, 1920, 1080, 4_500_000],
       [2, 2560, 1440, 8_000_000],
       [3, 1280, 720, 2_200_000],
     ]) {
-      command({ type: "capture", generation, edge: 0, hd: maxHeight !== 720, maxHeight, bitrate });
+      command({ type: "capture", generation, edge: 0, maxHeight, bitrate });
       const size = (await ctx.record("size")).header;
       assert.deepEqual([size.sourceWidth, size.sourceHeight], [3200, 1800]);
       assert.deepEqual([size.generation, size.width, size.height], [generation, width, maxHeight]);
@@ -1494,25 +1536,24 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
-  for (const [label, args, sourceSize, expected] of [
-    ["v2 never upscales 1080p", ["--desktop-v2"], [1920, 1080], [1920, 1080]],
-    ["v2 fits a portrait display", ["--desktop-v2"], [1800, 3200], [1440, 2560]],
-    ["v1 retains its HD limit", [], [2560, 1440], [1920, 1080]],
+  for (const [label, sourceSize, expected] of [
+    ["never upscales 1080p", [1920, 1080], [1920, 1080]],
+    ["fits a portrait display", [1800, 3200], [1440, 2560]],
   ]) {
     it(label, async (t) => {
-      const ctx = consoleFixture(t, {}, args);
+      const ctx = consoleFixture(t);
       const { command } = await handshake(ctx, 0, dimensions(...sourceSize));
-      command({ type: "capture", generation: 1, edge: 0, hd: true, maxHeight: 1440 });
+      command({ type: "capture", generation: 1, edge: 0, maxHeight: 1440 });
       const size = (await ctx.record("size")).header;
       assert.deepEqual([size.width, size.height], expected);
       ctx.child.stdin.end();
       assert.equal((await ctx.exit)[0], 0);
     });
   }
-  it("v2 hot-tunes without another configuration or forced IDR and bounds static refinements", async (t) => {
-    const ctx = consoleFixture(t, {}, ["--desktop-v2", "--trace-encoder"]);
+  it("hot-tunes without another configuration or forced IDR and bounds static refinements", async (t) => {
+    const ctx = consoleFixture(t, {}, ["--trace-encoder"]);
     const { command, socket, read } = await handshake(ctx);
-    command({ type: "capture", hd: true, edge: 0, generation: 1, bitrate: 2200000 });
+    command({ type: "capture", maxHeight: 1080, edge: 0, generation: 1, bitrate: 2200000 });
     await read(10);
     socket.write(fullImage());
     await ctx.record("size");
@@ -1548,23 +1589,23 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
-  for (const hd of [false, true]) {
-    it(`delivers the last static update after a high-detail 1080p burst (hd=${hd})`, async (t) => {
+  for (const maxHeight of [720, 1080]) {
+    it(`delivers the last static update after a high-detail 1080p burst (maxHeight=${maxHeight})`, async (t) => {
       const ctx = consoleFixture(t, {}, ["--trace-encoder"]);
       const { socket, read, command } = await handshake(ctx, 0, dimensions(1920, 1080));
-      command({ type: "capture", hd, generation: 1 });
+      command({ type: "capture", maxHeight, edge: 0, generation: 1 });
       const { header: size } = await ctx.record("size");
       if (!size.hardware) {
         ctx.child.stdin.end();
         await ctx.exit;
         return t.skip("VideoToolbox hardware rate control unavailable");
       }
-      assert.deepEqual([size.width, size.height], hd ? [1920, 1080] : [1280, 720]);
+      assert.deepEqual([size.width, size.height], maxHeight === 1080 ? [1920, 1080] : [1280, 720]);
       const { header: settings } = await ctx.record("settings");
       assert.equal(settings.interval, 1 / 60);
       assert.equal(settings.fps, 60);
       assert.equal(settings.gop, 600);
-      assert.equal(settings.bitrate, hd ? 3_500_000 : 1_500_000);
+      assert.equal(settings.bitrate, maxHeight === 1080 ? 3_500_000 : 1_500_000);
       const pixels = Buffer.alloc(1920 * 1080 * 4, 128);
       const words = new Uint32Array(pixels.buffer, pixels.byteOffset, 1920 * 1080);
       const header = rect(1920, 1080);
@@ -1620,32 +1661,18 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await ctx.record("error")).header.code, "auth_failed");
     assert.equal((await ctx.exit)[0], 1);
   });
-  it("allows a fresh login at the lock screen, then ends on relock after an observed unlock", async (t) => {
+  it("reports an initially locked console and observes both lock edges while paused", async (t) => {
     const ctx = consoleFixture(t, { CGSSessionScreenIsLocked: true });
-    const { command, read } = await handshake(ctx);
-    command({ type: "capture", hd: false, generation: 1 });
-    assert.equal((await read(10))[0], 3);
-    await ctx.record("size");
-    const typeKey = (serial) =>
-      command({ type: "input", serial, input: { kind: "shortcut", keys: [65] } });
-    typeKey(1);
-    assert.equal((await ctx.record("ack")).header.ok, true);
-    await read(16);
-    ctx.set({}); // unlocked macOS omits the lock key
-    typeKey(2);
-    assert.equal((await ctx.record("ack")).header.ok, true);
-    await read(16);
+    const { ready } = await handshake(ctx);
+    assert.equal(ready.locked, true);
+    ctx.set({});
+    const unlocked = (await ctx.record("lock")).header;
+    assert(!unlocked.locked && unlocked.edge === 1);
     ctx.set({ CGSSessionScreenIsLocked: true });
-    typeKey(3);
-    assert.equal((await ctx.record("error")).header.code, "locked");
-    assert.equal((await ctx.exit)[0], 1);
-  });
-  it("detects a lock even on a paused, idle desktop with no input", async (t) => {
-    const ctx = consoleFixture(t);
-    await handshake(ctx);
-    ctx.set({ CGSSessionScreenIsLocked: true });
-    assert.equal((await ctx.record("error")).header.code, "locked");
-    assert.equal((await ctx.exit)[0], 1);
+    const locked = (await ctx.record("lock")).header;
+    assert(locked.locked && locked.edge === 2);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
   });
   it("rejects a different session UUID during authentication before sending the response", async (t) => {
     const ctx = consoleFixture(t);
@@ -1681,16 +1708,20 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     });
   }
   it("does not provide a pending paste when the console user changes", async (t) => {
-    const ctx = consoleFixture(t);
-    const { command, socket, read } = await handshake(ctx);
-    command({ type: "capture", hd: false, generation: 1 });
-    await ctx.record("size");
-    await read(10);
+    const ctx = await startDesktop(t);
+    const { command, socket, read } = ctx;
+    command({ type: "clipboard_sync", edge: 0, serial: 1, syncId: 1 });
+    assert((await ctx.record("ack")).header.ok);
     const header = Buffer.from([3, 0, 0, 0]);
     socket.write(Buffer.concat([header, be(-8), be(0x19000001), be(0)]));
     assert.equal((await ctx.record("clipboard")).header.utf8, true);
     await read(16);
-    command({ type: "input", serial: 1, input: { kind: "text", text: "测试", clipboard: true } });
+    command({
+      type: "input",
+      serial: 2,
+      edge: 0,
+      input: { kind: "text", text: "测试", clipboard: true, syncId: 1 },
+    });
     assert.equal((await read(12)).readUInt32BE(8), 0x08000001);
     ctx.set({ kCGSSessionUserNameKey: "other-user" });
     socket.write(Buffer.concat([header, be(-4), be(0x02000001)]));
@@ -1699,10 +1730,10 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await assert.rejects(read(1), /unexpected EOF/);
   });
   it("uses a socketpair for ARD framing, incremental updates, resize, input release and UTF-8 paste", async (t) => {
-    const ctx = launch(t, fixture);
+    const ctx = consoleFixture(t);
     const { child, record, exit } = ctx;
     const { socket, read, command } = await handshake(ctx);
-    command({ type: "capture", hd: false, generation: 1 });
+    command({ type: "capture", edge: 0, maxHeight: 720, generation: 1 });
     assert.deepEqual((await read(10)).subarray(0, 2), Buffer.from([3, 0]));
     socket.write(Buffer.concat([rect(640, 480), Buffer.alloc(640 * 480 * 4, 123)]));
     assert.equal((await record("size")).header.width, 640);
@@ -1716,13 +1747,15 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("frame")).header.generation, 1);
     // Updating the profile while a static incremental request is still
     // outstanding must yield a fresh, complete IDR without a second socket.
-    command({ type: "capture", hd: true, generation: 2 });
+    command({ type: "capture", edge: 0, maxHeight: 1080, generation: 2 });
     assert.equal((await record("size")).header.generation, 2);
     assert.equal((await record("configuration")).header.generation, 2);
     const next = (await record("frame")).header;
     assert.equal(next.generation, 2);
     assert(next.keyframe);
     socket.write(rect(480, 640, -223));
+    const { edge } = (await record("displays")).header;
+    command({ type: "capture", edge, maxHeight: 1080, generation: 3 });
     assert.equal((await read(10))[1], 0);
     socket.write(Buffer.concat([rect(480, 640), Buffer.alloc(640 * 480 * 4, 10)]));
     assert.equal((await record("size")).header.height, 640);
@@ -1732,7 +1765,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
 
     let seq = 0;
     async function input(payload) {
-      command({ type: "input", input: payload, serial: ++seq });
+      command({ type: "input", edge, input: payload, serial: ++seq });
       const { header } = await record("ack");
       assert.equal(header.serial, seq);
       assert.equal(header.ok, true);
@@ -1756,7 +1789,9 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     socket.write(Buffer.concat([clipboardHeader, be(-8), be(0x11000001), be(65535)]));
     assert.equal((await record("clipboard")).header.utf8, true);
     assert.equal((await read(16))[0], 6);
-    await input({ kind: "text", text: "中文\n第二行", clipboard: true });
+    command({ type: "clipboard_sync", edge, serial: ++seq, syncId: 1 });
+    assert((await record("ack")).header.ok);
+    await input({ kind: "text", text: "中文\n第二行", clipboard: true, syncId: 1 });
     const header = await read(8);
     assert.equal(header[0], 6);
     const bytes = await read(-header.readInt32BE(4));
@@ -1774,7 +1809,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     command({
       type: "input",
       serial: ++seq,
-      input: { kind: "text", text: "批准", clipboard: true },
+      edge,
+      input: { kind: "text", text: "批准", clipboard: true, syncId: 1 },
     });
     assert.equal((await read(12)).readUInt32BE(8), 0x08000001);
     socket.write(Buffer.concat([clipboardHeader, be(-4), be(0x02000001)]));

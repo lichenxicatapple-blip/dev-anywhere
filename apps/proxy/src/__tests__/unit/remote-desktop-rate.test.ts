@@ -25,20 +25,21 @@ describe("desktop delivery budget", () => {
   }
   it.each([
     ["hd", 1440, 8_000_000, 12_000_000, 16_000_000],
-    ["auto", 1080, 4_500_000, 8_000_000, 12_000_000],
+    ["auto", 1440, 6_000_000, 10_000_000, 16_000_000],
+    ["balanced", 1080, 4_500_000, 8_000_000, 12_000_000],
     ["smooth", 720, 2_200_000, 3_500_000, 4_500_000],
   ] as const)(
     "starts %s with separate Relay and direct budgets and permits immediate refinements",
     (quality, height, relay, direct, cap) => {
       for (const overRelay of [true, false]) {
-        const rate = new DesktopRateControl(quality, overRelay, 2);
+        const rate = new DesktopRateControl(quality, overRelay);
         const tick = samples(rate);
         expect(rate.maxHeight).toBe(height);
         expect(rate.settings()).toEqual({
           bitrate: overRelay ? relay : direct,
           fps: 60,
           refineBitrate: overRelay
-            ? { hd: 14_400_000, auto: 10_000_000, smooth: 4_500_000 }[quality]
+            ? { hd: 14_400_000, auto: 10_800_000, balanced: 10_000_000, smooth: 4_500_000 }[quality]
             : cap,
         });
         tick(100, { frames: 2, painted: 1, bytes: 1024 });
@@ -47,7 +48,7 @@ describe("desktop delivery budget", () => {
     },
   );
   it("raises the rate on sparse office updates, respecting cooldown, queue and paint progress", () => {
-    const rate = new DesktopRateControl("auto", true, 2);
+    const rate = new DesktopRateControl("balanced", true);
     const tick = samples(rate);
     const small = { frames: 2, bytes: 700, painted: 1, queued: 2 };
     tick(1, { ...small, painted: 0 });
@@ -62,26 +63,26 @@ describe("desktop delivery budget", () => {
     tick(1, { ...small, elapsed: 3500, queued: 0 });
     expect(rate.settings()).toEqual({ bitrate: 7_031_250, refineBitrate: 12_000_000, fps: 60 });
   });
-  it("starts at 1080p on Relay, tolerates ordinary RTT and reduces only on sustained backlog", () => {
-    const rate = new DesktopRateControl("auto", true, 2);
+  it("starts at 1440p on Relay, tolerates ordinary RTT and reduces only on sustained backlog", () => {
+    const rate = new DesktopRateControl("auto", true);
     const tick = samples(rate);
-    expect(rate.maxHeight).toBe(1080);
+    expect(rate.maxHeight).toBe(1440);
     tick(1, { inFlight: 30000, rttMs: 115, frames: 1, painted: 1 });
     tick(1, { blocked: true, elapsed: 1000 });
-    expect(rate.settings()).toEqual({ bitrate: 4_500_000, fps: 60, refineBitrate: 0 });
+    expect(rate.settings()).toEqual({ bitrate: 6_000_000, fps: 60, refineBitrate: 0 });
     tick(1, { inFlight: 190000 });
-    expect(rate.settings().bitrate).toBe(3_150_000);
+    expect(rate.settings().bitrate).toBe(4_200_000);
     tick(2, { queued: 10 });
-    expect(rate.maxHeight).toBe(1080);
-    expect(rate.settings().bitrate).toBe(3_150_000);
+    expect(rate.maxHeight).toBe(1440);
+    expect(rate.settings().bitrate).toBe(4_200_000);
     tick(1, { queued: 10 });
-    expect(rate.maxHeight).toBe(720);
-    tick(15);
-    expect(rate.maxHeight).toBe(720);
-    tick(1);
     expect(rate.maxHeight).toBe(1080);
+    tick(15);
+    expect(rate.maxHeight).toBe(1080);
+    tick(1);
+    expect(rate.maxHeight).toBe(1440);
     tick(200);
-    expect(rate.settings()).toMatchObject({ fps: 60, bitrate: 12000000 });
+    expect(rate.settings()).toMatchObject({ fps: 60, bitrate: 16000000 });
   });
   it.each(["smooth", "hd"] as const)(
     "locks %s resolution, respects bitrate bounds and avoids idle probes",
@@ -107,9 +108,9 @@ describe("desktop delivery budget", () => {
     [3840, 2160, [1080, 720]],
     [640, 480, [1440, 1440]],
   ] as const)(
-    "v3 skips duplicate outputs on %sx%s and restores one effective step at a time",
+    "skips duplicate outputs on %sx%s and restores one effective step at a time",
     (sourceWidth, sourceHeight, expected) => {
-      const rate = new DesktopRateControl("auto", true, 3, { sourceWidth, sourceHeight });
+      const rate = new DesktopRateControl("auto", true, { sourceWidth, sourceHeight });
       expect(rate.settings().bitrate).toBe(6_000_000);
       const tick = samples(rate);
       for (const next of expected) {
@@ -125,7 +126,7 @@ describe("desktop delivery budget", () => {
     },
   );
   it("keeps the automatic step across route upgrades and locks balanced", () => {
-    const auto = new DesktopRateControl("auto", false, 3, undefined, 720);
+    const auto = new DesktopRateControl("auto", false, undefined, 720);
     expect(auto.maxHeight).toBe(720);
     expect(auto.settings().bitrate).toBe(10_000_000);
     for (const relay of [true, false]) {

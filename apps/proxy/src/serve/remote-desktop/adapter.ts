@@ -1,5 +1,4 @@
 import type {
-  DesktopVersion,
   RemoteDesktopErrorCode,
   RemoteDesktopEvent,
   RemoteDesktopDisplays,
@@ -28,7 +27,8 @@ export type DesktopCallbacks = {
   packet: (packet: DesktopPacket) => void;
   event: (
     event:
-      | Extract<RemoteDesktopEvent, { kind: "size" | "clipboard" | "closed" }>
+      | Extract<RemoteDesktopEvent, { kind: "clipboard" | "closed" }>
+      | Omit<Extract<RemoteDesktopEvent, { kind: "size" }>, "displayGeneration" | "activeDisplayId">
       | { kind: "lock"; locked: boolean }
       | { kind: "displays"; layout: DesktopLayout }
       | { kind: "unicode_input"; unicodeInput: RemoteDesktopUnicodeInput }
@@ -44,7 +44,7 @@ export interface DesktopCapture {
   readonly unicodeInput?: RemoteDesktopUnicodeInput;
   requestUnicodeAccess?(): Promise<boolean>;
   typeUnicode?(text: string, valid: () => boolean): Promise<boolean>;
-  capture(hd: boolean, settings?: DesktopRate & { maxHeight: DesktopHeight }): void;
+  capture(settings: DesktopRate & { maxHeight: DesktopHeight }): void;
   tune?(rate: DesktopRate): void;
   clipboardSync?(syncId: number | null): Promise<boolean>;
   pause(): void;
@@ -56,13 +56,11 @@ export interface DesktopCapture {
 // requires a positive lock-state signal. Adapters opt in independently.
 export interface RemoteDesktopAdapter {
   readonly resumable: boolean;
-  readonly legacyResumable?: boolean;
   probe(): Promise<DesktopProbe>;
   open(
     credentials: DesktopCredentials,
     callbacks: DesktopCallbacks,
     signal: AbortSignal,
-    version?: DesktopVersion,
   ): Promise<DesktopCapture>;
   verifyViewer?(credentials: DesktopCredentials, signal: AbortSignal): Promise<boolean>;
   dispose(): void;

@@ -55,7 +55,7 @@ class WheelAxis {
     this.lastAt = now;
     this.dir = dir;
 
-    // Resolve line/page deltas once. Only legacy RFB needs notch rounding.
+    // Resolve line/page deltas once. Only the RFB pointer fallback needs notch rounding.
     if (precise || mode === 1 || mode === 2) {
       const distance = delta * (mode === 1 ? 32 : mode === 2 ? 400 : 1) + this.rest;
       if (!Number.isFinite(distance)) return 0;
@@ -180,12 +180,8 @@ export class DesktopInputQueue {
   constructor(
     private readonly dispatch: Dispatch,
     private readonly failed: (code: RemoteDesktopErrorCode) => void,
-    private readonly wheelMode: "single" | "batch" | "pixel" = "single",
+    private readonly wheelMode: "batch" | "pixel" = "batch",
   ) {}
-
-  private get multiWheel() {
-    return this.wheelMode !== "single";
-  }
 
   private clearMotion() {
     clearTimeout(this.timer);
@@ -264,11 +260,11 @@ export class DesktopInputQueue {
     const now = performance.now();
     const { wheel = 0, wheelX = 0 } =
       input.kind === "wheel" ? w.accumulator.consume(input.dx, input.dy, mode, now) : input;
-    const until = now + (this.multiWheel ? WHEEL_TTL_MS : WHEEL_IDLE_MS);
-    const cap = this.multiWheel ? 3 * (precise ? DESKTOP_SCROLL_LIMIT : WHEEL_MAX_PACKET) : 4;
+    const until = now + WHEEL_TTL_MS;
+    const cap = 3 * (precise ? DESKTOP_SCROLL_LIMIT : WHEEL_MAX_PACKET);
     w.y.add(wheel, sample?.dy ?? wheel, until, cap);
-    if (this.multiWheel) w.x.add(wheelX, sample?.dx ?? wheelX, until, cap);
-    if (wheel || (this.multiWheel && wheelX)) {
+    w.x.add(wheelX, sample?.dx ?? wheelX, until, cap);
+    if (wheel || wheelX) {
       w.point = point;
       this.latest = undefined;
     }
@@ -286,7 +282,7 @@ export class DesktopInputQueue {
     const w = this.wheel;
     const until = w ? Math.min(w.x.deadline(now), w.y.deadline(now)) : Infinity;
     const scroll = until !== Infinity;
-    const maxScrolling = this.multiWheel ? 8 : 3;
+    const maxScrolling = 8;
     if (scroll ? this.scrolling >= maxScrolling : !this.latest || this.moving) return;
     this.pruneRateWindow(now);
     const nextSlot = this.recent.length >= NORMAL_RATE_LIMIT ? this.recent[0]! + 1000 : now;
@@ -296,8 +292,8 @@ export class DesktopInputQueue {
       return;
     }
     if (w && scroll) {
-      this.nextWheel = now + (this.multiWheel ? 16 : 26);
-      const limit = w.precise ? DESKTOP_SCROLL_LIMIT : this.multiWheel ? WHEEL_MAX_PACKET : 1;
+      this.nextWheel = now + 16;
+      const limit = w.precise ? DESKTOP_SCROLL_LIMIT : WHEEL_MAX_PACKET;
       const wheel = w.y.take(limit);
       const wheelX = w.x.take(limit);
       const packet: RemoteDesktopInput = w.precise
