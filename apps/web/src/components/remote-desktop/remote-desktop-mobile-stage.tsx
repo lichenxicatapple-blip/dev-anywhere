@@ -55,9 +55,12 @@ import type { RemoteDesktopStageHandle } from "./remote-desktop-stage";
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 3.5;
-const TAP_MAX_DURATION_MS = 260;
+const TAP_MAX_DURATION_MS = 300;
 const TAP_MAX_DISTANCE_PX = 12;
-const DOUBLE_TAP_DRAG_WINDOW_MS = 280;
+const DOUBLE_TAP_DRAG_WINDOW_MS = 300;
+const HOLD_TO_DRAG_MS = 300;
+const DOUBLE_TAP_DRAG_DISTANCE_PX = 6;
+const DIRECT_DRAG_DISTANCE_PX = 8;
 const LONG_PRESS_RIGHT_CLICK_MS = 460;
 // Leading space sentinel allows reliable Backspace detection on Android/iOS soft keyboards
 // (where keydown frequently reports key="Unidentified" / keyCode=229).
@@ -66,16 +69,19 @@ const KEYBOARD_PROXY_SENTINEL = " ";
 const TRACKPAD_GESTURE_GUIDE: ReadonlyArray<{ gesture: string; action: string }> = [
   { gesture: "单指滑动", action: "移动光标" },
   { gesture: "单指轻点", action: "左键点击" },
-  { gesture: "双击按住拖动", action: "拖拽" },
+  { gesture: "长按或双击按住再滑动", action: "拖拽" },
   { gesture: "双指轻点", action: "右键菜单" },
-  { gesture: "双指上下滑", action: "滚轮滚动" },
+  { gesture: "双指滑动", action: "滚动页面" },
   { gesture: "双指捏合", action: "缩放画面" },
 ];
 
 const DIRECT_GESTURE_GUIDE: ReadonlyArray<{ gesture: string; action: string }> = [
   { gesture: "单指轻点", action: "直接点击" },
-  { gesture: "单指长按", action: "右键菜单" },
-  { gesture: "双指捏合", action: "缩放画面（放大后单指平移）" },
+  { gesture: "单指滑动", action: "拖拽，放大后平移画面" },
+  { gesture: "放大后长按再滑动", action: "拖拽" },
+  { gesture: "双指轻点或未放大时长按", action: "右键菜单" },
+  { gesture: "双指滑动", action: "滚动页面" },
+  { gesture: "双指捏合", action: "缩放画面" },
 ];
 
 interface RemoteDesktopMobileStageProps {
@@ -100,12 +106,40 @@ interface ViewTransform {
   ty: number;
 }
 
+type Position = { x: number; y: number };
+
+interface SingleGesture {
+  kind: "single";
+  phase: "pending" | "moving" | "dragging" | "rightClick";
+  startedAt: number;
+  start: Position;
+  last: Position;
+  startLogical: Position | null;
+  tapDrag: boolean;
+  zoomed: boolean;
+}
+
+interface TwoFingerGesture {
+  kind: "two";
+  phase: "undecided" | "pinch" | "scroll";
+  startedAt: number;
+  start: Position;
+  last: Position;
+  distance: number;
+  scale: number;
+  canTap: boolean;
+}
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
 function touchDistance(a: React.Touch, b: React.Touch): number {
   return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+}
+
+function midpoint(a: React.Touch, b: React.Touch): Position {
+  return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
 }
 
 export const RemoteDesktopMobileStage = forwardRef<
@@ -169,6 +203,7 @@ export const RemoteDesktopMobileStage = forwardRef<
     if (el) {
       el.style.left = `${pos.x * 100}%`;
       el.style.top = `${pos.y * 100}%`;
+      el.dataset.pressed = String(pos.pressed);
     }
   }, []);
   // Direct DOM transform write — 0 React re-renders during 1:1 pinch/pan/cursor-follow
@@ -234,7 +269,7 @@ export const RemoteDesktopMobileStage = forwardRef<
   );
 
   function click(x: number, y: number, mask: number) {
-    cursorRef.current = { x, y, pressed: false };
+    Object.assign(cursorRef.current, { x, y, pressed: false });
     showCursor();
     pointer(x, y, mask);
     pointer(x, y, 0);
@@ -244,6 +279,7 @@ export const RemoteDesktopMobileStage = forwardRef<
   function setDrag(pressed: boolean) {
     const cursor = cursorRef.current;
     cursor.pressed = pressed;
+    showCursor();
     pointer(cursor.x, cursor.y, pressed ? 1 : 0);
   }
 
@@ -271,251 +307,264 @@ export const RemoteDesktopMobileStage = forwardRef<
     [followCursorInViewport, showCursor, pointer, DESKTOP_LOGICAL_WIDTH, DESKTOP_LOGICAL_HEIGHT],
   );
 
-  // ----- Unified Full-Screen Gesture Engine (Trackpad & Direct Touch, Portrait & Landscape) -----
-  const vpGestureRef = useRef<{
-    mode: "none" | "single" | "two";
-    twoFingerKind: "undecided" | "pinch" | "scroll";
-    startX: number;
-    startY: number;
-    lastX: number;
-    lastY: number;
-    startedAt: number;
-    moved: boolean;
-    longPressTimer: number | null;
-    rightClickFired: boolean;
-    tapDragCandidate: boolean;
-    dragging: boolean;
-    lastSingleTapAt: number;
-    pinchStartDist: number;
-    pinchStartScale: number;
-    pinchStartMidX: number;
-    pinchStartMidY: number;
-    pinchLastMidX: number;
-    pinchLastMidY: number;
-  }>({
-    mode: "none",
-    twoFingerKind: "undecided",
-    startX: 0,
-    startY: 0,
-    lastX: 0,
-    lastY: 0,
-    startedAt: 0,
-    moved: false,
-    longPressTimer: null,
-    rightClickFired: false,
-    tapDragCandidate: false,
-    dragging: false,
-    lastSingleTapAt: 0,
-    pinchStartDist: 1,
-    pinchStartScale: 1,
-    pinchStartMidX: 0,
-    pinchStartMidY: 0,
-    pinchLastMidX: 0,
-    pinchLastMidY: 0,
-  });
+  const gesture = useRef<SingleGesture | TwoFingerGesture | null>(null);
+  const lastTapAt = useRef(-Infinity);
+  const holdTimer = useRef<number | undefined>(undefined);
 
-  function clearVpLongPress() {
-    if (vpGestureRef.current.longPressTimer !== null) {
-      window.clearTimeout(vpGestureRef.current.longPressTimer);
-      vpGestureRef.current.longPressTimer = null;
-    }
+  function clearHold() {
+    window.clearTimeout(holdTimer.current);
+    holdTimer.current = undefined;
   }
 
-  function clientPointToLogical(clientX: number, clientY: number): { x: number; y: number } | null {
-    const canvas = canvasRef.current;
-    if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    if (clientX < rect.left || clientY < rect.top || clientX > rect.right || clientY > rect.bottom)
-      return null;
-    return { x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height };
+  function clientPointToLogical(clientX: number, clientY: number, clip = false): Position | null {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    const x = (clientX - rect.left) / rect.width;
+    const y = (clientY - rect.top) / rect.height;
+    if (!clip && (x < 0 || y < 0 || x > 1 || y > 1)) return null;
+    return { x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
   }
 
   useEffect(() => {
     showCursor();
-    const g = vpGestureRef.current,
-      cursor = cursorRef.current;
+    const cursor = cursorRef.current;
+    function resetGesture() {
+      clearHold();
+      gesture.current = null;
+      lastTapAt.current = -Infinity;
+      cursor.pressed = false;
+      showCursor();
+    }
+    // The page already sends all-up on blur. Do not let a pending hold
+    // press the button again when a tab or the keyboard takes focus.
+    window.addEventListener("blur", resetGesture);
     return () => {
-      if (g.longPressTimer !== null) window.clearTimeout(g.longPressTimer);
-      g.longPressTimer = null;
-      g.mode = "none";
-      g.dragging = false;
-      if (cursor.pressed) {
-        cursor.pressed = false;
-        release();
-      }
+      window.removeEventListener("blur", resetGesture);
+      if (cursor.pressed) release();
+      resetGesture();
     };
-  }, [canControl, isTrackpad, release, showCursor]);
+  }, [
+    canControl,
+    isTrackpad,
+    landscape,
+    session.activeDisplayId,
+    session.locked,
+    release,
+    showCursor,
+  ]);
+
   useEffect(() => {
     applyTransform(transformRef.current, true);
   }, [DESKTOP_LOGICAL_WIDTH, DESKTOP_LOGICAL_HEIGHT, applyTransform, landscape]);
 
   function cancelGesture() {
-    clearVpLongPress();
-    vpGestureRef.current.mode = "none";
-    vpGestureRef.current.dragging = false;
+    clearHold();
+    lastTapAt.current = -Infinity;
+    gesture.current = null;
     if (cursorRef.current.pressed) setDrag(false);
   }
+
+  function startDrag(g: SingleGesture, vibrate = false) {
+    if (!isTrackpad) {
+      if (!g.startLogical) return;
+      Object.assign(cursorRef.current, g.startLogical);
+    }
+    g.phase = "dragging";
+    setDrag(true);
+    if (vibrate) {
+      try {
+        navigator.vibrate?.(10);
+      } catch {
+        // Haptics are optional in embedded browsers.
+      }
+    }
+  }
+
   function handleViewportTouchStart(event: ReactTouchEvent<HTMLDivElement>) {
     if (!canControl) return;
     if (landscapeMenuOpen) setLandscapeMenuOpen(false);
-    const g = vpGestureRef.current;
-    clearVpLongPress();
-
-    if (event.touches.length >= 2) {
-      const t0 = event.touches[0]!;
-      const t1 = event.touches[1]!;
-      if (g.dragging) {
-        g.dragging = false;
-        setDrag(false);
+    clearHold();
+    const touches = event.touches;
+    const startedAt = Date.now();
+    const tapDrag = isTrackpad && startedAt - lastTapAt.current <= DOUBLE_TAP_DRAG_WINDOW_MS;
+    lastTapAt.current = -Infinity;
+    const a = touches[0]!;
+    const prev = gesture.current;
+    if (touches.length === 2) {
+      // Do not turn an interrupted drag or long-press click into a second click.
+      if (prev?.phase === "rightClick") {
+        cancelGesture();
+        return;
       }
-      g.mode = "two";
-      g.twoFingerKind = "undecided";
-      g.startedAt = Date.now();
-      g.pinchStartDist = Math.max(10, touchDistance(t0, t1));
-      g.pinchStartScale = transformRef.current.scale;
-      g.pinchLastMidX = (t0.clientX + t1.clientX) / 2;
-      g.pinchLastMidY = (t0.clientY + t1.clientY) / 2;
-      g.pinchStartMidX = g.pinchLastMidX;
-      g.pinchStartMidY = g.pinchLastMidY;
-      g.moved = false;
+      const earlySecondFinger = prev?.kind === "single" && startedAt - prev.startedAt <= 90;
+      if (cursorRef.current.pressed) {
+        setDrag(false);
+        if (!earlySecondFinger) {
+          gesture.current = null;
+          return;
+        }
+      }
+      const b = touches[1]!;
+      const start = midpoint(a, b);
+      gesture.current = {
+        kind: "two",
+        phase: "undecided",
+        startedAt,
+        start,
+        last: start,
+        distance: Math.max(1, touchDistance(a, b)),
+        scale: transformRef.current.scale,
+        canTap: !earlySecondFinger || prev?.phase === "pending",
+      };
       return;
     }
+    if (touches.length !== 1) {
+      cancelGesture();
+      return;
+    }
+    const start = { x: a.clientX, y: a.clientY };
+    const zoomed = transformRef.current.scale > 1.02;
+    const g: SingleGesture = {
+      kind: "single",
+      phase: "pending",
+      startedAt,
+      start,
+      last: start,
+      startLogical: isTrackpad ? null : clientPointToLogical(start.x, start.y),
+      tapDrag,
+      zoomed,
+    };
+    gesture.current = g;
+    if (!isTrackpad && !g.startLogical) return;
+    const holdToDrag = isTrackpad || zoomed;
+    holdTimer.current = window.setTimeout(
+      () => {
+        holdTimer.current = undefined;
+        if (gesture.current !== g || g.phase !== "pending") return;
+        if (holdToDrag) startDrag(g, true);
+        else if (g.startLogical) {
+          g.phase = "rightClick";
+          performRightClickAt(g.startLogical.x, g.startLogical.y);
+        }
+      },
+      holdToDrag ? HOLD_TO_DRAG_MS : LONG_PRESS_RIGHT_CLICK_MS,
+    );
+  }
 
-    const t = event.touches[0]!;
-    const now = Date.now();
-    g.mode = "single";
-    g.startX = t.clientX;
-    g.startY = t.clientY;
-    g.lastX = t.clientX;
-    g.lastY = t.clientY;
-    g.startedAt = now;
-    g.moved = false;
-    g.rightClickFired = false;
-    // Double-tap-and-hold in trackpad mode initiates left-button drag until finger lifts
-    g.tapDragCandidate = isTrackpad && now - g.lastSingleTapAt <= DOUBLE_TAP_DRAG_WINDOW_MS;
-    g.dragging = false;
-
-    if (!isTrackpad) {
-      const point = clientPointToLogical(t.clientX, t.clientY);
-      if (point) {
-        g.longPressTimer = window.setTimeout(() => {
-          g.rightClickFired = true;
-          performRightClickAt(point.x, point.y);
-        }, LONG_PRESS_RIGHT_CLICK_MS);
+  function moveTwoFingers(g: TwoFingerGesture, a: React.Touch, b: React.Touch) {
+    const mid = midpoint(a, b);
+    const distance = touchDistance(a, b);
+    const ratio = distance / g.distance;
+    const deciding = g.phase === "undecided";
+    if (deciding) {
+      const travel = Math.hypot(mid.x - g.start.x, mid.y - g.start.y);
+      const spread = Math.abs(distance - g.distance);
+      // A few pixels of jitter between close fingers can be a large ratio,
+      // whereas a one-thumb anchored pinch translates the midpoint by spread/2.
+      if (spread > 16 && Math.abs(ratio - 1) > 0.12 && spread > travel * 0.9) {
+        g.phase = "pinch";
+      } else if (travel > 10 && spread <= Math.max(12, travel * 0.75)) {
+        g.phase = "scroll";
+      } else {
+        if (spread > TAP_MAX_DISTANCE_PX) g.canTap = false;
+        return;
       }
+    }
+    // Keep last at the starting midpoint until the gesture is decided.
+    const dx = mid.x - g.last.x;
+    const dy = mid.y - g.last.y;
+    g.last = mid;
+    if (g.phase === "pinch") {
+      applyTransform({
+        scale: g.scale * ratio,
+        tx: transformRef.current.tx + dx,
+        ty: transformRef.current.ty + dy,
+      });
+    } else {
+      const point = isTrackpad
+        ? cursorRef.current
+        : (clientPointToLogical(mid.x, mid.y) ?? { x: 0.5, y: 0.5 });
+      // Finger motion is content motion, opposite to a DOM WheelEvent.
+      pointer(point.x, point.y, 0, {
+        dx: client.preciseScroll ? -dx : 0,
+        dy: -dy,
+        start: deciding,
+      });
+    }
+  }
+
+  function moveSingleFinger(g: SingleGesture, touch: React.Touch) {
+    if (g.phase === "rightClick") return;
+    const x = touch.clientX;
+    const y = touch.clientY;
+    const dx = x - g.last.x;
+    const dy = y - g.last.y;
+    if (!dx && !dy) return;
+    if (g.phase === "pending") {
+      const distance = Math.hypot(x - g.start.x, y - g.start.y);
+      const threshold = !isTrackpad
+        ? DIRECT_DRAG_DISTANCE_PX
+        : g.tapDrag
+          ? DOUBLE_TAP_DRAG_DISTANCE_PX
+          : TAP_MAX_DISTANCE_PX;
+      if (distance >= threshold) {
+        clearHold();
+        if (g.tapDrag || (!isTrackpad && !g.zoomed && g.startLogical)) startDrag(g);
+        else g.phase = "moving";
+      } else if (g.tapDrag || !isTrackpad) {
+        // Keep the entire initial displacement for the first pressed move.
+        return;
+      }
+    }
+    g.last = { x, y };
+    if (isTrackpad) {
+      moveVirtualCursorBy(dx, dy, viewportRef.current?.clientWidth ?? 390);
+    } else if (g.phase === "dragging") {
+      const point = clientPointToLogical(x, y, true);
+      if (!point) return;
+      Object.assign(cursorRef.current, point);
+      showCursor();
+      pointer(point.x, point.y, 1);
+    } else if (g.zoomed) {
+      const { scale, tx, ty } = transformRef.current;
+      applyTransform({ scale, tx: tx + dx, ty: ty + dy });
     }
   }
 
   function handleViewportTouchMove(event: ReactTouchEvent<HTMLDivElement>) {
-    if (!canControl) return;
-    const g = vpGestureRef.current;
-
-    if (g.mode === "two" && event.touches.length >= 2) {
-      const t0 = event.touches[0]!;
-      const t1 = event.touches[1]!;
-      const dist = Math.max(10, touchDistance(t0, t1));
-      const midX = (t0.clientX + t1.clientX) / 2;
-      const midY = (t0.clientY + t1.clientY) / 2;
-      const scaleRatio = dist / g.pinchStartDist;
-      const dx = midX - g.pinchLastMidX;
-      const dy = midY - g.pinchLastMidY;
-      g.pinchLastMidX = midX;
-      g.pinchLastMidY = midY;
-
-      const deciding = g.twoFingerKind === "undecided";
-      if (deciding) {
-        const movedSinceStart = Math.hypot(midX - g.pinchStartMidX, midY - g.pinchStartMidY);
-        if (Math.abs(scaleRatio - 1) > 0.08) {
-          g.twoFingerKind = "pinch";
-          g.moved = true;
-        } else if (movedSinceStart > 16) {
-          g.twoFingerKind = isTrackpad && transformRef.current.scale <= 1.05 ? "scroll" : "pinch";
-          g.moved = true;
-        }
-      }
-
-      if (g.twoFingerKind === "pinch") {
-        const nextScale = clamp(g.pinchStartScale * scaleRatio, MIN_ZOOM, MAX_ZOOM);
-        applyTransform({
-          scale: nextScale,
-          tx: transformRef.current.tx + dx,
-          ty: transformRef.current.ty + dy,
-        });
-      } else if (g.twoFingerKind === "scroll") {
-        // Count the whole displacement that qualified this gesture as a scroll.
-        pointer(cursorRef.current.x, cursorRef.current.y, 0, {
-          dx: client.preciseScroll ? (deciding ? midX - g.pinchStartMidX : dx) : 0,
-          dy: deciding ? midY - g.pinchStartMidY : dy,
-          start: deciding,
-        });
-      }
-      return;
-    }
-
-    if (g.mode === "single" && event.touches.length === 1) {
-      const t = event.touches[0]!;
-      const dx = t.clientX - g.lastX;
-      const dy = t.clientY - g.lastY;
-      g.lastX = t.clientX;
-      g.lastY = t.clientY;
-      if (Math.hypot(t.clientX - g.startX, t.clientY - g.startY) > TAP_MAX_DISTANCE_PX) {
-        g.moved = true;
-        clearVpLongPress();
-        if (g.tapDragCandidate && !g.dragging) {
-          g.dragging = true;
-          setDrag(true);
-        }
-      }
-      if (isTrackpad) {
-        moveVirtualCursorBy(dx, dy, viewportRef.current?.clientWidth ?? 390);
-      } else if (g.moved && transformRef.current.scale > 1.02) {
-        applyTransform({
-          scale: transformRef.current.scale,
-          tx: transformRef.current.tx + dx,
-          ty: transformRef.current.ty + dy,
-        });
-      }
-    }
+    const g = gesture.current;
+    if (!canControl || !g) return;
+    const touches = event.touches;
+    if (g.kind === "two" && touches.length === 2) moveTwoFingers(g, touches[0]!, touches[1]!);
+    if (g.kind === "single" && touches.length === 1) moveSingleFinger(g, touches[0]!);
   }
 
   function handleViewportTouchEnd(event: ReactTouchEvent<HTMLDivElement>) {
-    const g = vpGestureRef.current;
-    clearVpLongPress();
-
-    if (g.mode === "two" && event.touches.length === 0) {
-      const elapsed = Date.now() - g.startedAt;
-      if (g.twoFingerKind === "undecided" && elapsed < TAP_MAX_DURATION_MS + 60 && isTrackpad) {
-        const cursor = cursorRef.current;
-        performRightClickAt(cursor.x, cursor.y);
-      } else if (g.twoFingerKind === "pinch") {
+    const g = gesture.current;
+    clearHold();
+    if (!canControl || !g || event.touches.length) return;
+    gesture.current = null;
+    const elapsed = Date.now() - g.startedAt;
+    if (g.kind === "two") {
+      if (g.phase === "undecided" && g.canTap && elapsed < TAP_MAX_DURATION_MS) {
+        const point = isTrackpad ? cursorRef.current : clientPointToLogical(g.start.x, g.start.y);
+        if (point) performRightClickAt(point.x, point.y);
+      } else if (g.phase === "pinch") {
         setZoomLabel(Math.round(transformRef.current.scale * 10) / 10);
       }
-      g.mode = "none";
       return;
     }
 
-    if (g.mode === "single" && event.touches.length === 0) {
-      if (g.dragging) {
-        g.dragging = false;
-        g.tapDragCandidate = false;
-        setDrag(false);
-        g.mode = "none";
-        return;
+    // A fast swipe can end beyond the last touchmove delivered by the browser.
+    const final = event.changedTouches?.[0];
+    if (final) moveSingleFinger(g, final);
+    if (g.phase === "dragging") setDrag(false);
+    else if (g.phase === "pending" && elapsed < TAP_MAX_DURATION_MS) {
+      const point = isTrackpad ? cursorRef.current : g.startLogical;
+      if (point) {
+        performLeftClickAt(point.x, point.y);
+        if (isTrackpad) lastTapAt.current = Date.now();
       }
-      const now = Date.now();
-      const elapsed = now - g.startedAt;
-      if (!g.moved && !g.rightClickFired && elapsed < TAP_MAX_DURATION_MS) {
-        if (isTrackpad) {
-          const cursor = cursorRef.current;
-          performLeftClickAt(cursor.x, cursor.y);
-          g.lastSingleTapAt = now;
-        } else {
-          const point = clientPointToLogical(g.lastX, g.lastY);
-          if (point) performLeftClickAt(point.x, point.y);
-        }
-      }
-      g.mode = "none";
     }
   }
 
@@ -777,20 +826,38 @@ export const RemoteDesktopMobileStage = forwardRef<
               height: `min(100cqh, calc(100cqw * ${DESKTOP_LOGICAL_HEIGHT} / ${DESKTOP_LOGICAL_WIDTH}))`,
             }}
           >
-            {isTrackpad && canControl ? (
+            {canControl ? (
               <svg
                 ref={cursorElement}
-                className="pointer-events-none absolute size-4 drop-shadow-md"
-                viewBox="0 0 18 22"
+                data-slot="remote-desktop-mobile-cursor"
+                className={cn(
+                  "pointer-events-none absolute text-black drop-shadow-md data-[pressed=true]:text-sky-500",
+                  isTrackpad
+                    ? "size-4 origin-top-left data-[pressed=true]:scale-125"
+                    : "hidden size-6 -translate-x-1/2 -translate-y-1/2 data-[pressed=true]:block",
+                )}
+                viewBox={isTrackpad ? "0 0 18 22" : "0 0 24 24"}
                 aria-hidden="true"
               >
-                <path
-                  d="M1 1L1 17L5.5 13L9.2 21L12.7 19L9 12L16.5 12Z"
-                  fill="black"
-                  stroke="white"
-                  strokeWidth="1.5"
-                  strokeLinejoin="round"
-                />
+                {isTrackpad ? (
+                  <path
+                    d="M1 1L1 17L5.5 13L9.2 21L12.7 19L9 12L16.5 12Z"
+                    fill="currentColor"
+                    stroke="white"
+                    strokeWidth="1.5"
+                    strokeLinejoin="round"
+                  />
+                ) : (
+                  <circle
+                    cx="12"
+                    cy="12"
+                    r="10"
+                    fill="currentColor"
+                    fillOpacity=".45"
+                    stroke="white"
+                    strokeWidth="2"
+                  />
+                )}
               </svg>
             ) : null}
           </div>

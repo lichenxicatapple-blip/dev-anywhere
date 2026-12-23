@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it, before, after } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { inflateSync } from "node:zlib";
 
 const source = fileURLToPath(
@@ -550,6 +551,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   const left = { id: 7, x: -320, y: 0, w: 320, h: 240 };
   const updateRequest = (x, y, w, h, incremental = false) =>
     Buffer.concat([Buffer.from([3, Number(incremental)]), dimensions(x, y), dimensions(w, h)]);
+  const autoUpdate = (x, y, w, h, interval = 16) =>
+    Buffer.concat([be(0x09000000), be(interval), dimensions(x, y), dimensions(w, h)]);
   async function expectDisplayQuery(read) {
     assert.deepEqual(
       await read(28),
@@ -843,7 +846,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     // never reach either edge of the encoder's surface.
     socket.write(Buffer.concat([rect(1280, 480), both]));
     await expectPixels(82, 82);
-    assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480, true));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1280, 480, true));
     pointer(0, 0, 0, 1);
     assert((await record("ack")).header.ok);
     assert.deepEqual(await read(6), Buffer.from([5, 1, 2, 128, 0, 0]));
@@ -855,7 +858,9 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert((await record("ack")).header.ok);
     capture(1);
     await record("size");
-    // Disjoint single-display switches pull the target screen directly without a drain probe.
+    // A fallback pull covers both displays, so its response must be drained.
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(rawUpdate([0, 0, 3, 3, 22]));
     assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
     pointer(0, 1, 1);
     assert.equal((await record("ack")).header.reason, "edge");
@@ -865,7 +870,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("ack")).header.reason, "deadline");
     socket.write(Buffer.concat([rect(1280, 480), both]));
     await expectPixels(41, 41);
-    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480, true));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1280, 480, true));
     pointer(1, 1, 1);
     assert((await record("ack")).header.ok);
     assert.deepEqual(await read(6), Buffer.concat([Buffer.from([5, 0]), dimensions(639, 479)]));
@@ -877,7 +882,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     capture(2);
     assert.equal((await record("size")).header.sourceWidth, 1280);
     assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
-    socket.write(fullImage());
+    socket.write(rawUpdate([0, 0, 3, 3, 21]));
     assert.deepEqual(await read(10), updateRequest(0, 0, 1280, 480));
     socket.write(Buffer.concat([rect(1280, 480), both]));
     await expectPixels(41, 82);
@@ -916,6 +921,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert((await ctx.record("ack")).header.ok);
     command({ type: "capture", edge: 1, generation: 2, maxHeight: 1080 });
     await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(rawUpdate([0, 0, 3, 3, 42]));
     assert.deepEqual(await read(10), updateRequest(0, 0, 320, 240));
     socket.write(Buffer.concat([rect(320, 480), Buffer.alloc(320 * 480 * 4, 96)]));
     await ctx.record("configuration");
@@ -997,6 +1004,173 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal(packet.generation, generation);
   }
 
+  // Model the combined-desktop dirty queue on the *other* end of the RFB
+  // socket. One dirty rectangle consumes a pull even when no bytes are sent.
+  function appleFrameServer({ socket, read }, panels) {
+    let subscription, request;
+    function intersect([x, y, w, h], [a, b, width, height]) {
+      const l = Math.max(x, a),
+        t = Math.max(y, b);
+      const r = Math.min(x + w, a + width),
+        bottom = Math.min(y + h, b + height);
+      return l < r && t < bottom ? [l, t, r - l, bottom - t] : null;
+    }
+    return {
+      async receive(expected) {
+        const type = await read(1);
+        assert.equal(type[0], expected[0]);
+        const packet = Buffer.concat([type, await read(expected.length - 1)]);
+        assert.deepEqual(packet, expected);
+        const area = [8, 6, 4, 2].map((n) => packet.readUInt16BE(packet.length - n));
+        if (packet[0] === 9) subscription = packet.readInt32BE(4) === -1 ? null : area;
+        else request = { area, incremental: !!packet[1] };
+      },
+      metadata(packet) {
+        request = subscription = null;
+        socket.write(packet);
+      },
+      force(value) {
+        assert(request && !request.incremental);
+        const [x, y, w, h] = request.area;
+        request = null;
+        // Force expands by two pixels per edge and adds x to right again.
+        // Clipping top to a display can shift the bottom down as well.
+        for (const panel of panels) {
+          const topShift = Math.min(2, Math.max(0, panel[1] - Math.max(0, y - 2)));
+          const area = intersect([x - 2, y - 2, w + x + 4, h + 4 + topShift], panel);
+          if (area) socket.write(rawUpdate([...area, value]));
+        }
+      },
+      dirty(rect, value) {
+        const area = request?.incremental ? request.area : subscription;
+        request = null;
+        const changed = area && intersect(rect, area);
+        if (!changed) return false;
+        socket.write(rawUpdate([...changed, value]));
+        return true;
+      },
+    };
+  }
+
+  it("keeps the office crop live through off-screen dirt, display notifications, switches and lock", async (t) => {
+    const ctx = consoleFixture(t, { displays: office }, ["--trace-viewport"]);
+    const io = await handshake(ctx, 0, dimensions(6464, 2160), appleRfb);
+    const { command, socket, read } = io;
+    const primary = [2624, 0, 3840, 2160];
+    const secondary = [0, 325, 2624, 1696];
+    const server = appleFrameServer(io, [primary, secondary]);
+    const info = displayInfo2(6464, 2160, [
+      [5, ...primary],
+      [1, ...secondary],
+    ]);
+    await expectDisplayQuery(read);
+    server.metadata(info);
+    assert.equal((await ctx.record("displays")).header.edge, 1);
+    async function capture(edge, target, value, drain = false) {
+      command({ type: "capture", edge, generation: edge, maxHeight: 720 });
+      const { header } = await ctx.record("size");
+      assert.deepEqual([header.sourceWidth, header.sourceHeight], target.slice(2));
+      if (drain) {
+        await server.receive(updateRequest(target[0], target[1], 1, 1));
+        // Even entire old frames are not acknowledgments of the disable.
+        socket.write(rawUpdate([...target, 90]));
+        socket.write(rawUpdate([...target, 91]));
+        await expectWaiting({ ...ctx, ...io }, edge);
+        server.force(92);
+      }
+      await server.receive(updateRequest(...target));
+      server.force(value);
+      await expectSurface(ctx.record, edge, [value, value, value]);
+      await server.receive(autoUpdate(...target));
+      command({ type: "bitrate", generation: edge, bitrate: 4500000 });
+      const other = target === primary ? secondary : primary;
+      // Stay on the second display beyond the observed 1–3s freeze, with
+      // a busy main display and infrequent changes on the selected one.
+      const paced = target === secondary;
+      for (let i = 1; i <= (paced ? 12 : 5); i++) {
+        for (let n = 0; n < 32; n++) {
+          if (paced) await delay(8);
+          assert(!server.dirty([other[0] + 40 + n, other[1] + 50, 16, 16], 99));
+        }
+        assert(server.dirty([target[0], target[1], 32, 32], value + i));
+        await expectSurface(ctx.record, edge, [value + i, value, value], false);
+      }
+    }
+    await capture(1, primary, 25);
+    for (const metadata of [
+      info,
+      rect(6464, 2160, -223),
+      Buffer.concat([rect(0, 0, 0x44d), Buffer.alloc(10)]),
+    ]) {
+      server.metadata(metadata);
+      await server.receive(autoUpdate(...primary));
+      assert(server.dirty([2624, 0, 32, 32], 39));
+      await expectSurface(ctx.record, 1, [39, 25, 25], false);
+    }
+    for (const [edge, displayId, from, to] of [
+      [1, "1", primary, secondary],
+      [2, "5", secondary, primary],
+    ]) {
+      command({ type: "select_display", edge, displayId, serial: edge });
+      await server.receive(autoUpdate(...from, -1));
+      assert.equal((await ctx.record("displays")).header.activeDisplayId, displayId);
+      assert((await ctx.record("ack")).header.ok);
+      await capture(edge + 1, to, 40 + edge * 10);
+    }
+    ctx.set({ displays: office, CGSSessionScreenIsLocked: true });
+    assert.equal((await ctx.record("lock")).header.edge, 4);
+    await server.receive(autoUpdate(...primary, -1));
+    socket.write(rawUpdate([2624, 0, 320, 100, 83]));
+    await capture(4, primary, 70, true);
+    ctx.child.stdin.end();
+    await server.receive(autoUpdate(...primary, -1));
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  for (const apple of [false, true]) {
+    it(
+      "repulls the whole desktop on off-screen dirt without auto-update (Apple=" + apple + ")",
+      async (t) => {
+        const payload = Buffer.from(appleExtension);
+        payload[7] &= ~0x40;
+        const ctx = consoleFixture(t, { displays: [main, left] }, ["--trace-viewport"]);
+        const io = await handshake(ctx, 0, dimensions(640, 240), { apple, payload });
+        const target = [320, 0, 320, 240];
+        const server = appleFrameServer(io, [target, [0, 0, 320, 240]]);
+        if (apple) await expectDisplayQuery(io.read);
+        io.command({ type: "capture", edge: 0, generation: 1, maxHeight: 720 });
+        await ctx.record("size");
+        await server.receive(updateRequest(...target));
+        server.force(20);
+        await expectSurface(ctx.record, 1, [20, 20, 20]);
+        for (let value = 21; value <= 24; value++) {
+          await server.receive(updateRequest(0, 0, 640, 240, true));
+          assert(server.dirty([20, 20, 20, 20], 99));
+          await server.receive(updateRequest(0, 0, 640, 240, true));
+          assert(server.dirty([320, 0, 20, 20], value));
+          await expectSurface(ctx.record, 1, [value, 20, 20], false);
+        }
+        await server.receive(updateRequest(0, 0, 640, 240, true));
+        io.command({ type: "select_display", edge: 0, displayId: "7", serial: 1 });
+        assert.equal((await ctx.record("displays")).header.edge, 1);
+        assert((await ctx.record("ack")).header.ok);
+        io.command({ type: "capture", edge: 1, generation: 2, maxHeight: 720 });
+        await ctx.record("size");
+        // The visible crops are disjoint, but the pending pull covers BOTH
+        // panels. Its late reply cannot count as the new screen's first frame.
+        await server.receive(updateRequest(0, 0, 1, 1));
+        io.socket.write(rawUpdate([...target, 87], [0, 0, 320, 240, 88]));
+        await expectWaiting({ ...ctx, ...io }, 1);
+        server.force(89);
+        await server.receive(updateRequest(0, 0, 320, 240));
+        server.force(31);
+        await expectSurface(ctx.record, 2, [31, 31, 31]);
+        ctx.child.stdin.end();
+        assert.equal((await ctx.exit)[0], 0);
+      },
+    );
+  }
+
   it("assembles a sleeping offset Retina desktop across raw updates and keeps the gap black", async (t) => {
     const ctx = consoleFixture(
       t,
@@ -1060,7 +1234,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160));
     socket.write(rawUpdate([2624, 0, 3840, 2160, 24]));
     await expectSurface(record, 1, [24, 24, 24]);
-    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160, true));
+    assert.deepEqual(await read(16), autoUpdate(2624, 0, 3840, 2160));
     const click = { kind: "pointer", x: 0, y: 0, buttons: 1 };
     await input(1, click, wirePointers(2624, 0, [1]));
     const scroll = { kind: "scroll", x: 1, y: 1, buttons: 0, dx: 0, dy: 10 };
@@ -1072,6 +1246,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert((await record("ack")).header.ok);
     await capture(2, 2624, 1696);
     // Disjoint switch pulls the target screen immediately with no 1x1 probe.
+    assert.deepEqual(await read(16), autoUpdate(2624, 0, 3840, 2160, -1));
     assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696));
     // Stale old-display updates and two-pixel neighbor overscan do not complete Display 1.
     const neighbor = rawUpdate([2624, 323, 2, 1700, 99]);
@@ -1079,7 +1254,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await expectWaiting({ ...ctx, ...io }, 2);
     socket.write(together(info, rawUpdate([0, 325, 2624, 1696, 52]), neighbor));
     await expectSurface(record, 2, [52, 52, 52]);
-    assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696, true));
+    assert.deepEqual(await read(16), autoUpdate(0, 325, 2624, 1696));
     await input(2, click, wirePointers(0, 325, [1]));
     await input(2, scroll, wheel(2623, 2020));
 
@@ -1087,7 +1262,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     // up to display.top 325, screensharingd shifts bottom down by +2 (325..330, height 5).
     command({ type: "pause" });
     command({ type: "capture", edge: 2, generation: 20, maxHeight: 1440 });
-    assert.deepEqual([(await record("size")).header.sourceWidth, 1696], [2624, 1696]);
+    assert.equal((await record("size")).header.sourceWidth, 2624);
+    assert.deepEqual(await read(16), autoUpdate(0, 325, 2624, 1696, -1));
     assert.deepEqual(await read(10), updateRequest(0, 325, 1, 1));
     socket.write(rawUpdate([0, 325, 3, 6, 87]));
     await expectWaiting({ ...ctx, ...io }, 2);
@@ -1095,22 +1271,24 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696));
     socket.write(together(rawUpdate([0, 325, 2624, 1696, 54]), rawUpdate([0, 325, 3, 5, 89])));
     await expectSurface(record, 20, [54, 54, 54]);
-    assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696, true));
+    assert.deepEqual(await read(16), autoUpdate(0, 325, 2624, 1696));
 
     // Disjoint switch back to Display 5 also skips the probe.
     command({ type: "select_display", edge: 2, displayId: "5", serial: 12 });
     assert.equal((await record("displays")).header.activeDisplayId, "5");
     assert((await record("ack")).header.ok);
     await capture(3, 3840, 2160);
+    assert.deepEqual(await read(16), autoUpdate(0, 325, 2624, 1696, -1));
     assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160));
     socket.write(rawUpdate([2624, 0, 3840, 2160, 72]));
     await expectSurface(record, 3, [72, 72, 72]);
-    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160, true));
+    assert.deepEqual(await read(16), autoUpdate(2624, 0, 3840, 2160));
 
     // Pause/resume on Display 5 (x=2624) exercises Apple's right += x probe expansion.
     command({ type: "pause" });
     command({ type: "capture", edge: 3, generation: 30, maxHeight: 1440 });
     assert.equal((await record("size")).header.sourceWidth, 3840);
+    assert.deepEqual(await read(16), autoUpdate(2624, 0, 3840, 2160, -1));
     assert.deepEqual(await read(10), updateRequest(2624, 0, 1, 1));
     // No intersection, too tall, or one pixel too far right: none is a wake.
     socket.write(rawUpdate([2625, 0, 2, 3, 90], [2624, 0, 2627, 4, 91], [2624, 0, 2628, 3, 92]));
@@ -1120,7 +1298,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160));
     socket.write(rawUpdate([2624, 0, 3840, 2160, 74], [2624, 0, 2627, 3, 94]));
     await expectSurface(record, 30, [74, 74, 74]);
-    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160, true));
+    assert.deepEqual(await read(16), autoUpdate(2624, 0, 3840, 2160));
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
@@ -1131,6 +1309,44 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     [42, 320, 0, 320, 240],
   ];
   const equalInfo = displayInfo2(640, 240, equalPixels);
+
+  it("rearms a cleared first pull and drains queued push frames across a same-screen pause", async (t) => {
+    const ctx = consoleFixture(t, { displays: [main, left] }, ["--trace-viewport"]);
+    const io = await handshake(ctx, 0, dimensions(640, 240), appleRfb);
+    const { command, read, socket } = io;
+    const view = [320, 0, 320, 240];
+    const server = appleFrameServer(io, [view, [0, 0, 320, 240]]);
+    await expectDisplayQuery(read);
+    const capture = (generation) =>
+      command({ type: "capture", edge: 0, generation, maxHeight: 720 });
+    capture(1);
+    await ctx.record("size");
+    await server.receive(updateRequest(...view));
+    // A metadata reset can share its update with a neighboring display's
+    // overscan. There will be no further response to the original pull.
+    server.metadata(together(rect(640, 240, -223), rawUpdate([318, 0, 2, 240, 99])));
+    await server.receive(updateRequest(...view));
+    server.force(33);
+    await expectSurface(ctx.record, 1, [33, 33, 33]);
+    await server.receive(autoUpdate(...view));
+    command({ type: "pause" });
+    command({ type: "pause" });
+    await server.receive(autoUpdate(...view, -1));
+    socket.write(rawUpdate([...view, 40]));
+    capture(2);
+    await ctx.record("size");
+    await server.receive(updateRequest(320, 0, 1, 1));
+    socket.write(rawUpdate([...view, 41]));
+    socket.write(rawUpdate([...view, 42]));
+    await expectWaiting({ ...ctx, ...io });
+    server.force(43);
+    await server.receive(updateRequest(...view));
+    server.force(55);
+    await expectSurface(ctx.record, 2, [55, 55, 55]);
+    await server.receive(autoUpdate(...view));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
 
   it("seals equal-size DisplayInfo2 switches, retains the chosen ID and discards stale rectangles", async (t) => {
     const ctx = consoleFixture(t, { displays: offsetPanels }, ["--trace-viewport"]);
@@ -1145,13 +1361,14 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
     socket.write(rawUpdate([320, 0, 320, 240, 17]));
     await expectSurface(record, 1, [17, 17, 17]);
-    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    assert.deepEqual(await read(16), autoUpdate(320, 0, 320, 240));
     command({ type: "select_display", edge: 1, displayId: "7", serial: 1 });
     const changed = (await record("displays")).header;
     assert.deepEqual([changed.edge, changed.activeDisplayId], [2, "7"]);
     assert((await record("ack")).header.ok);
     command({ type: "capture", edge: 2, generation: 2, maxHeight: 1080 });
     await record("size");
+    assert.deepEqual(await read(16), autoUpdate(320, 0, 320, 240, -1));
     assert.deepEqual(await read(10), updateRequest(0, 0, 320, 240));
     socket.write(rawUpdate([0, 0, 320, 120, 29]));
     socket.write(rawUpdate([0, 120, 320, 120, 43]));
@@ -1169,7 +1386,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
     socket.write(rawUpdate([320, 0, 320, 240, 53]));
     await expectSurface(record, 3, [53, 53, 53]);
-    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    assert.deepEqual(await read(16), autoUpdate(320, 0, 320, 240));
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
@@ -1338,7 +1555,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
     socket.write(rawUpdate([320, 0, 320, 240, 50]));
     await expectSurface(ctx.record, 2, [50, 50, 50]);
-    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    assert.deepEqual(await read(16), autoUpdate(320, 0, 320, 240));
     command({ type: "select_display", displayId: "7", serial: 1, edge: 1 });
     assert.equal((await ctx.record("ack")).header.ok, false);
     ctx.set({ ...locked, displays: [main, { ...offsetPanels[1], y: 95 }] });
@@ -1346,6 +1563,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual([fallback.edge, fallback.activeDisplayId, fallback.displays], [2, "all", []]);
     command({ type: "capture", generation: 3, edge: 2, maxHeight: 1080 });
     await ctx.record("size");
+    assert.deepEqual(await read(16), autoUpdate(320, 0, 320, 240, -1));
     assert.deepEqual(await read(10), updateRequest(0, 0, 640, 1));
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
@@ -1386,12 +1604,13 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     await expectWaiting({ ...ctx, ...io });
     socket.write(rawUpdate([320, 0, 320, 240, 29]));
     await expectSurface(ctx.record, 1, [29, 29, 29]);
-    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    assert.deepEqual(await read(16), autoUpdate(320, 0, 320, 240));
     command({ type: "select_display", displayId: "all", edge: 0, serial: 1 });
     assert.equal((await ctx.record("displays")).header.activeDisplayId, "all");
     assert((await ctx.record("ack")).header.ok);
     command({ type: "capture", generation: 2, edge: 1, maxHeight: 1080 });
     await ctx.record("size");
+    assert.deepEqual(await read(16), autoUpdate(320, 0, 320, 240, -1));
     assert.deepEqual(await read(10), updateRequest(320, 0, 1, 1));
     socket.write(rawUpdate([320, 0, 1, 1, 240]));
     assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
@@ -1410,7 +1629,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     const capture = (generation) =>
       command({ type: "capture", generation, edge: 0, maxHeight: 1080, blocked: true });
     const full = updateRequest(320, 0, 320, 240);
-    const incremental = updateRequest(320, 0, 320, 240, true);
+    const incremental = updateRequest(0, 0, 640, 240, true);
     capture(1);
     await ctx.record("size");
     assert.deepEqual(await read(10), full);
@@ -1749,7 +1968,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     socket.write(Buffer.concat([rect(1280, 480), Buffer.alloc(1280 * 480 * 4, 42)]));
     await ctx.record("configuration");
     await ctx.record("frame");
-    assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480, true));
+    assert.deepEqual(await read(16), autoUpdate(640, 0, 640, 480));
     let serial = 0;
     const check = async (input, ...parts) => {
       command({ type: "input", edge: 0, serial: ++serial, input });

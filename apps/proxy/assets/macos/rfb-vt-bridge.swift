@@ -913,6 +913,9 @@ private final class Screen {
     // extended event capability. Keep logical button masks in lastPointer.
     private var appleRFB = false
     private var supportsAppleScroll = false
+    private var supportsAutoUpdate = false
+    // Protected by commandLock once the RFB session is ready.
+    private var autoUpdateView: PixelRect?
     private struct Pointer: Equatable {
         let x, y, buttons: Int
         func bytes(appleRFB: Bool) -> [UInt8] {
@@ -1008,6 +1011,7 @@ private final class Screen {
         paused = true
         refreshEpoch += 1
         fullDeadline = nil
+        disableAutoUpdate()
         clipboard.observe(nil)
         release()
     }
@@ -1060,6 +1064,18 @@ private final class Screen {
         send([2, 0] + word(encodings.count) + encodings.flatMap(long))
     }
 
+    private func sendAutoUpdate(_ rect: PixelRect, interval: Int) {
+        let origin = word(rect.x) + word(rect.y)
+        let size = word(rect.w) + word(rect.h)
+        send([9, 0, 0, 0] + long(interval) + origin + size)
+    }
+
+    private func disableAutoUpdate() {
+        guard let view = autoUpdateView else { return }
+        sendAutoUpdate(view, interval: -1)
+        autoUpdateView = nil
+    }
+
     func authenticate(probe: Bool) {
         guard let version = String(data: receive(12), encoding: .ascii),
               ["RFB 003.889\n", "RFB 003.008\n"].contains(version) else { fail("unsupported_server") }
@@ -1093,15 +1109,14 @@ private final class Screen {
         let payload = receive(uint(4))
         let hasAppleCommands = appleRFB && payload.count >= 22 && payload[0] == 0 && payload[1] == 0
         supportsAppleScroll = hasAppleCommands && (payload[8] & 0x01) != 0
+        supportsAutoUpdate = hasAppleCommands && (payload[7] & 0x40) != 0
         if hasAppleCommands && (payload[7] & 0x04) != 0 { displayInfoState = .available }
         resize(w, h)
         send([0,0,0,0,32,24,0,1,0,255,0,255,0,255,16,8,0,0,0,0])
         setEncodings(displays: false)
-        if hasAppleCommands && (payload[7] & 0x40) != 0 {
-            // Make screensharingd recheck capture after SetEncodings. The -1 interval
-            // disables automatic updates so only our viewport requests pull frames.
-            let size = word(min(w, 0xffff)) + word(min(h, 0xffff))
-            send([0x09, 0, 0, 0] + long(-1) + long(0) + size)
+        if supportsAutoUpdate {
+            // Prime capture after SetEncodings. The first frame is always an explicit pull.
+            sendAutoUpdate(layout.full, interval: -1)
         }
         commandLock.withLock {
             checkConsole()
@@ -1272,7 +1287,7 @@ private final class Screen {
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) { _exit(0) }
         commandLock.lock()
         pendingPaste = nil
-        release()
+        suspend()
         commandLock.unlock()
         _exit(0)
     }
@@ -1587,10 +1602,12 @@ private final class Screen {
     // Keep ownership of its replies until the old view or our wake comes
     // back. Never count an individual stale display as the entire response.
     private struct Request {
+        enum Mode { case pull, automatic, fullIncremental }
         var epoch: Int?
         let view: PixelRect
         let framebuffer: PixelRect
         var first: FirstFrame?
+        let mode: Mode
         var answered = false
         var mustDrain = false
         var drain: DrainProbe?
@@ -1607,7 +1624,14 @@ private final class Screen {
 
         func finishesDrain(_ rect: PixelRect) -> Bool {
             guard let drain else { return false }
-            return drain.matches(rect) || rect.contains(view)
+            // A subscription can have multiple complete old frames in flight.
+            // A full-desktop incremental can also contain the next display.
+            return drain.matches(rect) || (mode == .pull && rect.contains(view))
+        }
+
+        func canReplace(with target: PixelRect, in full: PixelRect, epoch current: Int) -> Bool {
+            if epoch == current { return answered }
+            return !mustDrain && mode != .fullIncremental && framebuffer == full && !view.intersects(target)
         }
     }
 
@@ -1667,18 +1691,17 @@ private final class Screen {
             let w = number(header,4,2), h = number(header,6,2)
             let encoding = Int32(truncatingIfNeeded: number(header,8,4))
             if encoding == -224 { break }
-            if encoding == -223 {
-                resize(w, h)
-                resized = true
-                view = nil
-                continue
-            }
-            if encoding == 0x451 || encoding == 0x44d {
+            if encoding == -223 || encoding == 0x451 || encoding == 0x44d {
+                // Apple clears both update modes even for identical geometry.
+                commandLock.withLock { autoUpdateView = nil }
                 metadata = true
-                if readDisplayInfo(encoding, w: w, h: h) {
+                let changed = encoding == -223
+                    ? (w != width || h != height) && resize(w, h)
+                    : readDisplayInfo(encoding, w: w, h: h)
+                if changed {
                     // An unsolicited layout change does not answer a pending
                     // pixel request. Drain that request under its old identity.
-                    request?.retire()
+                    if encoding != -223 || request?.mode != .pull { request?.retire() }
                     resized = true
                     view = nil
                 }
@@ -1732,7 +1755,12 @@ private final class Screen {
             dirty = true
         }
         if resized { return .resized }
-        if metadata && !hasRaw { return .waiting }
+        if metadata {
+            // The server also cancels a pending pull if the notification
+            // shares its update with an unrelated strip of overscan.
+            if view != nil { request?.answered = true }
+            if !hasRaw { return .waiting }
+        }
         guard view != nil else { return drained ? .drained : .waiting }
         if request?.first?.complete == false {
             // A separate update containing only neighboring overscan or
@@ -1753,6 +1781,7 @@ private final class Screen {
         var epoch = 0, inputRevision = 0
         var dirty = false, force = false, hasSurface = false
         var nextFrame = 0.0
+        var nextFullIncremental = 0.0
         var refineAfter = 0.0, remaining = 0
 
         while true {
@@ -1767,7 +1796,10 @@ private final class Screen {
             let stopped = paused, limit = captureLimit, refresh = reset, generation = captureGeneration
             let current = refreshEpoch, revision = activity, budget = rate
             let view = layout.viewport(activeID)
-            let multipart = view == layout.full && layout.multiple
+            let framebuffer = layout.full
+            let cropped = view != framebuffer
+            let multipart = !cropped && layout.multiple
+            let armed = autoUpdateView != nil
             let wake = !stopped && needsWake
             if wake { needsWake = false }
             let lockDrain = needsDrain
@@ -1815,14 +1847,23 @@ private final class Screen {
                 let enc = encoder!
                 if refresh { force = true }
                 enc.tune(budget.bitrate)
-                // Disjoint display switches on the same unlocked framebuffer
-                // cannot complete the target screen's FirstFrame with old
-                // display pixels; skip the 1x1 probe and pull directly.
-                let canPullDirect = pending == nil || pending?.answered == true || (
-                    pending!.epoch != current && !pending!.mustDrain &&
-                    pending!.framebuffer == layout.full && !pending!.view.intersects(view)
-                )
-                if canPullDirect && (!hasSurface || time >= nextFrame) {
+                // Apple consumes a cropped incremental request on the first dirty
+                // rectangle, even when it belongs to another display and sends no
+                // reply. Subscribe after full coverage, or pull the entire desktop
+                // and crop locally when auto-updates are unavailable.
+                let canPull = pending?.canReplace(with: view, in: framebuffer, epoch: current) ?? true
+                let pullAt = cropped ? nextFullIncremental : nextFrame
+                if hasSurface && cropped && supportsAutoUpdate {
+                    if !armed {
+                        commandLock.withLock {
+                            guard !paused && refreshEpoch == current else { return }
+                            sendAutoUpdate(view, interval: 16)
+                            autoUpdateView = view
+                            pending = Request(epoch: current, view: view, framebuffer: framebuffer,
+                                              first: nil, mode: .automatic)
+                        }
+                    }
+                } else if canPull && (!hasSurface || time >= pullAt) {
                     commandLock.withLock {
                         guard !paused && refreshEpoch == current else { return }
                         if !hasSurface {
@@ -1830,10 +1871,15 @@ private final class Screen {
                             dirty = false
                             nextFrame = time
                         }
-                        let origin = word(view.x) + word(view.y)
-                        send([3, hasSurface ? 1 : 0] + origin + word(view.w) + word(view.h))
-                        pending = Request(epoch: current, view: view, framebuffer: layout.full,
-                                          first: hasSurface ? nil : FirstFrame(view, layout: layout))
+                        let wide = hasSurface && cropped
+                        let rect = wide ? framebuffer : view
+                        let origin = word(rect.x) + word(rect.y)
+                        send([3, hasSurface ? 1 : 0] + origin + word(rect.w) + word(rect.h))
+                        pending = Request(epoch: current, view: view, framebuffer: framebuffer,
+                                          first: hasSurface ? nil : FirstFrame(view, layout: layout),
+                                          mode: wide ? .fullIncremental : .pull)
+                        // Off-screen replies must not slide the encoder deadline.
+                        if wide { nextFullIncremental = time + 0.008 }
                     }
                 } else if let old = pending, old.epoch != current, time >= old.retryAt {
                     commandLock.withLock {
@@ -1902,7 +1948,8 @@ private final class Screen {
             }
             var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let awaitingUpdate = pending?.answered == false
-            let delay = stopped ? 60 : awaitingUpdate ? 16 : max(1, min(16, Int((nextFrame - now())*1000)))
+            let nextPoll = cropped && !supportsAutoUpdate ? nextFullIncremental : nextFrame
+            let delay = stopped ? 60 : awaitingUpdate ? 16 : max(1, min(16, Int((nextPoll - now())*1000)))
             let result = poll(&p, 1, Int32(delay))
             if result == 0 || (result < 0 && errno == EINTR) { continue }
             guard result > 0 && p.revents & Int16(POLLIN) != 0 else { fail("disconnected") }
@@ -1938,9 +1985,9 @@ private final class Screen {
                     guard fresh else { continue }
                     // The next display's incremental can arrive before the
                     // frame clock allows another pull. Keep its epoch guard.
-                    if multipart {
+                    if multipart || cropped {
                         pending?.first = nil
-                        pending?.answered = true
+                        if pending?.mode != .automatic { pending?.answered = true }
                     } else {
                         pending = nil
                     }
@@ -1949,7 +1996,7 @@ private final class Screen {
                         hasSurface = true
                         remaining = 2
                         refineAfter = now() + 0.35
-                    } else if !dirty && !force {
+                    } else if !cropped && !dirty && !force {
                         nextFrame = max(nextFrame, now() + (encoder?.interval ?? 0.1))
                     }
                 }

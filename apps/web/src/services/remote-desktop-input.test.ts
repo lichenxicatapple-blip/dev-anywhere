@@ -85,13 +85,73 @@ describe("desktop input admission", () => {
     expect(send.mock.calls.slice(9).map(([v]) => v)).toEqual([
       pointer(0.4, 1),
       pointer(0.5, 1),
+      pointer(0.7, 1),
       pointer(0.7),
       paste,
     ]);
   });
+  it("flushes the exact drag endpoint before mouse-up without waiting for an 800ms ACK", async () => {
+    const { queue, send, pending } = fixture();
+    void queue.send(pointer(0.1, 1));
+    void queue.send(pointer(0.2, 1));
+    await vi.advanceTimersByTimeAsync(150);
+    void queue.send(pointer(0.5, 1));
+    void queue.send(pointer(0.8, 1));
+    const end = { ...pointer(0.8), y: 0.25 };
+    void queue.send(end);
+    expect(send.mock.calls.map(([input]) => input)).toEqual([
+      pointer(0.1, 1),
+      pointer(0.2, 1),
+      { ...end, buttons: 1 },
+      end,
+    ]);
+    await vi.advanceTimersByTimeAsync(650);
+    pending.forEach((ack) => ack());
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send).toHaveBeenCalledTimes(4);
+  });
+  it("does not invent motion for clicks or an endpoint already sent", () => {
+    const { queue, send } = fixture();
+    const events = [pointer(0.1, 1), pointer(0.1), pointer(0.4, 1), pointer(0.7, 1), pointer(0.7)];
+    events.forEach((event) => void queue.send(event));
+    expect(send.mock.calls.map(([input]) => input)).toEqual(events);
+  });
+  it("uses the previous mask even for a partial up without a preceding move", () => {
+    const { queue, send } = fixture();
+    void queue.send(pointer(0.1, 3));
+    void queue.send(pointer(0.2, 1));
+    void queue.send(pointer(0.4));
+    expect(send.mock.calls.map(([input]) => input)).toEqual([
+      pointer(0.1, 3),
+      pointer(0.2, 3),
+      pointer(0.2, 1),
+      pointer(0.4, 1),
+      pointer(0.4),
+    ]);
+  });
+  it.each(["in-flight", "rate"])(
+    "keeps the reserved release slot at the %s limit",
+    async (limit) => {
+      const { queue, send, pending, failed } = fixture();
+      void queue.send(pointer(0.1, 1));
+      const count = limit === "rate" ? 104 : 24;
+      for (let i = 1; i < count; i++) {
+        if (limit === "rate") {
+          pending[i - 1]();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        void queue.send(key(true));
+      }
+      void queue.send(pointer(0.7, 1));
+      void queue.send(pointer(0.7));
+      expect(send).toHaveBeenCalledTimes(count + 1);
+      expect(send).toHaveBeenLastCalledWith(pointer(0.7), false);
+      expect(failed).not.toHaveBeenCalled();
+    },
+  );
   it("drains older deliveries before a single reliable release for a partial button-up", async () => {
     const { queue, send, pending } = fixture();
-    void queue.send(pointer(0, 3));
+    void queue.send(pointer(0.1, 3));
     void queue.send(pointer(0.1, 1));
     void queue.send(key(false));
     pending[1]("forbidden");

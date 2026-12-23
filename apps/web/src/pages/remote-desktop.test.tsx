@@ -1178,7 +1178,10 @@ describe("remote desktop page", () => {
       "流畅",
     );
     fireEvent.click(slot("open-gesture-guide"));
-    expect(slot("gesture-guide")).toBeTruthy();
+    const guide = within(slot("gesture-guide"));
+    expect(guide.getByText("长按或双击按住再滑动")).toBeVisible();
+    expect(guide.getByText("放大后长按再滑动")).toBeVisible();
+    expect(guide.getAllByText("双指滑动")).toHaveLength(2);
     fireEvent.click(slot("guide-back"));
     fireEvent.click(slot("mobile-disconnect"));
     expect(commands.at(-1)).toEqual({ kind: "disconnect", leaseId: "one" });
@@ -1542,40 +1545,265 @@ describe("remote desktop page", () => {
     expect(commands.some((a) => a.kind === "background")).toBe(false);
     expect(inputs().filter((i) => i.kind === "text")).toHaveLength(0);
   });
-  it.each([
-    [false, false],
-    [false, true],
-    [true, false],
-    [true, true],
-  ] as const)(
-    "keeps both axes of two-finger travel before the scroll threshold (precise=%s, pinch=%s)",
-    async (precise, pinch) => {
-      flags.precise = precise;
-      flags.mobile = true;
-      await login();
-      const surface = slot("gesture-surface");
-      const touches = (y: number, x = 150, distance = 80) => ({
-        touches: [
-          { clientX: x - distance / 2, clientY: y },
-          { clientX: x + distance / 2, clientY: y },
-        ],
+  describe("mobile desktop gestures", () => {
+    const at = (clientX: number, clientY: number) => ({ clientX, clientY });
+    const two = (x: number, y: number, gap = 35) => [at(x - gap / 2, y), at(x + gap / 2, y)];
+    const start = (...touches: ReturnType<typeof at>[]) =>
+      fireEvent.touchStart(slot("gesture-surface"), { touches });
+    const move = (...touches: ReturnType<typeof at>[]) =>
+      fireEvent.touchMove(slot("gesture-surface"), { touches });
+    const end = (...changedTouches: ReturnType<typeof at>[]) =>
+      fireEvent.touchEnd(slot("gesture-surface"), { touches: [], changedTouches });
+    const cancel = () => fireEvent.touchCancel(slot("gesture-surface"), { touches: [] });
+    const point = (buttons: number, x = 0.5, y = 0.5) => ({ kind: "pointer", x, y, buttons });
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
       });
-      fireEvent.touchStart(surface, touches(100));
-      fireEvent.touchMove(surface, touches(112, 144));
-      expect(inputs()).toHaveLength(0);
-      fireEvent.touchMove(surface, touches(128, 130, pinch ? 120 : 80));
-      fireEvent.touchEnd(surface, { touches: [] });
-      expect(inputs()).toEqual(
-        pinch
-          ? []
-          : [
-              expect.objectContaining(
-                precise ? { kind: "scroll", dx: -20, dy: 28 } : { kind: "pointer", wheel: 2 },
-              ),
-            ],
+    };
+    async function mobile(direct = false, precise = true) {
+      flags.mobile = true;
+      flags.precise = precise;
+      await login();
+      if (direct) fireEvent.click(slot("mode-toggle"));
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "performance"] });
+      const bounds = new DOMRect(20, 50, 320, 200);
+      vi.spyOn(slot("mobile-viewport"), "getBoundingClientRect").mockReturnValue(bounds);
+      Object.defineProperty(slot("mobile-viewport"), "clientWidth", { value: 320 });
+      return vi.spyOn(slot("canvas"), "getBoundingClientRect").mockReturnValue(bounds);
+    }
+    function zoom() {
+      start(...two(180, 150, 60));
+      move(...two(180, 150, 120));
+      end();
+      expect(slot("zoom-badge")).toHaveTextContent("2.0×");
+      expect(inputs()).toEqual([]);
+    }
+    afterEach(() => vi.useRealTimers());
+    it("holds the trackpad cursor for a drag, then releases on cancellation", async () => {
+      await mobile();
+      const vibrate = vi.fn(() => {
+        throw new Error("haptics disabled");
+      });
+      vi.stubGlobal("navigator", { vibrate });
+      start(at(40, 80));
+      await advance(299);
+      expect(inputs()).toEqual([]);
+      await advance(1);
+      expect(vibrate).toHaveBeenCalledWith(10);
+      expect(slot("mobile-cursor")).toHaveAttribute("data-pressed", "true");
+      move(at(60, 80));
+      cancel();
+      end();
+      const x = 0.5 + (20 * 2.35) / 320;
+      expect(inputs()).toEqual([point(1), point(1, x), point(0, x)]);
+      expect(slot("mobile-cursor")).toHaveAttribute("data-pressed", "false");
+    });
+    it("clicks once on a stationary hold, then moves without pressing on a normal swipe", async () => {
+      await mobile();
+      start(at(60, 100));
+      await advance(300);
+      end();
+      expect(inputs()).toEqual([point(1), point(0)]);
+      start(at(60, 100));
+      move(at(80, 100));
+      await advance(400);
+      end();
+      expect(inputs().slice(2)).toEqual([point(0, 0.5 + (20 * 2.35) / 320)]);
+    });
+    it("keeps the second tap still until it presses, then drags by the full distance", async () => {
+      await mobile();
+      start(at(80, 100));
+      end();
+      await advance(295);
+      start(at(81, 101));
+      move(at(85, 101));
+      expect(inputs()).toEqual([point(1), point(0)]);
+      move(at(91, 101));
+      end();
+      const x = 0.5 + (10 * 1.65) / 320;
+      expect(inputs()).toEqual([point(1), point(0), point(1), point(1, x), point(0, x)]);
+    });
+    it("keeps an ordinary double click at the original cursor", async () => {
+      await mobile();
+      start(at(160, 70));
+      end();
+      start(at(161, 71));
+      move(at(164, 70));
+      end();
+      await advance(500);
+      expect(inputs()).toEqual([point(1), point(0), point(1), point(0)]);
+    });
+    it("drags directly at 1x, including the touchend coordinate beyond the canvas", async () => {
+      await mobile(true);
+      start(at(100, 100));
+      move(at(106, 100));
+      expect(inputs()).toEqual([]);
+      move(at(180, 150));
+      move(at(260, 200));
+      end(at(370, 255));
+      await advance(600);
+      expect(inputs()).toEqual([point(1, 0.25, 0.25), point(1), point(1, 1, 1), point(0, 1, 1)]);
+      start(at(5, 100));
+      move(at(260, 100));
+      end();
+      expect(inputs()).toHaveLength(4);
+    });
+    it("keeps direct taps and a stationary 1x long press distinct from a drag", async () => {
+      await mobile(true);
+      start(at(180, 150));
+      end();
+      start(at(100, 100));
+      await advance(460);
+      move(at(200, 100));
+      end();
+      expect(inputs()).toEqual([point(1), point(0), point(4, 0.25, 0.25), point(0, 0.25, 0.25)]);
+    });
+    it("releases a direct drag on cancellation and ignores the trailing lift", async () => {
+      await mobile(true);
+      start(at(100, 100));
+      move(at(180, 150));
+      cancel();
+      end(at(260, 200));
+      await advance(500);
+      expect(inputs()).toEqual([point(1, 0.25, 0.25), point(1), point(0)]);
+      expect(slot("mobile-cursor")).toHaveAttribute("data-pressed", "false");
+    });
+    it("releases a held button on a mode switch even after a completed click", async () => {
+      await mobile();
+      start(at(100, 100));
+      end();
+      start(at(100, 100));
+      await advance(300);
+      fireEvent.click(slot("mode-toggle"));
+      end();
+      await advance(500);
+      expect(inputs()).toEqual([point(1), point(0), point(1), { kind: "release" }]);
+    });
+    it("targets the center for a direct two-finger scroll in the letterbox", async () => {
+      await mobile(true);
+      start(...two(120, 30));
+      move(...two(120, 14, 40));
+      end();
+      expect(inputs()).toEqual([{ kind: "scroll", x: 0.5, y: 0.5, buttons: 0, dx: 0, dy: 16 }]);
+    });
+    it("pans a zoomed direct view, but holds to drag in the transformed canvas", async () => {
+      const bounds = await mobile(true);
+      zoom();
+      start(at(100, 110));
+      move(at(140, 120));
+      await advance(500);
+      end();
+      expect(inputs()).toEqual([]);
+      expect(slot("canvas").parentElement!.style.transform).toContain("translate3d(40px, 10px");
+      bounds.mockReturnValue(new DOMRect(-100, -40, 640, 400));
+      start(at(60, 60));
+      await advance(300);
+      expect(slot("mobile-cursor")).toHaveAttribute("data-pressed", "true");
+      move(at(220, 160));
+      end();
+      expect(inputs()).toEqual([point(1, 0.25, 0.25), point(1), point(0)]);
+      expect(slot("canvas").parentElement!.style.transform).toContain("translate3d(40px, 10px");
+    });
+    it("cancels a held drag on the second finger and cannot click again on lift", async () => {
+      await mobile();
+      start(at(160, 150));
+      await advance(300);
+      start(...two(180, 150, 40));
+      end();
+      expect(inputs()).toEqual([point(1), point(0)]);
+    });
+    it("recovers into two-finger scroll on staggered touchdown and supports anchored wide pinch-out", async () => {
+      await mobile(true);
+      start(at(120, 150));
+      move(at(120, 138));
+      await advance(25);
+      start(...two(120, 138, 36));
+      move(...two(120, 110, 39));
+      end();
+      expect(inputs()).toEqual([
+        point(1, 0.3125, 0.5),
+        point(1, 0.3125, 0.44),
+        point(0, 0.3125, 0.44),
+        { kind: "scroll", x: 0.3125, y: 0.3, buttons: 0, dx: 0, dy: 28 },
+      ]);
+      start(...two(180, 150, 60));
+      move(...two(180, 150, 120));
+      end();
+      expect(slot("zoom-badge")).toHaveTextContent("2.0×");
+      const zoomedCount = inputs().length;
+      fireEvent.touchStart(slot("gesture-surface"), {
+        touches: [at(100, 150), at(260, 150)],
+      });
+      fireEvent.touchMove(slot("gesture-surface"), {
+        touches: [at(100, 150), at(238, 150)],
+      });
+      end();
+      expect(inputs()).toHaveLength(zoomedCount);
+      expect(slot("zoom-badge")).toHaveTextContent("1.7×");
+    });
+    it("cancels pending holds on blur and a touch-mode change", async () => {
+      await mobile();
+      start(at(180, 150));
+      fireEvent(window, new Event("blur"));
+      await advance(450);
+      end();
+      start(at(180, 150));
+      fireEvent.click(slot("mode-toggle"));
+      await advance(500);
+      end();
+      expect(inputs()).toEqual([{ kind: "release" }]);
+    });
+    describe.each([false, true])("direct=%s", (direct) => {
+      it("cancels the single hold on a two-finger tap and sends one right click", async () => {
+        await mobile(direct);
+        start(at(80, 100));
+        await advance(220);
+        start(...two(100, 100, 40));
+        await advance(140);
+        fireEvent.touchEnd(slot("gesture-surface"), { touches: [at(80, 100)] });
+        end();
+        const pos = direct ? 0.25 : 0.5;
+        expect(inputs()).toEqual([point(4, pos, pos), point(0, pos, pos)]);
+      });
+      it.each([false, true])(
+        "scrolls in both natural directions with finger jitter (zoomed=%s)",
+        async (zoomed) => {
+          await mobile(direct);
+          if (zoomed) zoom();
+          start(...two(132, 124));
+          move(...two(128, 121, 30));
+          expect(inputs()).toEqual([]);
+          move(...two(100, 100, 40));
+          await advance(20);
+          move(...two(180, 150, 30));
+          end();
+          const first = direct ? 0.25 : 0.5;
+          expect(inputs()).toEqual([
+            { kind: "scroll", x: first, y: first, buttons: 0, dx: 32, dy: 24 },
+            { kind: "scroll", x: 0.5, y: 0.5, buttons: 0, dx: -80, dy: -50 },
+          ]);
+          if (zoomed) expect(slot("zoom-badge")).toHaveTextContent("2.0×");
+          else expect(slot("zoom-badge")).toBeNull();
+        },
       );
-    },
-  );
+      it("converts the first natural swipe to wheel steps when precision is unavailable", async () => {
+        await mobile(direct, false);
+        start(...two(180, 90));
+        move(...two(180, 84, 39));
+        move(...two(180, 62, 30));
+        end();
+        expect(inputs()).toEqual([expect.objectContaining({ kind: "pointer", wheel: 2 })]);
+      });
+      it("pinches without emitting scroll and permits a zoomed two-finger right click", async () => {
+        await mobile(direct);
+        zoom();
+        start(...two(180, 150));
+        end();
+        expect(inputs()).toEqual([point(4), point(0)]);
+      });
+    });
+  });
   describe.each([false, true])("desktop wheel delivery (precise=%s)", (precise) => {
     beforeEach(async () => {
       flags.precise = precise;

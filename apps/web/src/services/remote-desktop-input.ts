@@ -159,6 +159,7 @@ export class DesktopInputQueue {
   private moving = false;
   private scrolling = 0;
   private latest?: Pointer;
+  private lastSent?: Point;
   private wheel?: {
     anchor: Point;
     point: Point;
@@ -205,11 +206,18 @@ export class DesktopInputQueue {
       const { x, y, buttons } = input;
       const previous = this.buttons;
       const changed = previous !== buttons;
+      const released = !!(previous & ~buttons);
       if (changed || (this.wheel && movedAway(this.wheel.anchor, input))) this.clearMotion();
+      // A mouse-up at a new position isn't a drag event on macOS. Send
+      // the endpoint in sequence with the old mask, using only normal slots.
+      const last = this.lastSent;
+      if (released && last?.buttons === previous && (last.x !== x || last.y !== y)) {
+        void this.submit({ kind: "pointer", x, y, buttons: previous }, false, true);
+      }
       this.buttons = buttons;
       // Never expire, merge or replay a button transition as part of a scroll.
       const edge = changed
-        ? this.submit({ kind: "pointer", x, y, buttons }, !!(previous & ~buttons), false)
+        ? this.submit({ kind: "pointer", x, y, buttons }, released, false)
         : undefined;
       if (input.kind === "wheel" || input.wheel || input.wheelX) {
         this.enqueueWheel(input);
@@ -222,6 +230,7 @@ export class DesktopInputQueue {
     this.clearMotion();
     if (input.kind === "release") {
       this.buttons = 0;
+      this.lastSent = undefined;
       ++this.revision;
     }
     return this.submit(
@@ -348,6 +357,7 @@ export class DesktopInputQueue {
     } else {
       ++this.pending;
       this.recent.push(now);
+      if (input.kind === "pointer" || input.kind === "scroll") this.lastSent = input;
       try {
         error = canRelay
           ? await this.dispatch(input, false, canRelay)
@@ -363,6 +373,7 @@ export class DesktopInputQueue {
       if (release) {
         this.recovering = true;
         this.buttons = 0;
+        this.lastSent = undefined;
         this.clearMotion();
       }
       if (!motion && input.kind !== "release") this.failed(error);
