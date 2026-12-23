@@ -662,6 +662,26 @@ private struct PixelRect: Equatable {
     }
 }
 
+// Both Apple servers pad Raw updates by two pixels and can add the
+// request's x a second time to the right edge, even on RFB 3.8. Each
+// display then clips the result. Only the slice over the probe is a fence.
+private struct DrainProbe {
+    let rect: PixelRect
+    private let bounds: PixelRect
+
+    init(_ rect: PixelRect, in framebuffer: PixelRect) {
+        self.rect = rect
+        let left = max(0, rect.x - 2), top = max(0, rect.y - 2)
+        let right = min(framebuffer.w, rect.x + rect.w + rect.x + 2)
+        let bottom = min(framebuffer.h, rect.y + rect.h + 2)
+        bounds = PixelRect(x: left, y: top, w: right - left, h: bottom - top)
+    }
+
+    func matches(_ raw: PixelRect) -> Bool {
+        bounds.contains(raw) && rect.intersects(raw)
+    }
+}
+
 // DisplayInfo2 replaces DesktopSize on Apple servers. A well-formed header
 // still announces the framebuffer size when the panel map cannot be trusted.
 private struct DisplayInfo2 {
@@ -821,7 +841,7 @@ private struct DisplayLayout: Equatable {
         displays.first { $0.id == id }?.rect ?? full
     }
 
-    func drainRect(for view: PixelRect, after previous: PixelRect?) -> PixelRect {
+    func drainProbe(for view: PixelRect, after previous: DrainProbe?) -> DrainProbe {
         var target = view
         var width = 1
         if view == full && multiple {
@@ -833,10 +853,16 @@ private struct DisplayLayout: Equatable {
                 width = full.w
             }
         }
-        // If another edge interrupted the refresh, a delayed response to
-        // its probe must not release the next drain.
-        let offset = previous.map { max(0, $0.y + 1 - target.y) % target.h } ?? 0
-        return PixelRect(x: target.x, y: target.y + offset, w: width, h: 1)
+        // Keep consecutive five-row reply bands apart, including on wrap.
+        var offset = 0
+        if let previous {
+            let last = previous.rect.y - target.y
+            offset = max(0, last + 8) % target.h
+            if abs(offset - last) < 5 {
+                offset = last < target.h / 2 ? target.h - 1 : 0
+            }
+        }
+        return DrainProbe(PixelRect(x: target.x, y: target.y + offset, w: width, h: 1), in: full)
     }
 
     func describe(_ id: String, in header: inout [String: Any]) {
@@ -1564,7 +1590,7 @@ private final class Screen {
         let framebuffer: PixelRect
         var first: FirstFrame?
         var answered = false
-        var drain: PixelRect?
+        var drain: DrainProbe?
         var retryAt = 0.0
 
         mutating func retire() {
@@ -1577,7 +1603,7 @@ private final class Screen {
 
         func finishesDrain(_ rect: PixelRect) -> Bool {
             guard let drain else { return false }
-            return drain.contains(rect) || rect.contains(view)
+            return drain.matches(rect) || rect.contains(view)
         }
     }
 
@@ -1625,7 +1651,7 @@ private final class Screen {
         return resize(info?.width ?? width, info?.height ?? height, info: info)
     }
 
-    private func readUpdate(_ request: inout Request?, epoch: Int, stopped: Bool, wake: PixelRect?) -> Update {
+    private func readUpdate(_ request: inout Request?, epoch: Int, stopped: Bool, wakes: [DrainProbe]) -> Update {
         _ = uint(1)
         let previous = PixelRect(x: 0, y: 0, w: width, h: height)
         var view = !stopped && request?.epoch == epoch ? request?.view : nil
@@ -1668,7 +1694,8 @@ private final class Screen {
             }
             // A delayed wake (including another clipped segment of a row)
             // must neither contribute coverage nor write into a black gap.
-            if let wake, wake.contains(raw) || (w == 1 && h == 1) {
+            if !wakes.isEmpty, !raw.contains(view),
+               (w == 1 && h == 1) || wakes.contains(where: { $0.matches(raw) }) {
                 discardBytes(w*h*4)
                 continue
             }
@@ -1704,7 +1731,9 @@ private final class Screen {
         if metadata && !hasRaw { return .waiting }
         guard view != nil else { return drained ? .drained : .waiting }
         if request?.first?.complete == false {
-            if request?.first?.multipart == false {
+            // A separate update containing only neighboring overscan or
+            // late probes did not touch the surface or its coverage.
+            if dirty && request?.first?.multipart == false {
                 request?.first?.resetPixels()
                 clearSurface()
             }
@@ -1716,7 +1745,7 @@ private final class Screen {
     func run() -> Never {
         var encoder: Encoder?
         var pending: Request?
-        var lastProbe: PixelRect?
+        var wakes: [DrainProbe] = []
         var epoch = 0, inputRevision = 0
         var dirty = false, force = false, hasSurface = false
         var nextFrame = 0.0
@@ -1794,10 +1823,16 @@ private final class Screen {
                 } else if let old = pending, old.epoch != current, time >= old.retryAt {
                     commandLock.withLock {
                         guard !paused && refreshEpoch == current else { return }
-                        let probe = old.drain ?? layout.drainRect(for: view, after: lastProbe)
-                        send([3,0] + word(probe.x) + word(probe.y) + word(probe.w) + word(probe.h))
-                        pending?.drain = probe
-                        lastProbe = probe
+                        let probe = old.drain ?? layout.drainProbe(for: view, after: wakes.last)
+                        let rect = probe.rect
+                        send([3,0] + word(rect.x) + word(rect.y) + word(rect.w) + word(rect.h))
+                        if old.drain == nil {
+                            pending?.drain = probe
+                            // A second switch can interrupt the first before
+                            // its IDR. Retain recent probes, not their retries.
+                            if wakes.count == 8 { wakes.removeFirst() }
+                            wakes.append(probe)
+                        }
                         // Coalescing may swallow a probe. Retry only within
                         // the original fullDeadline; never extend it.
                         pending?.retryAt = time + 0.5
@@ -1839,7 +1874,7 @@ private final class Screen {
                         let result = enc.encode(surface, force: force)
                         // A blocked or dropped first IDR still needs the wake
                         // filter, even after the full surface was assembled.
-                        if result == .emitted { lastProbe = nil }
+                        if result == .emitted { wakes.removeAll(keepingCapacity: true) }
                         if refine { enc.tune(budget.bitrate) }
                         // Normal rate-control drops retain a dirty final frame.
                         // Optional refinements never demand an IDR or retry forever.
@@ -1858,7 +1893,7 @@ private final class Screen {
             guard result > 0 && p.revents & Int16(POLLIN) != 0 else { fail("disconnected") }
             switch uint(1) {
             case 0:
-                switch readUpdate(&pending, epoch: current, stopped: stopped, wake: lastProbe) {
+                switch readUpdate(&pending, epoch: current, stopped: stopped, wakes: wakes) {
                 case .resized:
                     commandLock.withLock {
                         checkConsole()

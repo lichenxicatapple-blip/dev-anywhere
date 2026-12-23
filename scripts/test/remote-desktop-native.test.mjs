@@ -1029,20 +1029,16 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await ctx.exit)[0], 0);
   });
 
-  it("uses DisplayInfo2 pixels for offset Retina crops, clicks and continuous scrolling", async (t) => {
+  it("drains padded probes in both directions on the offset Retina desktop without shifting clicks or scrolls", async (t) => {
     const ctx = consoleFixture(t, { displays: office }, ["--trace-viewport"]);
     const { record } = ctx;
-    const { ready, read, command, socket } = await handshake(
-      ctx,
-      0,
-      dimensions(6464, 2160),
-      appleRfb,
-    );
+    const io = await handshake(ctx, 0, dimensions(6464, 2160), appleRfb);
+    const { ready, read, command, socket } = io;
     assert.deepEqual(ready.displays, []); // The logical union is 3232 x 1173.
     await expectDisplayQuery(read);
-    // Synthetic wire geometry. Do not extrapolate the 325pt offset to 650px.
+    // Use the returned pixel origin, not a 2x extrapolation of the CG offset.
     const info = displayInfo2(6464, 2160, [
-      [1, 0, 464, 2624, 1696],
+      [1, 0, 325, 2624, 1696],
       [5, 2624, 0, 3840, 2160],
     ]);
     socket.write(info);
@@ -1077,14 +1073,35 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("displays")).header.activeDisplayId, "1");
     assert((await record("ack")).header.ok);
     await capture(2, 2624, 1696);
-    assert.deepEqual(await read(10), updateRequest(0, 464, 1, 1));
-    socket.write(rawUpdate([0, 464, 1, 1, 88]));
-    assert.deepEqual(await read(10), updateRequest(0, 464, 2624, 1696));
-    socket.write(together(info, rawUpdate([0, 464, 2624, 1696, 52])));
+    assert.deepEqual(await read(10), updateRequest(0, 325, 1, 1));
+    socket.write(rawUpdate([0, 325, 3, 3, 88]));
+    assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696));
+    // The two-pixel overscan on the right can arrive as its own update.
+    const neighbor = rawUpdate([2624, 323, 2, 1700, 99]);
+    socket.write(neighbor);
+    await expectWaiting({ ...ctx, ...io }, 2);
+    socket.write(
+      together(info, rawUpdate([0, 325, 2624, 1696, 52]), neighbor, rawUpdate([0, 325, 3, 3, 89])),
+    );
     await expectSurface(record, 2, [52, 52, 52]);
-    assert.deepEqual(await read(10), updateRequest(0, 464, 2624, 1696, true));
-    await input(2, click, wirePointers(0, 464, [1]));
-    await input(2, scroll, wheel(2623, 2159));
+    assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696, true));
+    await input(2, click, wirePointers(0, 325, [1]));
+    await input(2, scroll, wheel(2623, 2020));
+
+    command({ type: "select_display", edge: 2, displayId: "5", serial: 12 });
+    assert.equal((await record("displays")).header.activeDisplayId, "5");
+    assert((await record("ack")).header.ok);
+    await capture(3, 3840, 2160);
+    assert.deepEqual(await read(10), updateRequest(2624, 0, 1, 1));
+    // No intersection, too tall, or one pixel too far right: none is a wake.
+    socket.write(rawUpdate([2625, 0, 2, 3, 90], [2624, 0, 2627, 4, 91], [2624, 0, 2628, 3, 92]));
+    await expectWaiting({ ...ctx, ...io }, 3);
+    // screensharingd adds x again to the right edge, then pads and clips.
+    socket.write(rawUpdate([2624, 0, 2627, 3, 93]));
+    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160));
+    socket.write(rawUpdate([2624, 0, 3840, 2160, 72], [2624, 0, 2627, 3, 94]));
+    await expectSurface(record, 3, [72, 72, 72]);
+    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160, true));
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
@@ -1132,8 +1149,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual([next.edge, next.activeDisplayId], [3, "7"]);
     command({ type: "capture", edge: 3, generation: 3, maxHeight: 1080 });
     await record("size");
-    assert.deepEqual(await read(10), updateRequest(320, 1, 1, 1));
-    socket.write(rawUpdate([320, 1, 1, 1, 11]));
+    assert.deepEqual(await read(10), updateRequest(320, 8, 1, 1));
+    socket.write(rawUpdate([320, 6, 320, 5, 11]));
     assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
     socket.write(rawUpdate([320, 0, 320, 240, 53]));
     await expectSurface(record, 3, [53, 53, 53]);
@@ -1371,6 +1388,41 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await ctx.exit)[0], 0);
   });
 
+  it("accepts clipped Apple probes on 3.8 and ignores a separate neighbor update after full coverage", async (t) => {
+    const ctx = consoleFixture(t, { displays: [main, left] }, ["--trace-viewport"]);
+    const io = await handshake(ctx, 0, dimensions(640, 240));
+    const { socket, read, command } = io;
+    const capture = (generation) =>
+      command({ type: "capture", generation, edge: 0, maxHeight: 1080, blocked: true });
+    const full = updateRequest(320, 0, 320, 240);
+    const incremental = updateRequest(320, 0, 320, 240, true);
+    capture(1);
+    await ctx.record("size");
+    assert.deepEqual(await read(10), full);
+    command({ type: "pause" });
+    capture(2);
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(320, 0, 1, 1));
+    // The left panel's slice is inside the padded bounds but misses the probe.
+    socket.write(rawUpdate([318, 0, 2, 3, 91]));
+    await expectWaiting({ ...ctx, ...io });
+    socket.write(rawUpdate([320, 0, 320, 3, 92]));
+    assert.deepEqual(await read(10), full);
+    socket.write(rawUpdate([320, 0, 320, 240, 41]));
+    assert.deepEqual(await read(10), incremental);
+    socket.write(rawUpdate([318, 0, 2, 240, 93]));
+    assert.deepEqual(await read(10), incremental);
+    socket.write(rawUpdate([320, 0, 320, 3, 94]));
+    assert.deepEqual(await read(10), incremental);
+    command({ type: "bitrate", generation: 2, bitrate: 4000000 });
+    await expectSurface(ctx.record, 2, [41, 41, 41]);
+    // Once the IDR is out, the same shape is a legitimate incremental.
+    socket.write(rawUpdate([320, 0, 320, 3, 55]));
+    await expectSurface(ctx.record, 2, [55, 41, 41], false);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
   it("drains an unfinished full request across pause and ignores late wakes until the first IDR", async (t) => {
     const ctx = consoleFixture(t, {}, ["--trace-viewport"]);
     const io = await handshake(ctx);
@@ -1424,10 +1476,10 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     socket.write(rawUpdate([0, 80, 320, 160, 98]));
     // A partial old display is not a fence. A swallowed probe can be retried.
     assert.deepEqual(await read(10), updateRequest(0, 0, 640, 1));
-    socket.write(rawUpdate([320, 0, 320, 1, 97]));
+    socket.write(rawUpdate([320, 0, 320, 3, 97]));
     assert.deepEqual(await read(10), full);
     // Neither a late clipped probe nor repeated tiles can fill a projection gap.
-    socket.write(rawUpdate([0, 0, 1, 1, 96], [160, 0, 160, 1, 95]));
+    socket.write(rawUpdate([0, 0, 1, 1, 96], [160, 0, 160, 3, 95]));
     socket.write(rawUpdate([0, 80, 160, 160, 58], [320, 0, 320, 60, 46]));
     socket.write(rawUpdate([320, 80, 320, 160, 46], [320, 80, 320, 160, 46]));
     await expectWaiting({ ...ctx, ...io }, 1);
@@ -1483,12 +1535,13 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     socket.write(fullImage(11));
     assert.deepEqual(await read(10), full);
     await capture(3);
-    assert.deepEqual(await read(10), updateRequest(0, 1, 1, 1));
-    socket.write(rawUpdate([0, 0, 1, 1, 13]));
-    socket.write(fullImage(22));
+    assert.deepEqual(await read(10), updateRequest(0, 8, 1, 1));
+    socket.write(rawUpdate([0, 0, 3, 3, 13]));
+    await expectWaiting({ ...ctx, command, read, socket });
+    socket.write(rawUpdate([0, 6, 3, 5, 22]));
     assert.deepEqual(await read(10), full);
-    socket.write(rawUpdate([0, 1, 1, 1, 23]));
-    socket.write(fullImage(33));
+    // Delayed copies of *both* probes must not overwrite the new pixels.
+    socket.write(rawUpdate([0, 0, 640, 480, 33], [0, 6, 3, 5, 23], [0, 0, 3, 3, 13]));
     await expectSurface(ctx.record, 3, [33, 33, 33]);
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
