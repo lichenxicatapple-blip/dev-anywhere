@@ -11,7 +11,6 @@ import {
   type TouchEvent as ReactTouchEvent,
 } from "react";
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -24,7 +23,6 @@ import {
   Keyboard,
   MousePointer2,
   Power,
-  RefreshCw,
   SlidersHorizontal,
   X,
   ZoomOut,
@@ -49,7 +47,10 @@ import {
   DesktopDisplaySelector,
   type DesktopShortcutAction,
 } from "./remote-desktop-toolbar";
-import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
+import {
+  RemoteDesktopConnectionOverlay,
+  RemoteDesktopErrorOverlay,
+} from "./remote-desktop-connection-overlay";
 import type { RemoteDesktopStageHandle } from "./remote-desktop-stage";
 
 const MIN_ZOOM = 1;
@@ -936,30 +937,11 @@ export const RemoteDesktopMobileStage = forwardRef<
         ) : null}
 
         {session.status === "error" ? (
-          <div
-            className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[3px]"
-            data-slot="remote-desktop-error-overlay"
-            role="alert"
-          >
-            <div className="w-full max-w-[280px] space-y-3 rounded-xl border border-border bg-card p-4 text-center shadow-xl">
-              <AlertTriangle className="mx-auto size-5 text-destructive" aria-hidden="true" />
-              <div className="space-y-1">
-                <p className="text-sm font-semibold text-foreground">连接已中断</p>
-                <p className="text-xs text-muted-foreground">
-                  {session.errorMessage ?? "无法继续接收开发机画面"}
-                </p>
-              </div>
-              <div className="flex justify-center gap-2">
-                <Button type="button" size="sm" onClick={onRetryConnection}>
-                  <RefreshCw className="size-3.5" aria-hidden="true" />
-                  重新连接
-                </Button>
-                <Button type="button" size="sm" variant="outline" onClick={onDisconnect}>
-                  关闭
-                </Button>
-              </div>
-            </div>
-          </div>
+          <RemoteDesktopErrorOverlay
+            message={session.errorMessage}
+            onRetry={onRetryConnection}
+            onDisconnect={onDisconnect}
+          />
         ) : null}
       </div>
 

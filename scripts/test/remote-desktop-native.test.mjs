@@ -550,6 +550,37 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
   const left = { id: 7, x: -320, y: 0, w: 320, h: 240 };
   const updateRequest = (x, y, w, h, incremental = false) =>
     Buffer.concat([Buffer.from([3, Number(incremental)]), dimensions(x, y), dimensions(w, h)]);
+  async function expectDisplayQuery(read) {
+    assert.deepEqual(
+      await read(28),
+      Buffer.from("0200000600000000ffffff21ffffff20c0a1e5ce0000044d00000451", "hex"),
+    );
+  }
+  // Apple DisplayInfo2 v5. Deliberately keep the logical-point and pixel
+  // rectangles distinct. Each helper returns a one-rectangle update.
+  function displayInfo2(width, height, panels) {
+    const body = Buffer.alloc(22 + 56 * panels.length);
+    body.writeUInt16BE(body.length - 2);
+    body.writeUInt16BE(5, 2);
+    dimensions(width >> 1, height >> 1).copy(body, 4);
+    dimensions(width, height).copy(body, 8);
+    body.writeUInt32BE(0xffffffff, 12);
+    body.writeUInt16BE(panels.length, 20);
+    panels.forEach(([id, x, y, w, h], index) => {
+      const at = 22 + index * 56;
+      body.writeUInt32BE(id, at + 16);
+      body.writeInt16BE(-100, at + 22);
+      dimensions(y, x).copy(body, at + 28);
+      dimensions(y + h, x + w).copy(body, at + 32);
+    });
+    return Buffer.concat([rect(0, 0, 0x451), body]);
+  }
+  const together = (...updates) =>
+    Buffer.concat([be(updates.length), ...updates.map((update) => update.subarray(4))]);
+  const office = [
+    { id: 5, primary: true, x: 0, y: 0, w: 1920, h: 1080 },
+    { id: 1, x: -1312, y: 325, w: 1312, h: 848 },
+  ];
   async function bridgeFixture(t, greeting = "ready\n") {
     const { socketPath, boot, nonce, prepare } = rendezvous(t, "bridge.sock");
     const server = createServer();
@@ -927,6 +958,567 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       assert.equal((await ctx.exit)[0], 0);
     });
   }
+  // Raw rectangles can be tiled in one update or sent as separate updates by
+  // screensharingd. Never use their area sum to establish first-frame coverage.
+  const rawUpdate = (...rects) =>
+    Buffer.concat([
+      be(rects.length),
+      ...rects.flatMap(([x, y, w, h, value]) => [
+        dimensions(x, y),
+        dimensions(w, h),
+        be(0),
+        Buffer.alloc(w * h * 4, value),
+      ]),
+    ]);
+
+  async function expectWaiting({ socket, read, command, record }, edge = 0) {
+    // Order the input check after the last rectangle, without sleeping.
+    socket.write(Buffer.concat([be(0x03000000), be(-8), be(0x11000001), be(65535)]));
+    await record("clipboard");
+    assert.equal((await read(16))[0], 6);
+    command({ type: "input", edge, serial: 12, input: { kind: "key", keysym: 65, down: true } });
+    const { header } = await record("ack");
+    assert.equal(header.ok, false);
+    assert(["deadline", "locked"].includes(header.reason));
+  }
+
+  async function expectSurface(record, generation, pixels, first = true) {
+    // A normal VT rate-control drop retries the same dirty surface.
+    let packet = (await record("fixturePixels")).header;
+    do {
+      assert.deepEqual([packet.first, packet.left, packet.last], pixels);
+      packet = (await record()).header;
+    } while (packet.type === "fixturePixels");
+    if (first) {
+      assert.equal(packet.type, "configuration");
+      assert.equal(packet.generation, generation);
+      packet = (await record("frame")).header;
+      assert(packet.keyframe);
+    }
+    assert.equal(packet.type, "frame");
+    assert.equal(packet.generation, generation);
+  }
+
+  it("assembles a sleeping offset Retina desktop across raw updates and keeps the gap black", async (t) => {
+    const ctx = consoleFixture(
+      t,
+      {
+        displays: [],
+        onlineDisplays: office,
+        CGSSessionScreenIsLocked: true,
+      },
+      ["--trace-viewport"],
+    );
+    const io = await handshake(ctx, 0, dimensions(6464, 2160), appleRfb);
+    const { socket, read, command, ready } = io;
+    assert.deepEqual(ready.displays, []);
+    assert.equal(ready.activeDisplayId, "all");
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1440 });
+    const size = (await ctx.record("size")).header;
+    assert.deepEqual([size.width, size.height], [2560, 854]);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 6464, 2160));
+    socket.write(rawUpdate([2624, 0, 3840, 2160, 91]));
+    await expectWaiting({ ...ctx, ...io });
+    // Only the visible portion of the left panel intersects this framebuffer.
+    socket.write(rawUpdate([0, 650, 2624, 1510, 39]));
+    await expectSurface(ctx.record, 1, [0, 39, 91]);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 6464, 2160, true));
+    socket.write(rawUpdate([0, 1080, 8, 4, 53]));
+    await expectSurface(ctx.record, 1, [0, 53, 91], false);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("uses DisplayInfo2 pixels for offset Retina crops, clicks and continuous scrolling", async (t) => {
+    const ctx = consoleFixture(t, { displays: office }, ["--trace-viewport"]);
+    const { record } = ctx;
+    const { ready, read, command, socket } = await handshake(
+      ctx,
+      0,
+      dimensions(6464, 2160),
+      appleRfb,
+    );
+    assert.deepEqual(ready.displays, []); // The logical union is 3232 x 1173.
+    await expectDisplayQuery(read);
+    // Synthetic wire geometry. Do not extrapolate the 325pt offset to 650px.
+    const info = displayInfo2(6464, 2160, [
+      [1, 0, 464, 2624, 1696],
+      [5, 2624, 0, 3840, 2160],
+    ]);
+    socket.write(info);
+    const changed = (await record("displays")).header;
+    assert.equal(changed.activeDisplayId, "5");
+    assert.deepEqual(changed.displays, [
+      { id: "5", primary: true, label: "显示器 1", width: 3840, height: 2160 },
+      { id: "1", primary: false, label: "显示器 2", width: 2624, height: 1696 },
+    ]);
+    const capture = async (edge, w, h) => {
+      command({ type: "capture", edge, generation: edge, maxHeight: 1440 });
+      const size = (await record("size")).header;
+      assert.deepEqual([size.sourceWidth, size.sourceHeight], [w, h]);
+    };
+    const input = async (edge, event, wire) => {
+      command({ type: "input", serial: 10, edge, input: event });
+      assert((await record("ack")).header.ok);
+      assert.deepEqual(await read(wire.length), wire);
+    };
+    await capture(1, 3840, 2160);
+    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160));
+    socket.write(rawUpdate([2624, 0, 3840, 2160, 24]));
+    await expectSurface(record, 1, [24, 24, 24]);
+    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160, true));
+    const click = { kind: "pointer", x: 0, y: 0, buttons: 1 };
+    await input(1, click, wirePointers(2624, 0, [1]));
+    const scroll = { kind: "scroll", x: 1, y: 1, buttons: 0, dx: 0, dy: 10 };
+    const wheel = (x, y) =>
+      Buffer.concat([wirePointers(x, y, [0]), wireScroll(x, y, zeroAxis, [-10, -1, -65536])]);
+    await input(1, scroll, wheel(6463, 2159));
+    command({ type: "select_display", edge: 1, displayId: "1", serial: 11 });
+    assert.equal((await record("displays")).header.activeDisplayId, "1");
+    assert((await record("ack")).header.ok);
+    await capture(2, 2624, 1696);
+    assert.deepEqual(await read(10), updateRequest(0, 464, 1, 1));
+    socket.write(rawUpdate([0, 464, 1, 1, 88]));
+    assert.deepEqual(await read(10), updateRequest(0, 464, 2624, 1696));
+    socket.write(together(info, rawUpdate([0, 464, 2624, 1696, 52])));
+    await expectSurface(record, 2, [52, 52, 52]);
+    assert.deepEqual(await read(10), updateRequest(0, 464, 2624, 1696, true));
+    await input(2, click, wirePointers(0, 464, [1]));
+    await input(2, scroll, wheel(2623, 2159));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  const offsetPanels = [main, { ...left, y: 80, h: 200 }];
+  const equalPixels = [
+    [7, 0, 0, 320, 240],
+    [42, 320, 0, 320, 240],
+  ];
+  const equalInfo = displayInfo2(640, 240, equalPixels);
+
+  it("seals equal-size DisplayInfo2 switches, retains the chosen ID and discards stale rectangles", async (t) => {
+    const ctx = consoleFixture(t, { displays: offsetPanels }, ["--trace-viewport"]);
+    const io = await handshake(ctx, 0, dimensions(640, 240), appleRfb);
+    const { record } = ctx;
+    const { socket, read, command } = io;
+    await expectDisplayQuery(read);
+    socket.write(equalInfo);
+    assert.equal((await record("displays")).header.activeDisplayId, "42");
+    command({ type: "capture", edge: 1, generation: 1, maxHeight: 1080 });
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
+    socket.write(rawUpdate([320, 0, 320, 240, 17]));
+    await expectSurface(record, 1, [17, 17, 17]);
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    command({ type: "select_display", edge: 1, displayId: "7", serial: 1 });
+    const changed = (await record("displays")).header;
+    assert.deepEqual([changed.edge, changed.activeDisplayId], [2, "7"]);
+    assert((await record("ack")).header.ok);
+    command({ type: "capture", edge: 2, generation: 2, maxHeight: 1080 });
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(rawUpdate([0, 0, 1, 1, 11]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 320, 240));
+    socket.write(rawUpdate([0, 0, 320, 120, 29]));
+    socket.write(rawUpdate([0, 120, 320, 120, 43]));
+    await expectWaiting({ ...ctx, ...io }, 2);
+    // A new origin with unchanged framebuffer dimensions is still an edge.
+    const moved = displayInfo2(640, 240, [
+      [42, 0, 0, 320, 240],
+      [7, 320, 0, 320, 240],
+    ]);
+    socket.write(together(moved, rawUpdate([0, 0, 320, 240, 99])));
+    const next = (await record("displays")).header;
+    assert.deepEqual([next.edge, next.activeDisplayId], [3, "7"]);
+    command({ type: "capture", edge: 3, generation: 3, maxHeight: 1080 });
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(320, 1, 1, 1));
+    socket.write(rawUpdate([320, 1, 1, 1, 11]));
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
+    socket.write(rawUpdate([320, 0, 320, 240, 53]));
+    await expectSurface(record, 3, [53, 53, 53]);
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("takes framebuffer size from DisplayInfo2 alone even with an unusable map, then unplugs to one screen", async (t) => {
+    const ctx = consoleFixture(t, { displays: offsetPanels }, ["--trace-viewport"]);
+    const { read, socket, command } = await handshake(ctx, 0, dimensions(640, 240), appleRfb);
+    const { record } = ctx;
+    await expectDisplayQuery(read);
+    command({ type: "capture", edge: 0, generation: 1, maxHeight: 1080 });
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+    socket.write(rawUpdate([320, 0, 320, 240, 73]));
+    const smaller = displayInfo2(600, 240, [
+      [42, 300, 0, 300, 240],
+      [7, 0, 60, 301, 180], // Overlap invalidates only the crop.
+    ]);
+    socket.write(together(smaller, rawUpdate([320, 0, 320, 240, 98])));
+    const resized = (await record("displays")).header;
+    assert.deepEqual([resized.sourceWidth, resized.sourceHeight, resized.displays], [600, 240, []]);
+    command({ type: "capture", edge: 1, generation: 2, maxHeight: 1080 });
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 600, 1));
+    socket.write(rawUpdate([300, 0, 300, 1, 37]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 600, 240));
+    socket.write(rawUpdate([300, 0, 300, 240, 65], [0, 60, 300, 180, 55]));
+    await expectSurface(record, 2, [0, 55, 65]);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 600, 240, true));
+    command({ type: "pause" });
+    command({ type: "input", edge: 1, serial: 1, input: { kind: "release" } });
+    await record("ack");
+    ctx.set({ displays: [main] });
+    socket.write(displayInfo2(320, 240, [[42, 0, 0, 320, 240]]));
+    const single = (await record("displays")).header;
+    assert.deepEqual([single.edge, single.sourceWidth, single.sourceHeight], [2, 320, 240]);
+    assert.deepEqual(single.displays, []);
+    command({ type: "capture", edge: 2, generation: 3, maxHeight: 1080 });
+    await record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(rawUpdate([0, 0, 1, 1, 1]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 320, 240));
+    socket.write(rawUpdate([0, 0, 320, 240, 35]));
+    await expectSurface(record, 3, [35, 35, 35]);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("prefers Apple pixels over a proportional crop and drains its old overscan after a resize", async (t) => {
+    const ctx = consoleFixture(t, { displays: [main, left] }, ["--trace-viewport"]);
+    const { ready, read, command, socket } = await handshake(
+      ctx,
+      0,
+      dimensions(640, 240),
+      appleRfb,
+    );
+    assert.equal(ready.sourceWidth, 320);
+    await expectDisplayQuery(read);
+    socket.write(
+      displayInfo2(640, 240, [
+        [7, 0, 20, 280, 220],
+        [42, 280, 0, 360, 240],
+      ]),
+    );
+    assert.equal((await ctx.record("displays")).header.sourceWidth, 360);
+    command({ type: "capture", edge: 1, generation: 1, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(280, 0, 360, 240));
+    // Unrecognized IDs invalidate the old pixel map. CG still fits the new size exactly.
+    socket.write(
+      displayInfo2(512, 192, [
+        [9, 0, 0, 200, 192],
+        [42, 200, 0, 312, 192],
+      ]),
+    );
+    const changed = (await ctx.record("displays")).header;
+    assert.deepEqual([changed.sourceWidth, changed.sourceHeight], [256, 192]);
+    command({ type: "capture", edge: 2, generation: 2, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(256, 0, 1, 1));
+    socket.write(rawUpdate([0, 0, 640, 4, 95]));
+    socket.write(rawUpdate([256, 0, 1, 1, 96]));
+    assert.deepEqual(await read(10), updateRequest(256, 0, 256, 192));
+    socket.write(rawUpdate([256, 0, 256, 192, 42]));
+    await expectSurface(ctx.record, 2, [42, 42, 42]);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("drops a previously verified pixel map on invalid DisplayInfo2 and consumes legacy DisplayInfo in place", async (t) => {
+    const ctx = consoleFixture(t, { displays: offsetPanels }, ["--trace-viewport"]);
+    const { read, command, socket } = await handshake(ctx, 0, dimensions(640, 240), appleRfb);
+    await expectDisplayQuery(read);
+    const alter = (offset, bytes) => {
+      const packet = Buffer.from(equalInfo);
+      bytes.copy(packet, 16 + offset);
+      return packet;
+    };
+    const wrongCount = alter(20, be(3, 2));
+    let edge = 0;
+    for (const invalid of [
+      Buffer.concat([rect(0, 0, 0x451), be(3, 2), Buffer.from([0, 5, 0])]),
+      wrongCount,
+      alter(2, be(6, 2)), // Unknown version.
+      alter(8, dimensions(0, 240)),
+      alter(12, be(42)), // Server already selected a display.
+      alter(22 + 16, be(42)), // Duplicate ID.
+      alter(22 + 16, be(99)), // Different active set.
+      alter(22 + 28, be(-1, 2)), // Signed top.
+      alter(22 + 30, be(1, 2)), // Bounding box no longer touches x=0.
+      alter(22 + 34, be(321, 2)), // Overlap.
+      alter(22 + 56 + 34, be(641, 2)), // Outside the framebuffer.
+    ]) {
+      socket.write(equalInfo);
+      assert.equal((await ctx.record("displays")).header.activeDisplayId, "42");
+      edge++;
+      socket.write(invalid);
+      const fallback = (await ctx.record("displays")).header;
+      assert.deepEqual(
+        [fallback.edge, fallback.activeDisplayId, fallback.displays],
+        [++edge, "all", []],
+      );
+    }
+    command({ type: "capture", edge, generation: 1, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+    // Old 0x44d carries a 10-byte header including a count, not a byte length.
+    const legacy = Buffer.concat([
+      rect(0, 0, 0x44d),
+      dimensions(640, 240),
+      be(0),
+      be(2, 2),
+      Buffer.alloc(56, 11),
+    ]);
+    socket.write(together(legacy, wrongCount, rawUpdate([0, 0, 640, 240, 75])));
+    await expectSurface(ctx.record, 1, [75, 75, 75]);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240, true));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("subscribes once on wake even when locked, then invalidates the map on a CG-only change", async (t) => {
+    const locked = { CGSSessionScreenIsLocked: true, onlineDisplays: offsetPanels };
+    const ctx = consoleFixture(t, { ...locked, displays: [] }, ["--trace-viewport"]);
+    const { ready, read, command, socket } = await handshake(
+      ctx,
+      0,
+      dimensions(640, 240),
+      appleRfb,
+    );
+    assert(ready.locked);
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+    socket.write(rawUpdate([320, 0, 320, 240, 38]));
+    socket.write(rawUpdate([0, 40, 320, 200, 44]));
+    await expectSurface(ctx.record, 1, [0, 44, 38]);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240, true));
+    ctx.set({ ...locked, displays: offsetPanels });
+    await expectDisplayQuery(read);
+    socket.write(equalInfo);
+    assert.equal((await ctx.record("displays")).header.activeDisplayId, "42");
+    command({ type: "capture", generation: 2, edge: 1, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(320, 0, 1, 1));
+    socket.write(rawUpdate([320, 0, 1, 1, 18]));
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
+    socket.write(rawUpdate([320, 0, 320, 240, 50]));
+    await expectSurface(ctx.record, 2, [50, 50, 50]);
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    command({ type: "select_display", displayId: "7", serial: 1, edge: 1 });
+    assert.equal((await ctx.record("ack")).header.ok, false);
+    ctx.set({ ...locked, displays: [main, { ...offsetPanels[1], y: 95 }] });
+    const fallback = (await ctx.record("displays")).header;
+    assert.deepEqual([fallback.edge, fallback.activeDisplayId, fallback.displays], [2, "all", []]);
+    command({ type: "capture", generation: 3, edge: 2, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 1));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("requires valid Apple capabilities and an awake primary before requesting DisplayInfo", async (t) => {
+    const missing = Buffer.from(appleExtension);
+    missing[7] &= ~0x04;
+    const malformed = Buffer.from(appleExtension);
+    malformed[1] = 1;
+    for (const [rfb, primary] of [
+      [{ payload: appleExtension }, main],
+      [{ ...appleRfb, payload: missing }, main],
+      [{ apple: true, payload: malformed }, main],
+      [appleRfb, { ...main, asleep: true }],
+    ]) {
+      const ctx = consoleFixture(t, { displays: [primary, left] });
+      const { read, command } = await handshake(ctx, 0, dimensions(640, 240), rfb);
+      command({ type: "capture", edge: 0, generation: 1, maxHeight: 1080 });
+      assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
+      ctx.child.stdin.end();
+      assert.equal((await ctx.exit)[0], 0);
+    }
+  });
+
+  it("requires the actual display union in all mode and strict coverage of a selected screen", async (t) => {
+    const displays = [main, { ...left, y: 60, h: 180 }];
+    const ctx = consoleFixture(t, { displays }, ["--trace-viewport"]);
+    const io = await handshake(ctx, 0, dimensions(640, 240), appleRfb);
+    const { socket, read, command, ready } = io;
+    await expectDisplayQuery(read);
+    assert.equal(ready.activeDisplayId, "42");
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
+    // Both projections are full, but the selected screen still has a hole.
+    socket.write(rawUpdate([320, 0, 320, 120, 11], [320, 120, 160, 120, 12]));
+    await expectWaiting({ ...ctx, ...io });
+    socket.write(rawUpdate([320, 0, 320, 240, 29]));
+    await expectSurface(ctx.record, 1, [29, 29, 29]);
+    assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240, true));
+    command({ type: "select_display", displayId: "all", edge: 0, serial: 1 });
+    assert.equal((await ctx.record("displays")).header.activeDisplayId, "all");
+    assert((await ctx.record("ack")).header.ok);
+    command({ type: "capture", generation: 2, edge: 1, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(320, 0, 1, 1));
+    socket.write(rawUpdate([320, 0, 1, 1, 240]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+    socket.write(rawUpdate([320, 0, 320, 240, 61], [0, 60, 320, 60, 74]));
+    await expectWaiting({ ...ctx, ...io }, 1);
+    socket.write(rawUpdate([0, 120, 320, 120, 63]));
+    await expectSurface(ctx.record, 2, [0, 63, 61]);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("drains an unfinished full request across pause and ignores late wakes until the first IDR", async (t) => {
+    const ctx = consoleFixture(t, {}, ["--trace-viewport"]);
+    const io = await handshake(ctx);
+    const { command, read, socket } = io;
+    const full = updateRequest(0, 0, 640, 480);
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), full);
+    command({ type: "pause" });
+    command({ type: "capture", generation: 2, edge: 0, maxHeight: 1080, blocked: true });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(fullImage(66));
+    assert.deepEqual(await read(10), full);
+    socket.write(rawUpdate([0, 0, 1, 1, 82]));
+    await expectWaiting({ ...ctx, ...io });
+    socket.write(fullImage(47));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480, true));
+    // The new surface is complete but transport backpressure still holds the IDR.
+    socket.write(rawUpdate([0, 0, 1, 1, 83]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480, true));
+    command({ type: "bitrate", generation: 2, bitrate: 4000000 });
+    await expectSurface(ctx.record, 2, [47, 47, 47]);
+    // The same one-pixel incremental is legitimate once streaming.
+    socket.write(rawUpdate([0, 0, 1, 1, 35]));
+    await expectSurface(ctx.record, 2, [35, 47, 47], false);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("seals split full responses on lock and drains across an unverified layout with a gap at (0, 0)", async (t) => {
+    // Mismatched aspect ratio: neither selecting a screen nor guessing a crop is safe.
+    const displays = [main, { ...left, y: 80, h: 200 }];
+    const ctx = consoleFixture(t, { displays }, ["--trace-viewport"]);
+    const io = await handshake(ctx, 0, dimensions(640, 240), appleRfb);
+    const { ready, read, socket, command } = io;
+    await expectDisplayQuery(read);
+    assert.deepEqual(ready.displays, []);
+    const full = updateRequest(0, 0, 640, 240);
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), full);
+    socket.write(rawUpdate([320, 0, 320, 240, 99]));
+    await expectWaiting({ ...ctx, ...io });
+    ctx.set({ displays, CGSSessionScreenIsLocked: true });
+    assert.equal((await ctx.record("lock")).header.edge, 1);
+    command({ type: "capture", generation: 2, edge: 1, maxHeight: 1080 });
+    await ctx.record("size");
+    // The server clips the probe to real displays. A 1x1 at the origin would get no reply.
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 1));
+    socket.write(rawUpdate([0, 80, 320, 160, 98]));
+    // A partial old display is not a fence. A swallowed probe can be retried.
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 1));
+    socket.write(rawUpdate([320, 0, 320, 1, 97]));
+    assert.deepEqual(await read(10), full);
+    // Neither a late clipped probe nor repeated tiles can fill a projection gap.
+    socket.write(rawUpdate([0, 0, 1, 1, 96], [160, 0, 160, 1, 95]));
+    socket.write(rawUpdate([0, 80, 160, 160, 58], [320, 0, 320, 60, 46]));
+    socket.write(rawUpdate([320, 80, 320, 160, 46], [320, 80, 320, 160, 46]));
+    await expectWaiting({ ...ctx, ...io }, 1);
+    socket.write(rawUpdate([160, 80, 160, 160, 58]));
+    await expectWaiting({ ...ctx, ...io }, 1);
+    socket.write(rawUpdate([320, 60, 320, 20, 46]));
+    await expectSurface(ctx.record, 2, [0, 58, 46]);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240, true));
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("keeps both incremental display updates arriving inside one frame interval", async (t) => {
+    const ctx = consoleFixture(t, { displays: [], onlineDisplays: [main, left] }, [
+      "--trace-viewport",
+    ]);
+    const { socket, read, command } = await handshake(ctx, 0, dimensions(640, 240));
+    command({ type: "capture", edge: 0, generation: 1, maxHeight: 1080, fps: 20, blocked: true });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+    socket.write(rawUpdate([0, 60, 320, 180, 8], [320, 0, 320, 240, 9]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240, true));
+    socket.write(
+      Buffer.concat([
+        rawUpdate([0, 120, 4, 4, 17]),
+        rawUpdate([636, 236, 4, 4, 28]),
+        be(0x03000000),
+        be(-8),
+        be(0x11000001),
+        be(65535),
+      ]),
+    );
+    await ctx.record("clipboard");
+    command({ type: "bitrate", generation: 1, bitrate: 4000000 });
+    await expectSurface(ctx.record, 1, [0, 17, 28]);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("cannot mistake a delayed wake from an earlier pause for the next full request's drain", async (t) => {
+    const ctx = consoleFixture(t, {}, ["--trace-viewport"]);
+    const { command, read, socket } = await handshake(ctx);
+    const full = updateRequest(0, 0, 640, 480);
+    const capture = async (generation) => {
+      if (generation > 1) command({ type: "pause" });
+      command({ type: "capture", generation, edge: 0, maxHeight: 1080 });
+      assert.equal((await ctx.record("size")).header.generation, generation);
+    };
+    await capture(1);
+    assert.deepEqual(await read(10), full);
+    await capture(2);
+    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
+    socket.write(fullImage(11));
+    assert.deepEqual(await read(10), full);
+    await capture(3);
+    assert.deepEqual(await read(10), updateRequest(0, 1, 1, 1));
+    socket.write(rawUpdate([0, 0, 1, 1, 13]));
+    socket.write(fullImage(22));
+    assert.deepEqual(await read(10), full);
+    socket.write(rawUpdate([0, 1, 1, 1, 23]));
+    socket.write(fullImage(33));
+    await expectSurface(ctx.record, 3, [33, 33, 33]);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
+
+  it("retires split coverage and old-size fragments when DesktopSize shrinks mid-request", async (t) => {
+    const ctx = consoleFixture(t, { displays: [], onlineDisplays: [main, left] }, [
+      "--trace-viewport",
+    ]);
+    const io = await handshake(ctx, 0, dimensions(640, 240), appleRfb);
+    const { command, read, socket } = io;
+    command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 640, 240));
+    socket.write(rawUpdate([0, 60, 320, 180, 41]));
+    socket.write(rect(600, 240, -223));
+    const { edge } = (await ctx.record("displays")).header;
+    command({ type: "capture", generation: 2, edge, maxHeight: 1080 });
+    await ctx.record("size");
+    assert.deepEqual(await read(10), updateRequest(0, 0, 600, 1));
+    socket.write(rawUpdate([320, 0, 320, 240, 42]));
+    socket.write(rawUpdate([300, 0, 300, 1, 44]));
+    assert.deepEqual(await read(10), updateRequest(0, 0, 600, 240));
+    socket.write(rawUpdate([300, 0, 300, 240, 57]));
+    await expectWaiting({ ...ctx, ...io }, edge);
+    socket.write(rawUpdate([0, 60, 300, 180, 56]));
+    await expectSurface(ctx.record, 2, [0, 56, 57]);
+    ctx.child.stdin.end();
+    assert.equal((await ctx.exit)[0], 0);
+  });
   async function startDesktop(t, flags = [], rfb = {}) {
     const ctx = consoleFixture(t, {}, flags);
     const io = await handshake(ctx, 0, undefined, rfb);
@@ -1060,6 +1652,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
       ...appleRfb,
       payload: Buffer.from("000000000001bff6e723ec0000000000000000000000", "hex"),
     });
+    await expectDisplayQuery(read);
     command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
     await ctx.record("size");
     assert.deepEqual(await read(10), updateRequest(3840, 0, 3840, 2160));
@@ -1081,6 +1674,7 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     );
     assert.equal(ready.preciseScroll, true);
     assert.equal(ready.activeDisplayId, "42");
+    await expectDisplayQuery(read);
     command({ type: "capture", generation: 1, edge: 0, maxHeight: 1080 });
     await ctx.record("size");
     assert.deepEqual(await read(10), updateRequest(640, 0, 640, 480));

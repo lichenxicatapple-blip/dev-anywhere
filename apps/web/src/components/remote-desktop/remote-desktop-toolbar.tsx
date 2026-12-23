@@ -88,7 +88,10 @@ export function DesktopDisplaySelector({
 }) {
   const client = useRemoteDesktopClient();
   if (session.displays.length < 2) return null;
-  const choices = [...session.displays, { id: "all", label: "全部屏幕" }];
+  const choices = session.displays;
+  const activeValue = choices.some((d) => d.id === session.activeDisplayId)
+    ? session.activeDisplayId
+    : choices[0]?.id;
   const disabled =
     session.locked || session.status !== "streaming" || session.controlMode !== "controlling";
   const select = (id: string) => {
@@ -119,7 +122,7 @@ export function DesktopDisplaySelector({
     );
   return (
     <Select
-      value={session.activeDisplayId}
+      value={activeValue}
       onValueChange={select}
       disabled={disabled}
       onOpenChange={onOpenChange}

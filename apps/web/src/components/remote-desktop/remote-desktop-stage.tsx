@@ -5,14 +5,17 @@ import {
   forwardRef,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { AlertTriangle, Eye, RefreshCw } from "lucide-react";
+import { Eye } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
 import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
 import { focusDesktopKeyboard, RemoteDesktopKeyboard } from "./remote-desktop-keyboard";
 import { useDesktopSurface } from "./use-desktop-surface";
-import { RemoteDesktopConnectionOverlay } from "./remote-desktop-connection-overlay";
+import {
+  RemoteDesktopConnectionOverlay,
+  RemoteDesktopErrorOverlay,
+} from "./remote-desktop-connection-overlay";
 import { RemoteDesktopFullscreenBar, type DesktopShortcutAction } from "./remote-desktop-toolbar";
 
 function rfbButtons(buttons: number) {
@@ -309,37 +312,11 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
           ) : null}
 
           {session.status === "error" ? (
-            <div
-              className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-6 backdrop-blur-[3px]"
-              data-slot="remote-desktop-error-overlay"
-              role="alert"
-            >
-              <div className="w-full max-w-sm space-y-4 rounded-xl border border-border bg-card p-5 text-center shadow-xl">
-                <div className="mx-auto flex size-10 items-center justify-center rounded-full bg-destructive/10 text-destructive">
-                  <AlertTriangle className="size-5" aria-hidden="true" />
-                </div>
-                <div className="space-y-1">
-                  <p className="text-sm font-semibold text-foreground">远程桌面连接已中断</p>
-                  <p className="text-xs leading-5 text-muted-foreground">
-                    {session.errorMessage ?? "无法继续接收开发机画面，请检查网络或屏幕共享状态"}
-                  </p>
-                </div>
-                <div className="flex items-center justify-center gap-2 pt-1">
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={onRetryConnection}
-                    data-slot="remote-desktop-error-retry"
-                  >
-                    <RefreshCw className="size-3.5" aria-hidden="true" />
-                    重新连接
-                  </Button>
-                  <Button type="button" size="sm" variant="outline" onClick={onDisconnect}>
-                    关闭桌面
-                  </Button>
-                </div>
-              </div>
-            </div>
+            <RemoteDesktopErrorOverlay
+              message={session.errorMessage}
+              onRetry={onRetryConnection}
+              onDisconnect={onDisconnect}
+            />
           ) : null}
         </div>
       </div>

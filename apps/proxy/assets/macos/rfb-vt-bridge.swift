@@ -652,6 +652,58 @@ private struct Rate {
 // start to the left or above the main display and use logical points.
 private struct PixelRect: Equatable {
     let x, y, w, h: Int
+
+    func contains(_ rect: PixelRect) -> Bool {
+        rect.x >= x && rect.y >= y && rect.x+rect.w <= x+w && rect.y+rect.h <= y+h
+    }
+
+    func intersects(_ rect: PixelRect) -> Bool {
+        x < rect.x+rect.w && rect.x < x+w && y < rect.y+rect.h && rect.y < y+h
+    }
+}
+
+// DisplayInfo2 replaces DesktopSize on Apple servers. A well-formed header
+// still announces the framebuffer size when the panel map cannot be trusted.
+private struct DisplayInfo2 {
+    let width, height: Int
+    let pixels: [UInt32: PixelRect]?
+
+    init?(_ data: Data) {
+        guard data.count >= 22, number(data, 2, 2) == 5 else { return nil }
+        let count = number(data, 20, 2)
+        guard data.count == 22 + 56*count else { return nil }
+        width = number(data, 8, 2)
+        height = number(data, 10, 2)
+        guard width >= 2, height >= 2, width*height <= 36_000_000 else { return nil }
+        let full = PixelRect(x: 0, y: 0, w: width, h: height)
+        pixels = Self.rectangles(data, count: count, full: full)
+    }
+
+    private static func rectangles(_ data: Data, count: Int, full: PixelRect) -> [UInt32: PixelRect]? {
+        guard (2...8).contains(count), number(data, 12, 4) == 0xffff_ffff else { return nil }
+        var result = [UInt32: PixelRect]()
+        for i in 0..<count {
+            let base = 22 + 56*i
+            let id = UInt32(number(data, base+16, 4))
+            // +20 is in logical points. +28 is the signed QuickDraw rect
+            // already translated to the combined framebuffer's pixel origin.
+            func edge(_ offset: Int) -> Int {
+                Int(Int16(truncatingIfNeeded: number(data, base+offset, 2)))
+            }
+            let top = edge(28), left = edge(30), bottom = edge(32), right = edge(34)
+            let rect = PixelRect(x: left, y: top, w: right-left, h: bottom-top)
+            guard id != 0, id != UInt32.max, result[id] == nil,
+                  rect.w >= 2, rect.h >= 2, full.contains(rect),
+                  !result.values.contains(where: { $0.intersects(rect) }) else { return nil }
+            result[id] = rect
+        }
+        // Offset monitors can leave holes, but the bounding box must be exact.
+        let rects = result.values
+        guard rects.contains(where: { $0.x == 0 }), rects.contains(where: { $0.y == 0 }),
+              rects.contains(where: { $0.x+$0.w == full.w }),
+              rects.contains(where: { $0.y+$0.h == full.h }) else { return nil }
+        return result
+    }
 }
 
 private struct DisplayLayout: Equatable {
@@ -661,10 +713,31 @@ private struct DisplayLayout: Equatable {
     }
     let full: PixelRect
     let displays: [Display] // primary first
-    private struct Bounds {
+    let multiple: Bool
+    struct Bounds: Equatable {
         let id: UInt32
         let rect: CGRect
-        let primary: Bool
+        let primary, asleep: Bool
+    }
+
+    struct Topology: Equatable {
+        let panels: [Bounds]
+        let multiple: Bool
+
+        init() {
+            panels = panelList(online: false).sorted {
+                if $0.primary != $1.primary { return $0.primary }
+                return ($0.rect.minX, $0.rect.minY, $0.id) < ($1.rect.minX, $1.rect.minY, $1.id)
+            }
+            // Online-only panels can explain gaps, never crops or click targets.
+            multiple = Set(panels.map(\.id)).count > 1 || Set(panelList(online: true).map(\.id)).count > 1
+        }
+
+        var canRequestInfo: Bool {
+            // The agent waits for a sleeping main display and may wake it.
+            guard let main = panels.first, main.primary, !main.asleep else { return false }
+            return panels.contains { !$0.primary && $0.id != main.id }
+        }
     }
 
 #if RFB_SOCKETPAIR_TEST
@@ -672,38 +745,47 @@ private struct DisplayLayout: Equatable {
         struct Panel: Decodable {
             let id: UInt32
             let x, y, w, h: Double
-            let primary, mirrored: Bool?
+            let primary, mirrored, asleep: Bool?
         }
-        let displays: [Panel]
+        let displays, onlineDisplays: [Panel]?
     }
 #endif
 
-    private static func active() -> [Bounds] {
+    private static func panelList(online: Bool) -> [Bounds] {
 #if RFB_SOCKETPAIR_TEST
         guard let path = CommandLine.arguments.dropFirst().first,
               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let fixture = try? JSONDecoder().decode(Fixture.self, from: data) else { return [] }
-        return fixture.displays.filter { $0.mirrored != true }.map {
-            Bounds(id: $0.id, rect: CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h), primary: $0.primary == true)
+        let list = online ? fixture.onlineDisplays : fixture.displays
+        return (list ?? []).filter { $0.mirrored != true }.map {
+            Bounds(id: $0.id, rect: CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h),
+                   primary: $0.primary == true, asleep: $0.asleep == true)
         }
 #else
         // Never publish a truncated list: it would give us the wrong origin.
         var ids = [CGDirectDisplayID](repeating: 0, count: 65)
         var count: UInt32 = 0
-        guard CGGetActiveDisplayList(65, &ids, &count) == .success, count < 65 else { return [] }
+        let result = online ? CGGetOnlineDisplayList(65, &ids, &count) : CGGetActiveDisplayList(65, &ids, &count)
+        guard result == .success, count < 65 else { return [] }
         let main = CGMainDisplayID()
         return ids.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }.map {
-            Bounds(id: $0, rect: CGDisplayBounds($0), primary: $0 == main)
+            Bounds(id: $0, rect: CGDisplayBounds($0), primary: $0 == main,
+                   asleep: !online && $0 == main && CGDisplayIsAsleep($0) != 0)
         }
 #endif
     }
 
-    static func resolve(_ width: Int, _ height: Int) -> DisplayLayout {
+    static func resolve(_ width: Int, _ height: Int, topology: Topology, info: DisplayInfo2?) -> DisplayLayout {
         let full = PixelRect(x: 0, y: 0, w: width, h: height)
-        let single = DisplayLayout(full: full, displays: [])
-        let panels = active()
+        let panels = topology.panels
+        let ids = Set(panels.map(\.id))
+        let single = DisplayLayout(full: full, displays: [], multiple: topology.multiple)
         guard (2...8).contains(panels.count), panels.filter({ $0.primary }).count == 1,
-              Set(panels.map(\.id)).count == panels.count else { return single }
+              ids.count == panels.count else { return single }
+        if let pixels = info?.pixels, Set(pixels.keys) == ids {
+            let displays = panels.map { Display(id: String($0.id), rect: pixels[$0.id]!) }
+            return DisplayLayout(full: full, displays: displays, multiple: true)
+        }
         var union = CGRect.null
         for (index, panel) in panels.enumerated() {
             let r = panel.rect
@@ -721,12 +803,8 @@ private struct DisplayLayout: Equatable {
 
         // Round boundaries, not widths: adjoining screens must share the
         // same pixel boundary even with a fractional scale.
-        let ordered = panels.sorted {
-            if $0.primary != $1.primary { return $0.primary }
-            return ($0.rect.minX, $0.rect.minY, $0.id) < ($1.rect.minX, $1.rect.minY, $1.id)
-        }
         var displays: [Display] = []
-        for panel in ordered {
+        for panel in panels {
             let r = panel.rect
             let x = Int(((r.minX - union.minX) * sx).rounded())
             let y = Int(((r.minY - union.minY) * sy).rounded())
@@ -736,11 +814,29 @@ private struct DisplayLayout: Equatable {
                   right - x >= 2, bottom - y >= 2 else { return single }
             displays.append(Display(id: String(panel.id), rect: PixelRect(x: x, y: y, w: right-x, h: bottom-y)))
         }
-        return DisplayLayout(full: full, displays: displays)
+        return DisplayLayout(full: full, displays: displays, multiple: true)
     }
 
     func viewport(_ id: String) -> PixelRect {
         displays.first { $0.id == id }?.rect ?? full
+    }
+
+    func drainRect(for view: PixelRect, after previous: PixelRect?) -> PixelRect {
+        var target = view
+        var width = 1
+        if view == full && multiple {
+            if let main = displays.first {
+                target = displays.first { $0.rect.x == 0 && $0.rect.y == 0 }?.rect ?? main.rect
+            } else {
+                // (0,0) can be a hole. The server clips this thin row to
+                // the topmost display(s) without guessing a CG transform.
+                width = full.w
+            }
+        }
+        // If another edge interrupted the refresh, a delayed response to
+        // its probe must not release the next drain.
+        let offset = previous.map { max(0, $0.y + 1 - target.y) % target.h } ?? 0
+        return PixelRect(x: target.x, y: target.y + offset, w: width, h: 1)
     }
 
     func describe(_ id: String, in header: inout [String: Any]) {
@@ -758,9 +854,17 @@ private struct DisplayLayout: Equatable {
 private final class Screen {
     private let fd: Int32
     private var width = 0, height = 0
+    private enum DisplayInfoState { case unsupported, available, requested }
+    private var displayInfoState = DisplayInfoState.unsupported
+    private var topology: DisplayLayout.Topology?
     private var layout: DisplayLayout!
     private var selected: String?
-    private var activeID: String { selected ?? layout.displays.first?.id ?? "all" }
+    private var activeID: String {
+        if let selected, selected == "all" || layout.displays.contains(where: { $0.id == selected }) {
+            return selected
+        }
+        return layout.displays.first?.id ?? "all"
+    }
     private var nextLayoutCheck = 0.0
     // Only the RFB reader accesses or replaces the viewport buffer. Other
     // threads retire its epoch, never mutate it under a blocked socket read.
@@ -920,6 +1024,14 @@ private final class Screen {
 #endif
     }
 
+    private func setEncodings(displays: Bool) {
+        // SetEncodings replaces the entire list. Apple requires DisplayInfo
+        // as well as DisplayInfo2 to send the latter instead of DesktopSize.
+        var encodings = [0, -223, -224, 0xc0a1e5ce]
+        if displays { encodings += [0x44d, 0x451] }
+        send([2, 0] + word(encodings.count) + encodings.flatMap(long))
+    }
+
     func authenticate(probe: Bool) {
         guard let version = String(data: receive(12), encoding: .ascii),
               ["RFB 003.889\n", "RFB 003.008\n"].contains(version) else { fail("unsupported_server") }
@@ -953,9 +1065,10 @@ private final class Screen {
         let payload = receive(uint(4))
         let hasAppleCommands = appleRFB && payload.count >= 22 && payload[0] == 0 && payload[1] == 0
         supportsAppleScroll = hasAppleCommands && (payload[8] & 0x01) != 0
+        if hasAppleCommands && (payload[7] & 0x04) != 0 { displayInfoState = .available }
         resize(w, h)
         send([0,0,0,0,32,24,0,1,0,255,0,255,0,255,16,8,0,0,0,0])
-        send([2,0,0,4] + long(0) + long(-223) + long(-224) + long(0xc0a1e5ce))
+        setEncodings(displays: false)
         if hasAppleCommands && (payload[7] & 0x40) != 0 {
             // Make screensharingd recheck capture after SetEncodings. The -1 interval
             // disables automatic updates so only our viewport requests pull frames.
@@ -975,27 +1088,35 @@ private final class Screen {
         observeConsole()
     }
 
-    private func resize(_ w: Int, _ h: Int) {
+    @discardableResult
+    private func resize(_ w: Int, _ h: Int, info: DisplayInfo2? = nil) -> Bool {
         guard w >= 2, h >= 2, w * h <= 36_000_000 else { fail("protocol") }
-        commandLock.lock()
-        release()
-        width = w
-        height = h
-        refreshLayout()
-        commandLock.unlock()
+        return commandLock.withLock {
+            width = w
+            height = h
+            return refreshLayout(replaceMap: true, info: info)
+        }
     }
 
-    // Called under commandLock. A geometry-only rearrangement can change
-    // the click target without changing the size of the encoded image.
-    private func refreshLayout() {
+    // Keep exact RFB pixels across periodic CG polls only while the same
+    // active topology is present. Never reapply an old map after a hotplug.
+    @discardableResult
+    private func refreshLayout(replaceMap: Bool = false, info: DisplayInfo2? = nil) -> Bool {
         nextLayoutCheck = now() + 0.6
-        let next = DisplayLayout.resolve(width, height)
-        guard layout != next else { return }
-        layout = next
-        if next.displays.isEmpty || (selected != "all" && !next.displays.contains { $0.id == selected }) {
-            selected = nil
+        let current = DisplayLayout.Topology()
+        guard replaceMap || topology != current else { return false }
+        topology = current
+        let next = DisplayLayout.resolve(width, height, topology: current, info: info)
+        // Remember a manual selection during a transient mapping failure,
+        // but forget it on removal even if both snapshots are uncropped.
+        if let id = selected {
+            let present = id == "all" ? current.multiple : current.panels.contains { String($0.id) == id }
+            if !present { selected = nil }
         }
+        guard layout != next else { return false }
+        layout = next
         if ready { changeViewport() }
+        return true
     }
 
     private func changeViewport() {
@@ -1385,14 +1506,83 @@ private final class Screen {
         }
     }
 
-    // At most one normal request can be outstanding. Some servers retain
-    // incremental requests indefinitely on a static screen. A one-pixel
-    // non-incremental refresh wakes that request without injecting input.
-    // Neither a stale response nor the wake-up rectangle may prime the encoder.
+    // screensharingd can send one FramebufferUpdate per intersecting display.
+    // Only a multi-display full desktop can span messages. A single screen
+    // (including a crop) must still be complete in one update.
+    private struct FirstFrame {
+        let view: PixelRect
+        let multipart: Bool
+        let panels: [DisplayLayout.Display]
+        private var pixels = IndexSet()
+        private var columns = IndexSet()
+        private var rows = IndexSet()
+
+        init(_ view: PixelRect, layout: DisplayLayout) {
+            self.view = view
+            multipart = view == layout.full && layout.multiple
+            panels = layout.displays
+        }
+
+        mutating func add(_ x: Int, _ y: Int, _ w: Int, _ h: Int) {
+            if multipart && panels.isEmpty {
+                // No reliable CG-to-RFB transform. Require the union of both
+                // axis projections, including all intermediate columns/rows.
+                columns.insert(integersIn: x..<(x+w))
+                rows.insert(integersIn: y..<(y+h))
+            } else if w == view.w {
+                pixels.insert(integersIn: y*view.w..<(y+h)*view.w)
+            } else {
+                for row in y..<(y+h) {
+                    let start = row*view.w + x
+                    pixels.insert(integersIn: start..<(start+w))
+                }
+            }
+        }
+
+        var complete: Bool {
+            if pixels.count == view.w*view.h { return true }
+            guard multipart else { return false }
+            if panels.isEmpty { return columns.count == view.w && rows.count == view.h }
+            return panels.allSatisfy { panel in
+                let r = panel.rect
+                return (r.y..<(r.y+r.h)).allSatisfy { row in
+                    let start = row*view.w + r.x
+                    return pixels.contains(integersIn: start..<(start+r.w))
+                }
+            }
+        }
+
+        mutating func resetPixels() { pixels.removeAll() }
+    }
+
+    // A stale full request can be just as silent as a static incremental.
+    // Keep ownership of its replies until the old view or our wake comes
+    // back. Never count an individual stale display as the entire response.
     private struct Request {
-        let epoch: Int
-        let full: Bool
-        var draining = false
+        var epoch: Int?
+        let view: PixelRect
+        let framebuffer: PixelRect
+        var first: FirstFrame?
+        var answered = false
+        var drain: PixelRect?
+        var retryAt = 0.0
+
+        mutating func retire() {
+            epoch = nil
+            first = nil
+            answered = false
+            drain = nil
+            retryAt = 0
+        }
+
+        func finishesDrain(_ rect: PixelRect) -> Bool {
+            guard let drain else { return false }
+            return drain.contains(rect) || rect.contains(view)
+        }
+    }
+
+    private enum Update {
+        case resized, waiting, drained, received(dirty: Bool)
     }
 
     private func clearSurface() {
@@ -1403,7 +1593,7 @@ private final class Screen {
         checked(CVPixelBufferUnlockBaseAddress(surface, []))
     }
 
-    private func discardPixels(_ bytes: Int) {
+    private func discardBytes(_ bytes: Int) {
         var left = bytes
         var scratch = Data(count: min(bytes, 64 * 1024))
         scratch.withUnsafeMutableBytes { raw in
@@ -1415,33 +1605,84 @@ private final class Screen {
         }
     }
 
-    private func readUpdate(full: Bool, view: PixelRect?) -> (dirty: Bool, resized: Bool, complete: Bool) {
+    private func readDisplayInfo(_ encoding: Int32, w: Int, h: Int) -> Bool {
+        if encoding == 0x44d {
+            // The original DisplayInfo has no length prefix. Only the outer
+            // rectangle can report a scaled size; these are not pixel maps.
+            let header = receive(10)
+            discardBytes(28 * number(header, 8, 2))
+            guard displayInfoState == .requested, w >= 2, h >= 2, w*h <= 36_000_000,
+                  w != width || h != height else { return false }
+            return resize(w, h)
+        }
+        // The big-endian length excludes its own two bytes. Consume exactly
+        // that many even for an unknown version or an inconsistent count.
+        var data = receive(2)
+        let length = number(data, 0, 2)
+        data.append(receive(length))
+        guard displayInfoState == .requested else { return false }
+        let info = DisplayInfo2(data)
+        return resize(info?.width ?? width, info?.height ?? height, info: info)
+    }
+
+    private func readUpdate(_ request: inout Request?, epoch: Int, stopped: Bool, wake: PixelRect?) -> Update {
         _ = uint(1)
-        var dirty = false
-        // A single FramebufferUpdate may contain overlapping or tiled raw
-        // rectangles. Area sums alone cannot prove that every pixel is new.
-        var coverage = IndexSet()
+        let previous = PixelRect(x: 0, y: 0, w: width, h: height)
+        var view = !stopped && request?.epoch == epoch ? request?.view : nil
+        var dirty = false, drained = false
+        var resized = false, metadata = false, hasRaw = false
         for _ in 0..<uint(2) {
             let header = receive(12)
             let x = number(header,0,2), y = number(header,2,2)
             let w = number(header,4,2), h = number(header,6,2)
             let encoding = Int32(truncatingIfNeeded: number(header,8,4))
             if encoding == -224 { break }
-            if encoding == -223 { resize(w,h); return (false, true, false) }
-            guard encoding == 0, x+w <= width, y+h <= height else { fail("protocol") }
+            if encoding == -223 {
+                resize(w, h)
+                resized = true
+                view = nil
+                continue
+            }
+            if encoding == 0x451 || encoding == 0x44d {
+                metadata = true
+                if readDisplayInfo(encoding, w: w, h: h) {
+                    // An unsolicited layout change does not answer a pending
+                    // pixel request. Drain that request under its old identity.
+                    request?.retire()
+                    resized = true
+                    view = nil
+                }
+                continue
+            }
+            let raw = PixelRect(x: x, y: y, w: w, h: h)
+            // Late overscan inside the old framebuffer can only be discarded.
+            let retired = (view == nil && request?.framebuffer.contains(raw) == true) ||
+                          (resized && previous.contains(raw))
+            guard encoding == 0, retired || (x+w <= width && y+h <= height) else { fail("protocol") }
             if w == 0 || h == 0 { continue }
-            guard let view, let surface else { discardPixels(w*h*4); continue }
+            hasRaw = true
+            guard let view, let surface else {
+                if request?.finishesDrain(raw) == true { drained = true }
+                discardBytes(w*h*4)
+                continue
+            }
+            // A delayed wake (including another clipped segment of a row)
+            // must neither contribute coverage nor write into a black gap.
+            if let wake, wake.contains(raw) || (w == 1 && h == 1) {
+                discardBytes(w*h*4)
+                continue
+            }
             let left = max(x, view.x), top = max(y, view.y)
             let columns = min(x+w, view.x+view.w) - left
             let rows = min(y+h, view.y+view.h) - top
-            guard columns > 0, rows > 0 else { discardPixels(w*h*4); continue }
+            guard columns > 0, rows > 0 else { discardBytes(w*h*4); continue }
             let dx = left - view.x, dy = top - view.y
             checked(CVPixelBufferLockBaseAddress(surface, []))
             let stride = CVPixelBufferGetBytesPerRow(surface)
             let base = CVPixelBufferGetBaseAddress(surface)!.advanced(by: dy*stride + dx*4)
             // Most replies are entirely inside the requested viewport. Read
             // directly into its buffer, clipping unsolicited overscan by row.
-            if y < top { discardPixels((top-y)*w*4) }
+            if y < top { discardBytes((top-y)*w*4) }
             if columns == w {
                 if w*4 == stride { readExact(fd, base, stride*rows) }
                 else { for row in 0..<rows { readExact(fd, base.advanced(by: row*stride), w*4) } }
@@ -1455,25 +1696,27 @@ private final class Screen {
                 }
             }
             checked(CVPixelBufferUnlockBaseAddress(surface, []))
-            if top+rows < y+h { discardPixels((y+h-top-rows)*w*4) }
-            if full {
-                if columns == view.w { coverage.insert(integersIn: dy*view.w..<(dy+rows)*view.w) }
-                else {
-                    for row in dy..<(dy+rows) {
-                        let start = row*view.w + dx
-                        coverage.insert(integersIn: start..<(start+columns))
-                    }
-                }
-            }
+            if top+rows < y+h { discardBytes((y+h-top-rows)*w*4) }
+            request?.first?.add(dx, dy, columns, rows)
             dirty = true
         }
-        guard let view else { return (false, false, false) }
-        return (dirty, false, coverage.count == view.w*view.h)
+        if resized { return .resized }
+        if metadata && !hasRaw { return .waiting }
+        guard view != nil else { return drained ? .drained : .waiting }
+        if request?.first?.complete == false {
+            if request?.first?.multipart == false {
+                request?.first?.resetPixels()
+                clearSurface()
+            }
+            return .waiting
+        }
+        return .received(dirty: dirty)
     }
 
     func run() -> Never {
         var encoder: Encoder?
         var pending: Request?
+        var lastProbe: PixelRect?
         var epoch = 0, inputRevision = 0
         var dirty = false, force = false, hasSurface = false
         var nextFrame = 0.0
@@ -1482,9 +1725,16 @@ private final class Screen {
         while true {
             let time = now()
             commandLock.lock()
+            if displayInfoState == .available && topology?.canRequestInfo == true {
+                // Subscribe once, without changing the server's selected display
+                // or blocking capture on a metadata reply.
+                displayInfoState = .requested
+                setEncodings(displays: true)
+            }
             let stopped = paused, limit = captureLimit, refresh = reset, generation = captureGeneration
             let current = refreshEpoch, revision = activity, budget = rate
             let view = layout.viewport(activeID)
+            let multipart = view == layout.full && layout.multiple
             let wake = !stopped && needsWake
             if wake { needsWake = false }
             reset = false
@@ -1494,6 +1744,8 @@ private final class Screen {
 
             if epoch != current {
                 epoch = current
+                // Preserve only the old request's identity for draining.
+                pending?.retire()
                 encoder = nil
                 hasSurface = false
                 dirty = false
@@ -1526,7 +1778,7 @@ private final class Screen {
                 let enc = encoder!
                 if refresh { force = true }
                 enc.tune(budget.bitrate)
-                if pending == nil && (!hasSurface || time >= nextFrame) {
+                if (pending == nil || pending?.answered == true) && (!hasSurface || time >= nextFrame) {
                     commandLock.withLock {
                         guard !paused && refreshEpoch == current else { return }
                         if !hasSurface {
@@ -1536,13 +1788,19 @@ private final class Screen {
                         }
                         let origin = word(view.x) + word(view.y)
                         send([3, hasSurface ? 1 : 0] + origin + word(view.w) + word(view.h))
-                        pending = Request(epoch: current, full: !hasSurface)
+                        pending = Request(epoch: current, view: view, framebuffer: layout.full,
+                                          first: hasSurface ? nil : FirstFrame(view, layout: layout))
                     }
-                } else if let old = pending, old.epoch != current, !old.full && !old.draining {
+                } else if let old = pending, old.epoch != current, time >= old.retryAt {
                     commandLock.withLock {
                         guard !paused && refreshEpoch == current else { return }
-                        send([3,0] + word(view.x) + word(view.y) + [0,1,0,1])
-                        pending?.draining = true
+                        let probe = old.drain ?? layout.drainRect(for: view, after: lastProbe)
+                        send([3,0] + word(probe.x) + word(probe.y) + word(probe.w) + word(probe.h))
+                        pending?.drain = probe
+                        lastProbe = probe
+                        // Coalescing may swallow a probe. Retry only within
+                        // the original fullDeadline; never extend it.
+                        pending?.retryAt = time + 0.5
                     }
                 }
                 // Check the console after the read and again after VT returns.
@@ -1571,12 +1829,17 @@ private final class Screen {
                         if CommandLine.arguments.contains("--trace-viewport") {
                             checked(CVPixelBufferLockBaseAddress(surface, .readOnly))
                             let base = CVPixelBufferGetBaseAddress(surface)!.assumingMemoryBound(to: UInt8.self)
-                            let last = (view.h - 1) * CVPixelBufferGetBytesPerRow(surface) + (view.w - 1) * 4
-                            emit(["type": "fixturePixels", "first": Int(base[0]), "last": Int(base[last])])
+                            let stride = CVPixelBufferGetBytesPerRow(surface)
+                            let last = (view.h - 1) * stride + (view.w - 1) * 4
+                            emit(["type": "fixturePixels", "first": Int(base[0]),
+                                  "left": Int(base[(view.h / 2) * stride]), "last": Int(base[last])])
                             checked(CVPixelBufferUnlockBaseAddress(surface, .readOnly))
                         }
 #endif
                         let result = enc.encode(surface, force: force)
+                        // A blocked or dropped first IDR still needs the wake
+                        // filter, even after the full surface was assembled.
+                        if result == .emitted { lastProbe = nil }
                         if refine { enc.tune(budget.bitrate) }
                         // Normal rate-control drops retain a dirty final frame.
                         // Optional refinements never demand an IDR or retry forever.
@@ -1588,41 +1851,50 @@ private final class Screen {
                 }
             }
             var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let delay = stopped ? 60 : pending != nil ? 16 : max(1, min(16, Int((nextFrame - now())*1000)))
+            let awaitingUpdate = pending?.answered == false
+            let delay = stopped ? 60 : awaitingUpdate ? 16 : max(1, min(16, Int((nextFrame - now())*1000)))
             let result = poll(&p, 1, Int32(delay))
             if result == 0 || (result < 0 && errno == EINTR) { continue }
             guard result > 0 && p.revents & Int16(POLLIN) != 0 else { fail("disconnected") }
             switch uint(1) {
             case 0:
-                let request = pending
-                let update = readUpdate(full: request?.full == true,
-                                        view: !stopped && request?.epoch == current ? view : nil)
-                let fresh = commandLock.withLock { () -> Bool in
-                    checkConsole()
-                    if update.resized && !paused && fullDeadline == nil { fullDeadline = now() + Self.fullFrameTimeout }
-                    guard let request, !paused && request.epoch == refreshEpoch else { return false }
-                    if request.full && update.complete { fullDeadline = nil }
-                    return true
-                }
-                if update.resized {
+                switch readUpdate(&pending, epoch: current, stopped: stopped, wake: lastProbe) {
+                case .resized:
+                    commandLock.withLock {
+                        checkConsole()
+                        if !paused && fullDeadline == nil { fullDeadline = now() + Self.fullFrameTimeout }
+                    }
                     surface = nil
                     encoder = nil
-                    pending = nil
+                    if multipart || pending?.epoch == nil {
+                        pending?.retire()
+                    } else {
+                        pending = nil
+                    }
                     hasSurface = false
                     dirty = false
                     remaining = 0
-                } else if fresh && request?.full == true && !update.complete {
-                    // A coalesced drain can also produce a separate tiny update.
-                    // Retain the outstanding full request; never stitch partial
-                    // replies into a "new" framebuffer. The monitor bounds this wait.
-                    clearSurface()
-                } else {
+                case .waiting:
+                    commandLock.withLock { checkConsole() }
+                case .drained:
                     pending = nil
-                    if !fresh {
-                        clearSurface()
-                        continue
+                case .received(let changed):
+                    let fresh = commandLock.withLock { () -> Bool in
+                        checkConsole()
+                        guard let pending, !paused && pending.epoch == refreshEpoch else { return false }
+                        if pending.first != nil { fullDeadline = nil }
+                        return true
                     }
-                    if update.dirty {
+                    guard fresh else { continue }
+                    // The next display's incremental can arrive before the
+                    // frame clock allows another pull. Keep its epoch guard.
+                    if multipart {
+                        pending?.first = nil
+                        pending?.answered = true
+                    } else {
+                        pending = nil
+                    }
+                    if changed {
                         dirty = true
                         hasSurface = true
                         remaining = 2

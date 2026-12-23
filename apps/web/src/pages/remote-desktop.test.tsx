@@ -598,7 +598,7 @@ describe("remote desktop page", () => {
       if (flags.mobile) {
         fireEvent.click(slot("mobile-more-trigger"));
         const choices = within(slot("mobile-displays")).getAllByRole("button");
-        expect(choices.map((b) => b.textContent)).toEqual(["显示器 1", "显示器 2", "全部屏幕"]);
+        expect(choices.map((b) => b.textContent)).toEqual(["显示器 1", "显示器 2"]);
         expect(choices[0]).toHaveAttribute("aria-pressed", "true");
         fireEvent.click(choices[1]);
       } else {
@@ -606,10 +606,10 @@ describe("remote desktop page", () => {
         expect(slot("display-select")).toHaveTextContent("显示器 1");
         fireEvent.click(slot("display-select"));
         const options = await screen.findAllByRole("option");
-        expect(options.map((o) => o.textContent)).toEqual(["显示器 1", "显示器 2", "全部屏幕"]);
-        fireEvent.click(options[surface === "fullscreen" ? 2 : 1]);
+        expect(options.map((o) => o.textContent)).toEqual(["显示器 1", "显示器 2"]);
+        fireEvent.click(options[1]);
       }
-      const displayId = surface === "fullscreen" ? "all" : "7";
+      const displayId = "7";
       expect(commands).toContainEqual({
         kind: "select_display",
         leaseId: "one",
@@ -649,9 +649,7 @@ describe("remote desktop page", () => {
       expect(session().sourceResolution?.width).not.toBe(1920);
       act(() => paint());
       if (!flags.mobile) {
-        expect(slot("display-select")).toHaveTextContent(
-          displayId === "all" ? "全部屏幕" : "显示器 2",
-        );
+        expect(slot("display-select")).toHaveTextContent("显示器 2");
         emit({ kind: "control", controller: false, grantEpoch: 2 });
         expect(slot("display-select")).toBeDisabled();
       }
