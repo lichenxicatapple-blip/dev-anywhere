@@ -897,7 +897,7 @@ private final class Screen {
     // threads retire its epoch, never mutate it under a blocked socket read.
     private var surface: CVPixelBuffer!
     private var captureLimit = CaptureLimit.smooth
-    private var paused = true, reset = false, needsWake = false
+    private var paused = true, reset = false, needsWake = false, needsDrain = false
     private var captureGeneration = 0
     private var rate = Rate([:], limit: .smooth)
     private var activity = 0
@@ -998,6 +998,7 @@ private final class Screen {
         locked = current.locked
         if ready {
             edge += 1
+            needsDrain = true
             suspend()
             emit(["type": "lock", "locked": locked, "edge": edge])
         }
@@ -1591,13 +1592,15 @@ private final class Screen {
         let framebuffer: PixelRect
         var first: FirstFrame?
         var answered = false
+        var mustDrain = false
         var drain: DrainProbe?
         var retryAt = 0.0
 
-        mutating func retire() {
+        mutating func retire(mustDrain: Bool = false) {
             epoch = nil
             first = nil
             answered = false
+            if mustDrain { self.mustDrain = true }
             drain = nil
             retryAt = 0
         }
@@ -1767,6 +1770,8 @@ private final class Screen {
             let multipart = view == layout.full && layout.multiple
             let wake = !stopped && needsWake
             if wake { needsWake = false }
+            let lockDrain = needsDrain
+            if lockDrain { needsDrain = false }
             reset = false
             if let paste = pendingPaste, time >= paste.deadline { cancelPaste(.deadline) }
             commandLock.unlock()
@@ -1775,13 +1780,15 @@ private final class Screen {
             if epoch != current {
                 epoch = current
                 // Preserve only the old request's identity for draining.
-                pending?.retire()
+                pending?.retire(mustDrain: lockDrain)
                 encoder = nil
                 hasSurface = false
                 dirty = false
                 force = false
                 remaining = 0
                 surface = nil
+            } else if lockDrain {
+                pending?.mustDrain = true
             }
             if inputRevision != revision || refresh {
                 inputRevision = revision
@@ -1808,7 +1815,14 @@ private final class Screen {
                 let enc = encoder!
                 if refresh { force = true }
                 enc.tune(budget.bitrate)
-                if (pending == nil || pending?.answered == true) && (!hasSurface || time >= nextFrame) {
+                // Disjoint display switches on the same unlocked framebuffer
+                // cannot complete the target screen's FirstFrame with old
+                // display pixels; skip the 1x1 probe and pull directly.
+                let canPullDirect = pending == nil || pending?.answered == true || (
+                    pending!.epoch != current && !pending!.mustDrain &&
+                    pending!.framebuffer == layout.full && !pending!.view.intersects(view)
+                )
+                if canPullDirect && (!hasSurface || time >= nextFrame) {
                     commandLock.withLock {
                         guard !paused && refreshEpoch == current else { return }
                         if !hasSurface {

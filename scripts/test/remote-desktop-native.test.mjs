@@ -855,12 +855,12 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert((await record("ack")).header.ok);
     capture(1);
     await record("size");
-    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
-    socket.write(Buffer.concat([rect(1280, 480), both]));
+    // Disjoint single-display switches pull the target screen directly without a drain probe.
     assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
     pointer(0, 1, 1);
     assert.equal((await record("ack")).header.reason, "edge");
-    socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
+    // A late rectangle from the old screen is outside the new viewport and keeps input blocked.
+    socket.write(rawUpdate([640, 0, 640, 480, 82]));
     pointer(1, 1, 1);
     assert.equal((await record("ack")).header.reason, "deadline");
     socket.write(Buffer.concat([rect(1280, 480), both]));
@@ -916,8 +916,6 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert((await ctx.record("ack")).header.ok);
     command({ type: "capture", edge: 1, generation: 2, maxHeight: 1080 });
     await ctx.record("size");
-    await read(10);
-    socket.write(Buffer.concat([rect(1, 1), Buffer.alloc(4)]));
     assert.deepEqual(await read(10), updateRequest(0, 0, 320, 240));
     socket.write(Buffer.concat([rect(320, 480), Buffer.alloc(320 * 480 * 4, 96)]));
     await ctx.record("configuration");
@@ -1073,29 +1071,46 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.equal((await record("displays")).header.activeDisplayId, "1");
     assert((await record("ack")).header.ok);
     await capture(2, 2624, 1696);
-    assert.deepEqual(await read(10), updateRequest(0, 325, 1, 1));
-    // When clipping top from 323 up to display.top 325, screensharingd adds
-    // that 2px delta to bottom too (325..330, height 5). Height 6 is still too tall.
-    socket.write(rawUpdate([0, 325, 3, 6, 87]));
-    await expectWaiting({ ...ctx, ...io }, 2);
-    socket.write(rawUpdate([0, 325, 3, 5, 88]));
+    // Disjoint switch pulls the target screen immediately with no 1x1 probe.
     assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696));
-    // The two-pixel overscan on the right can arrive as its own update.
+    // Stale old-display updates and two-pixel neighbor overscan do not complete Display 1.
     const neighbor = rawUpdate([2624, 323, 2, 1700, 99]);
-    socket.write(neighbor);
+    socket.write(together(rawUpdate([2624, 0, 3840, 2160, 25]), neighbor));
     await expectWaiting({ ...ctx, ...io }, 2);
-    socket.write(
-      together(info, rawUpdate([0, 325, 2624, 1696, 52]), neighbor, rawUpdate([0, 325, 3, 5, 89])),
-    );
+    socket.write(together(info, rawUpdate([0, 325, 2624, 1696, 52]), neighbor));
     await expectSurface(record, 2, [52, 52, 52]);
     assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696, true));
     await input(2, click, wirePointers(0, 325, [1]));
     await input(2, scroll, wheel(2623, 2020));
 
+    // Pause/resume on the same offset screen still drains; when clipping top from 323
+    // up to display.top 325, screensharingd shifts bottom down by +2 (325..330, height 5).
+    command({ type: "pause" });
+    command({ type: "capture", edge: 2, generation: 20, maxHeight: 1440 });
+    assert.deepEqual([(await record("size")).header.sourceWidth, 1696], [2624, 1696]);
+    assert.deepEqual(await read(10), updateRequest(0, 325, 1, 1));
+    socket.write(rawUpdate([0, 325, 3, 6, 87]));
+    await expectWaiting({ ...ctx, ...io }, 2);
+    socket.write(rawUpdate([0, 325, 3, 5, 88]));
+    assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696));
+    socket.write(together(rawUpdate([0, 325, 2624, 1696, 54]), rawUpdate([0, 325, 3, 5, 89])));
+    await expectSurface(record, 20, [54, 54, 54]);
+    assert.deepEqual(await read(10), updateRequest(0, 325, 2624, 1696, true));
+
+    // Disjoint switch back to Display 5 also skips the probe.
     command({ type: "select_display", edge: 2, displayId: "5", serial: 12 });
     assert.equal((await record("displays")).header.activeDisplayId, "5");
     assert((await record("ack")).header.ok);
     await capture(3, 3840, 2160);
+    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160));
+    socket.write(rawUpdate([2624, 0, 3840, 2160, 72]));
+    await expectSurface(record, 3, [72, 72, 72]);
+    assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160, true));
+
+    // Pause/resume on Display 5 (x=2624) exercises Apple's right += x probe expansion.
+    command({ type: "pause" });
+    command({ type: "capture", edge: 3, generation: 30, maxHeight: 1440 });
+    assert.equal((await record("size")).header.sourceWidth, 3840);
     assert.deepEqual(await read(10), updateRequest(2624, 0, 1, 1));
     // No intersection, too tall, or one pixel too far right: none is a wake.
     socket.write(rawUpdate([2625, 0, 2, 3, 90], [2624, 0, 2627, 4, 91], [2624, 0, 2628, 3, 92]));
@@ -1103,8 +1118,8 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     // screensharingd adds x again to the right edge, then pads and clips.
     socket.write(rawUpdate([2624, 0, 2627, 3, 93]));
     assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160));
-    socket.write(rawUpdate([2624, 0, 3840, 2160, 72], [2624, 0, 2627, 3, 94]));
-    await expectSurface(record, 3, [72, 72, 72]);
+    socket.write(rawUpdate([2624, 0, 3840, 2160, 74], [2624, 0, 2627, 3, 94]));
+    await expectSurface(record, 30, [74, 74, 74]);
     assert.deepEqual(await read(10), updateRequest(2624, 0, 3840, 2160, true));
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
@@ -1137,8 +1152,6 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert((await record("ack")).header.ok);
     command({ type: "capture", edge: 2, generation: 2, maxHeight: 1080 });
     await record("size");
-    assert.deepEqual(await read(10), updateRequest(0, 0, 1, 1));
-    socket.write(rawUpdate([0, 0, 1, 1, 11]));
     assert.deepEqual(await read(10), updateRequest(0, 0, 320, 240));
     socket.write(rawUpdate([0, 0, 320, 120, 29]));
     socket.write(rawUpdate([0, 120, 320, 120, 43]));
@@ -1153,8 +1166,6 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     assert.deepEqual([next.edge, next.activeDisplayId], [3, "7"]);
     command({ type: "capture", edge: 3, generation: 3, maxHeight: 1080 });
     await record("size");
-    assert.deepEqual(await read(10), updateRequest(320, 8, 1, 1));
-    socket.write(rawUpdate([320, 6, 320, 5, 11]));
     assert.deepEqual(await read(10), updateRequest(320, 0, 320, 240));
     socket.write(rawUpdate([320, 0, 320, 240, 53]));
     await expectSurface(record, 3, [53, 53, 53]);
