@@ -39,14 +39,17 @@ const compilerFlags = [
   "/reference:System.Drawing.dll",
 ];
 const systemRoot = process.env.SystemRoot || "C:\\Windows";
+const systemDrive = process.env.SystemDrive || "C:";
 const programData = process.env.ProgramData || "C:\\ProgramData";
 const powershellExe = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 const icaclsExe = join(systemRoot, "System32", "icacls.exe");
 const toolEnv = {
+  SystemDrive: systemDrive,
   SystemRoot: systemRoot,
   WINDIR: systemRoot,
   ProgramData: programData,
-  PATH: join(systemRoot, "System32"),
+  ComSpec: join(systemRoot, "System32", "cmd.exe"),
+  PATH: `${join(systemRoot, "System32")};${join(systemRoot, "System32", "WindowsPowerShell", "v1.0")}`,
   TEMP: process.env.TEMP,
   TMP: process.env.TMP,
 };
@@ -160,36 +163,46 @@ type ProcessContext = {
 };
 
 // A per-user cache must never be executed by an elevated or Session 0
-// proxy. Check the process token before touching the user cache.
+// proxy. Check the process token using pure CLR calls (zero module loading).
 async function processContext(signal: AbortSignal): Promise<ProcessContext> {
   if (process.platform !== "win32" || process.arch !== "x64")
     throw new DesktopError("platform_unsupported");
   const system = join(systemRoot, "System32");
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    "$id=[Security.Principal.WindowsIdentity]::GetCurrent()",
-    "$p=[Security.Principal.WindowsPrincipal]::new($id)",
-    "$s=if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { 'inactive' } elseif ($id.IsSystem -or $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'elevated' } else { 'ready' }",
-    "[pscustomobject]@{ state=$s; sid=if($id.User){$id.User.Value}else{''}; username=$id.Name } | ConvertTo-Json -Compress",
+    "$env:PSModulePath = $PSHOME + '\\Modules'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+    "$id = [Security.Principal.WindowsIdentity]::GetCurrent()",
+    "$p = [Security.Principal.WindowsPrincipal]::new($id)",
+    "$sid = if ($id.User) { $id.User.Value } else { '' }",
+    "$s = if ($id.IsSystem) { 'inactive' } elseif ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'elevated' } elseif ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { 'inactive' } else { 'ready' }",
+    '[Console]::Out.Write($s + "`n" + $sid + "`n" + $id.Name)',
   ].join("; ");
   try {
     const result = await execute(
       powershellExe,
-      ["-NoProfile", "-NonInteractive", "-Command", script],
-      { cwd: system, env: toolEnv, windowsHide: true, timeout: 5000, signal, maxBuffer: 4096 },
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        Buffer.from(script, "utf16le").toString("base64"),
+      ],
+      { cwd: system, env: toolEnv, windowsHide: true, timeout: 20000, signal, maxBuffer: 8192 },
     );
-    const trimmed = result.stdout.trim();
-    if (trimmed === "ready" || trimmed === "inactive" || trimmed === "elevated") {
-      return { state: trimmed, sid: "", username: userInfo().username };
-    }
-    const parsed = JSON.parse(trimmed) as { state?: unknown; sid?: unknown; username?: unknown };
+    const lines = result.stdout.replace(/\r/g, "").trim().split("\n");
     if (
-      (parsed.state === "ready" || parsed.state === "inactive" || parsed.state === "elevated") &&
-      typeof parsed.sid === "string" &&
-      typeof parsed.username === "string" &&
-      parsed.username.length > 0
+      lines.length === 1 &&
+      (lines[0] === "ready" || lines[0] === "inactive" || lines[0] === "elevated")
     ) {
-      return { state: parsed.state, sid: parsed.sid, username: parsed.username };
+      return { state: lines[0], sid: "", username: userInfo().username };
+    }
+    const [state, sid = "", username = ""] = lines;
+    if (
+      (state === "ready" || state === "inactive" || state === "elevated") &&
+      username.length > 0
+    ) {
+      return { state, sid, username };
     }
   } catch {
     /* No way to establish the execution context. */
@@ -491,6 +504,8 @@ export class WindowsDesktopTool {
 
     const innerLines = [
       "$ErrorActionPreference = 'Stop'",
+      "$env:PSModulePath = $PSHOME + '\\Modules'",
+      "$ProgressPreference = 'SilentlyContinue'",
       `$root = ${psSingleQuote(root)}`,
       `$cache = ${psSingleQuote(adminCache)}`,
       `$exe = ${psSingleQuote(targetExe)}`,
@@ -511,6 +526,8 @@ export class WindowsDesktopTool {
     const encodedInner = Buffer.from(innerLines.join("\n"), "utf16le").toString("base64");
     const outerScript = [
       "$ErrorActionPreference = 'Stop'",
+      "$env:PSModulePath = $PSHOME + '\\Modules'",
+      "$ProgressPreference = 'SilentlyContinue'",
       "try {",
       `  $p = Start-Process -FilePath ${psSingleQuote(powershellExe)} -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand',${psSingleQuote(encodedInner)}) -Verb RunAs -Wait -PassThru -ErrorAction Stop`,
       "  exit $p.ExitCode",

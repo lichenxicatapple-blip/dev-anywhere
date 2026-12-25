@@ -325,6 +325,10 @@ namespace DevAnywhere.Desktop {
             public IntPtr hIcon, hProcess;
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateNamedPipeW(string name, uint openMode, uint pipeMode, uint maxInstances,
+            uint outBufferSize, uint inBufferSize, uint defaultTimeout, ref SecurityAttrs securityAttributes);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool CancelIoEx(SafePipeHandle handle, IntPtr overlapped);
         [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GetCurrentProcess();
@@ -360,10 +364,12 @@ namespace DevAnywhere.Desktop {
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool ShellExecuteExW(ref ShellExecuteInfo info);
 
+        const int PipePoolSize = 4;
         readonly string directory;
         readonly ServiceBinding binding;
         readonly SecurityIdentifier ownerSid;
         readonly JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = 65536, RecursionLimit = 6 };
+        readonly List<NamedPipeServerStream> serverPipes = new List<NamedPipeServerStream>();
         readonly object authLock = new object();
         volatile bool stopping;
         int accessFailures, systemFailures;
@@ -384,14 +390,30 @@ namespace DevAnywhere.Desktop {
         }
 
         protected override void OnStart(string[] args) {
-            for (int i = 0; i < 2; ++i) {
-                var listener = new Thread(AcceptLoop) { IsBackground = true };
+            try {
+                for (int i = 0; i < PipePoolSize; ++i)
+                    serverPipes.Add(CreateServerPipe(i == 0));
+            } catch {
+                foreach (var p in serverPipes) { try { p.Dispose(); } catch {} }
+                serverPipes.Clear();
+                throw;
+            }
+            foreach (var serverPipe in serverPipes) {
+                NamedPipeServerStream localPipe = serverPipe;
+                var listener = new Thread(delegate() { AcceptLoop(localPipe); }) { IsBackground = true };
                 listener.Start();
             }
         }
 
-        protected override void OnStop() { stopping = true; }
-        protected override void OnShutdown() { stopping = true; }
+        void SignalStop() {
+            stopping = true;
+            foreach (var p in serverPipes) {
+                try { CancelIoEx(p.SafePipeHandle, IntPtr.Zero); } catch {}
+            }
+        }
+
+        protected override void OnStop() { SignalStop(); }
+        protected override void OnShutdown() { SignalStop(); }
 
         internal void StartConsoleTest() { OnStart(new string[0]); }
 
@@ -404,11 +426,39 @@ namespace DevAnywhere.Desktop {
                 PipeAccessRights.FullControl, AccessControlType.Allow));
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Allow));
-            // Do not grant CreateNewInstance, ChangePermissions or TakeOwnership to unelevated clients.
-            const PipeAccessRights clientRights = PipeAccessRights.ReadData | PipeAccessRights.WriteData |
-                PipeAccessRights.ReadAttributes | PipeAccessRights.Synchronize;
+            // Node.js / libuv connects to Windows named pipes via CreateFileW(GENERIC_READ | GENERIC_WRITE),
+            // which requires FILE_GENERIC_READ | FILE_GENERIC_WRITE (0x0012019F) without WRITE_DAC/WRITE_OWNER/DELETE.
+            // All PipePoolSize instances are created upfront (instance 0 with FILE_FLAG_FIRST_PIPE_INSTANCE) and
+            // kept open across sessions via DisconnectNamedPipe, so no other process can ever create an instance.
+            const PipeAccessRights clientRights = (PipeAccessRights)0x0012019F;
             security.AddAccessRule(new PipeAccessRule(ownerSid, clientRights, AccessControlType.Allow));
             return security;
+        }
+
+        unsafe NamedPipeServerStream CreateServerPipe(bool first) {
+            PipeSecurity security = CreatePipeAcl();
+            byte[] sd = security.GetSecurityDescriptorBinaryForm();
+            fixed (byte* pSd = sd) {
+                var sa = new SecurityAttrs {
+                    nLength = Marshal.SizeOf(typeof(SecurityAttrs)),
+                    lpSecurityDescriptor = (IntPtr)pSd,
+                    bInheritHandle = false
+                };
+                // PIPE_ACCESS_DUPLEX (0x3) | FILE_FLAG_OVERLAPPED (0x40000000) | optional FILE_FLAG_FIRST_PIPE_INSTANCE (0x80000)
+                uint openMode = 0x40000003u | (first ? 0x00080000u : 0u);
+                // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS (0x8)
+                IntPtr raw = CreateNamedPipeW(@"\\.\pipe\" + binding.pipeName, openMode, 0x00000008u,
+                    PipePoolSize, 65536, 65536, 0, ref sa);
+                if (raw == IntPtr.Zero || raw == new IntPtr(-1))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                var handle = new SafePipeHandle(raw, true);
+                try {
+                    return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
+                } catch {
+                    handle.Dispose();
+                    throw;
+                }
+            }
         }
 
         bool VerifyClientProcess(NamedPipeServerStream pipe) {
@@ -543,86 +593,106 @@ namespace DevAnywhere.Desktop {
             return unlocked ? "ready" : "locked";
         }
 
-        void AcceptLoop() {
-            while (!stopping) {
-                NamedPipeServerStream pipe = null;
-                try {
-                    pipe = new NamedPipeServerStream(binding.pipeName, PipeDirection.InOut, 4,
-                        PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 65536, CreatePipeAcl());
-                    IAsyncResult ar = pipe.BeginWaitForConnection(null, null);
-                    while (!stopping && !ar.AsyncWaitHandle.WaitOne(250)) {}
-                    if (stopping) { pipe.Dispose(); return; }
-                    pipe.EndWaitForConnection(ar);
-                    NamedPipeServerStream accepted = pipe;
-                    pipe = null;
-                    ThreadPool.QueueUserWorkItem(delegate { HandleClient(accepted); });
-                } catch {
-                    if (pipe != null) { try { pipe.Dispose(); } catch {} }
-                    if (!stopping) Thread.Sleep(150);
+        void AcceptLoop(NamedPipeServerStream pipe) {
+            try {
+                while (!stopping) {
+                    bool connected = false;
+                    try {
+                        IAsyncResult ar = pipe.BeginWaitForConnection(null, null);
+                        while (!stopping && !ar.AsyncWaitHandle.WaitOne(250)) {}
+                        if (stopping) {
+                            try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch {}
+                            break;
+                        }
+                        pipe.EndWaitForConnection(ar);
+                        connected = true;
+                    } catch {
+                        if (stopping) break;
+                        try { pipe.Disconnect(); } catch {}
+                        Thread.Sleep(50);
+                        continue;
+                    }
+                    if (connected) {
+                        HandleClient(pipe);
+                        try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch {}
+                        try { pipe.Disconnect(); } catch {}
+                    }
                 }
+            } finally {
+                try { pipe.Dispose(); } catch {}
+            }
+        }
+
+        static void WaitClientCloseBounded(NamedPipeServerStream pipe) {
+            using (var timer = new Timer(delegate {
+                try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch {}
+            }, null, 1000, Timeout.Infinite)) {
+                try { while (pipe.ReadByte() >= 0) {} } catch {}
             }
         }
 
         void HandleClient(NamedPipeServerStream pipe) {
-            using (pipe) {
-                try {
-                    if (!VerifyClientProcess(pipe)) return;
-                    string line = ReadLineBounded(pipe, 8192);
-                    if (String.IsNullOrEmpty(line)) return;
-                    var cmd = serializer.Deserialize<Command>(line);
-                    if (cmd == null) return;
-                    AccessPolicy policy = ReadPolicy();
-                    if (cmd.type == "probe") {
-                        uint ignored;
-                        string state = ConsoleStatusForOwner(out ignored);
-                        WriteJsonLine(pipe, new {
-                            ok = true,
-                            service = "running",
-                            enabled = policy.enabled,
-                            hasAccessPassword = policy.password != null,
-                            username = binding.ownerName,
-                            console = state
-                        }, serializer);
-                        return;
-                    }
-                    if (cmd.type != "open" && cmd.type != "self_test") {
-                        WriteWireError(pipe, "protocol");
-                        return;
-                    }
-                    if (!policy.enabled) {
-                        WriteWireError(pipe, "setup_required");
-                        return;
-                    }
-                    bool isAccess = cmd.method == "access_password";
-                    if (cmd.method != "access_password" && cmd.method != "system_password") {
-                        WriteWireError(pipe, "auth_failed");
-                        return;
-                    }
-                    if (!CheckRateLimit(isAccess)) {
-                        WriteWireError(pipe, "rate_limited");
-                        return;
-                    }
-                    string usedSalt, usedHash;
-                    if (!Authenticate(cmd, policy, out usedSalt, out usedHash)) {
-                        WriteWireError(pipe, "auth_failed");
-                        return;
-                    }
-                    if (cmd.type == "self_test") {
-                        using (var me = WindowsIdentity.GetCurrent()) {
-                            WriteJsonLine(pipe, new { ok = true, isSystem = me.IsSystem, ownerSid = binding.ownerSid }, serializer);
-                        }
-                        return;
-                    }
-                    uint sessionId;
-                    string consoleState = ConsoleStatusForOwner(out sessionId);
-                    if (consoleState == "inactive") {
-                        WriteWireError(pipe, "desktop_login_required");
-                        return;
-                    }
-                    BridgeWorker(pipe, sessionId, isAccess, usedSalt, usedHash);
-                } catch {
-                    try { WriteWireError(pipe, "disconnected"); } catch {}
+            bool bridged = false;
+            try {
+                if (!VerifyClientProcess(pipe)) return;
+                string line = ReadLineBounded(pipe, 8192);
+                if (String.IsNullOrEmpty(line)) return;
+                var cmd = serializer.Deserialize<Command>(line);
+                if (cmd == null) return;
+                AccessPolicy policy = ReadPolicy();
+                if (cmd.type == "probe") {
+                    uint ignored;
+                    string state = ConsoleStatusForOwner(out ignored);
+                    WriteJsonLine(pipe, new {
+                        ok = true,
+                        service = "running",
+                        enabled = policy.enabled,
+                        hasAccessPassword = policy.password != null,
+                        username = binding.ownerName,
+                        console = state
+                    }, serializer);
+                    return;
                 }
+                if (cmd.type != "open" && cmd.type != "self_test") {
+                    WriteWireError(pipe, "protocol");
+                    return;
+                }
+                if (!policy.enabled) {
+                    WriteWireError(pipe, "setup_required");
+                    return;
+                }
+                bool isAccess = cmd.method == "access_password";
+                if (cmd.method != "access_password" && cmd.method != "system_password") {
+                    WriteWireError(pipe, "auth_failed");
+                    return;
+                }
+                if (!CheckRateLimit(isAccess)) {
+                    WriteWireError(pipe, "rate_limited");
+                    return;
+                }
+                string usedSalt, usedHash;
+                if (!Authenticate(cmd, policy, out usedSalt, out usedHash)) {
+                    WriteWireError(pipe, "auth_failed");
+                    return;
+                }
+                if (cmd.type == "self_test") {
+                    using (var me = WindowsIdentity.GetCurrent()) {
+                        WriteJsonLine(pipe, new { ok = true, isSystem = me.IsSystem, ownerSid = binding.ownerSid }, serializer);
+                    }
+                    return;
+                }
+                uint sessionId;
+                string consoleState = ConsoleStatusForOwner(out sessionId);
+                if (consoleState == "inactive") {
+                    WriteWireError(pipe, "desktop_login_required");
+                    return;
+                }
+                bridged = true;
+                BridgeWorker(pipe, sessionId, isAccess, usedSalt, usedHash);
+            } catch {
+                try { WriteWireError(pipe, "disconnected"); } catch {}
+            } finally {
+                if (!bridged) WaitClientCloseBounded(pipe);
             }
         }
 
@@ -702,7 +772,7 @@ namespace DevAnywhere.Desktop {
             Action shutdown = delegate {
                 if (Interlocked.Exchange(ref closed, 1) != 0) return;
                 try { childIn.Close(); } catch {}
-                try { pipe.Close(); } catch {}
+                try { CancelIoEx(pipe.SafePipeHandle, IntPtr.Zero); } catch {}
             };
             ThreadPool.QueueUserWorkItem(delegate {
                 byte[] sink = new byte[1024];
@@ -751,6 +821,8 @@ namespace DevAnywhere.Desktop {
             finally {
                 Array.Clear(outBuf, 0, outBuf.Length);
                 shutdown();
+                toChild.Join(500);
+                policyWatch.Join(500);
             }
         }
 

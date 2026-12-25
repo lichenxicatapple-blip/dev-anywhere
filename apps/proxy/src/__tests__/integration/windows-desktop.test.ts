@@ -120,6 +120,8 @@ describe.skipIf(!windows)("Windows x64 / Framework desktop helper", () => {
         expect(JSON.parse(await readFile(path, "utf8")).password).toEqual(current);
         const command = [
           "$ErrorActionPreference='Stop'",
+          "$env:PSModulePath=$PSHOME+'\\Modules'",
+          "$ProgressPreference='SilentlyContinue'",
           "$acl=Get-Acl -LiteralPath $env:DA_TEST_ACCESS_PATH",
           "$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
           "$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])",
@@ -127,7 +129,7 @@ describe.skipIf(!windows)("Windows x64 / Framework desktop helper", () => {
         ].join("; ");
         await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
           windowsHide: true,
-          timeout: 10000,
+          timeout: 20000,
           env: { ...process.env, DA_TEST_ACCESS_PATH: path },
         });
       }
@@ -168,17 +170,40 @@ describe.skipIf(!windows)("Windows x64 / Framework desktop helper", () => {
       });
       expect(installed).toEqual({ status: "installed" });
 
-      // Verify ProgramData service directory DACL allows only SYSTEM and Administrators.
+      // Verify ProgramData service directory DACL allows only SYSTEM and Administrators,
+      // and verify the Named Pipe DACL grants the unelevated owner SID full Node/libuv
+      // read/write rights (0x0012019F) without WRITE_DAC/WRITE_OWNER while holding all
+      // pipe server instances so no rogue process can create another instance.
       const daclCheck = [
         "$ErrorActionPreference='Stop'",
+        "$env:PSModulePath=$PSHOME+'\\Modules'",
+        "$ProgressPreference='SilentlyContinue'",
         "$acl=Get-Acl -LiteralPath $env:DA_SVC_DIR",
         "$sids=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)",
         "if (!$acl.AreAccessRulesProtected -or ($sids -join ',') -ne 'S-1-5-18,S-1-5-32-544') { throw ('Unexpected DACL: ' + ($sids -join ',')) }",
+        "$client=[IO.Pipes.NamedPipeClientStream]::new('.',$env:DA_PIPE_NAME,[IO.Pipes.PipeDirection]::InOut)",
+        "try {",
+        "  $client.Connect(3000)",
+        "  $pacl=$client.GetAccessControl()",
+        "  $rule=$pacl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $env:DA_OWNER_SID -and $_.AccessControlType -eq 'Allow' } | Select-Object -First 1",
+        "  if (!$rule) { throw 'Missing owner pipe ACE' }",
+        "  $mask=[int]$rule.PipeAccessRights",
+        "  if (($mask -band 0x0012019F) -ne 0x0012019F) { throw ('Owner pipe ACE missing libuv GENERIC_READ|GENERIC_WRITE bits: ' + $mask) }",
+        "  if (($mask -band 0x000D0000) -ne 0) { throw ('Owner pipe ACE must not grant DELETE/WRITE_DAC/WRITE_OWNER: ' + $mask) }",
+        "} finally { $client.Dispose() }",
+        "$squatted=$false",
+        "try { $s=[IO.Pipes.NamedPipeServerStream]::new($env:DA_PIPE_NAME,[IO.Pipes.PipeDirection]::InOut,4); $s.Dispose(); $squatted=$true } catch {}",
+        "if ($squatted) { throw 'Expected all pipe server instances to be held by LocalSystem service' }",
       ].join("; ");
       await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", daclCheck], {
         windowsHide: true,
-        timeout: 10000,
-        env: { ...process.env, DA_SVC_DIR: coords.dir },
+        timeout: 20000,
+        env: {
+          ...process.env,
+          DA_SVC_DIR: coords.dir,
+          DA_PIPE_NAME: coords.pipeName,
+          DA_OWNER_SID: snap.sid,
+        },
       });
 
       // Probe over the ACL-protected Named Pipe.
