@@ -22,7 +22,13 @@ async function runPowerShell(lines: string[], extraEnv: Record<string, string> =
     "$ErrorActionPreference = 'Stop'",
     "$env:PSModulePath = $PSHOME + '\\Modules'",
     "$ProgressPreference = 'SilentlyContinue'",
-    ...lines,
+    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+    "try {",
+    ...lines.map((line) => "  " + line),
+    "} catch {",
+    "  [Console]::Error.WriteLine($_.ToString())",
+    "  exit 1",
+    "}",
   ].join("\n");
   try {
     await run(
@@ -209,7 +215,7 @@ describe.skipIf(!windows)("Windows x64 / Framework desktop helper", () => {
           "if (!$acl.AreAccessRulesProtected -or ($sids -join ',') -ne 'S-1-5-18,S-1-5-32-544') {",
           "  throw ('Unexpected DACL: ' + ($sids -join ','))",
           "}",
-          "$rights = [IO.Pipes.PipeAccessRights]0x0012019F",
+          "$rights = [IO.Pipes.PipeAccessRights]::ReadWrite -bor [IO.Pipes.PipeAccessRights]::ReadPermissions",
           "$client = New-Object IO.Pipes.NamedPipeClientStream('.', $env:DA_PIPE_NAME, $rights, [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::None, [IO.HandleInheritability]::None)",
           "try {",
           "  $client.Connect(3000)",
