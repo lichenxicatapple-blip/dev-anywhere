@@ -208,40 +208,10 @@ describe.skipIf(!windows)("Windows x64 / Framework desktop helper", () => {
       // and verify the Named Pipe DACL grants the unelevated owner SID full Node/libuv
       // read/write rights (0x0012019F, including READ_CONTROL) without WRITE_DAC/WRITE_OWNER
       // while holding all pipe server instances so no rogue process can create another instance.
-      await runPowerShell(
-        [
-          "$acl = Get-Acl -LiteralPath $env:DA_SVC_DIR",
-          "$sids = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)",
-          "if (!$acl.AreAccessRulesProtected -or ($sids -join ',') -ne 'S-1-5-18,S-1-5-32-544') {",
-          "  throw ('Unexpected DACL: ' + ($sids -join ','))",
-          "}",
-          "$rights = [IO.Pipes.PipeAccessRights]::ReadWrite -bor [IO.Pipes.PipeAccessRights]::ReadPermissions",
-          "$client = New-Object IO.Pipes.NamedPipeClientStream('.', $env:DA_PIPE_NAME, $rights, [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::None, [IO.HandleInheritability]::None)",
-          "try {",
-          "  $client.Connect(3000)",
-          "  $pacl = $client.GetAccessControl()",
-          "  $rule = $pacl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $env:DA_OWNER_SID -and $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow } | Select-Object -First 1",
-          "  if (!$rule) { throw 'Missing owner pipe ACE' }",
-          "  $mask = [int]$rule.PipeAccessRights",
-          "  if (($mask -band 0x0012019F) -ne 0x0012019F) { throw ('Owner pipe ACE missing libuv GENERIC_READ|GENERIC_WRITE bits: ' + $mask) }",
-          "  if (($mask -band 0x000D0000) -ne 0) { throw ('Owner pipe ACE must not grant DELETE/WRITE_DAC/WRITE_OWNER: ' + $mask) }",
-          "} finally {",
-          "  $client.Dispose()",
-          "}",
-          "$squatted = $false",
-          "try {",
-          "  $s = New-Object IO.Pipes.NamedPipeServerStream($env:DA_PIPE_NAME, [IO.Pipes.PipeDirection]::InOut, 4)",
-          "  $s.Dispose()",
-          "  $squatted = $true",
-          "} catch {}",
-          "if ($squatted) { throw 'Expected all pipe server instances to be held by LocalSystem service' }",
-        ],
-        {
-          DA_SVC_DIR: coords.dir,
-          DA_PIPE_NAME: coords.pipeName,
-          DA_OWNER_SID: snap.sid,
-        },
-      );
+      await run(exe, ["--verify-service-security", coords.dir, coords.pipeName, snap.sid], {
+        windowsHide: true,
+        timeout: 15000,
+      });
 
       // Probe over the ACL-protected Named Pipe.
       const probed = await tool.probeService();

@@ -1031,6 +1031,56 @@ namespace DevAnywhere.Desktop {
             }
         }
 
+        internal static void VerifySecurity(string dir, string pipeName, string ownerSidValue) {
+            DirectorySecurity dacl = Directory.GetAccessControl(dir, AccessControlSections.Access);
+            if (!dacl.AreAccessRulesProtected)
+                throw new InvalidOperationException("Service directory DACL is not protected");
+            var sids = new List<string>();
+            foreach (FileSystemAccessRule rule in dacl.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
+                string val = rule.IdentityReference.Value;
+                if (!sids.Contains(val)) sids.Add(val);
+            }
+            sids.Sort(StringComparer.Ordinal);
+            string joined = String.Join(",", sids.ToArray());
+            if (joined != "S-1-5-18,S-1-5-32-544")
+                throw new InvalidOperationException("Unexpected service directory DACL: " + joined);
+
+            using (var client = new NamedPipeClientStream(".", pipeName,
+                PipeAccessRights.ReadWrite | PipeAccessRights.ReadPermissions,
+                PipeOptions.None, TokenImpersonationLevel.None, HandleInheritability.None)) {
+                client.Connect(3000);
+                PipeSecurity pacl = client.GetAccessControl();
+                if (!pacl.AreAccessRulesProtected)
+                    throw new InvalidOperationException("Named pipe DACL is not protected");
+                PipeAccessRule ownerRule = null;
+                foreach (PipeAccessRule rule in pacl.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
+                    if (rule.AccessControlType == AccessControlType.Allow &&
+                        String.Equals(rule.IdentityReference.Value, ownerSidValue, StringComparison.OrdinalIgnoreCase)) {
+                        ownerRule = rule;
+                        break;
+                    }
+                }
+                if (ownerRule == null)
+                    throw new InvalidOperationException("Missing Allow pipe ACE for owner " + ownerSidValue);
+                int mask = (int)ownerRule.PipeAccessRights;
+                if ((mask & 0x0012019F) != 0x0012019F)
+                    throw new InvalidOperationException("Owner pipe ACE missing libuv GENERIC_READ|GENERIC_WRITE bits: 0x" + mask.ToString("X"));
+                if ((mask & 0x000D0000) != 0)
+                    throw new InvalidOperationException("Owner pipe ACE grants DELETE/WRITE_DAC/WRITE_OWNER: 0x" + mask.ToString("X"));
+            }
+
+            bool squatted = false;
+            try {
+                using (new NamedPipeServerStream(pipeName, PipeDirection.InOut, PipePoolSize)) {
+                    squatted = true;
+                }
+            } catch (IOException) {
+            } catch (UnauthorizedAccessException) {
+            }
+            if (squatted)
+                throw new InvalidOperationException("Expected all pipe server instances to be held by LocalSystem service");
+        }
+
         // Returns 0 on success, 12 if user cancelled UAC (ERROR_CANCELLED = 1223), or child's exit code.
         internal static int Elevate(string parameters) {
             string exe = Process.GetCurrentProcess().MainModule.FileName;

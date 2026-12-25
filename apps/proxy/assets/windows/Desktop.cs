@@ -331,6 +331,10 @@ namespace DevAnywhere.Desktop {
                     DesktopService.Uninstall(args[1], args[2]);
                     return 0;
                 }
+                if (args.Length == 4 && args[0] == "--verify-service-security") {
+                    DesktopService.VerifySecurity(args[1], args[2], args[3]);
+                    return 0;
+                }
                 if (args.Length == 2 && args[0] == "--elevate") {
                     return DesktopService.Elevate(args[1]);
                 }
@@ -364,7 +368,8 @@ namespace DevAnywhere.Desktop {
                     string code = error is DesktopFailure ? error.Message : "disconnected";
                     try { Wire.Send(new {type="error",code=code}); } catch {}
                 } else if (args.Length >= 1 && (args[0] == "--self-test" || args[0] == "--install-service" ||
-                    args[0] == "--sync-service-auth" || args[0] == "--uninstall-service")) {
+                    args[0] == "--sync-service-auth" || args[0] == "--uninstall-service" ||
+                    args[0] == "--verify-service-security")) {
                     Console.Error.WriteLine(error.GetType().Name + " " + error.HResult.ToString("X8") + " " + error.Message);
                 }
                 return 1;
