@@ -2,18 +2,23 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { AlertCircle, Eye, EyeOff, Loader2, Monitor, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import type { RemoteDesktopAuthMethod, RemoteDesktopPlatform } from "@dev-anywhere/shared";
 
 interface RemoteDesktopAuthCardProps {
+  platform: RemoteDesktopPlatform | null;
+  authMethods: RemoteDesktopAuthMethod[];
   proxyName: string;
   username: string;
   connecting: boolean;
   error: string | null;
   onUsernameChange: (username: string) => void;
-  onSubmit: (username: string, password: string) => void;
+  onSubmit: (username: string, password: string, method: RemoteDesktopAuthMethod) => void;
   onShowSetupGuide: () => void;
 }
 
 export function RemoteDesktopAuthCard({
+  platform,
+  authMethods,
   proxyName,
   username,
   connecting,
@@ -28,6 +33,15 @@ export function RemoteDesktopAuthCard({
   const passwordInputRef = useRef<HTMLInputElement>(null);
   const usernameId = useId();
   const passwordId = useId();
+  const windows = platform === "win32";
+  const [selected, setMethod] = useState<RemoteDesktopAuthMethod | null>(null);
+  const method =
+    selected && authMethods.includes(selected)
+      ? selected
+      : authMethods.includes("access_password")
+        ? "access_password"
+        : "system_password";
+  const access = method === "access_password";
 
   useEffect(() => {
     passwordInputRef.current?.focus();
@@ -39,17 +53,17 @@ export function RemoteDesktopAuthCard({
     event.preventDefault();
     if (connecting) return;
     const trimmedUser = username.trim();
-    if (!trimmedUser) {
+    if (!access && !trimmedUser) {
       setLocalError("请输入用户名");
       return;
     }
     if (!password) {
-      setLocalError("请输入登录密码");
+      setLocalError(access ? "请输入访问口令" : "请输入登录密码");
       passwordInputRef.current?.focus();
       return;
     }
     setLocalError(null);
-    onSubmit(trimmedUser, password);
+    onSubmit(trimmedUser, password, method);
     setPassword("");
     setShowPassword(false);
   }
@@ -69,35 +83,76 @@ export function RemoteDesktopAuthCard({
               <h1 className="truncate text-base font-semibold leading-snug text-foreground">
                 连接到 {proxyName}
               </h1>
-              <p className="text-xs leading-5 text-muted-foreground">输入开发机 macOS 账户密码</p>
+              <p className="text-xs leading-5 text-muted-foreground">
+                {access
+                  ? "输入在开发机上设置的独立访问口令"
+                  : windows
+                    ? "请输入 Windows 账户密码，PIN 不可用于验证"
+                    : platform
+                      ? "输入开发机 macOS 账户密码"
+                      : "正在检测开发机"}
+              </p>
             </div>
           </div>
 
           <form className="space-y-3.5" onSubmit={handleSubmit} noValidate>
-            <div className="space-y-1.5">
-              <label htmlFor={usernameId} className="block text-xs font-medium text-foreground">
-                用户名
-              </label>
-              <input
-                id={usernameId}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                value={username}
-                disabled={connecting}
-                onChange={(event) => {
-                  setLocalError(null);
-                  onUsernameChange(event.target.value);
-                }}
-                placeholder="macOS 账户名"
-                data-slot="remote-desktop-username-input"
-                className="h-10 w-full rounded-md border border-input bg-background px-3 text-base text-foreground outline-none transition-[border-color,box-shadow] placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/75 disabled:opacity-50 md:h-9 md:text-sm"
-              />
-            </div>
+            {windows && authMethods.length > 1 && (
+              <div
+                role="group"
+                aria-label="验证方式"
+                className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1"
+              >
+                {authMethods.map((option) => (
+                  <button
+                    type="button"
+                    key={option}
+                    disabled={connecting}
+                    aria-pressed={method === option}
+                    className={cn(
+                      "rounded-md px-2 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                      method === option && "bg-background text-foreground shadow-sm",
+                    )}
+                    onClick={() => {
+                      if (method === option) return;
+                      setPassword("");
+                      setLocalError(null);
+                      setShowPassword(false);
+                      onUsernameChange(username);
+                      setMethod(option);
+                      passwordInputRef.current?.focus();
+                    }}
+                  >
+                    {option === "access_password" ? "访问口令" : "账户密码"}
+                  </button>
+                ))}
+              </div>
+            )}
+            {!access && (
+              <div className="space-y-1.5">
+                <label htmlFor={usernameId} className="block text-xs font-medium text-foreground">
+                  用户名
+                </label>
+                <input
+                  id={usernameId}
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={username}
+                  disabled={connecting}
+                  onChange={(event) => {
+                    setLocalError(null);
+                    onUsernameChange(event.target.value);
+                  }}
+                  placeholder={windows ? "Windows 账户名" : "macOS 账户名"}
+                  data-slot="remote-desktop-username-input"
+                  className="h-10 w-full rounded-md border border-input bg-background px-3 text-base text-foreground outline-none transition-[border-color,box-shadow] placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/75 disabled:opacity-50 md:h-9 md:text-sm"
+                />
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <label htmlFor={passwordId} className="block text-xs font-medium text-foreground">
-                密码
+                {access ? "访问口令" : "密码"}
               </label>
               <div className="relative">
                 <input
@@ -112,7 +167,7 @@ export function RemoteDesktopAuthCard({
                     setLocalError(null);
                     setPassword(event.target.value);
                   }}
-                  placeholder="输入登录密码"
+                  placeholder={access ? "输入访问口令" : "输入登录密码"}
                   data-slot="remote-desktop-password-input"
                   className={cn(
                     "h-10 w-full rounded-md border border-input bg-background py-1.5 pl-3 pr-9 text-base text-foreground outline-none transition-[border-color,box-shadow] placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/75 disabled:opacity-50 md:h-9 md:text-sm",
@@ -172,12 +227,14 @@ export function RemoteDesktopAuthCard({
               className="size-3.5 shrink-0 text-[var(--color-status-success)]"
               aria-hidden="true"
             />
-            密码仅用于本次验证，不会被保存于任何设备上
+            {windows
+              ? "仅用于本次验证，浏览器不会保存你的口令或密码"
+              : "密码仅用于本次验证，不会被保存于任何设备上"}
           </p>
         </div>
 
         <p className="text-center text-xs text-muted-foreground">
-          未开启屏幕共享？{" "}
+          {windows ? "如何设置访问口令？" : "未开启屏幕共享？"}{" "}
           <button
             type="button"
             disabled={connecting}

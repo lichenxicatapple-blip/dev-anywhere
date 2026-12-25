@@ -3,11 +3,12 @@ import { ArrowLeft, ChevronRight, Loader2, MonitorOff, RefreshCw } from "lucide-
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/toast";
 import type { DesktopSetupReason } from "@/stores/remote-desktop-store";
+import type { RemoteDesktopPlatform } from "@dev-anywhere/shared";
 
 const guides = {
   desktop_login_required: ["开发机尚未登录桌面", "请先在 Mac 上登录系统账户，再连接远程桌面。"],
   missing_tools: ["缺少编译工具", "请在开发机终端执行："],
-  platform_unsupported: ["暂不支持这台开发机", "远程桌面目前仅支持 macOS，请切换到 Mac 开发机。"],
+  platform_unsupported: ["暂不支持这台开发机", "请选择 macOS 或 Windows x64 开发机。"],
   unsupported: ["远程桌面不可用", "Relay 或开发机尚未支持远程桌面，请先升级两端服务。"],
   insecure: ["需要安全连接", "请使用 HTTPS 打开已鉴权的 Relay，并确认开发机通过 WSS 连接。"],
   unsupported_server: [
@@ -23,6 +24,7 @@ const stepNumberClass =
 const chevronClass = "mx-0.5 inline size-3.5 align-[-2px] text-muted-foreground/80";
 
 interface RemoteDesktopSetupCardProps {
+  platform: RemoteDesktopPlatform | null;
   username: string;
   reason: DesktopSetupReason | null;
   onRecheck: () => Promise<boolean>;
@@ -30,18 +32,32 @@ interface RemoteDesktopSetupCardProps {
 }
 
 export function RemoteDesktopSetupCard({
+  platform,
   username,
   reason,
   onRecheck,
   onBackToAuth,
 }: RemoteDesktopSetupCardProps) {
   const [checking, setChecking] = useState(false);
-  const guide = reason && reason !== "setup_required" ? guides[reason] : undefined;
+  const windows = platform === "win32";
+  const setupWindows =
+    windows && (!reason || reason === "setup_required" || reason === "desktop_login_required");
+  const guide = setupWindows
+    ? [
+        "启用 Windows 远程桌面",
+        "在已解锁的 Windows 开发机终端运行以下命令（确认一次 UAC 后即可支持锁屏解锁、UAC 控制与独立访问口令）：",
+      ]
+    : windows && (reason === "missing_tools" || reason === "compile_failed")
+      ? ["无法启动 Windows 桌面组件", "请检查开发机上的 .NET Framework 4.8，然后重新检测。"]
+      : reason && reason !== "setup_required"
+        ? guides[reason]
+        : undefined;
   async function handleRecheck() {
     if (checking) return;
     setChecking(true);
     try {
-      if (await onRecheck()) toast.success("已检测到屏幕共享服务就绪");
+      if (await onRecheck())
+        toast.success(windows ? "Windows 桌面已就绪" : "已检测到屏幕共享服务就绪");
     } finally {
       setChecking(false);
     }
@@ -66,9 +82,9 @@ export function RemoteDesktopSetupCard({
           {guide ? (
             <div className="mt-5 text-sm leading-6 text-foreground/75">
               <p>{guide[1]}</p>
-              {reason === "missing_tools" && (
+              {(setupWindows || (!windows && reason === "missing_tools")) && (
                 <pre className="mt-2.5 overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[12.5px] leading-5 text-foreground select-all">
-                  xcode-select --install
+                  {setupWindows ? "dev-anywhere windows-desktop enable" : "xcode-select --install"}
                 </pre>
               )}
             </div>

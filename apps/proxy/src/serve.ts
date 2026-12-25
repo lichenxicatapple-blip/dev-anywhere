@@ -52,7 +52,7 @@ import { handleTerminalConnection } from "./serve/terminal-ipc.js";
 import { createTerminalIpcAdmissionController } from "./serve/terminal-ipc-admission.js";
 import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
 import { RemoteDesktopManager } from "./serve/remote-desktop/manager.js";
-import { MacOsScreenSharingAdapter } from "./serve/remote-desktop/mac-helper.js";
+import { createDesktopAdapter } from "./serve/remote-desktop/platform.js";
 import { createServeShutdown } from "./serve/shutdown.js";
 import { FileUploadReceiver } from "./serve/file-upload-receiver.js";
 import { recoverInterruptedUploads } from "./serve/upload-storage.js";
@@ -374,7 +374,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   );
   const desktop =
     relayToken && relayUrl.startsWith("wss://")
-      ? new RemoteDesktopManager(relayConnection, relayUrl, new MacOsScreenSharingAdapter())
+      ? new RemoteDesktopManager(relayConnection, relayUrl, createDesktopAdapter())
       : undefined;
   const directFileTransfers = new DirectFileTransfers(
     sessionManager,

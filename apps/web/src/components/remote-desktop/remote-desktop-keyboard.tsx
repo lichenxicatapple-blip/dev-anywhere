@@ -136,6 +136,12 @@ export function RemoteDesktopKeyboard({
       if (e.repeat) return;
     }
     const apple = /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
+    // Wait for the chord on a Mac controlling Windows. Sending a lone Win
+    // down/up before a locally handled paste would open the Start menu.
+    if (apple && client.windows && id === "Meta") {
+      e.preventDefault();
+      return;
+    }
     const plainModifier =
       !e.altKey && !e.shiftKey && (apple ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
     if (plainModifier && (e.code === "KeyV" || (!e.code && e.key.toLowerCase() === "v"))) {
@@ -143,10 +149,13 @@ export function RemoteDesktopKeyboard({
         releaseModifiers();
         return; // Let the trusted native paste event deliver text.
       }
-      if (!apple) {
+      if (!apple || client.windows) {
         e.preventDefault();
         releaseModifiers();
-        void client.send({ kind: "shortcut", keys: [desktopModifiers.Meta, 118] });
+        void client.send({
+          kind: "shortcut",
+          keys: [client.windows ? desktopModifiers.Control : desktopModifiers.Meta, 118],
+        });
         return;
       }
     }

@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useRemoteDesktopClient } from "./remote-desktop-binding";
+import { desktopModifiers } from "@/services/remote-desktop-input";
 import { cn } from "@/lib/utils";
 import type { RemoteDesktopQuality, RemoteDesktopSession } from "@/stores/remote-desktop-store";
 
@@ -32,20 +33,49 @@ export interface DesktopShortcutAction {
   id: string;
   label: string;
   keys: string;
+  chord: number[];
   group: "navigation" | "editing" | "system";
 }
 
-export const DESKTOP_SHORTCUTS: readonly DesktopShortcutAction[] = [
-  { id: "cmd-tab", label: "切换应用", keys: "⌘ Tab", group: "navigation" },
-  { id: "cmd-space", label: "聚焦搜索", keys: "⌘ Space", group: "navigation" },
-  { id: "ctrl-up", label: "调度中心", keys: "⌃ ↑", group: "navigation" },
-  { id: "escape", label: "取消 / 退出弹窗", keys: "Esc", group: "navigation" },
-  { id: "cmd-c", label: "复制", keys: "⌘ C", group: "editing" },
-  { id: "cmd-v", label: "粘贴", keys: "⌘ V", group: "editing" },
-  { id: "cmd-a", label: "全选", keys: "⌘ A", group: "editing" },
-  { id: "cmd-w", label: "关闭窗口", keys: "⌘ W", group: "navigation" },
-  { id: "ctrl-cmd-q", label: "锁定屏幕", keys: "⌃ ⌘ Q", group: "system" },
+const { Meta, Control, Shift, Alt } = desktopModifiers;
+const macShortcuts: readonly DesktopShortcutAction[] = [
+  { id: "cmd-tab", label: "切换应用", keys: "⌘ Tab", chord: [Meta, 0xff09], group: "navigation" },
+  { id: "cmd-space", label: "聚焦搜索", keys: "⌘ Space", chord: [Meta, 32], group: "navigation" },
+  { id: "ctrl-up", label: "调度中心", keys: "⌃ ↑", chord: [Control, 0xff52], group: "navigation" },
+  { id: "escape", label: "取消 / 退出弹窗", keys: "Esc", chord: [0xff1b], group: "navigation" },
+  { id: "cmd-c", label: "复制", keys: "⌘ C", chord: [Meta, 99], group: "editing" },
+  { id: "cmd-v", label: "粘贴", keys: "⌘ V", chord: [Meta, 118], group: "editing" },
+  { id: "cmd-a", label: "全选", keys: "⌘ A", chord: [Meta, 97], group: "editing" },
+  { id: "cmd-w", label: "关闭窗口", keys: "⌘ W", chord: [Meta, 119], group: "navigation" },
+  {
+    id: "ctrl-cmd-q",
+    label: "锁定屏幕",
+    keys: "⌃ ⌘ Q",
+    chord: [Control, Meta, 113],
+    group: "system",
+  },
 ];
+const windowsShortcuts: readonly DesktopShortcutAction[] = [
+  { id: "alt-tab", label: "切换应用", keys: "Alt Tab", chord: [Alt, 0xff09], group: "navigation" },
+  { id: "win-s", label: "搜索", keys: "Win S", chord: [Meta, 115], group: "navigation" },
+  { id: "win-tab", label: "任务视图", keys: "Win Tab", chord: [Meta, 0xff09], group: "navigation" },
+  { id: "escape", label: "取消 / 退出弹窗", keys: "Esc", chord: [0xff1b], group: "navigation" },
+  { id: "ctrl-c", label: "复制", keys: "Ctrl C", chord: [Control, 99], group: "editing" },
+  { id: "ctrl-v", label: "粘贴", keys: "Ctrl V", chord: [Control, 118], group: "editing" },
+  { id: "ctrl-a", label: "全选", keys: "Ctrl A", chord: [Control, 97], group: "editing" },
+  { id: "ctrl-w", label: "关闭标签页", keys: "Ctrl W", chord: [Control, 119], group: "navigation" },
+  {
+    id: "ctrl-shift-esc",
+    label: "任务管理器",
+    keys: "Ctrl Shift Esc",
+    chord: [Control, Shift, 0xff1b],
+    group: "system",
+  },
+  { id: "win-l", label: "锁定屏幕", keys: "Win L", chord: [Meta, 108], group: "system" },
+];
+export function desktopShortcuts(platform: RemoteDesktopSession["platform"]) {
+  return platform === "win32" ? windowsShortcuts : macShortcuts;
+}
 
 const SHORTCUT_GROUPS: ReadonlyArray<{ id: DesktopShortcutAction["group"]; label: string }> = [
   { id: "navigation", label: "窗口与切换" },
@@ -290,6 +320,7 @@ export function RemoteDesktopHeader({
           {/* Desktop toolbar actions */}
           <div className="hidden shrink-0 items-center gap-1 md:flex">
             <RemoteDesktopShortcutsPopover
+              platform={session.platform}
               onRestoreKeyboard={onRestoreKeyboard}
               disabled={!canControl}
               onSendShortcut={onSendShortcut}
@@ -433,6 +464,7 @@ export function RemoteDesktopFullscreenBar({
       aria-label="全屏远程桌面工具栏"
     >
       <RemoteDesktopShortcutsPopover
+        platform={session.platform}
         onRestoreKeyboard={onRestoreKeyboard}
         disabled={!canControl}
         compact
@@ -556,12 +588,14 @@ export function RemoteDesktopFullscreenBar({
 }
 
 function RemoteDesktopShortcutsPopover({
+  platform,
   disabled,
   compact = false,
   onRestoreKeyboard,
   onOpenChange,
   onSendShortcut,
 }: {
+  platform: RemoteDesktopSession["platform"];
   disabled: boolean;
   compact?: boolean;
   onRestoreKeyboard?: (event?: Event) => void;
@@ -606,23 +640,25 @@ function RemoteDesktopShortcutsPopover({
                 {group.label}
               </p>
               <div className="grid gap-0.5">
-                {DESKTOP_SHORTCUTS.filter((item) => item.group === group.id).map((shortcut) => (
-                  <button
-                    key={shortcut.id}
-                    type="button"
-                    data-slot={`remote-desktop-shortcut-${shortcut.id}`}
-                    onClick={() => {
-                      onSendShortcut(shortcut);
-                      handleOpenChange(false);
-                    }}
-                    className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
-                  >
-                    <span>{shortcut.label}</span>
-                    <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                      {shortcut.keys}
-                    </kbd>
-                  </button>
-                ))}
+                {desktopShortcuts(platform)
+                  .filter((item) => item.group === group.id)
+                  .map((shortcut) => (
+                    <button
+                      key={shortcut.id}
+                      type="button"
+                      data-slot={`remote-desktop-shortcut-${shortcut.id}`}
+                      onClick={() => {
+                        onSendShortcut(shortcut);
+                        handleOpenChange(false);
+                      }}
+                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+                    >
+                      <span>{shortcut.label}</span>
+                      <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                        {shortcut.keys}
+                      </kbd>
+                    </button>
+                  ))}
               </div>
             </div>
           ))}

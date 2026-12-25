@@ -213,7 +213,7 @@ describe("desktop tool initialization", () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   const open = (adapter: MacOsScreenSharingAdapter, signal = new AbortController().signal) =>
     adapter.open(
-      { username: "fixture", password: "sample" },
+      { method: "system_password" as const, username: "fixture", password: "sample" },
       { packet: vi.fn(), event: vi.fn() },
       signal,
     );
@@ -243,11 +243,15 @@ describe("desktop tool initialization", () => {
       .mockResolvedValueOnce(false);
     await expect(adapter.probe()).resolves.toMatchObject({ state: "desktop_login_required" });
     await expect(adapter.probe()).resolves.toMatchObject({ state: "ready" });
-    const credentials = { username: "fixture", password: "sample" };
+    const credentials = {
+      method: "system_password" as const,
+      username: "fixture",
+      password: "sample",
+    };
     await expect(
       adapter.open(credentials, { packet: vi.fn(), event: vi.fn() }, new AbortController().signal),
     ).rejects.toThrow("desktop_login_required");
-    expect(credentials).toEqual({ username: "", password: "" });
+    expect(credentials).toEqual({ method: "system_password", username: "", password: "" });
     expect(native.online).toHaveBeenCalledTimes(3);
     expect(native.aqua).not.toHaveBeenCalled();
     expect(native.spawn).not.toHaveBeenCalled();
@@ -289,7 +293,11 @@ describe("desktop tool initialization", () => {
         socket.write(nonce.slice(11) + "\n");
         return { bootout };
       });
-      const credentials = { username: "fixture", password: "test-secret" };
+      const credentials = {
+        method: "system_password" as const,
+        username: "fixture",
+        password: "test-secret",
+      };
       const packet = vi.fn(),
         event = vi.fn();
       const abort = new AbortController();
@@ -346,7 +354,7 @@ describe("desktop tool initialization", () => {
         });
         const answer = await read(128 + prime.length);
         expect(answer.includes("test-secret")).toBe(false);
-        expect(credentials).toEqual({ username: "", password: "" });
+        expect(credentials).toEqual({ method: "system_password", username: "", password: "" });
         record({
           type: "ready",
           locked: true,
@@ -480,7 +488,7 @@ describe("desktop tool initialization", () => {
     native.launch.mockResolvedValueOnce(typingProc);
     try {
       const capture = await adapter.open(
-        { username: "fixture", password: "sample" },
+        { method: "system_password" as const, username: "fixture", password: "sample" },
         { packet, event },
         new AbortController().signal,
       );

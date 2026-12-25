@@ -84,12 +84,13 @@ const panels = [
 const scope = { proxyId: "mac", bindingId: "bound" };
 const grant = {
   kind: "authorized",
+  platform: "darwin",
   leaseId: "one",
   grantEpoch: 1,
   controller: true,
   utf8: true,
   resumable: false,
-  desktopVersion: 5,
+  desktopVersion: 6,
   display: {
     displayGeneration: 1,
     locked: false,
@@ -195,7 +196,14 @@ beforeEach(() => {
   useAppStore.setState({ selectedProxyId: "mac", selectedProxyName: "Mac" });
   useRemoteDesktopStore.setState({ byProxyId: {} });
   request.mockReset().mockImplementation(async (action) => {
-    if (action.kind === "probe") return { kind: "probe", username: "testuser", state: "ready" };
+    if (action.kind === "probe")
+      return {
+        kind: "probe",
+        platform: "darwin",
+        authMethods: ["system_password"],
+        username: "testuser",
+        state: "ready",
+      };
     if (action.kind === "auth" || action.kind === "foreground")
       return {
         ...grant,
@@ -221,6 +229,104 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   expect(handlers.size).toBe(0);
+});
+describe("Windows desktop", () => {
+  function windows(ready = true) {
+    request.mockImplementation(async (action) => {
+      if (action.kind === "probe")
+        return {
+          kind: "probe",
+          platform: "win32",
+          username: "PC\\owner",
+          state: ready ? "ready" : "setup_required",
+          authMethods: ["access_password", "system_password"],
+        };
+      if (action.kind === "auth") return { ...grant, platform: "win32" };
+      return { kind: "ok" };
+    });
+    page();
+  }
+  async function connected() {
+    windows();
+    const input = await screen.findByPlaceholderText("输入访问口令");
+    expect(slot("username-input")).toBeNull();
+    fireEvent.change(input, { target: { value: "access-fixture" } });
+    fireEvent.click(slot("auth-submit"));
+    await waitFor(() => expect(slot("canvas")).toBeTruthy());
+    act(() => paint());
+    expect(commands.find((a) => a.kind === "auth")).toEqual({
+      kind: "auth",
+      method: "access_password",
+      password: "access-fixture",
+      quality: "auto",
+    });
+    expect(JSON.stringify(useRemoteDesktopStore.getState())).not.toContain("access-fixture");
+  }
+  it("clears secrets on method switches and never retries a rejected access password", async () => {
+    windows();
+    const input = await screen.findByPlaceholderText<HTMLInputElement>("输入访问口令");
+    fireEvent.change(input, { target: { value: "rejected" } });
+    request.mockResolvedValueOnce({ kind: "error", code: "auth_failed" });
+    fireEvent.click(slot("auth-submit"));
+    expect(await screen.findByText("访问口令不正确")).toBeTruthy();
+    expect(commands.filter((a) => a.kind === "auth")).toHaveLength(1);
+    expect(input.value).toBe("");
+    fireEvent.change(input, { target: { value: "not-for-system" } });
+    fireEvent.click(screen.getByRole("button", { name: "账户密码" }));
+    expect(screen.getByPlaceholderText<HTMLInputElement>("输入登录密码").value).toBe("");
+    expect(screen.getByPlaceholderText<HTMLInputElement>("Windows 账户名").value).toBe("PC\\owner");
+    fireEvent.change(slot("password-input"), { target: { value: "system-fixture" } });
+    await act(async () => fireEvent.click(slot("auth-submit")));
+    expect(commands.filter((a) => a.kind === "auth").at(-1)).toMatchObject({
+      method: "system_password",
+      username: "PC\\owner",
+      password: "system-fixture",
+    });
+  });
+  it("offers only Windows setup instructions when no console is available", async () => {
+    windows(false);
+    expect(await screen.findByText("dev-anywhere windows-desktop enable")).toBeTruthy();
+    expect(slot("setup").textContent).not.toContain("Mac");
+    expect(slot("setup-back")).toBeNull();
+  });
+  it.each(["MacIntel", "Win32"])(
+    "uses remote Ctrl+V without opening Windows clipboard history on %s",
+    async (platform) => {
+      vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+      await connected();
+      const target = slot("keyboard-proxy");
+      const apple = platform === "MacIntel";
+      const modifier = apple ? { metaKey: true } : { ctrlKey: true };
+      fireEvent.keyDown(target, {
+        key: apple ? "Meta" : "Control",
+        code: apple ? "MetaLeft" : "ControlLeft",
+        ...modifier,
+      });
+      expect(fireEvent.keyDown(target, { key: "v", code: "KeyV", ...modifier })).toBe(false);
+      expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe3, 118] });
+      expect(inputs().some((i) => i.kind === "key" && i.keysym === 0xffeb)).toBe(false);
+      fireEvent.click(slot("shortcuts-trigger"));
+      const menu = within(slot("shortcuts-popover"));
+      expect(menu.getByText("Alt Tab")).toBeTruthy();
+      expect(menu.getByText("Win L")).toBeTruthy();
+      fireEvent.click(menu.getByText("Ctrl Shift Esc"));
+      expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe3, 0xffe1, 0xff1b] });
+    },
+  );
+  it("offers Windows editing chords and sticky modifiers on phones", async () => {
+    flags.mobile = true;
+    await connected();
+    fireEvent.click(slot("keyboard-trigger"));
+    expect(slot("mod-win")).toHaveTextContent("Win");
+    fireEvent.click(slot("mod-ctrl"));
+    fireEvent.click(slot("mod-shift"));
+    fireEvent.click(within(slot("mobile-keyboard")).getByText("Esc"));
+    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe3, 0xffe1, 0xff1b] });
+    fireEvent.click(slot("keyboard-close"));
+    fireEvent.click(slot("mobile-shortcuts-trigger"));
+    fireEvent.click(within(slot("mobile-shortcuts-sheet")).getByText("Ctrl V"));
+    expect(inputs().at(-1)).toEqual({ kind: "shortcut", keys: [0xffe3, 118] });
+  });
 });
 describe("remote desktop page", () => {
   it.each([false, true])(
@@ -1253,6 +1359,8 @@ describe("remote desktop page", () => {
   it("requires a desktop login before accepting credentials and rechecks on demand", async () => {
     request.mockResolvedValueOnce({
       kind: "probe",
+      platform: "darwin",
+      authMethods: ["system_password"],
       state: "desktop_login_required",
       username: "dev",
     });
@@ -1281,7 +1389,13 @@ describe("remote desktop page", () => {
     );
   });
   it("uses the real setup response, rechecks and never activates a query preset", async () => {
-    request.mockResolvedValueOnce({ kind: "probe", state: "missing_tools", username: "dev" });
+    request.mockResolvedValueOnce({
+      kind: "probe",
+      platform: "darwin",
+      authMethods: ["system_password"],
+      state: "missing_tools",
+      username: "dev",
+    });
     page();
     expect(await screen.findByText("xcode-select --install", { selector: "pre" })).toBeTruthy();
     expect(slot("setup")).toHaveTextContent("请在开发机终端执行：");

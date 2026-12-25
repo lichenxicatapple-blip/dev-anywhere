@@ -36,17 +36,6 @@ export function desktopKeysym(key: string): number | undefined {
     return key.charCodeAt(0);
   return undefined;
 }
-const shortcuts: Record<string, number[]> = {
-  "cmd-tab": [desktopModifiers.Meta, 0xff09],
-  "cmd-space": [desktopModifiers.Meta, 32],
-  "ctrl-up": [desktopModifiers.Control, 0xff52],
-  escape: [0xff1b],
-  "cmd-c": [desktopModifiers.Meta, 99],
-  "cmd-v": [desktopModifiers.Meta, 118],
-  "cmd-a": [desktopModifiers.Meta, 97],
-  "cmd-w": [desktopModifiers.Meta, 119],
-  "ctrl-cmd-q": [desktopModifiers.Control, desktopModifiers.Meta, 113],
-};
 const unit = (x: number) => Math.min(1, Math.max(0, x));
 export function useDesktopSurface(
   ref: Ref<RemoteDesktopStageHandle>,
@@ -83,9 +72,8 @@ export function useDesktopSurface(
   );
   const triggerShortcut = useCallback(
     (shortcut: DesktopShortcutAction) => {
-      const keys = shortcuts[shortcut.id];
-      if (canControl && keys)
-        void client.send({ kind: "shortcut", keys }).then((ok) => {
+      if (canControl)
+        void client.send({ kind: "shortcut", keys: shortcut.chord }).then((ok) => {
           if (ok) onShortcutFeedback(shortcut);
         });
     },

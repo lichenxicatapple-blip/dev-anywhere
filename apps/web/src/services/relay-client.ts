@@ -385,7 +385,8 @@ export class RelayClient {
         this.clearImages();
         this.registered = true;
         this.devicePreviewCapabilities = parsed.devicePreviewCapabilities;
-        this.desktopSupported = parsed.remoteDesktopVersions?.includes(5) === true;
+        this.desktopSupported =
+          parsed.remoteDesktopVersions?.includes(REMOTE_DESKTOP_VERSIONS[0]) === true;
         if (parsed.status === "restored" || parsed.status === "proxy_offline") {
           if (parsed.clientId && parsed.clientId !== this.clientId) {
             if (useAppStore.getState().clientId === this.clientId) {

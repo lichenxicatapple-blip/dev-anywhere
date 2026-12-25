@@ -789,7 +789,7 @@ export function handleClientConnection(
           } finally {
             if (msg.action.kind === "auth") {
               msg.action.password = "";
-              msg.action.username = "";
+              delete msg.action.username;
               if (Buffer.isBuffer(data)) data.fill(0);
             }
           }

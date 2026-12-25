@@ -16,10 +16,59 @@ const request = {
   scope,
   action: { kind: "probe" },
 };
-describe("v5 desktop controls", () => {
+describe("v6 desktop controls", () => {
+  it("requires an explicit authentication method and a name only for system passwords", () => {
+    const base = { kind: "auth", quality: "hd", password: "fixture" };
+    const valid = (params: object) =>
+      RelayControlSchema.safeParse({ ...request, action: { ...base, ...params } }).success;
+    expect(valid({ method: "access_password" })).toBe(true);
+    expect(valid({ method: "access_password", username: "owner" })).toBe(true);
+    expect(valid({ method: "system_password", username: "owner" })).toBe(true);
+    for (const invalid of [
+      { username: "owner" },
+      { method: "system_password" },
+      { method: "system_password", username: " " },
+      { method: "auto" },
+      { method: "access_password", password: "" },
+      { method: "access_password", platform: "win32" },
+    ])
+      expect(valid(invalid)).toBe(false);
+  });
+  it("validates platform-specific probe methods", () => {
+    const result = {
+      kind: "probe",
+      platform: "win32",
+      username: "owner",
+      state: "ready",
+      authMethods: ["access_password", "system_password"],
+    };
+    const valid = (patch: object) =>
+      RelayControlSchema.safeParse({
+        type: "remote_desktop_response",
+        requestId: "1",
+        scope,
+        result: { ...result, ...patch },
+      }).success;
+    expect(valid({})).toBe(true);
+    expect(valid({ authMethods: ["system_password"] })).toBe(true);
+    for (const bad of [
+      { platform: undefined },
+      { platform: "darwin" },
+      { platform: "unsupported" },
+      { authMethods: [] },
+      { authMethods: ["system_password", "system_password"] },
+    ])
+      expect(valid(bad)).toBe(false);
+  });
   it("carries a missing GUI session through both probe and sign-in responses", () => {
     for (const result of [
-      { kind: "probe", username: "dev", state: "desktop_login_required" },
+      {
+        kind: "probe",
+        platform: "darwin",
+        authMethods: ["system_password"],
+        username: "dev",
+        state: "desktop_login_required",
+      },
       { kind: "error", code: "desktop_login_required" },
     ]) {
       const response = { type: "remote_desktop_response", requestId: "1", scope, result };
@@ -54,7 +103,7 @@ describe("v5 desktop controls", () => {
     }
   });
   it("validates visibility revisions and the media proof without opening arbitrary control fields", () => {
-    const cmd = { ...request, type: "remote_desktop_command", clientId: "c", desktopVersion: 5 };
+    const cmd = { ...request, type: "remote_desktop_command", clientId: "c", desktopVersion: 6 };
     const next = {
       kind: "foreground",
       leaseId: "one",
@@ -73,7 +122,7 @@ describe("v5 desktop controls", () => {
       { ...next, continuity: { ...next.continuity, first: -1 } },
     ])
       expect(RelayControlSchema.safeParse({ ...cmd, action }).success).toBe(false);
-    for (const desktopVersion of [undefined, 1, 2, 3, 4, 6])
+    for (const desktopVersion of [undefined, 1, 2, 3, 4, 5, 7])
       expect(RelayControlSchema.safeParse({ ...cmd, desktopVersion, action: next }).success).toBe(
         false,
       );
@@ -158,11 +207,12 @@ describe("v5 desktop controls", () => {
     ])
       valid({ ...scroll, ...bad }, false);
   });
-  it("only accepts a positive native scroll capability on an explicit v5 display grant", () => {
+  it("only accepts a positive native scroll capability on an explicit v6 display grant", () => {
     const result = {
       kind: "authorized",
+      platform: "darwin",
       leaseId: "one",
-      desktopVersion: 5,
+      desktopVersion: 6,
       controller: true,
       grantEpoch: 1,
       display: {
@@ -183,6 +233,8 @@ describe("v5 desktop controls", () => {
     });
     for (const bad of [
       { desktopVersion: 4 },
+      { desktopVersion: 5 },
+      { platform: undefined },
       { desktopVersion: undefined },
       { display: undefined },
       { display: { ...result.display, activeDisplayId: undefined } },
@@ -276,18 +328,18 @@ describe("v5 desktop controls", () => {
       }).success,
     ).toBe(false);
   });
-  it("requires both peers to advertise desktop 5, including during a rolling upgrade", () => {
-    expect(REMOTE_DESKTOP_VERSIONS).toEqual([5]);
-    expect(desktopVersion([5])).toBeUndefined();
-    for (const peer of [[1, 2, 3, 4, 5], [5], [5, 6]]) {
-      expect(desktopVersion(peer, [5])).toBe(5);
-      expect(desktopVersion([5], peer)).toBe(5);
+  it("requires both peers to advertise desktop 6, including during a rolling upgrade", () => {
+    expect(REMOTE_DESKTOP_VERSIONS).toEqual([6]);
+    expect(desktopVersion([6])).toBeUndefined();
+    for (const peer of [[1, 2, 3, 4, 5, 6], [6], [5, 6]]) {
+      expect(desktopVersion(peer, [6])).toBe(6);
+      expect(desktopVersion([6], peer)).toBe(6);
     }
-    for (const peer of [undefined, [], [1, 2, 3, 4], [6]]) {
-      expect(desktopVersion(peer, [5])).toBeUndefined();
-      expect(desktopVersion([5], peer)).toBeUndefined();
+    for (const peer of [undefined, [], [1, 2, 3, 4], [5], [7]]) {
+      expect(desktopVersion(peer, [6])).toBeUndefined();
+      expect(desktopVersion([6], peer)).toBeUndefined();
     }
-    const current = { ...request, remoteDesktopVersions: [5] };
+    const current = { ...request, remoteDesktopVersions: [6] };
     const receipt = {
       kind: "display_ack",
       source: "relay",
@@ -387,6 +439,7 @@ describe("v5 desktop controls", () => {
         ...request,
         action: {
           kind: "auth",
+          method: "system_password",
           username: "a",
           password: "abc",
           quality: "auto",
@@ -394,7 +447,16 @@ describe("v5 desktop controls", () => {
           port: 5901,
         },
       },
-      { ...request, action: { kind: "auth", username: "a", password: "", quality: "hd" } },
+      {
+        ...request,
+        action: {
+          kind: "auth",
+          method: "system_password",
+          username: "a",
+          password: "",
+          quality: "hd",
+        },
+      },
       { ...request, action: { kind: "claim", leaseId: "lease", grantEpoch: 123 } },
       { ...request, action: { kind: "quality", quality: "hd" } },
     ])

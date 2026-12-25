@@ -121,7 +121,7 @@ describe("RelayClient request handling", () => {
       protocolVersion: 5,
       status: "restored",
       ...scope,
-      remoteDesktopVersions: [5],
+      remoteDesktopVersions: [6],
     };
     ws.emit(registered);
     expect(await relay.requestDesktop(scope, { kind: "probe" })).toMatchObject({
@@ -133,12 +133,18 @@ describe("RelayClient request handling", () => {
     ).toMatchObject({ code: "disconnected" });
     expect(ws.sent).toHaveLength(0);
     const response = relay.requestDesktop(scope, { kind: "probe" });
-    expect(JSON.parse(String(ws.sent.at(-1))).remoteDesktopVersions).toEqual([5]);
+    expect(JSON.parse(String(ws.sent.at(-1))).remoteDesktopVersions).toEqual([6]);
     const reply = {
       type: "remote_desktop_response",
       requestId: sentRequestId(ws),
       scope,
-      result: { kind: "probe", state: "ready", username: "user" },
+      result: {
+        kind: "probe",
+        platform: "darwin",
+        authMethods: ["system_password"],
+        state: "ready",
+        username: "user",
+      },
     };
     ws.emit({
       ...reply,
@@ -173,7 +179,7 @@ describe("RelayClient request handling", () => {
       sequence: 2,
       leaseId: "one",
     } as const;
-    for (const versions of [[1, 2, 3, 4], [6], []]) {
+    for (const versions of [[1, 2, 3, 4], [5], [7], []]) {
       advertise(versions);
       expect(await relay.requestDesktop(scope, action)).toMatchObject({ code: "unsupported" });
       expect(await relay.requestDesktop(scope, { kind: "probe" })).toMatchObject({
@@ -181,11 +187,11 @@ describe("RelayClient request handling", () => {
       });
     }
     expect(ws.sent).toHaveLength(0);
-    advertise([1, 2, 3, 4, 5]);
+    advertise([1, 2, 3, 4, 5, 6]);
     const pending = relay.requestDesktop(scope, action);
     expect(JSON.parse(String(ws.sent.at(-1)))).toMatchObject({
       action,
-      remoteDesktopVersions: [5],
+      remoteDesktopVersions: [6],
     });
     ws.emit({
       type: "remote_desktop_response",
@@ -210,7 +216,7 @@ describe("RelayClient request handling", () => {
     const sent = relay.requestDesktop(scope, scroll);
     expect(JSON.parse(String(ws.sent.at(-1)))).toMatchObject({
       action: scroll,
-      remoteDesktopVersions: [5],
+      remoteDesktopVersions: [6],
     });
     ws.emit({
       type: "remote_desktop_response",
@@ -235,7 +241,7 @@ describe("RelayClient request handling", () => {
     expect(JSON.parse(ws.sent[0] ?? "{}")).toMatchObject({
       type: "client_register",
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
-      remoteDesktopVersions: [5],
+      remoteDesktopVersions: [6],
       clientId: "client-1",
       allowDistinctClientId: true,
       platform: "MacIntel",

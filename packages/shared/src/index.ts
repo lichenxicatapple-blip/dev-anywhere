@@ -417,6 +417,8 @@ export {
 } from "./remote-file-range.js";
 export {
   type DesktopVersion,
+  type RemoteDesktopPlatform,
+  type RemoteDesktopAuthMethod,
   REMOTE_DESKTOP_VERSIONS,
   DESKTOP_SCROLL_LIMIT,
   desktopVersion,

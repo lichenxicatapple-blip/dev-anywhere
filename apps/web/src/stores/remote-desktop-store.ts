@@ -1,4 +1,9 @@
-import type { RemoteDesktopDisplay, RemoteDesktopQuality } from "@dev-anywhere/shared";
+import type {
+  RemoteDesktopAuthMethod,
+  RemoteDesktopDisplay,
+  RemoteDesktopPlatform,
+  RemoteDesktopQuality,
+} from "@dev-anywhere/shared";
 import { create } from "zustand";
 import {
   readStorageValue,
@@ -35,6 +40,8 @@ export type DesktopSetupReason =
   | "transport";
 
 export interface RemoteDesktopSession {
+  platform: RemoteDesktopPlatform | null;
+  authMethods: RemoteDesktopAuthMethod[];
   status: RemoteDesktopStatus;
   setupReason: DesktopSetupReason | null;
   transport: RemoteDesktopTransport;
@@ -107,6 +114,8 @@ function createSession(
 ): RemoteDesktopSession {
   const { quality, scaleMode, touchMode } = preferences;
   return {
+    platform: null,
+    authMethods: [],
     status: "connecting",
     setupReason: null,
     transport: "relay",
@@ -165,6 +174,8 @@ export const useRemoteDesktopStore = create<RemoteDesktopStoreState>((set) => ({
       const next = createSession(id, current);
       next.status = "auth";
       next.username = current.username;
+      next.platform = current.platform;
+      next.authMethods = current.authMethods;
       next.authError = error ?? current.authError;
       return { byProxyId: { ...state.byProxyId, [id]: next } };
     }),

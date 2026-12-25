@@ -5,6 +5,7 @@ import {
   ActiveSessionLayoutSchema,
 } from "../active-session-layout.js";
 import {
+  REMOTE_DESKTOP_VERSIONS,
   RemoteDesktopVersions,
   RemoteDesktopActionSchema,
   RemoteDesktopResultSchema,
@@ -900,7 +901,7 @@ const relayControlDefinitions = [
     action: RemoteDesktopActionSchema,
   }),
   strictControl("remote_desktop_command", {
-    desktopVersion: z.literal(5),
+    desktopVersion: z.literal(REMOTE_DESKTOP_VERSIONS[0]),
     ...RequiredRequestIdShape,
     scope: PreviewScopeSchema,
     clientId: IdSchema,

@@ -4,6 +4,7 @@ import {
   validDesktopText,
   RemoteDesktopInputAckSchema,
   type RemoteDesktopAction,
+  type RemoteDesktopAuthMethod,
   type RemoteDesktopQuality,
   type RemoteDesktopDirectInput,
   type RemoteDesktopInput,
@@ -108,6 +109,20 @@ export class RemoteDesktopClient {
   ) {}
   private get session() {
     return store().byProxyId[this.scope.proxyId];
+  }
+  get windows() {
+    return (this.lease?.platform ?? this.session?.platform) === "win32";
+  }
+  private loginError(code: RemoteDesktopErrorCode, method?: RemoteDesktopAuthMethod) {
+    if (this.windows) {
+      if (code === "auth_failed")
+        return method === "access_password"
+          ? "访问口令不正确"
+          : "无法验证 Windows 账户，请检查用户名和密码";
+      if (code === "desktop_login_required" || code === "locked")
+        return "开发机当前已锁屏；运行 dev-anywhere windows-desktop enable 启用系统服务后即可远程控制锁屏与 UAC";
+    }
+    return errorText(code);
   }
   private update(patch: Partial<RemoteDesktopSession>) {
     store().update(this.scope.proxyId, patch);
@@ -249,7 +264,7 @@ export class RemoteDesktopClient {
       this.canvas.remove();
       this.canvas = undefined;
     }
-    store().returnToAuth(this.scope.proxyId, code ? errorText(code) : undefined);
+    store().returnToAuth(this.scope.proxyId, code ? this.loginError(code) : undefined);
   }
   dispose() {
     this.visible = false;
@@ -303,6 +318,7 @@ export class RemoteDesktopClient {
       v.display.displayGeneration === continuity.displayGeneration;
     if (
       response.kind !== "authorized" ||
+      response.platform !== v.platform ||
       response.preciseScroll !== v.preciseScroll ||
       response.leaseId !== v.leaseId ||
       (!hot && response.display.displayGeneration <= (v.heldDisplay ?? 0)) ||
@@ -386,6 +402,9 @@ export class RemoteDesktopClient {
     this.update({
       status: reason ? "setup_required" : "auth",
       setupReason: reason,
+      ...(response.kind === "probe"
+        ? { platform: response.platform, authMethods: response.authMethods }
+        : {}),
       username: response.kind === "probe" ? response.username : (this.session?.username ?? ""),
       // A successful capability check doesn't resolve an expired login.
       authError: returning && !reason ? (this.session?.authError ?? null) : null,
@@ -393,10 +412,10 @@ export class RemoteDesktopClient {
     });
     return !reason;
   }
-  login(username: string, password: string) {
+  login(username: string, password: string, method: RemoteDesktopAuthMethod = "system_password") {
     if (!this.visible || this.lease || this.session?.status !== "auth") return;
     // A manual return from the guide cannot bypass a failed capability probe.
-    if (this.session.setupReason) {
+    if (this.session.setupReason || !this.session.authMethods.includes(method)) {
       void this.probe();
       return;
     }
@@ -404,7 +423,8 @@ export class RemoteDesktopClient {
     this.listen();
     const action = {
       kind: "auth" as const,
-      username,
+      method,
+      ...(method === "system_password" ? { username } : {}),
       password,
       quality: this.session?.quality ?? "auto",
     };
@@ -425,9 +445,13 @@ export class RemoteDesktopClient {
         this.update({
           status: reason ? "setup_required" : "auth",
           setupReason: reason,
-          authError: errorText(code),
+          authError: this.loginError(code, method),
         });
         return;
+      }
+      if (result.platform !== this.session?.platform) {
+        void this.request({ kind: "disconnect", leaseId: result.leaseId });
+        return this.reset("protocol");
       }
       const v: Lease = {
         ...result,
@@ -593,6 +617,7 @@ export class RemoteDesktopClient {
       return false;
     if (
       result.kind !== "authorized" ||
+      result.platform !== v.platform ||
       result.leaseId !== v.leaseId ||
       result.preciseScroll !== v.preciseScroll
     ) {
@@ -850,7 +875,10 @@ export class RemoteDesktopClient {
       return;
     }
     if (sync.pasteRemote(text)) {
-      void this.send({ kind: "shortcut", keys: [desktopModifiers.Meta, 118] });
+      void this.send({
+        kind: "shortcut",
+        keys: [this.windows ? desktopModifiers.Control : desktopModifiers.Meta, 118],
+      });
     } else void this.send({ kind: "text", text, clipboard: true, syncId: sync.id });
   }
   private showUnicodeNotice() {

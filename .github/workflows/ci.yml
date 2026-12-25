@@ -226,6 +226,8 @@ jobs:
             'src/__tests__/unit/npm-install-backup.test.ts',
             'src/__tests__/unit/service-host-control.test.ts',
             'src/__tests__/unit/windows-autostart-launcher.test.ts',
+            'src/__tests__/unit/windows-desktop.test.ts',
+            'src/__tests__/unit/windows-desktop-tool.test.ts',
             'src/__tests__/unit/profile-paths.test.ts',
             'src/__tests__/unit/local-ipc-endpoint.test.ts',
             'src/__tests__/unit/service-control.test.ts',
@@ -243,7 +245,8 @@ jobs:
             'src/__tests__/integration/daemon-cli-lifecycle-process.test.ts',
             'src/__tests__/integration/windows-process.test.ts',
             'src/__tests__/integration/windows-autostart-launcher.test.ts',
-            'src/__tests__/integration/windows-system-service.test.ts'
+            'src/__tests__/integration/windows-system-service.test.ts',
+            'src/__tests__/integration/windows-desktop.test.ts'
           )
           # Native process suites share the runner's PowerShell/CIM capacity.
           pnpm --filter @dev-anywhere/proxy exec vitest run @tests --maxWorkers=1 --testTimeout=60000 --hookTimeout=30000

@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 import {
   desktopChannelId,
+  REMOTE_DESKTOP_VERSIONS,
   supportsDesktopInput,
   validDesktopText,
   validDesktopTyping,
@@ -151,6 +152,7 @@ export class RemoteDesktopManager {
   private disposed = false;
   private readonly failures = new Map<string, Counter>();
   private global: Counter = { attempts: 0, next: 0 };
+  private systemFailures?: Counter;
   private grantTail = Promise.resolve();
   private config?: DevicePreviewH264Packet;
   private sequence = 0;
@@ -274,12 +276,13 @@ export class RemoteDesktopManager {
   private authorized(v: Viewer): RemoteDesktopResult {
     return {
       kind: "authorized",
+      platform: this.adapter.platform,
       leaseId: v.leaseId,
       grantEpoch: v.epoch,
       controller: this.controller === v,
       utf8: this.utf8,
       resumable: this.adapter.resumable,
-      desktopVersion: 5,
+      desktopVersion: REMOTE_DESKTOP_VERSIONS[0],
       ...(this.capture?.preciseScroll ? { preciseScroll: true } : {}),
       display: {
         displayGeneration: v.displayGeneration,
@@ -326,6 +329,12 @@ export class RemoteDesktopManager {
     action: Extract<Command["action"], { kind: "auth" }>,
   ): Promise<RemoteDesktopResult> {
     const { scope, clientId } = request;
+    if (action.method !== "system_password" && action.method !== "access_password")
+      return fail("protocol");
+    if (action.method === "access_password" && this.adapter.platform !== "win32")
+      return fail("unsupported");
+    const system = action.method === "system_password";
+    if (system && !action.username?.trim()) return fail("protocol");
     if (
       this.auth ||
       this.viewers.size >= 4 ||
@@ -335,13 +344,21 @@ export class RemoteDesktopManager {
     if (this.capture && (!this.adapter.verifyViewer || this.user !== action.username))
       return fail("busy");
     const origin = this.failures.get(clientId);
-    if (Date.now() < Math.max(this.global.next, origin?.next ?? 0)) return fail("rate_limited");
+    if (
+      Date.now() <
+      Math.max(this.global.next, origin?.next ?? 0, system ? (this.systemFailures?.next ?? 0) : 0)
+    )
+      return fail("rate_limited");
     const attempt = { scope, clientId, abort: new AbortController() };
     this.auth = attempt;
     const { signal } = attempt.abort;
-    const credentials = { username: action.username, password: action.password };
+    const credentials = {
+      method: action.method,
+      username: system ? action.username! : "",
+      password: action.password,
+    };
     action.password = "";
-    const account = action.username;
+    const account = credentials.username;
     try {
       if (this.capture) {
         const current = this.capture;
@@ -436,6 +453,7 @@ export class RemoteDesktopManager {
         this.user = this.adapter.verifyViewer ? account : undefined;
       }
       this.failures.delete(clientId);
+      if (system) this.systemFailures = undefined;
       this.global = { attempts: 0, next: 0 };
       return this.add(attempt, action.quality);
     } catch (error) {
@@ -446,6 +464,8 @@ export class RemoteDesktopManager {
           return { attempts, next: Date.now() + Math.min(60_000, step * 2 ** (attempts - 1)) };
         };
         this.global = backoff(this.global, 500);
+        if (system && this.adapter.platform === "win32")
+          this.systemFailures = backoff(this.systemFailures, 3000);
         this.failures.set(clientId, backoff(origin, 1500));
         if (this.failures.size > 256) this.failures.delete(this.failures.keys().next().value!);
       }
@@ -651,7 +671,7 @@ export class RemoteDesktopManager {
   }
   private async run(request: Command): Promise<RemoteDesktopResult> {
     const action = request.action;
-    if (request.desktopVersion !== 5) return fail("unsupported");
+    if (request.desktopVersion !== REMOTE_DESKTOP_VERSIONS[0]) return fail("unsupported");
     if (action.kind === "probe") {
       this.lastProbe ??= this.adapter.probe().finally(() => {
         this.lastProbe = undefined;
@@ -887,7 +907,7 @@ export class RemoteDesktopManager {
       settings.blocked = true;
       settings.refineBitrate = 0;
     }
-    // Remember the cap actually installed in Swift. A later display
+    // Remember the cap actually installed in the encoder. A later display
     // resize may make today's equivalent caps distinct.
     const sameSize =
       maxHeight === this.maxHeight ||

@@ -224,6 +224,7 @@ export function RemoteDesktopPage() {
 
       {session.status === "setup_required" ? (
         <RemoteDesktopSetupCard
+          platform={session.platform}
           username={session.username}
           reason={session.setupReason}
           onRecheck={() => client.probe()}
@@ -235,6 +236,9 @@ export function RemoteDesktopPage() {
 
       {session.status === "auth" || session.status === "connecting" ? (
         <RemoteDesktopAuthCard
+          key={selectedProxyId}
+          platform={session.platform}
+          authMethods={session.authMethods}
           proxyName={proxyName}
           username={session.username}
           connecting={session.status === "connecting"}
@@ -242,7 +246,7 @@ export function RemoteDesktopPage() {
           onUsernameChange={(value) =>
             update(selectedProxyId, { username: value, authError: null })
           }
-          onSubmit={(username, password) => client.login(username, password)}
+          onSubmit={(username, password, method) => client.login(username, password, method)}
           onShowSetupGuide={() => update(selectedProxyId, { status: "setup_required" })}
         />
       ) : null}

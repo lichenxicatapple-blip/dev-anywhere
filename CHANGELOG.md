@@ -1,5 +1,16 @@
 # 更新日志
 
+## [0.21.0] - 2026-12-25
+
+### 新功能与改进
+
+- **远程桌面新增 Windows 支持**：现可直接连接并控制 Windows x64 开发机，支持多显示器单屏切换、平滑双轴滚动、中文输入与剪贴板同步，桌面与移动端自动适配 Windows 快捷键（`Ctrl+C/V/A`、`Alt+Tab`、`Win+L`、`Ctrl+Shift+Esc` 等）。
+- **新增 `dev-anywhere windows-desktop` 命令行工具与独立访问口令**：支持配置独立远程桌面访问口令（适配开启仅 Windows Hello 无传统密码登录的设备），并在确认一次 UAC 后启用 Windows 系统辅助服务，支持锁屏界面输入 PIN 解锁及 UAC 弹窗远程操作。
+
+### 升级说明
+
+- 更新线上 Relay 与开发机 Proxy 后刷新网页即可生效；Windows 开发机如需锁屏解锁、UAC 控制或无密码账户登录，请在本地运行一次 `dev-anywhere windows-desktop enable`。
+
 ## [0.20.15] - 2026-12-24
 
 ### 改进与修复

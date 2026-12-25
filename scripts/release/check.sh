@@ -122,6 +122,14 @@ requireFile("assets/macos/rfb-vt-bridge.swift");
 requireFile("assets/macos/desktop-unicode-input.swift");
 requireFile("assets/macos/DEV-Anywhere-Aux.plist");
 requireFile("assets/macos/DEV-Anywhere-Aux.icns");
+requireFile("assets/windows/Desktop.cs");
+requireFile("assets/windows/Worker.cs");
+requireFile("assets/windows/Capture.cs");
+requireFile("assets/windows/Dxgi.cs");
+requireFile("assets/windows/Media.cs");
+requireFile("assets/windows/Input.cs");
+requireFile("assets/windows/Clipboard.cs");
+requireFile("assets/windows/Service.cs");
 const auxZip = "assets/macos/DEV-Anywhere-Aux.app.zip";
 const auxManifest = "assets/macos/DEV-Anywhere-Aux.manifest.json";
 if ([auxZip, auxManifest].some(path => existsSync("apps/proxy/" + path))) {

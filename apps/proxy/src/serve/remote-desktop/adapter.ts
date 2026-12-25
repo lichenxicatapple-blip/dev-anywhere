@@ -1,4 +1,6 @@
 import type {
+  RemoteDesktopAuthMethod,
+  RemoteDesktopPlatform,
   RemoteDesktopErrorCode,
   RemoteDesktopEvent,
   RemoteDesktopDisplays,
@@ -14,7 +16,11 @@ export type DesktopPacket = {
   annexB: Uint8Array;
 };
 export type DesktopProbe = Extract<RemoteDesktopResult, { kind: "probe" }>;
-export type DesktopCredentials = { username: string; password: string };
+export type DesktopCredentials = {
+  method: RemoteDesktopAuthMethod;
+  username: string;
+  password: string;
+};
 export type DesktopHeight = 720 | 1080 | 1440;
 export type DesktopRate = {
   bitrate: number;
@@ -55,6 +61,7 @@ export interface DesktopCapture {
 // Sharing requires a non-disruptive proof for the same account. Resuming
 // requires a positive lock-state signal. Adapters opt in independently.
 export interface RemoteDesktopAdapter {
+  readonly platform: RemoteDesktopPlatform;
   readonly resumable: boolean;
   probe(): Promise<DesktopProbe>;
   open(

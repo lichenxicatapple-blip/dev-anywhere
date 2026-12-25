@@ -5,11 +5,13 @@ import {
   decodeDevicePreviewH264ProxyPacket,
   encodeDevicePreviewH264HttpPacket,
   desktopVersion,
+  REMOTE_DESKTOP_VERSIONS,
   supportsDesktopInput,
   serializeControl,
   type ControlMessage,
   type PreviewScope,
   type RemoteDesktopAction,
+  type RemoteDesktopPlatform,
   type RemoteDesktopResult,
 } from "@dev-anywhere/shared";
 import type { RelayRegistry } from "./registry.js";
@@ -18,6 +20,7 @@ type ClientRequest = ControlMessage<"remote_desktop_request">;
 type Generation = { socket: WebSocket; connectionId: string; versions: number[] };
 type Binding = { client: WebSocket; scope: PreviewScope; clientId: string; generation: Generation };
 type Viewer = Binding & {
+  platform: RemoteDesktopPlatform;
   preciseScroll?: true;
   displayGeneration: number;
   transition: number;
@@ -414,11 +417,18 @@ export class RemoteDesktopBridge {
         return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
       if (result.kind === "authorized") {
         if (
-          result.desktopVersion !== 5 ||
+          result.desktopVersion !== REMOTE_DESKTOP_VERSIONS[0] ||
           !result.display ||
-          (p.kind !== "auth" && viewer && viewer.preciseScroll !== result.preciseScroll)
+          (p.kind !== "auth" &&
+            viewer &&
+            (viewer.preciseScroll !== result.preciseScroll || viewer.platform !== result.platform))
         ) {
           if (p.kind === "auth") this.revoke(p, result.leaseId);
+          else if (viewer) {
+            // A different OS or input contract cannot inherit a live grant.
+            this.revoke(viewer, viewer.leaseId);
+            this.remove(viewer);
+          }
           return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
         }
         if (p.kind === "auth") {
@@ -429,6 +439,7 @@ export class RemoteDesktopBridge {
             clientId: p.clientId,
             generation: gen,
             leaseId: result.leaseId,
+            platform: result.platform,
             paused: false,
             preciseScroll: result.preciseScroll,
             transition: 0,

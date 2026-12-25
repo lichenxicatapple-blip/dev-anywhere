@@ -181,6 +181,10 @@ export function defaultHookPortForProfile(profileName: string): number {
 export const PROFILE_NAME = resolveProxyProfileName();
 const PROFILE_PATHS = buildProxyProfilePaths(HOME, PROFILE_NAME);
 export const APP_DIR = PROFILE_PATHS.appDir;
+export const WINDOWS_DESKTOP_AUTH_PATH = resolve(
+  PROFILE_PATHS.profileDir,
+  "windows-desktop-auth.json",
+);
 
 // 把 cwd 前缀替换为 ~，HOME 为空时原样返回（避免 replace("", "~") 把 ~ 前缀到所有路径）
 export function tildify(cwd: string): string {

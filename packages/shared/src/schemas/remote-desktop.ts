@@ -2,14 +2,18 @@ import { z } from "zod";
 import { IdSchema } from "./id.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
 
-export const REMOTE_DESKTOP_VERSIONS = [5] as const;
+export const REMOTE_DESKTOP_VERSIONS = [6] as const;
 export type DesktopVersion = (typeof REMOTE_DESKTOP_VERSIONS)[number];
+const platform = z.enum(["darwin", "win32"]);
+const authMethod = z.enum(["access_password", "system_password"]);
+export type RemoteDesktopPlatform = z.infer<typeof platform>;
+export type RemoteDesktopAuthMethod = z.infer<typeof authMethod>;
 
 export function desktopVersion(
   relayOrProxy: readonly number[] | undefined,
   client?: readonly number[],
 ): DesktopVersion | undefined {
-  return relayOrProxy?.includes(5) && client?.includes(5) ? 5 : undefined;
+  return REMOTE_DESKTOP_VERSIONS.find((v) => relayOrProxy?.includes(v) && client?.includes(v));
 }
 export function desktopChannelId(leaseId: string, displayGeneration: number) {
   return leaseId + "." + displayGeneration;
@@ -37,7 +41,7 @@ export function validDesktopText(s: string) {
     utf8.encode(s).length <= 16384
   );
 }
-// These DataChannel labels identify the framing shared with deployed desktop 5 peers.
+// The data channel framing version is independent of the desktop protocol.
 export const REMOTE_DESKTOP_MEDIA_PREFIX = "remote-desktop-v1:";
 export const REMOTE_DESKTOP_INPUT_PREFIX = "remote-desktop-input-v1:";
 export const RemoteDesktopVersions = z.array(z.number().int().min(1).max(65535)).max(16);
@@ -56,7 +60,7 @@ const wheelDelta = z
   .min(-24)
   .max(24)
   .refine((n) => n !== 0);
-// The v5 wire unit is always a signed CSS pixel. Only the viewer knows the
+// The wire unit is always a signed CSS pixel. Only the viewer knows the
 // browser's deltaMode. The pointer fallback counts RFB wheel pulses.
 export const DESKTOP_SCROLL_LIMIT = 480;
 const pixelDelta = z.number().int().min(-DESKTOP_SCROLL_LIMIT).max(DESKTOP_SCROLL_LIMIT);
@@ -170,16 +174,19 @@ export const RemoteDesktopFailure = z.enum([
 export const RemoteDesktopActionSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("probe") }),
   z.strictObject({ kind: z.literal("cancel_auth") }),
-  z.strictObject({
-    kind: z.literal("auth"),
-    username,
-    password: z
-      .string()
-      .min(1)
-      .max(256)
-      .refine((s) => !s.includes("\0")),
-    quality,
-  }),
+  z
+    .strictObject({
+      kind: z.literal("auth"),
+      method: authMethod,
+      username: username.optional(),
+      password: z
+        .string()
+        .min(1)
+        .max(256)
+        .refine((s) => !s.includes("\0")),
+      quality,
+    })
+    .refine((a) => a.method !== "system_password" || !!a.username?.trim()),
   z.strictObject({
     kind: z.literal("relay"),
     ...lease,
@@ -248,21 +255,31 @@ export const RemoteDesktopActionSchema = z.discriminatedUnion("kind", [
 const grant = { controller: z.boolean(), grantEpoch: epoch };
 export const RemoteDesktopResultSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("error"), code: RemoteDesktopFailure }),
-  z.strictObject({
-    kind: z.literal("probe"),
-    username,
-    state: z.enum([
-      "ready",
-      "desktop_login_required",
-      "setup_required",
-      "missing_tools",
-      "platform_unsupported",
-      "unsupported_server",
-    ]),
-  }),
+  z
+    .strictObject({
+      kind: z.literal("probe"),
+      platform,
+      username,
+      authMethods: z.array(authMethod).min(1).max(2),
+      state: z.enum([
+        "ready",
+        "desktop_login_required",
+        "setup_required",
+        "missing_tools",
+        "platform_unsupported",
+        "unsupported_server",
+      ]),
+    })
+    .refine(
+      (p) =>
+        new Set(p.authMethods).size === p.authMethods.length &&
+        (p.platform === "win32" ||
+          (p.authMethods.length === 1 && p.authMethods[0] === "system_password")),
+    ),
   z.strictObject({
     kind: z.literal("authorized"),
-    desktopVersion: z.literal(5),
+    platform,
+    desktopVersion: z.literal(REMOTE_DESKTOP_VERSIONS[0]),
     preciseScroll: z.literal(true).optional(),
     ...lease,
     ...grant,

@@ -41,7 +41,7 @@ import type { RemoteDesktopClient } from "@/services/remote-desktop-client";
 import { desktopModifiers } from "@/services/remote-desktop-input";
 import { desktopKeysym, useDesktopSurface } from "./use-desktop-surface";
 import {
-  DESKTOP_SHORTCUTS,
+  desktopShortcuts,
   DESKTOP_QUALITY_OPTIONS,
   DesktopClipboardSwitch,
   DesktopDisplaySelector,
@@ -178,6 +178,8 @@ export const RemoteDesktopMobileStage = forwardRef<
 
   const [zoomLabel, setZoomLabel] = useState(1);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const windows = session.platform === "win32";
+  const [stickyShift, setStickyShift] = useState(false);
   const [stickyCmd, setStickyCmd] = useState(false);
   const [stickyCtrl, setStickyCtrl] = useState(false);
   const [stickyAlt, setStickyAlt] = useState(false);
@@ -647,6 +649,10 @@ export const RemoteDesktopMobileStage = forwardRef<
   useEffect(() => {
     composingRef.current = false;
     compositionEcho.current = null;
+    setStickyCtrl(false);
+    setStickyAlt(false);
+    setStickyCmd(false);
+    setStickyShift(false);
     resetKeyboardProxy();
   }, [canControl, session.locked, resetKeyboardProxy]);
   function sendSpecialMobileKey(key: string) {
@@ -655,17 +661,19 @@ export const RemoteDesktopMobileStage = forwardRef<
     const keys: number[] = [];
     if (stickyCtrl) keys.push(desktopModifiers.Control);
     if (stickyAlt) keys.push(desktopModifiers.Alt);
+    if (stickyShift) keys.push(desktopModifiers.Shift);
     if (stickyCmd) keys.push(desktopModifiers.Meta);
     keys.push(symbol);
     setStickyCmd(false);
     setStickyCtrl(false);
     setStickyAlt(false);
+    setStickyShift(false);
     void client.send({ kind: "shortcut", keys });
   }
   function sendDirectTextToDesktop(text: string) {
     if (
       text.length === 1 &&
-      (stickyCtrl || stickyAlt || stickyCmd) &&
+      (stickyCtrl || stickyAlt || stickyCmd || stickyShift) &&
       desktopKeysym(text) !== undefined
     )
       sendSpecialMobileKey(text);
@@ -759,6 +767,7 @@ export const RemoteDesktopMobileStage = forwardRef<
     setStickyCmd(false);
     setStickyCtrl(false);
     setStickyAlt(false);
+    setStickyShift(false);
     keyboardProxyRef.current?.blur();
   }
 
@@ -1012,36 +1021,70 @@ export const RemoteDesktopMobileStage = forwardRef<
         ) : null}
       </div>
 
-      {/* Slim single-row macOS Modifier & Navigation Accessory Bar (direct typing goes straight to remote Mac) */}
       {keyboardOpen ? (
         <div
           className="flex shrink-0 items-center gap-1 border-t border-border bg-card px-1.5 pt-2 pb-[calc(var(--dev-mobile-keyboard-overlap-guard)+var(--dev-mobile-keyboard-gap))]"
           data-slot="remote-desktop-mobile-keyboard"
         >
-          <div className="grid min-w-0 flex-1 grid-cols-9 gap-1">
+          <div
+            className={cn("grid min-w-0 flex-1 gap-1", windows ? "grid-cols-10" : "grid-cols-9")}
+          >
             <KeyPill label="Esc" onClick={() => sendSpecialMobileKey("Escape")} />
             <KeyPill label="Tab" onClick={() => sendSpecialMobileKey("Tab")} />
-            <KeyPill
-              slot="remote-desktop-mod-cmd"
-              label="⌘"
-              symbol
-              active={stickyCmd}
-              onClick={() => setStickyCmd((v) => !v)}
-            />
-            <KeyPill
-              slot="remote-desktop-mod-ctrl"
-              label="⌃"
-              symbol
-              active={stickyCtrl}
-              onClick={() => setStickyCtrl((v) => !v)}
-            />
-            <KeyPill
-              slot="remote-desktop-mod-alt"
-              label="⌥"
-              symbol
-              active={stickyAlt}
-              onClick={() => setStickyAlt((v) => !v)}
-            />
+            {windows ? (
+              <>
+                <KeyPill
+                  slot="remote-desktop-mod-ctrl"
+                  label="Ctrl"
+                  active={stickyCtrl}
+                  onClick={() => setStickyCtrl((v) => !v)}
+                />
+                <KeyPill
+                  slot="remote-desktop-mod-alt"
+                  label="Alt"
+                  active={stickyAlt}
+                  onClick={() => setStickyAlt((v) => !v)}
+                />
+                <KeyPill
+                  slot="remote-desktop-mod-win"
+                  label="Win"
+                  active={stickyCmd}
+                  onClick={() => setStickyCmd((v) => !v)}
+                />
+                <KeyPill
+                  slot="remote-desktop-mod-shift"
+                  label="⇧"
+                  symbol
+                  ariaLabel="Shift"
+                  active={stickyShift}
+                  onClick={() => setStickyShift((v) => !v)}
+                />
+              </>
+            ) : (
+              <>
+                <KeyPill
+                  slot="remote-desktop-mod-cmd"
+                  label="⌘"
+                  symbol
+                  active={stickyCmd}
+                  onClick={() => setStickyCmd((v) => !v)}
+                />
+                <KeyPill
+                  slot="remote-desktop-mod-ctrl"
+                  label="⌃"
+                  symbol
+                  active={stickyCtrl}
+                  onClick={() => setStickyCtrl((v) => !v)}
+                />
+                <KeyPill
+                  slot="remote-desktop-mod-alt"
+                  label="⌥"
+                  symbol
+                  active={stickyAlt}
+                  onClick={() => setStickyAlt((v) => !v)}
+                />
+              </>
+            )}
             <KeyPill
               ariaLabel="左方向键"
               icon={<ArrowLeft className="size-3.5" aria-hidden="true" />}
@@ -1122,7 +1165,7 @@ export const RemoteDesktopMobileStage = forwardRef<
             <SheetTitle>快捷键</SheetTitle>
           </SheetHeader>
           <div className="grid grid-cols-2 gap-2 pb-1">
-            {DESKTOP_SHORTCUTS.map((shortcut) => (
+            {desktopShortcuts(session.platform).map((shortcut) => (
               <button
                 key={shortcut.id}
                 type="button"

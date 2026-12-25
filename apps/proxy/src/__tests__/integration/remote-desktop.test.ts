@@ -37,7 +37,13 @@ function next<T extends RelayControlMessage["type"]>(ws: WebSocket, type: T) {
   });
 }
 const proxyId = "desktop-test";
-const auth = { kind: "auth", username: "fixture", password: "sample", quality: "auto" } as const;
+const auth = {
+  kind: "auth",
+  method: "system_password",
+  username: "fixture",
+  password: "sample",
+  quality: "auto",
+} as const;
 const config = {
   annexB: Buffer.from([0, 0, 0, 1, 103, 66, 0, 30]),
   configuration: true,
@@ -81,7 +87,11 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await once(ws, "open");
     return ws;
   }
-  async function register(supported: boolean, versions = [5]) {
+  async function register(
+    supported: boolean,
+    versions = [6],
+    platform: "darwin" | "win32" = "darwin",
+  ) {
     const ws = await connect("/proxy?token=p");
     const registered = next(ws, "proxy_register_response");
     ws.send(
@@ -105,9 +115,19 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       },
       url,
       {
+        platform,
         resumable: true,
-        probe: async () => ({ kind: "probe", state: "ready", username: "fixture" }),
+        probe: async () => ({
+          kind: "probe",
+          platform,
+          authMethods:
+            platform === "win32" ? ["access_password", "system_password"] : ["system_password"],
+          state: "ready",
+          username: "fixture",
+        }),
         open: async (_, hooks) => {
+          if (platform === "win32")
+            expect(_).toEqual({ method: "access_password", username: "", password: "test-only" });
           events = hooks;
           return capture;
         },
@@ -130,7 +150,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         local.handle(msg);
     });
   }
-  async function client(id: string, secure = true, remoteDesktopVersions = [5]) {
+  async function client(id: string, secure = true, remoteDesktopVersions = [6]) {
     const ws = await connect("/client?token=c", secure);
     const registration = next(ws, "client_register_response");
     ws.send(
@@ -144,7 +164,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         deviceKind: "desktop",
       }),
     );
-    expect((await registration).remoteDesktopVersions).toEqual([5]);
+    expect((await registration).remoteDesktopVersions).toEqual([6]);
     const select = next(ws, "proxy_select_response");
     ws.send(serializeControl({ type: "proxy_select", proxyId }));
     const response = await select;
@@ -199,6 +219,37 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await relay.close();
     rmSync(dir, { recursive: true, force: true });
   });
+  it("routes a name-free Windows access password and reissues the same OS on foreground", async () => {
+    await register(true, [6], "win32");
+    const viewer = await client("windows");
+    expect(await viewer.request({ kind: "probe" })).toMatchObject({
+      platform: "win32",
+      authMethods: ["access_password", "system_password"],
+    });
+    const session = await viewer.request({
+      kind: "auth",
+      method: "access_password",
+      password: "test-only",
+      quality: "hd",
+    });
+    if (session.kind !== "authorized") throw new Error("missing Windows grant");
+    const leaseId = session.leaseId;
+    expect(session).toMatchObject({ platform: "win32", desktopVersion: 6 });
+    expect(await viewer.request({ kind: "background", leaseId, revision: 1 })).toEqual({
+      kind: "ok",
+    });
+    expect(await viewer.request({ kind: "foreground", leaseId, revision: 2 })).toMatchObject({
+      kind: "authorized",
+      platform: "win32",
+      leaseId,
+      desktopVersion: 6,
+    });
+    events.event({ kind: "closed", code: "locked" });
+    expect(await viewer.request({ kind: "resync", leaseId })).toMatchObject({
+      kind: "error",
+      code: "expired",
+    });
+  });
   it("does not carry capabilities over to a new main socket or accept insecure viewers", async () => {
     const first = await client("first");
     expect(await first.request({ kind: "probe" })).toMatchObject({ state: "ready" });
@@ -207,17 +258,18 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await register(false);
     expect(await first.request({ kind: "probe" })).toEqual({ kind: "error", code: "unsupported" });
   });
-  it("keeps registration available during upgrades and requires desktop 5 on each side", async () => {
-    const oldVersions = [1, 2, 3, 4];
+  it("keeps registration available during upgrades and requires desktop 6 on each side", async () => {
+    const oldVersions = [1, 2, 3, 4, 5];
     const viewer = await client("current");
     const oldWeb = await client("old", true, oldVersions);
     expect(await oldWeb.request({ kind: "probe" })).toMatchObject({ code: "unsupported" });
     await register(true, oldVersions);
     expect(await viewer.request(auth)).toMatchObject({ code: "unsupported" });
-    await register(true, [...oldVersions, 5]);
+    await register(true, [...oldVersions, 6]);
     expect(await viewer.request(auth)).toMatchObject({
       kind: "authorized",
-      desktopVersion: 5,
+      platform: "darwin",
+      desktopVersion: 6,
       display: { displayGeneration: 1, displays: [], activeDisplayId: "all" },
     });
   });
@@ -570,7 +622,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       upgradedInput.sendMessage(JSON.stringify({ ...paste, inputSeq: 5 }));
       await vi.waitFor(() => expect(upgradedInput.isOpen()).toBe(false));
       expect(capture.input.mock.calls.filter(([i]) => i.kind === "text")).toHaveLength(1);
-      expect(grant.desktopVersion).toBe(5);
+      expect(grant.desktopVersion).toBe(6);
       const starts = capture.capture.mock.calls.length;
       expect(await viewer.request({ kind: "background", leaseId, revision: 1 })).toEqual({
         kind: "ok",
@@ -593,7 +645,8 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         }),
       ).toMatchObject({
         kind: "authorized",
-        desktopVersion: 5,
+        platform: "darwin",
+        desktopVersion: 6,
         controller: true,
         display: { displayGeneration: 1 },
       });
@@ -609,6 +662,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       ).toEqual({ kind: "ok" });
       expect(await viewer.request({ kind: "foreground", leaseId, revision: 4 })).toMatchObject({
         kind: "authorized",
+        platform: "darwin",
         controller: true,
         display: { displayGeneration: 2 },
       });

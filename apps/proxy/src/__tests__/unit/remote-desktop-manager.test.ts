@@ -37,7 +37,13 @@ function channel(open = true) {
   };
   return { data, events, wire: data as unknown as DataChannel };
 }
-const auth = { kind: "auth", quality: "auto", username: "user", password: "sample" } as const;
+const auth = {
+  kind: "auth",
+  method: "system_password",
+  quality: "auto",
+  username: "user",
+  password: "sample",
+} as const;
 const grants: RemoteDesktopManager[] = [];
 function fixture(options: Partial<RemoteDesktopAdapter> = {}) {
   let hooks: DesktopCallbacks;
@@ -57,13 +63,20 @@ function fixture(options: Partial<RemoteDesktopAdapter> = {}) {
     input: vi.fn(async (_input: RemoteDesktopInput) => true),
   };
   const adapter: RemoteDesktopAdapter = {
+    platform: "darwin",
     resumable: true,
     verifyViewer: vi.fn(async () => true),
     open: vi.fn(async (_credentials, callbacks) => {
       hooks = callbacks;
       return capture;
     }),
-    probe: async () => ({ kind: "probe", username: "user", state: "ready" }),
+    probe: async () => ({
+      kind: "probe",
+      platform: "darwin",
+      authMethods: ["system_password"],
+      username: "user",
+      state: "ready",
+    }),
     dispose: vi.fn(),
     ...options,
   };
@@ -88,7 +101,7 @@ function fixture(options: Partial<RemoteDesktopAdapter> = {}) {
       type: "remote_desktop_command",
       ...identity(id),
       requestId,
-      desktopVersion: 5,
+      desktopVersion: 6,
       action: { ...action },
     });
     return () => sent.find((m) => m.type === "remote_desktop_result" && m.requestId === requestId);
@@ -131,6 +144,36 @@ afterEach(() => {
 });
 
 describe("desktop authority and capture lifetime", () => {
+  it("passes only the selected authentication method and pins the native platform", async () => {
+    const mac = fixture();
+    const access = { ...auth, method: "access_password" as const, username: undefined };
+    expect(await mac.send(access)).toMatchObject({ code: "unsupported" });
+    expect(mac.adapter.open).not.toHaveBeenCalled();
+    const win = fixture({ platform: "win32" });
+    expect(await win.send(access)).toMatchObject({
+      kind: "authorized",
+      platform: "win32",
+      desktopVersion: 6,
+    });
+    expect(win.adapter.open).toHaveBeenCalledOnce();
+    expect(win.adapter.open).toHaveBeenCalledWith(
+      { method: "access_password", username: "", password: "" },
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+  it("does not try a second credential method or erase system backoff on access login", async () => {
+    const win = fixture({ platform: "win32" });
+    vi.mocked(win.adapter.open).mockRejectedValueOnce(new DesktopError("auth_failed"));
+    expect(await win.send(auth)).toMatchObject({ code: "auth_failed" });
+    expect(win.adapter.open).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1600);
+    const next = await win.send({ ...auth, method: "access_password" });
+    if (next.kind !== "authorized") throw new Error("expected access login");
+    await win.send({ kind: "disconnect", leaseId: next.leaseId });
+    expect(await win.send(auth)).toMatchObject({ code: "rate_limited" });
+    expect(win.adapter.open).toHaveBeenCalledTimes(2);
+  });
   const keyframe = (f: ReturnType<typeof fixture>) => {
     f.hooks().packet({
       configuration: true,
@@ -146,11 +189,11 @@ describe("desktop authority and capture lifetime", () => {
     });
   };
 
-  async function liveDesktop(layout?: DesktopLayout) {
-    const f = fixture();
+  async function liveDesktop(layout?: DesktopLayout, adapter?: Partial<RemoteDesktopAdapter>) {
+    const f = fixture(adapter);
     f.capture.layout = layout;
     const grant = await f.login();
-    expect(grant.desktopVersion).toBe(5);
+    expect(grant.desktopVersion).toBe(6);
     const { leaseId } = grant;
     const connection = f.attach(leaseId + ".1");
     await vi.advanceTimersByTimeAsync(0);
@@ -172,7 +215,7 @@ describe("desktop authority and capture lifetime", () => {
     } as const;
     return { ...f, ...grant, connection, continuity };
   }
-  it.each([undefined, 1, 2, 3, 4, 6])(
+  it.each([undefined, 1, 2, 3, 4, 5, 7])(
     "rejects version %s before touching the adapter",
     async (desktopVersion) => {
       const f = fixture();
@@ -181,7 +224,7 @@ describe("desktop authority and capture lifetime", () => {
         requestId: "old",
         ...identity(),
         action: { ...auth },
-        desktopVersion: desktopVersion as 5,
+        desktopVersion: desktopVersion as 6,
       });
       await vi.advanceTimersByTimeAsync(0);
       expect(f.sent.at(-1)).toMatchObject({ result: { kind: "error", code: "unsupported" } });
@@ -197,6 +240,53 @@ describe("desktop authority and capture lifetime", () => {
     sourceWidth: 1920,
     sourceHeight: 1080,
   };
+  it("requires a new paint after a Windows surface change even with identical monitor metadata", async () => {
+    const f = await liveDesktop(layout, { platform: "win32" });
+    const { leaseId, grantEpoch } = f;
+    const input = {
+      kind: "input",
+      leaseId,
+      grantEpoch,
+      displayGeneration: 1,
+      inputSeq: 1,
+      input: { kind: "pointer", x: 0.5, y: 0.5, buttons: 1 },
+    } as const;
+    expect(await f.send(input)).toEqual({ kind: "ok" });
+    expect(
+      await f.send({
+        kind: "clipboard_sync",
+        leaseId,
+        grantEpoch,
+        displayGeneration: 1,
+        syncId: 1,
+        enabled: true,
+      }),
+    ).toEqual({ kind: "ok" });
+    f.hooks().event({ kind: "displays", layout: { ...layout } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.connection.done).toHaveBeenCalledOnce();
+    expect(f.capture.input).toHaveBeenLastCalledWith({ kind: "release" });
+    expect(f.capture.clipboardSync).toHaveBeenLastCalledWith(null);
+    expect(f.sent.at(-1)).toMatchObject({
+      event: { kind: "displays", activeDisplayId: "main", displayGeneration: 2 },
+    });
+    expect(await f.send({ ...input, inputSeq: 2 })).toMatchObject({ code: "forbidden" });
+    f.attach(leaseId + ".2");
+    await vi.advanceTimersByTimeAsync(0);
+    keyframe(f);
+    const next = { ...input, displayGeneration: 2, inputSeq: 3 };
+    expect(await f.send(next)).toMatchObject({ code: "busy" });
+    expect(
+      await f.send({
+        kind: "display_ack",
+        leaseId,
+        source: "p2p",
+        displayGeneration: 2,
+        sequence: 4,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect(await f.send({ ...next, inputSeq: 4 })).toEqual({ kind: "ok" });
+  });
   it("switches same-sized monitors through a release, fresh routes, and a painted-generation barrier", async () => {
     const f = await liveDesktop(layout);
     const { leaseId, grantEpoch } = f;
@@ -355,7 +445,7 @@ describe("desktop authority and capture lifetime", () => {
     await vi.advanceTimersByTimeAsync(119_999);
     const reply = await f.send({ kind: "foreground", leaseId, revision: 2, continuity });
     expect(reply).toMatchObject({
-      desktopVersion: 5,
+      desktopVersion: 6,
       controller: true,
       display: { displayGeneration: 1 },
     });

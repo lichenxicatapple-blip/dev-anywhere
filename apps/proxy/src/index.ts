@@ -1,6 +1,7 @@
 import "./node-runtime-guard.js";
 import { Command } from "commander";
 import { createDelegateCommand } from "./delegate.js";
+import { createWindowsDesktopCommand } from "./windows-desktop.js";
 import {
   SESSIONS_PATH,
   SESSION_RUNTIME_IPC_VERSION_PATH,
@@ -304,6 +305,7 @@ relay
 program.addCommand(relay);
 
 program.addCommand(createDelegateCommand());
+program.addCommand(createWindowsDesktopCommand());
 
 program
   .command("tunnel")

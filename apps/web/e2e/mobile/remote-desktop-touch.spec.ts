@@ -1,6 +1,8 @@
 import {
   encodeDevicePreviewH264HttpPacket,
+  type RemoteDesktopAuthMethod,
   type RemoteDesktopInput,
+  type RemoteDesktopPlatform,
   type RemoteDesktopResult,
 } from "@dev-anywhere/shared";
 import type { Page } from "@playwright/test";
@@ -9,17 +11,23 @@ import { installFakeRelay, type FakeRelayMessage } from "../helpers";
 
 const slot = (name: string) => '[data-slot="remote-desktop-' + name + '"]';
 
-async function openDesktop(page: Page) {
-  // The real desktop transport requires HTTPS and same-origin WSS. Only serve
-  // local test assets at this virtual origin, with the usual Fake Relay above it.
-  const origin = "https://desktop.test";
+async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin") {
+  // The real desktop transport requires HTTPS and same-origin WSS. Use a
+  // distinct virtual origin per platform so worker-reused Android Chrome tabs
+  // perform a full navigation and never cross-run another test's init script.
+  const origin = platform === "win32" ? "https://win-desktop.test" : "https://desktop.test";
+  await page.goto("about:blank");
+  await page.unroute(origin + "/**");
   await page.route(origin + "/**", async (route) => {
     const { pathname, search } = new URL(route.request().url());
-    const response = await page.request.get(mobileBaseUrl + pathname + search);
+    let response;
     try {
+      response = await page.request.get(mobileBaseUrl + pathname + search);
       await route.fulfill({ response });
+    } catch {
+      // Ignore in-flight asset requests aborted during navigation or teardown.
     } finally {
-      await response.dispose();
+      await response?.dispose().catch(() => {});
     }
   });
   await installFakeRelay(page);
@@ -46,7 +54,8 @@ async function openDesktop(page: Page) {
   });
 
   await page.addInitScript(
-    ({ configPacket, idrPacket, deltaPacket }) => {
+    ({ configPacket, idrPacket, deltaPacket, targetPlatform, expectedOrigin }) => {
+      if (window.location.origin !== expectedOrigin) return;
       const remoteState = {
         sliderX: 0.2,
         grabbed: false,
@@ -80,14 +89,25 @@ async function openDesktop(page: Page) {
           };
           const { send, emitJson } = proto;
           proto.emitJson = function (msg) {
-            if (msg.type === "client_register_response") msg.remoteDesktopVersions = [5];
+            if (msg.type === "client_register_response") msg.remoteDesktopVersions = [6];
             emitJson.call(this, msg);
           };
+          const authMethods: RemoteDesktopAuthMethod[] =
+            targetPlatform === "win32"
+              ? ["access_password", "system_password"]
+              : ["system_password"];
           const results: Record<string, RemoteDesktopResult> = {
-            probe: { kind: "probe", username: "fixture", state: "ready" },
+            probe: {
+              kind: "probe",
+              platform: targetPlatform,
+              authMethods,
+              username: "fixture",
+              state: "ready",
+            },
             auth: {
               kind: "authorized",
-              desktopVersion: 5,
+              platform: targetPlatform,
+              desktopVersion: 6,
               leaseId: "touch",
               controller: true,
               grantEpoch: 1,
@@ -98,8 +118,19 @@ async function openDesktop(page: Page) {
                 displayGeneration: 1,
                 locked: false,
                 unicodeInput: "ready",
-                activeDisplayId: "all",
-                displays: [],
+                activeDisplayId: targetPlatform === "win32" ? "DISPLAY5" : "all",
+                displays:
+                  targetPlatform === "win32"
+                    ? [
+                        {
+                          id: "DISPLAY5",
+                          label: "显示器 1",
+                          width: 1920,
+                          height: 1080,
+                          primary: true,
+                        },
+                      ]
+                    : [],
               },
             },
             relay: { kind: "relay", streamId: "touch", ticket: "fixture" },
@@ -208,11 +239,20 @@ async function openDesktop(page: Page) {
       }
       Object.defineProperty(window, "VideoDecoder", { configurable: true, value: DesktopDecoder });
     },
-    { configPacket: [...config], idrPacket: [...idr], deltaPacket: [...delta] },
+    {
+      configPacket: [...config],
+      idrPacket: [...idr],
+      deltaPacket: [...delta],
+      targetPlatform: platform,
+      expectedOrigin: origin,
+    },
   );
   await page.goto(origin + "/#/remote-desktop?relayToken=fixture");
   const password = page.locator(slot("password-input"));
   await expect(password).toBeVisible({ timeout: 30_000 });
+  if (platform === "win32") {
+    await expect(page.locator(slot("username-input"))).toHaveCount(0);
+  }
   await password.fill("fixture-only");
   await password.blur();
   await page.locator(slot("auth-submit")).evaluate((button: HTMLButtonElement) => button.click());
@@ -376,4 +416,56 @@ test("mobile desktop sends natural two-finger scrolls and complete button-held d
   } finally {
     await cdp.detach();
   }
+});
+
+test("mobile desktop authenticates Windows with an access password and sends Ctrl+V and Win chords", async ({
+  emuPage: page,
+}, testInfo) => {
+  test.setTimeout(60_000);
+  await openDesktop(page, "win32");
+
+  const authRequest = await page.evaluate(() => {
+    for (const raw of window.__devAnywhereE2E!.sent) {
+      if (!raw.includes("remote_desktop_request")) continue;
+      const msg = JSON.parse(raw);
+      if (msg.type === "remote_desktop_request" && msg.action.kind === "auth") return msg.action;
+    }
+    return null;
+  });
+  expect(authRequest).toMatchObject({
+    kind: "auth",
+    method: "access_password",
+  });
+  expect(authRequest).not.toHaveProperty("username");
+
+  await page.locator(slot("mobile-shortcuts-trigger")).click();
+  const sheet = page.locator(slot("mobile-shortcuts-sheet"));
+  await expect(sheet).toBeVisible();
+  await expect(sheet).toContainText("Ctrl V");
+  await expect(sheet).toContainText("Win L");
+  await sheet.getByRole("button", { name: /粘贴.*Ctrl V/s }).click();
+  await expect
+    .poll(async () => (await inputs(page)).at(-1))
+    .toEqual({
+      kind: "shortcut",
+      keys: [0xffe3, 118],
+    });
+
+  await page.locator(slot("keyboard-trigger")).click();
+  const kb = page.locator(slot("mobile-keyboard"));
+  await expect(kb).toBeVisible();
+  await expect(page.locator(slot("mod-ctrl"))).toBeVisible();
+  await expect(page.locator(slot("mod-alt"))).toBeVisible();
+  await expect(page.locator(slot("mod-win"))).toBeVisible();
+  await expect(page.locator(slot("mod-shift"))).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("windows-mobile-keyboard.png") });
+  await page.locator(slot("mod-win")).click();
+  await expect(page.locator(slot("mod-win"))).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.type("l");
+  await expect
+    .poll(async () => (await inputs(page)).at(-1))
+    .toEqual({
+      kind: "shortcut",
+      keys: [0xffeb, 108],
+    });
 });

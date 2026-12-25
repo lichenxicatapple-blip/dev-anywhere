@@ -1,3 +1,4 @@
+import { NativeReader, readLayout, type Header } from "./native-reader.js";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { createCipheriv, createDiffieHellman, createHash, randomBytes } from "node:crypto";
 import { readFile, chmod, link, lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -6,9 +7,7 @@ import type { Writable } from "node:stream";
 import { promisify } from "node:util";
 import { userInfo } from "node:os";
 import {
-  DEVICE_PREVIEW_FRAME_MAX_BYTES,
   RemoteDesktopFailure,
-  RemoteDesktopDisplaysSchema,
   validDesktopText,
   type RemoteDesktopInput,
 } from "@dev-anywhere/shared";
@@ -90,7 +89,7 @@ async function compile(signal: AbortSignal) {
 // ARD security type 30 fixes the wire format. Keep the legacy suite local
 // to this handshake. The helper receives no reusable password or private key.
 export function ardResponse(
-  credentials: DesktopCredentials,
+  credentials: Pick<DesktopCredentials, "username" | "password">,
   generator: number,
   challenge: Buffer,
 ): Buffer {
@@ -147,81 +146,8 @@ const rejection = z
 type Rejection = z.infer<typeof rejection>;
 type InputOp = "input" | "prepare_unicode" | "clipboard_sync" | "select_display";
 
-type Header = {
-  preciseScroll?: unknown;
-  displays?: unknown;
-  activeDisplayId?: unknown;
-  reason?: unknown;
-  type: string;
-  consoleUUID?: string;
-  bytes: number;
-  generator: number;
-  generation: number;
-  locked: boolean;
-  edge: number;
-  syncId: number;
-  serial: number;
-  ok: boolean;
-  utf8: boolean;
-  keyframe: boolean;
-  durationMs: number;
-  sourceWidth: number;
-  sourceHeight: number;
-  width: number;
-  height: number;
-};
-function readLayout(header: Header): DesktopLayout | undefined {
-  const { displays, activeDisplayId, sourceWidth, sourceHeight } = header;
-  const layout = RemoteDesktopDisplaysSchema.safeParse({ displays, activeDisplayId });
-  if (
-    !layout.success ||
-    ![sourceWidth, sourceHeight].every((n) => Number.isInteger(n) && n >= 2 && n <= 65535) ||
-    sourceWidth * sourceHeight > 36_000_000
-  )
-    return;
-  const active = layout.data.displays.find((d) => d.id === activeDisplayId);
-  if (active && (active.width !== sourceWidth || active.height !== sourceHeight)) return;
-  return { ...layout.data, sourceWidth, sourceHeight };
-}
-class NativeReader {
-  private line = Buffer.alloc(0);
-  private header?: Header;
-  private body: Buffer = Buffer.alloc(0);
-  private offset = 0;
-  push(chunk: Buffer, handle: (header: Header, body: Buffer) => void) {
-    while (chunk.byteLength) {
-      if (!this.header) {
-        const i = chunk.indexOf(10);
-        const n = i < 0 ? chunk.length : i;
-        if (this.line.length + n > 4096) throw new DesktopError("protocol");
-        this.line = Buffer.concat([this.line, chunk.subarray(0, n)]);
-        if (i < 0) return;
-        const header = JSON.parse(this.line.toString()) as Header;
-        this.line = Buffer.alloc(0);
-        if (
-          !Number.isInteger(header.bytes) ||
-          header.bytes < 0 ||
-          header.bytes > DEVICE_PREVIEW_FRAME_MAX_BYTES
-        )
-          throw new DesktopError("protocol");
-        this.header = header;
-        this.body = Buffer.allocUnsafe(header.bytes);
-        this.offset = 0;
-        chunk = chunk.subarray(i + 1);
-      }
-      const n = chunk.copy(this.body, this.offset);
-      this.offset += n;
-      chunk = chunk.subarray(n);
-      if (this.offset === this.body.length) {
-        const header = this.header;
-        this.header = undefined;
-        handle(header, this.body);
-      }
-    }
-  }
-}
-
 export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
+  readonly platform = "darwin";
   readonly resumable = true;
   private readonly stop = new AbortController();
   private tool?: Promise<string>;
@@ -247,6 +173,13 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
   }
   async probe(): Promise<DesktopProbe> {
     const { username, uid } = userInfo();
+    const probe = (state: DesktopProbe["state"]): DesktopProbe => ({
+      kind: "probe",
+      platform: this.platform,
+      username,
+      authMethods: ["system_password"],
+      state,
+    });
     try {
       const file = await this.ensureTool();
       const { stdout } = await execute(file, ["--probe"], {
@@ -257,19 +190,19 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
       });
       if (JSON.parse(stdout).type !== "probe") throw new DesktopError("protocol");
       if ((await needsAquaBridge()) && !(await hasAquaSession(uid, this.stop.signal)))
-        return { kind: "probe", username, state: "desktop_login_required" };
-      return { kind: "probe", username, state: "ready" };
+        return probe("desktop_login_required");
+      return probe("ready");
     } catch (error) {
       if (
         error instanceof DesktopError &&
         (error.code === "missing_tools" || error.code === "platform_unsupported")
       )
-        return { kind: "probe", state: error.code, username };
+        return probe(error.code);
       if (error instanceof DesktopError) throw error;
       const state = (error as { stdout?: string }).stdout?.includes("unsupported_server")
         ? "unsupported_server"
         : "setup_required";
-      return { kind: "probe", state, username };
+      return probe(state);
     }
   }
 
@@ -278,6 +211,7 @@ export class MacOsScreenSharingAdapter implements RemoteDesktopAdapter {
     callbacks: DesktopCallbacks,
     signal: AbortSignal,
   ): Promise<DesktopCapture> {
+    if (credentials.method !== "system_password") throw new DesktopError("auth_failed");
     signal = AbortSignal.any([signal, this.stop.signal]);
     let bridge: Awaited<ReturnType<typeof openMacChannel>> | undefined;
     let path: string;
