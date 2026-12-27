@@ -65,6 +65,7 @@ import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useChatStore } from "@/stores/chat-store";
 import { effortLabel } from "@/lib/session-model";
 import { showCompactStartToast } from "@/lib/compact-toast";
+import { SubagentLink } from "./subagent-link";
 import { SessionModelPicker } from "./session-model-picker";
 import { SessionRenameDialog } from "@/components/session/session-rename-dialog";
 import { TerminalDimensionInput } from "./terminal-dimension-input";
@@ -377,12 +378,12 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
             </Button>
           </div>
           {/* 中间列 text-center + truncate: 长标题省略号, 短标题居中 */}
-          <span
-            className="text-sm font-semibold truncate text-center px-2"
-            data-slot="chat-session-title"
-          >
-            <ChatSessionTitle title={title} isPtyTitle={isLivePtyTitle} />
-          </span>
+          <div className="flex min-w-0 flex-col items-center px-2" data-slot="chat-session-title">
+            <span className="max-w-full text-sm font-semibold truncate text-center">
+              <ChatSessionTitle title={title} isPtyTitle={isLivePtyTitle} />
+            </span>
+            {session && <SubagentLink session={session} />}
+          </div>
           <DropdownMenu
             modal={false}
             onOpenChange={(open) => {

@@ -1,3 +1,4 @@
+import { isTerminalToolStatus } from "./acp-tool.js";
 import { IdSchema, isQuestionToolName } from "@dev-anywhere/shared";
 import { SessionControlError } from "../common/session-control-error.js";
 import { AcpPromptQueue } from "./acp-prompt-queue.js";
@@ -133,7 +134,9 @@ function normalizeApprovalInput(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) return {};
   const input = { ...value };
   if (Array.isArray(input.command)) {
-    input.command = input.command.map((part) => String(part)).join(" ");
+    const argv = input.command.map((part) => String(part));
+    input.commandArgv = argv;
+    input.command = argv.join(" ");
   }
   return input;
 }
@@ -758,12 +761,7 @@ export class AcpSession {
     if (!isRecord(params.update) || typeof params.update.toolCallId !== "string") return;
     const previous = this.toolCalls.get(params.update.toolCallId) ?? {};
     const next = { ...previous, ...params.update };
-    if (
-      next.status === "completed" ||
-      next.status === "failed" ||
-      next.status === "cancelled" ||
-      next.status === "canceled"
-    ) {
+    if (isTerminalToolStatus(next.status)) {
       this.toolCalls.delete(params.update.toolCallId);
       return;
     }

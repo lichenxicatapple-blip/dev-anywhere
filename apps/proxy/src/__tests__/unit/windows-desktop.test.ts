@@ -412,4 +412,22 @@ describe("ordinary Windows desktop", () => {
     expect(event).toHaveBeenCalledWith({ kind: "lock", locked: false });
     expect(await capture.clipboardSync!(2)).toBe(true);
   });
+  it("reports timeout rather than input_failed when a frozen worker stops acknowledging commands", async () => {
+    vi.useFakeTimers();
+    try {
+      const { open, proc, emit, layout, event } = fixture();
+      proc.stdin.removeAllListeners("data");
+      proc.stdin.on("data", (chunk) => {
+        const cmd = JSON.parse(chunk.toString());
+        if (cmd.type === "open") emit({ type: "ready", ...layout });
+      });
+      const capture = await open();
+      const pending = capture.input({ kind: "pointer", x: 0.5, y: 0.5, buttons: 0 });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await pending).toBe(false);
+      expect(event).toHaveBeenCalledWith({ kind: "closed", code: "timeout" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

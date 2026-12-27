@@ -26,6 +26,12 @@ function handleSessionList(env: Extract<MessageEnvelope, { type: "session_list" 
   const sameBinding = sessionStore.sessionListLoaded && sessionStore.layoutBindingId === bindingId;
   if (!sameBinding) latestSessionListTimestampByProxy.delete(proxyId);
   if (sameBinding && env.payload.layout && env.seq < sessionStore.layoutRevision) return;
+  if (
+    sameBinding &&
+    env.payload.subagentRevision !== undefined &&
+    env.payload.subagentRevision < sessionStore.subagentRevision
+  )
+    return;
   const latestTimestamp = latestSessionListTimestampByProxy.get(proxyId);
   if (latestTimestamp !== undefined && env.timestamp < latestTimestamp) return;
   latestSessionListTimestampByProxy.set(proxyId, env.timestamp);
@@ -37,6 +43,8 @@ function handleSessionList(env: Extract<MessageEnvelope, { type: "session_list" 
   }
   useSessionControlsStore.getState().retainSessions(activeSessionIds);
   sessionStore.setSessions(env.payload.sessions, env.payload.recentExits ?? [], {
+    remoteSubagents: env.payload.remoteSubagents,
+    subagentRevision: env.payload.subagentRevision,
     layout: env.payload.layout,
     revision: env.payload.layout ? env.seq : 0,
     bindingId,

@@ -1,6 +1,4 @@
-const SECRET_VALUE_PATTERN =
-  /((?:authorization|api[_-]?key|token|password|secret)\s*[:=]\s*)(?:bearer\s+)?[^\s'"]+/giu;
-const SECRET_FLAG_PATTERN = /(--(?:api-key|token|password|secret)(?:=|\s+))[^\s'"]+/giu;
+import { redactToolText as redact } from "./tool-output.js";
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -10,12 +8,6 @@ function compact(value: string, max = 140): string {
   const text = value.replace(/\s+/gu, " ").trim();
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;
-}
-
-function redact(value: string): string {
-  return value
-    .replace(SECRET_VALUE_PATTERN, "$1[redacted]")
-    .replace(SECRET_FLAG_PATTERN, "$1[redacted]");
 }
 
 function firstLocationPath(locations: unknown): string {
@@ -104,135 +96,153 @@ export function summarizeQuestions(questions: readonly { prompt: string }[]): st
   return title + count;
 }
 
-export function summarizeToolActivity(toolName: string, input: Record<string, unknown>): string {
+type ToolKind = "command" | "read" | "edit" | "search" | "web" | "question" | "tool";
+
+function action(kind: ToolKind, verb: string, target = "") {
+  return { kind, verb, target, text: target ? `${verb}：${target}` : verb };
+}
+
+export function describeToolActivity(toolName: string, input: Record<string, unknown>) {
   const questions = getToolQuestions(toolName, input);
-  if (questions) return summarizeQuestions(questions);
+  if (questions) {
+    const text = summarizeQuestions(questions);
+    return { ...action("question", "提问"), text };
+  }
+
+  const path = redact(filePath(input));
+  const title = asString(input.title);
+  const command = commandText(input);
   switch (toolName) {
     case "Bash":
-    case "run_command": {
-      const command = compact(redact(commandText(input)));
-      return command ? `运行命令：${command}` : "运行命令";
-    }
+    case "run_command":
+    case "execute":
+    case "exec_command":
+    case "shell_command":
+      return action("command", "运行命令", compact(redact(command || title)));
     case "BashBatch": {
-      const commands = Array.isArray(input.commands)
-        ? input.commands.filter((item) => typeof item === "string")
-        : [];
-      return commands.length > 0 ? `批量运行命令：${commands.length} 条` : "批量运行命令";
+      const count = Array.isArray(input.commands)
+        ? input.commands.filter((item) => typeof item === "string").length
+        : 0;
+      return action("command", "批量运行命令", count ? `${count} 条` : "");
     }
     case "ProcessWait":
     case "manage_task":
-      return "等待命令完成";
-    case "ProcessInput": {
-      const value = compact(redact(asString(input.input) || asString(input.Input)), 80);
-      return value ? `发送终端输入：${value}` : "发送终端输入";
-    }
+      return action("command", "等待命令完成");
+    case "ProcessInput":
+      return action(
+        "command",
+        "发送终端输入",
+        compact(redact(asString(input.input) || asString(input.Input)), 80),
+      );
     case "Read":
-    case "read_file": {
-      const path = filePath(input);
-      return path ? `读取文件：${path}` : "读取文件";
-    }
+    case "NotebookRead":
+    case "read_file":
+      return action("read", "读取文件", path);
     case "Write":
-    case "write_file": {
-      const path = filePath(input);
-      return path ? `写入文件：${path}` : "写入文件";
-    }
+    case "write_file":
+      return action("edit", "写入文件", path);
     case "Edit":
     case "MultiEdit":
+    case "NotebookEdit":
     case "edit_file":
     case "replace_file_content":
-    case "multi_replace_file_content": {
-      const path = filePath(input);
-      return path ? `编辑文件：${path}` : "编辑文件";
-    }
-    case "Delete": {
-      const path = filePath(input);
-      return path ? `删除文件：${path}` : "删除文件";
-    }
-    case "Move": {
-      const path = filePath(input);
-      return path ? `移动文件：${path}` : "移动文件";
-    }
+    case "multi_replace_file_content":
+      return action("edit", "编辑文件", path);
+    case "Delete":
+      return action("edit", "删除文件", path);
+    case "Move":
+      return action("edit", "移动文件", path);
     case "LS":
-    case "list_dir": {
-      const path = filePath(input);
-      return path ? `列出目录：${path}` : "列出目录";
-    }
+    case "list_dir":
+      return action("read", "列出目录", path);
     case "Grep":
     case "Search":
     case "grep_search": {
       const pattern = compact(
-        redact(
-          asString(input.pattern) ||
-            asString(input.query) ||
-            asString(input.Query) ||
-            asString(input.title),
-        ),
+        redact(asString(input.pattern) || asString(input.query) || asString(input.Query) || title),
         80,
       );
-      const path = filePath(input);
-      if (pattern && path) return `搜索：${pattern} in ${path}`;
-      return pattern ? `搜索：${pattern}` : "搜索文本";
+      return action(
+        "search",
+        pattern ? "搜索" : "搜索文本",
+        pattern && path ? `${pattern} in ${path}` : pattern,
+      );
     }
     case "Glob":
-    case "find_by_name": {
-      const pattern = compact(
-        redact(asString(input.pattern) || asString(input.Pattern) || asString(input.title)),
-        80,
+    case "find_by_name":
+      return action(
+        "search",
+        "查找文件",
+        compact(redact(asString(input.pattern) || asString(input.Pattern) || title), 80),
       );
-      return pattern ? `查找文件：${pattern}` : "查找文件";
-    }
     case "WebFetch":
     case "Fetch":
-    case "read_url_content": {
-      const url = compact(
-        redact(asString(input.url) || asString(input.Url) || asString(input.title)),
-        100,
+    case "read_url_content":
+      return action(
+        "web",
+        "读取网页",
+        compact(redact(asString(input.url) || asString(input.Url) || title), 100),
       );
-      return url ? `读取网页：${url}` : "读取网页";
-    }
     case "WebSearch":
-    case "search_web": {
-      const query = compact(redact(asString(input.query) || asString(input.title)), 100);
-      return query ? `网页搜索：${query}` : "网页搜索";
-    }
-    case "ViewImage": {
-      const path = filePath(input);
-      return path ? `查看图片：${path}` : "查看图片";
-    }
+    case "search_web":
+      return action("web", "网页搜索", compact(redact(asString(input.query) || title), 100));
+    case "ViewImage":
+      return action("read", "查看图片", path);
     case "ViewImageBatch": {
-      const paths = Array.isArray(input.paths)
-        ? input.paths.filter((item) => typeof item === "string")
-        : [];
-      return paths.length > 0 ? `批量查看图片：${paths.length} 张` : "批量查看图片";
+      const count = Array.isArray(input.paths)
+        ? input.paths.filter((item) => typeof item === "string").length
+        : 0;
+      return action("read", "批量查看图片", count ? `${count} 张` : "");
     }
     case "Web":
-      return "访问网页";
+      return action("web", "访问网页");
     case "Think":
-      return "深度思考";
+      return action("tool", "深度思考");
     case "ToolScript":
-      return "执行工具编排";
+      return action("tool", "执行工具编排");
     case "TodoWrite":
-      return "更新任务列表";
+      return action("tool", "更新任务列表");
     case "update_steps":
-      return "更新执行步骤";
-    case "invoke_subagent": {
-      const role = compact(redact(asString(input.Role) || asString(input.TypeName)), 60);
-      return role ? `调用子代理：${role}` : "调用子代理";
-    }
-    case "Patch": {
-      const path = filePath(input);
-      if (path) return `应用补丁：${path}`;
+      return action("tool", "更新执行步骤");
+    case "invoke_subagent":
+      return action(
+        "tool",
+        "调用子代理",
+        compact(redact(asString(input.Role) || asString(input.TypeName)), 60),
+      );
+    case "Patch":
+    case "apply_patch": {
       const paths = Array.isArray(input.paths)
         ? input.paths.filter((item) => typeof item === "string")
         : [];
-      if (paths.length === 1) return `应用补丁：${paths[0]}`;
-      if (paths.length > 1) return `应用补丁：${paths[0]} 等 ${paths.length} 个文件`;
-      return "应用补丁";
+      const target =
+        path ||
+        (paths.length > 1
+          ? `${redact(paths[0])} 等 ${paths.length} 个文件`
+          : redact(paths[0] ?? ""));
+      return action("edit", "应用补丁", target);
     }
+    case "Permissions":
+      return action("tool", "权限请求");
     default: {
-      const title = compact(redact(asString(input.title)), 80);
-      if (title && title !== toolName) return `使用工具：${title}`;
-      return `使用工具：${toolName}`;
+      // Some ACP permission requests use the full command as the tool title.
+      if (
+        input.kind === "execute" ||
+        command ||
+        (!input.kind &&
+          /(?:\n|&&|\|\||<<|^(?:git|python\d*|pnpm|npm|node|bash|sh|curl|rg|ls|cat|echo)\s)/u.test(
+            title || toolName,
+          ))
+      ) {
+        return action("command", "运行命令", compact(redact(command || title || toolName)));
+      }
+      if (input.kind === "read") return action("read", "读取文件", path);
+      if (input.kind === "edit") return action("edit", "编辑文件", path);
+      return action("tool", "使用工具", compact(redact(title || toolName), 80));
     }
   }
+}
+
+export function summarizeToolActivity(toolName: string, input: Record<string, unknown>): string {
+  return describeToolActivity(toolName, input).text;
 }

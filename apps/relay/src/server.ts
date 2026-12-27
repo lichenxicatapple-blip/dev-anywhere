@@ -9,6 +9,7 @@ import { DEVICE_PREVIEW_FRAME_MAX_BYTES } from "@dev-anywhere/shared";
 import type { Logger } from "@dev-anywhere/shared/logger";
 import { RelayRegistry } from "./registry.js";
 import { healthRouter } from "./health.js";
+import { SubagentBridge } from "./subagent-bridge.js";
 import { AgentDelegation } from "./agent-delegation.js";
 import { loadDelegationKey } from "./delegation-key.js";
 import { handleProxyConnection } from "./handlers/proxy.js";
@@ -119,6 +120,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   }
 
   const registry = new RelayRegistry();
+  const subagents = new SubagentBridge(registry, proxyTokenRequired && clientTokenRequired);
   const agentDelegation = new AgentDelegation(registry, loadDelegationKey(dataDir));
   const ptySnapshotRoutes = new PtySnapshotRouteRegistry();
   const sessionHistoryRoutes = new SessionHistoryRouteRegistry();
@@ -360,6 +362,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       options.proxyAdmissionTimeoutMs,
       agentDelegation,
       desktop,
+      subagents,
     );
   });
 

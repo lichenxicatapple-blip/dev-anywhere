@@ -39,7 +39,7 @@ function agent(
   sessionId: string,
   state: SessionInfo["state"] = "idle",
   lastActive = now,
-): SessionInfo {
+): Extract<SessionInfo, { kind: "agent"; mode: "json" }> {
   return {
     sessionId,
     kind: "agent",
@@ -110,6 +110,98 @@ afterEach(() => {
 });
 
 describe("active agent list", () => {
+  it("renders local and foreign children beneath the owner without independent layout commands", async () => {
+    const local = { ...agent("child"), parentSessionId: "a", parentProxyId: "p" };
+    const remote = {
+      relationId: "link",
+      parentSessionId: "a",
+      sessionId: "remote",
+      state: "idle",
+      provider: "codex",
+      proxyId: "other",
+      proxyName: "RTX",
+      proxyOnline: true,
+      closing: false,
+    } as const;
+    mount(grouped, [local, ...agents]);
+    act(() => useSessionStore.setState({ remoteSubagents: [remote] }));
+    expect(rows()).toEqual(["a", "b", "c"]);
+    const toggle = screen.getByRole("button", { name: "展开 2 个子会话" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(rows()).toEqual(["a", "child", "remote", "b", "c"]);
+    expect(row("child")).not.toHaveAttribute("data-layout-row");
+    expect(row("child").querySelector('[data-slot="subagent-proxy"]')).toBeNull();
+    expect(row("remote")).toHaveTextContent("RTX");
+    expect(row("remote").querySelector('[data-subagent="last"]')).toBeTruthy();
+    fireEvent.click(select("remote"));
+    expect(onOpen).toHaveBeenCalledWith("remote", "json", remote);
+    menu("remote");
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+      "终止会话",
+    ]);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it.each(["waiting_approval", "error", "selected"] as const)(
+    "temporarily opens every collapsed ancestor for %s",
+    async (reason) => {
+      const first = mount(grouped);
+      fireEvent.click(screen.getByText("项目"));
+      fireEvent.click(screen.getByRole("button", { name: /活跃会话/ }));
+      first.unmount();
+      const child = {
+        ...agent("child", reason === "selected" ? "idle" : reason),
+        parentSessionId: "a",
+        parentProxyId: "p",
+      };
+      const view = mount(grouped, [...agents, child]);
+      if (reason === "selected")
+        view.rerender(
+          <ActiveSessionList {...props} sessions={[...agents, child]} activeSessionId="child" />,
+        );
+      expect(row("child")).toBeTruthy();
+      if (reason === "selected") expect(row("child")).toHaveClass("dev-sidebar-active-row");
+      const toggle = screen.getByRole("button", { name: "收起 1 个子会话" });
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(row("child")).toBeNull();
+      fireEvent.click(toggle);
+      expect(row("child")).toBeTruthy();
+      const header = screen.getByRole("button", { name: /活跃会话/ });
+      fireEvent.click(header);
+      expect(header).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(header);
+      expect(header).toHaveAttribute("aria-expanded", "true");
+      view.rerender(
+        <ActiveSessionList {...props} sessions={[...agents, { ...child, state: "idle" }]} />,
+      );
+      expect(screen.getByRole("button", { name: /活跃会话/ })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      await waitFor(() => expect(row("child")).toBeNull());
+      fireEvent.click(screen.getByRole("button", { name: /活跃会话/ }));
+      expect(screen.getByRole("button", { name: /项目/ })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    },
+  );
+
+  it("keeps children with an absent or foreign parent locally manageable and non-draggable", async () => {
+    mount(undefined, [{ ...agent("child"), parentSessionId: "a", parentProxyId: "other" }]);
+    expect(rows()).toEqual(["child"]);
+    expect(row("child")).not.toHaveAttribute("data-layout-row");
+    expect(row("child").querySelector('[data-slot="subagent-proxy"]')).toBeNull();
+    menu("child");
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+      "复制会话 ID",
+      "重命名",
+      "终止会话",
+    ]);
+  });
+
   it("restores both levels after leaving the mobile list without sharing folds across machines", () => {
     const initial = mount(grouped);
     const active = () => screen.getByRole("button", { name: /活跃会话/ });

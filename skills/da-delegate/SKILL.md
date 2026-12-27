@@ -7,6 +7,8 @@ description: Send tasks and files to DEV Anywhere Agent sessions explicitly name
 
 Use the local `dev-anywhere delegate` command. Start new tasks from a DEV Anywhere Agent session. Respect the user's scope and the receiving session's permissions in both modes.
 
+`dev-anywhere delegate` connects to the local Proxy daemon socket outside the workspace. Run `dev-anywhere delegate` as a standalone command (do not chain other commands with `&&` or `;`), and when your command tool runs inside a terminal sandbox, invoke it outside the sandbox directly (such as `BypassSandbox: true` or escalated sandbox permissions) instead of failing inside the sandbox first.
+
 ## Choose a communication mode
 
 `send` and `reply` both default to `--mode=collaborative`. Read the mode in each incoming header.
@@ -16,10 +18,11 @@ Use the local `dev-anywhere delegate` command. Start new tasks from a DEV Anywhe
 
 ## Send a task
 
-1. Use the full ID of each session the user explicitly named. If an ID is missing, ask the user to copy it from the target session's **⋯ → 复制会话 ID** menu. A session name alone does not identify a recipient.
+1. Use the full ID of each session the user explicitly named, or the `sessionId` of a child session this session created with `dev-anywhere subagent create`. If an ID is missing, ask the user to copy it from the target session's **⋯ → 复制会话 ID** menu. A session name alone does not identify a recipient.
 2. Share only the requested task, context and files. If the user names recipients without specifying a task or files, ask what to send.
-3. Run `dev-anywhere delegate send --to=<session-id>`. Repeat `--to=<session-id>` for several explicitly named recipients. Pass plain text on stdin using the tool's stdin field or a quoted shell here-document with a delimiter absent from the message.
+3. Run `dev-anywhere delegate send --to=<session-id>`. Repeat `--to=<session-id>` for several explicitly named recipients. Pass plain text with `-m <text>` / `--message <text>`, the tool's stdin field, or a quoted shell here-document (`<<'TASK'`) with a delimiter absent from the message.
 4. Check the JSON `deliveries` array for each target. A nonzero exit can accompany partial success. Track the returned `messageId` for matching replies.
+5. Once `send` returns `delivered` and you expect a reply, end your turn immediately—incoming replies arrive automatically as new messages to your session. Never `sleep` or poll in a loop waiting for a reply, which keeps your turn busy and blocks delivery.
 
 ## Attach files
 

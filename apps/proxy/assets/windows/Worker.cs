@@ -7,6 +7,10 @@ using System.Threading;
 
 namespace DevAnywhere.Desktop {
     sealed class Worker : IDisposable {
+        [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+        const uint ExecutionContinuous = 0x80000000u;
+        const uint ExecutionKeepDisplayAndSystemAwake = 0x80000003u;
+
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly BlockingCollection<Command> commands = new BlockingCollection<Command>(64);
         readonly DesktopInput input = new DesktopInput();
@@ -24,7 +28,14 @@ namespace DevAnywhere.Desktop {
         volatile bool disconnected;
         int generation, idrAttempts, refinements, retries;
         long nextFrame, lastFrame, refineAt, topologyCheck;
-        bool force, dirty;
+        bool force, dirty, keepingAwake;
+
+        void SetAwake(bool awake) {
+            if (keepingAwake == awake) return;
+            keepingAwake = awake;
+            try { SetThreadExecutionState(awake ? ExecutionKeepDisplayAndSystemAwake : ExecutionContinuous); }
+            catch {}
+        }
 
         internal Worker() {
             clipboard = new ClipboardMonitor(delegate(long grant, byte[] data) {
@@ -67,6 +78,7 @@ namespace DevAnywhere.Desktop {
                 sourceWidth=active.Width, sourceHeight=active.Height});
         }
         void StopCapture() {
+            SetAwake(false);
             if (encoder!=null) { encoder.Dispose(); encoder=null; }
             if (capture!=null) {
                 Capture old = capture;
@@ -79,10 +91,8 @@ namespace DevAnywhere.Desktop {
         }
         void Suspend() {
             clipboard.Set(0);
-            bool released = true;
-            try { released = RunOnDesktop(delegate { return input.Release(); }); }
-            catch { if (!ConsoleOwner.SystemMode) released = false; }
-            if (!released && !ConsoleOwner.SystemMode) throw new DesktopFailure("input_failed");
+            try { RunOnDesktop(delegate { input.Release(); }); }
+            catch {}
             StopCapture();
         }
         void Select(List<Display> fresh,Display target) {
@@ -143,6 +153,7 @@ namespace DevAnywhere.Desktop {
         }
         void Start(Command cmd) {
             StopCapture();
+            SetAwake(true);
             generation=cmd.generation;
             settings=cmd;
             capture = RunOnDesktop(delegate { return new Capture(active, cmd.maxHeight); });
@@ -151,7 +162,22 @@ namespace DevAnywhere.Desktop {
             force=true;
         }
 
+        bool TryHandleCleanup(Command cmd) {
+            if (cmd.type == "clipboard_sync" && !cmd.syncId.HasValue) {
+                try { clipboard.Set(0); } catch {}
+                if (cmd.serial > 0) Wire.Ack(cmd, true);
+                return true;
+            }
+            if (cmd.type == "input" && cmd.input != null && cmd.input.kind == "release") {
+                try { RunOnDesktop(delegate { input.Release(); }); } catch {}
+                if (cmd.serial > 0) Wire.Ack(cmd, true);
+                return true;
+            }
+            return false;
+        }
+
         void Execute(Command cmd) {
+            if (TryHandleCleanup(cmd)) return;
             if (cmd.edge!=edge) {
                 if (cmd.serial>0) Wire.Ack(cmd,false);
                 return;
@@ -249,38 +275,49 @@ namespace DevAnywhere.Desktop {
             } catch { }
             finally { disconnected=true; commands.CompleteAdding(); }
         }
-        internal void Run() {
+        void DispatchCommand(Command command) {
             ConsoleOwner.RequireActive();
-            Layout("ready");
-            new Thread(Read) {IsBackground=true}.Start();
-            while (!disconnected) {
+            if (TryHandleCleanup(command)) return;
+            if (ConsoleOwner.SystemMode && !SyncSystemSurface(clock.ElapsedMilliseconds)) {
+                if (command.serial > 0) Wire.Ack(command, false);
+                return;
+            }
+            Execute(command);
+        }
+
+        internal void Run() {
+            try {
                 ConsoleOwner.RequireActive();
-                long now=clock.ElapsedMilliseconds;
-                if (ConsoleOwner.SystemMode && now >= topologyCheck) {
-                    if (!SyncSystemSurface(now)) {
-                        topologyCheck = now + 150;
-                        Thread.Sleep(30);
-                        continue;
-                    }
-                    Topology();
-                    topologyCheck = now + 200;
-                } else if (!ConsoleOwner.SystemMode && now>=topologyCheck) {
-                    if (!ConsoleOwner.IsOwner()) throw new DesktopFailure("forbidden");
-                    Topology();
-                    topologyCheck=now+500;
-                }
-                int wait=capture==null ? 80 : (int)Math.Max(0,Math.Min(80,nextFrame-now));
-                Command command;
-                if (commands.TryTake(out command,wait)) {
+                Layout("ready");
+                new Thread(Read) {IsBackground=true}.Start();
+                while (!disconnected) {
                     ConsoleOwner.RequireActive();
-                    if (ConsoleOwner.SystemMode && !SyncSystemSurface(clock.ElapsedMilliseconds)) {
-                        if (command.serial > 0) Wire.Ack(command, false);
-                        continue;
+                    long now=clock.ElapsedMilliseconds;
+                    if (ConsoleOwner.SystemMode && now >= topologyCheck) {
+                        if (!SyncSystemSurface(now)) {
+                            topologyCheck = now + 150;
+                            Thread.Sleep(30);
+                            continue;
+                        }
+                        Topology();
+                        topologyCheck = now + 200;
+                    } else if (!ConsoleOwner.SystemMode && now>=topologyCheck) {
+                        if (!ConsoleOwner.IsOwner()) throw new DesktopFailure("forbidden");
+                        Topology();
+                        topologyCheck=now+500;
                     }
-                    Execute(command);
+                    int wait=capture==null ? 80 : (int)Math.Max(0,Math.Min(80,nextFrame-now));
+                    Command command;
+                    if (commands.TryTake(out command,wait)) {
+                        do {
+                            DispatchCommand(command);
+                        } while (!disconnected && commands.TryTake(out command, 0));
+                    }
+                    if (!disconnected && capture!=null && clock.ElapsedMilliseconds>=nextFrame)
+                        Frame(clock.ElapsedMilliseconds);
                 }
-                if (!disconnected && capture!=null && clock.ElapsedMilliseconds>=nextFrame)
-                    Frame(clock.ElapsedMilliseconds);
+            } finally {
+                SetAwake(false);
             }
         }
         public void Dispose() {

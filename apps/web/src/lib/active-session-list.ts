@@ -4,11 +4,12 @@ import {
   type ActiveSessionLayout,
   type ActiveSessionLayoutChange,
   type SessionInfo,
+  type RemoteSubagent,
 } from "@dev-anywhere/shared";
 
 const attention = ["waiting_approval", "error", "working", "compacting"] as const;
 
-export function groupAttention(members: SessionInfo[]) {
+export function groupAttention(members: ReadonlyArray<Pick<SessionInfo, "state">>) {
   return attention.find((state) => members.some((session) => session.state === state));
 }
 
@@ -36,17 +37,53 @@ export function newSessionGroupName(
   return `分组 ${n}`;
 }
 
+type LocalChild = Extract<SessionInfo, { mode: "json" }> & { parentSessionId: string };
+type ChildRow = LocalChild | RemoteSubagent;
+
+export function isLocalChild(session: SessionInfo): session is LocalChild {
+  return session.mode === "json" && !!session.parentSessionId;
+}
+
 // Sessions arrive with the same display state used by the row.
 export function projectActiveSessions(
   sessions: SessionInfo[],
   saved: ActiveSessionLayout | undefined,
   edits: ActiveSessionLayoutChange[],
+  proxyId?: string | null,
+  remote: RemoteSubagent[] = [],
 ) {
   const byId = new Map(
     sessions
-      .filter((s) => s.kind === "agent" && s.state !== "terminated")
+      .filter((s) => s.kind === "agent" && s.state !== "terminated" && !isLocalChild(s))
       .map((s) => [s.sessionId, s]),
   );
+  // Child sessions never become layout items. A target machine still shows
+  // its own child even during handover or when the parent lives elsewhere.
+  const branches = new Map<string, ChildRow[]>();
+  const standalone: LocalChild[] = [];
+  const add = (child: ChildRow) => {
+    const list = branches.get(child.parentSessionId) ?? [];
+    list.push(child);
+    branches.set(child.parentSessionId, list);
+  };
+  for (const session of sessions) {
+    if (!isLocalChild(session) || session.state === "terminated") continue;
+    if (
+      (!session.parentProxyId || session.parentProxyId === proxyId) &&
+      byId.has(session.parentSessionId)
+    )
+      add(session);
+    else standalone.push(session);
+  }
+  for (const child of remote) {
+    if (
+      child.proxyId !== proxyId &&
+      child.state !== "terminated" &&
+      byId.has(child.parentSessionId)
+    )
+      add(child);
+  }
+
   let layout = normalizeActiveSessionLayout(saved, byId.keys());
   for (const change of edits) layout = applyActiveSessionLayoutChange(layout, change) ?? layout;
   const pinned = new Set(layout.pinnedSessionIds);
@@ -61,7 +98,7 @@ export function projectActiveSessions(
   for (const group of layout.groups) {
     for (const id of group.sessionIds) membership.set(id, group.groupId);
   }
-  return { layout, byId, pinned, pinnedGroups, ungroupedIds, membership };
+  return { layout, byId, pinned, pinnedGroups, ungroupedIds, membership, branches, standalone };
 }
 
 export type DropTarget =

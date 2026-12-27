@@ -11,19 +11,19 @@ const {
 const { homedir } = require("node:os");
 const { join, resolve } = require("node:path");
 
-const MANAGED_STAMP = /\n<!-- DEV Anywhere da-delegate sha256: ([a-f0-9]{64}) -->\n$/;
+const MANAGED_STAMP = /\n<!-- DEV Anywhere (da-delegate|da-subagent) sha256: ([a-f0-9]{64}) -->\n$/;
 
 function digest(text) {
   return createHash("sha256").update(text).digest("hex");
 }
 
-function isManaged(text) {
+function isManaged(text, name) {
   const stamp = MANAGED_STAMP.exec(text);
-  return stamp !== null && digest(text.slice(0, stamp.index)) === stamp[1];
+  return stamp !== null && stamp[1] === name && digest(text.slice(0, stamp.index)) === stamp[2];
 }
 
-function syncSkill(directory, source, managedSource) {
-  const skillDirectory = join(directory, "da-delegate");
+function syncSkill(directory, name, source, managedSource) {
+  const skillDirectory = join(directory, name);
   const directoryEntry = lstatSync(skillDirectory, { throwIfNoEntry: false });
   // A manual installer may own this directory through a symlink.
   if (directoryEntry && !directoryEntry.isDirectory()) return;
@@ -33,7 +33,7 @@ function syncSkill(directory, source, managedSource) {
   if (entry) {
     const existing = readFileSync(destination, "utf8");
     if (existing === managedSource) return;
-    if (existing !== source && !isManaged(existing)) return;
+    if (existing !== source && !isManaged(existing, name)) return;
   }
 
   mkdirSync(skillDirectory, { recursive: true });
@@ -58,8 +58,6 @@ function configDirectory(home, override, defaultName) {
 }
 
 function installDelegationSkill() {
-  const source = readFileSync(join(__dirname, "../dist/skills/da-delegate/SKILL.md"), "utf8");
-  const managedSource = `${source}\n<!-- DEV Anywhere da-delegate sha256: ${digest(source)} -->\n`;
   const home = homedir();
   const directories = new Set([
     join(home, ".agents", "skills"), // Codex and Kimi Code
@@ -67,12 +65,22 @@ function installDelegationSkill() {
     join(configDirectory(home, process.env.CURSOR_CONFIG_DIR, ".cursor"), "skills"),
     join(home, ".gemini", "antigravity-cli", "skills"),
   ]);
-  for (const directory of directories) {
+  for (const name of ["da-delegate", "da-subagent"]) {
+    let source;
     try {
-      syncSkill(directory, source, managedSource);
+      source = readFileSync(join(__dirname, "../dist/skills", name, "SKILL.md"), "utf8");
     } catch (error) {
-      if (error.code !== "EEXIST") {
-        console.warn(`Could not install da-delegate in ${directory}: ${error.message}`);
+      console.warn(`Could not read ${name}: ${error.message}`);
+      continue;
+    }
+    const managedSource = `${source}\n<!-- DEV Anywhere ${name} sha256: ${digest(source)} -->\n`;
+    for (const directory of directories) {
+      try {
+        syncSkill(directory, name, source, managedSource);
+      } catch (error) {
+        if (error.code !== "EEXIST") {
+          console.warn(`Could not install ${name} in ${directory}: ${error.message}`);
+        }
       }
     }
   }

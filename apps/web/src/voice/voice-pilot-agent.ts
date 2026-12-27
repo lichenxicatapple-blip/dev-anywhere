@@ -25,7 +25,6 @@ function latestAssistant(messages: ChatMessage[]) {
 
 export class VoicePilotAgent {
   private readonly announced = new Set<string>();
-  private readonly submitted = new Set<string>();
   private answers: Answers = {};
   private currentRequest?: string;
   private requestAtSpeech?: string | null;
@@ -99,7 +98,7 @@ export class VoicePilotAgent {
     });
     const approval = this.approval;
     const pendingApproval =
-      approval && !this.submitted.has(approval.requestId)
+      approval && !approval.submitted
         ? approvalDescription(approval, Object.keys(this.answers).length)
         : null;
     const text = latestAssistant(this.chat.messages)?.text.trim();
@@ -244,7 +243,7 @@ export class VoicePilotAgent {
           useVoicePilotStore.getState().patch(this.id, { pendingDispatch: draft });
         }
         const approval = this.approval;
-        if (!approval || this.submitted.has(approval.requestId)) return;
+        if (!approval || approval.submitted) return;
         if (target !== undefined && target !== approval.requestId) {
           this.tell("确认内容已变化，请重新确认。");
           return;
@@ -262,7 +261,7 @@ export class VoicePilotAgent {
           this.tell("确认发送失败，请重试。");
           return;
         }
-        this.submitted.add(approval.requestId);
+        useChatStore.getState().markApprovalSubmitted(this.id, approval.requestId);
         this.syncContext();
         break;
       }

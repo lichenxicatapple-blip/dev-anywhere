@@ -1,3 +1,4 @@
+import type { Subagents } from "./subagents.js";
 import type { RemoteDesktopManager } from "./remote-desktop/manager.js";
 import type { Socket } from "node:net";
 import {
@@ -84,7 +85,8 @@ export class RelayRouter {
   private readonly inputHandlers: RelayInputHandlers;
   private readonly permissionHandlers: RelayPermissionHandlers;
   private readonly resourceHandlers: RelayResourceHandlers;
-  private readonly sessionCreateHandler: RelaySessionCreateHandler;
+  readonly sessionCreateHandler: RelaySessionCreateHandler;
+  subagents?: Subagents;
 
   constructor(private deps: RelayRouterDeps) {
     this.historyHandlers = new RelayHistoryHandlers({
@@ -201,6 +203,10 @@ export class RelayRouter {
       void Promise.resolve(this.deps.previewRuntime.handle(msg)).catch((error: unknown) => {
         serviceLogger.warn({ type: msg.type, error: String(error) }, "Relay handler threw");
       });
+      return;
+    }
+    if (msg.type.startsWith("agent_subagent_") || msg.type === "subagent_close") {
+      this.subagents?.handle(msg);
       return;
     }
     if (msg.type.startsWith("agent_delegate_")) {

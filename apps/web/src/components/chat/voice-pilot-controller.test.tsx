@@ -1108,7 +1108,7 @@ describe("spoken approvals", () => {
         "session_context",
         "agent_event",
       ]);
-      expect(mock.send.mock.calls[1][0].pendingApproval).toContain("pnpm test");
+      expect(mock.send.mock.calls[1][0].pendingApproval).toContain("运行命令：pnpm test");
       expect(slot("stage")).toHaveAttribute("data-dock-mode", "pill");
       expect(slot("approval")).toBeNull();
       expect(mock.send).toHaveBeenCalledWith(

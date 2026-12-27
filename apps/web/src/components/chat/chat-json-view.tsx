@@ -926,6 +926,11 @@ export function ChatJsonView({
                     >
                       <MessageBubble
                         message={message}
+                        waitingApproval={
+                          !!message.activity &&
+                          !message.activity.receiptOnly &&
+                          pendingApprovalQueue.some((a) => a.toolCallId === message.activity?.id)
+                        }
                         contentFontSize={effectiveChatContentFontSize}
                         findState={
                           message?.id === activeFindMessageId

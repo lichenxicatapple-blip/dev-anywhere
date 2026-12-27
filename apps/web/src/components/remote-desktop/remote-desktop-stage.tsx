@@ -304,9 +304,8 @@ export const RemoteDesktopStage = forwardRef<RemoteDesktopStageHandle, RemoteDes
 
           {session.status === "reconnecting" ? (
             <RemoteDesktopConnectionOverlay
-              attempt={session.reconnectAttempt}
-              delayed={session.resuming}
-              onRetry={onRetryConnection}
+              recovering={session.hasRenderedFrame}
+              switching={session.switchingDisplay}
               onDisconnect={onDisconnect}
             />
           ) : null}

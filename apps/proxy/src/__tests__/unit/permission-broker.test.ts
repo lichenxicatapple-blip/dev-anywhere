@@ -108,3 +108,33 @@ describe("PermissionBroker", () => {
     expect(broker.markDelivered("missing")).toBe(false);
   });
 });
+
+it("keeps only the last 32 unique decisions of a living session", () => {
+  const broker = new PermissionBroker();
+  for (let i = 1; i <= 34; i++) {
+    const decision = { requestId: String(i), decisionKind: "tool_denied" as const, decidedAt: i };
+    broker.recordDecision("s1", decision);
+    broker.recordDecision("s1", decision);
+  }
+  expect(broker.recentDecisions("s1")).toHaveLength(32);
+  expect(broker.recentDecisions("s1")[0].requestId).toBe("3");
+  expect(broker.recentDecisions("s2")).toEqual([]);
+  broker.forgetDecisions("s1");
+  expect(broker.recentDecisions("s1")).toEqual([]);
+});
+it("registers before issuing a hook and ignores invalid provider identifiers", async () => {
+  const broker = new PermissionBroker();
+  const request = {
+    sessionId: "s",
+    requestId: "rq",
+    provider: "claude" as const,
+    toolName: "Bash",
+    input: {},
+    toolCallId: "x".repeat(257),
+  };
+  const decision = broker.request(request, () => {
+    expect(broker.get("rq")).not.toHaveProperty("toolCallId");
+    expect(broker.resolve("rq", { behavior: "deny" })).toBe(true);
+  });
+  await expect(decision).resolves.toEqual({ behavior: "deny" });
+});

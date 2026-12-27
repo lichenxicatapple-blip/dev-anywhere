@@ -11,6 +11,13 @@ import {
   RemoteDesktopResultSchema,
   RemoteDesktopEventSchema,
 } from "./remote-desktop.js";
+import {
+  SubagentPeerSchema,
+  SubagentOperationSchema,
+  SubagentResultSchema,
+  SubagentSnapshotSchema,
+  SubagentPermissionSchema,
+} from "./subagent.js";
 import { IdSchema } from "./id.js";
 import {
   DelegationFileSchema,
@@ -31,6 +38,8 @@ import {
   CursorAnswerSchema,
   CursorPromptSchema,
   CursorSessionUiSchema,
+  RecentDecisionSchema,
+  ToolDecisionKindSchema,
   ToolApprovePayloadSchema,
   ToolDenyPayloadSchema,
 } from "./tool.js";
@@ -229,6 +238,8 @@ export const SessionHistoryMessageSchema = z.discriminatedUnion("role", [
     toolName: z.string(),
     parameters: z.record(z.string(), z.unknown()).optional(),
     status: z.enum(["running", "done", "error"]),
+    denied: z.boolean().optional(),
+    output: z.string().max(2048).optional(),
     ...SessionHistoryPositionShape,
   }),
 ]);
@@ -773,14 +784,7 @@ const DevicePreviewControlClaimResponseSchema = z.discriminatedUnion("success", 
   }),
 ]);
 
-const SessionPermissionModeSchema = z.enum([
-  "default",
-  "auto",
-  "acceptEdits",
-  "plan",
-  "bypassPermissions",
-  "dontAsk",
-]);
+const SessionPermissionModeSchema = SubagentPermissionSchema;
 
 const AgentJsonSessionCreateSchema = z
   .object({
@@ -939,6 +943,7 @@ const relayControlDefinitions = [
     leaseId: IdSchema.optional(),
   }),
   control("proxy_register", {
+    subagentVersions: z.array(z.number().int().positive()).max(16).optional(),
     remoteDesktopVersions: RemoteDesktopVersions.optional(),
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
     proxyId: IdSchema,
@@ -947,6 +952,8 @@ const relayControlDefinitions = [
     proxyVersion: z.string().min(1).max(64),
   }),
   control("proxy_register_response", {
+    subagentVersion: z.literal(1).optional(),
+    crossProxySubagents: z.boolean().optional(),
     protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
     status: z.enum(["new", "reconnected"]),
     relayVersion: z.string().min(1).max(64),
@@ -1923,6 +1930,10 @@ const relayControlDefinitions = [
     {
       sessionId: IdSchema,
       requestId: IdSchema,
+      toolCallId: IdSchema.optional(),
+      decisionKind: ToolDecisionKindSchema.optional(),
+      summary: z.string().max(512).optional(),
+      decidedAt: z.number().optional(),
       outcome: z.enum(["allow", "deny"]),
       delivered: z.boolean(),
       message: z.string().optional(),
@@ -1936,9 +1947,11 @@ const relayControlDefinitions = [
     "pending_approvals_push",
     {
       sessionId: IdSchema,
+      recentDecisions: z.array(RecentDecisionSchema).max(32).optional(),
       approvals: z.array(
         z.object({
           requestId: IdSchema,
+          toolCallId: IdSchema.optional(),
           toolName: z.string(),
           input: z.record(z.string(), z.unknown()),
           options: z.array(ApprovalOptionSchema).optional(),
@@ -1976,8 +1989,11 @@ const relayControlDefinitions = [
   // proxy 重连后同步活跃 session 列表给 relay。session_sync 由 relay 自消费（更新 proxy-session
   // 关联）不转发给 client，因此**没有** direction 标注——RelayControlDirection 只描述转发流。
   control("session_sync", {
+    connectionId: IdSchema.optional(),
+    syncSeq: z.number().int().positive().optional(),
     sessions: z.array(
       createSessionIdentitySchema({
+        instanceId: IdSchema.optional(),
         id: z.string(),
         cwd: z.string(),
         name: z.string().optional(),
@@ -1988,6 +2004,42 @@ const relayControlDefinitions = [
   }),
 
   // Proxy-to-Proxy only. No client direction or historical replay.
+  strictControl("agent_subagent_peers", {
+    connectionId: IdSchema,
+    peers: z.array(SubagentPeerSchema),
+  }),
+  strictControl("agent_subagent_request", {
+    connectionId: IdSchema,
+    rpcId: IdSchema,
+    targetProxyId: IdSchema,
+    operation: SubagentOperationSchema,
+  }),
+  strictControl("agent_subagent_command", {
+    connectionId: IdSchema,
+    rpcId: IdSchema,
+    sourceProxyId: IdSchema,
+    operation: SubagentOperationSchema,
+  }),
+  strictControl("agent_subagent_result", {
+    connectionId: IdSchema,
+    rpcId: IdSchema,
+    result: SubagentResultSchema,
+  }),
+  strictControl("agent_subagent_response", {
+    connectionId: IdSchema,
+    rpcId: IdSchema,
+    result: SubagentResultSchema,
+  }),
+  strictControl("agent_subagent_child_update", {
+    connectionId: IdSchema,
+    peerProxyId: IdSchema,
+    child: SubagentSnapshotSchema,
+  }),
+  strictControl(
+    "subagent_close",
+    { bindingId: IdSchema, relationId: IdSchema, parentSessionId: IdSchema },
+    "client_to_proxy",
+  ),
   strictControl("agent_delegate_send", {
     requestId: DelegationId,
     ...delegationContent,

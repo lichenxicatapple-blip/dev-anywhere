@@ -319,6 +319,10 @@ export function handleTerminalConnection(
             );
             break;
           }
+          sessionManager.registerTerminalPermission(
+            msg.sessionId,
+            msg.permissionSummary ?? "unresolved",
+          );
           terminalSockets.set(msg.sessionId, socket);
           terminalClaims.delete(msg.sessionId);
           registeredSessionId = msg.sessionId;
@@ -339,6 +343,7 @@ export function handleTerminalConnection(
           );
           broadcastSessionSync(relayConnection, sessionManager);
           broadcastSessionList(relayConnection, sessionManager);
+          sessionManager.subagents?.reconnected(msg.sessionId);
           const pendingSubscribes = terminalSubscriptionBacklog.take(msg.sessionId);
           for (const pending of pendingSubscribes) {
             if (!socket.writable) break;

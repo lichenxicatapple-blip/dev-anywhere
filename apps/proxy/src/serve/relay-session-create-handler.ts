@@ -14,6 +14,8 @@ import {
   SESSION_CREATE_SERVER_DEADLINE_MS,
   serializeControl,
   type ControlMessage,
+  type SubagentOperation,
+  type SubagentPermission,
 } from "@dev-anywhere/shared";
 import { getTerminalShellFamily, resolveTerminalShell } from "../common/terminal-shell.js";
 import { serviceLogger } from "../common/logger.js";
@@ -49,7 +51,7 @@ import type { ControlMessageHandlers } from "./handlers/control-messages.js";
 import { buildHostedPtyArgs } from "../common/pty-runtime.js";
 import type { PermissionBroker } from "./permission-broker.js";
 import type { RelaySend } from "./relay-router-types.js";
-import type { SessionInfo, SessionManager } from "./session-manager.js";
+import type { AgentOrigin, SessionInfo, SessionManager } from "./session-manager.js";
 import { readSessionMessagesPage } from "./session-history.js";
 import type { TerminalWorkerHandle, TerminalWorkerSpawner } from "./terminal-worker-spawner.js";
 import { WorkerStartupError, type WorkerRegistry } from "./worker-registry.js";
@@ -375,53 +377,40 @@ export class RelaySessionCreateHandler {
       return this.createHostedPtySession(msg, sessionCwd, provider, permissionMode);
     }
 
-    // Proxy 把 provider delta 聚合为版本化全文快照。Claude 开启 partial stream 后，
-    // 刷新或重连才能恢复生成到当前时刻的完整内容。
-    const streamDelta = true;
-    const requestedName = normalizeSessionName(msg.name);
-    const name = requestedName ?? tildify(sessionCwd);
-    const nameLocked = requestedName !== undefined;
     const pendingId = nanoid();
-    const deadlineAt = Date.now() + SESSION_CREATE_SERVER_DEADLINE_MS;
-    let workerPid: number;
+    let startup: Promise<number>;
     try {
-      const hook = supportsProviderHooks(provider)
-        ? this.deps.createHookContext(pendingId, provider)
-        : undefined;
-      workerPid = this.deps.workerRegistry.spawn(pendingId, {
-        cwd: sessionCwd,
-        resumeSessionId,
-        permissionMode,
+      startup = this.startJsonWorker(
+        pendingId,
         provider,
-        streamDelta,
-        hook,
-      });
-    } catch (err) {
-      void this.reportJsonStartupFailure(requestId, pendingId, WORKER_START_FAILED_MESSAGE, err);
-      return;
+        sessionCwd,
+        permissionMode,
+        resumeSessionId,
+      );
+    } catch (error) {
+      this.takePendingJsonCreate(pendingId);
+      return this.reportJsonStartupFailure(
+        requestId,
+        pendingId,
+        WORKER_START_FAILED_MESSAGE,
+        error,
+      );
     }
-
-    const controller = new AbortController();
-    this.pendingJsonCreates.set(pendingId, { controller });
-    return waitForJsonWorkerStartup({
-      workerRegistry: this.deps.workerRegistry,
-      sessionId: pendingId,
-      socketPath: sessionPaths(pendingId).workerSock,
-      deadlineAt,
-      signal: controller.signal,
-    })
-      .then(() =>
+    return startup
+      .then((workerPid) => {
+        if (!this.pendingJsonCreates.has(pendingId)) return;
         this.publishJsonSession({
           requestId,
           pendingId,
           workerPid,
           sessionCwd,
-          name,
-          nameLocked,
+          name: normalizeSessionName(msg.name) ?? tildify(sessionCwd),
+          nameLocked: normalizeSessionName(msg.name) !== undefined,
           provider,
           resumeSessionId,
-        }),
-      )
+          permissionMode,
+        });
+      })
       .catch((err: unknown) => {
         if (!this.takePendingJsonCreate(pendingId)) return;
         return this.reportJsonStartupFailure(
@@ -433,6 +422,98 @@ export class RelaySessionCreateHandler {
           err,
         );
       });
+  }
+
+  private startJsonWorker(
+    pendingId: string,
+    provider: ProviderId,
+    cwd: string,
+    permissionMode?: string,
+    resumeSessionId?: string,
+  ) {
+    const deadlineAt = Date.now() + SESSION_CREATE_SERVER_DEADLINE_MS;
+    const controller = new AbortController();
+    this.pendingJsonCreates.set(pendingId, { controller });
+    const hook = supportsProviderHooks(provider)
+      ? this.deps.createHookContext(pendingId, provider)
+      : undefined;
+    const workerPid = this.deps.workerRegistry.spawn(pendingId, {
+      cwd,
+      resumeSessionId,
+      permissionMode,
+      provider,
+      streamDelta: true,
+      hook,
+    });
+    return waitForJsonWorkerStartup({
+      workerRegistry: this.deps.workerRegistry,
+      sessionId: pendingId,
+      socketPath: sessionPaths(pendingId).workerSock,
+      deadlineAt,
+      signal: controller.signal,
+    }).then(() => workerPid);
+  }
+
+  // A child must own a fresh JSON writer. No native history lookup, resume or
+  // PTY fallback. The caller publishes it only after its relation is durable.
+  async createFreshJsonAgent(
+    parentProxyId: string,
+    op: Extract<SubagentOperation, { kind: "create" }>,
+  ) {
+    const {
+      provider,
+      permission,
+      relation: { sessionId: id, parentSessionId, relationId },
+    } = op;
+    if (
+      op.cwd !== op.cwd.trim() ||
+      validateSessionCwd(op.cwd) ||
+      (process.platform === "win32" &&
+        !/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(op.cwd))
+    )
+      throw new Error("invalid_cwd");
+    if (this.pendingJsonCreates.has(id) || this.deps.sessionManager.getRuntimeSession(id))
+      throw new Error("session_conflict");
+    try {
+      const permissionMode =
+        provider === "codex" && permission === "default" ? "subagent-default" : permission;
+      const workerPid = await this.startJsonWorker(id, provider, op.cwd, permissionMode);
+      const pending = this.pendingJsonCreates.get(id);
+      if (!pending || pending.controller.signal.aborted || !this.deps.workerRegistry.canSend(id))
+        throw new Error("worker_unavailable");
+      const session = this.registerJsonSession({
+        pendingId: id,
+        provider,
+        sessionCwd: op.cwd,
+        workerPid,
+        name: op.name ?? provider,
+        nameLocked: !!op.name,
+        origin: {
+          instanceId: relationId,
+          parentSessionId,
+          parentProxyId,
+          parentMode: op.parent.mode,
+          parentName: op.parent.name,
+          spawnCeiling: permission,
+        },
+      });
+      this.takePendingJsonCreate(id);
+      return session;
+    } catch (error) {
+      if (this.takePendingJsonCreate(id)) {
+        this.cleanupPendingJsonSession(id);
+        if (this.deps.sessionManager.getSession(id)?.instanceId === relationId)
+          this.deps.sessionManager.terminateSession(id);
+      }
+      throw error;
+    }
+  }
+
+  cancelFreshJsonAgent(id: string) {
+    const pending = this.pendingJsonCreates.get(id);
+    if (!pending || pending.controller.signal.aborted) return;
+    pending.controller.abort();
+    this.deps.workerRegistry.terminateProcess(id);
   }
 
   private respondWithExistingSession(requestId: string, session: SessionInfo): void {
@@ -474,8 +555,7 @@ export class RelaySessionCreateHandler {
     return true;
   }
 
-  private publishJsonSession(options: {
-    requestId: string;
+  private registerJsonSession(options: {
     pendingId: string;
     workerPid: number;
     sessionCwd: string;
@@ -483,30 +563,20 @@ export class RelaySessionCreateHandler {
     nameLocked: boolean;
     provider: ProviderId;
     resumeSessionId?: string;
-  }): void {
-    if (!this.takePendingJsonCreate(options.pendingId)) return;
-    let session: SessionInfo;
-    try {
-      session = this.deps.sessionManager.createSession(
-        "agent",
-        "json",
-        options.provider,
-        options.sessionCwd,
-        options.workerPid,
-        options.name,
-        options.pendingId,
-        undefined,
-        options.nameLocked,
-      );
-    } catch (err) {
-      this.reportJsonStartupFailure(
-        options.requestId,
-        options.pendingId,
-        WORKER_START_FAILED_MESSAGE,
-        err,
-      );
-      return;
-    }
+    origin: AgentOrigin;
+  }) {
+    const session = this.deps.sessionManager.createSession(
+      "agent",
+      "json",
+      options.provider,
+      options.sessionCwd,
+      options.workerPid,
+      options.name,
+      options.pendingId,
+      undefined,
+      options.nameLocked,
+      options.origin,
+    );
     const nativeSession = this.deps.workerRegistry.takePendingNativeSession(session.id);
     if (nativeSession) {
       if (nativeSession.provider === "claude") {
@@ -518,6 +588,25 @@ export class RelaySessionCreateHandler {
     if (options.resumeSessionId) {
       this.deps.sessionManager.setHistorySessionId(session.id, options.resumeSessionId);
     }
+    return session;
+  }
+
+  private publishJsonSession(options: {
+    requestId: string;
+    pendingId: string;
+    workerPid: number;
+    sessionCwd: string;
+    name: string;
+    nameLocked: boolean;
+    provider: ProviderId;
+    resumeSessionId?: string;
+    permissionMode?: SubagentPermission;
+  }): void {
+    const session = this.registerJsonSession({
+      ...options,
+      origin: { spawnCeiling: options.permissionMode ?? "default" },
+    });
+    this.takePendingJsonCreate(options.pendingId);
     this.deps.relaySend(
       serializeControl({
         type: "session_create_response",
@@ -669,6 +758,7 @@ export class RelaySessionCreateHandler {
         pendingId,
         "proxy-hosted",
         nameLocked,
+        { spawnCeiling: msg.permissionMode ?? "default" },
       );
     } catch (err) {
       startup?.abort();

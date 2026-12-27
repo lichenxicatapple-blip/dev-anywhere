@@ -6,8 +6,11 @@ import {
   isProviderId,
   SessionState,
   type SessionExitInfo,
+  type SubagentPermission,
+  type RemoteSubagent,
   type TerminalShellFamily,
 } from "@dev-anywhere/shared";
+import { tightenCeiling } from "../common/subagent-permissions.js";
 import { SessionLayout } from "./session-layout.js";
 import { atomicWriteFileSync } from "../common/atomic-write.js";
 import { sanitizeProviderErrorTail } from "../common/codex-session-conflict.js";
@@ -24,7 +27,17 @@ import {
 import type { ProviderId } from "../providers/index.js";
 import { upsertSessionHistoryMetadata } from "./session-history-metadata.js";
 
-interface SessionInfoCommon {
+export interface AgentOrigin {
+  instanceId?: string;
+  spawnCeiling?: SubagentPermission | "unresolved";
+  parentSessionId?: string;
+  parentProxyId?: string;
+  parentName?: string;
+  parentMode?: "json" | "pty";
+}
+
+interface SessionInfoCommon extends AgentOrigin {
+  approvalSince?: number;
   id: string;
   state: SessionState;
   createdAt: number;
@@ -247,10 +260,36 @@ export class SessionManager {
     this.reconcileLayout();
   }
 
+  subagents?: {
+    reconnected: (sessionId: string) => void;
+    changed: (sessionId: string) => void;
+    removing: (sessionId: string, userTerminated: boolean) => void;
+    summaries: () => { remoteSubagents: RemoteSubagent[]; subagentRevision: number };
+  };
+
+  registerTerminalPermission(id: string, permission: SubagentPermission | "unresolved") {
+    const session = this.sessions.get(id);
+    if (session?.kind !== "agent" || session.ptyOwner !== "local-terminal") return;
+    session.spawnCeiling = tightenCeiling(session.spawnCeiling, permission);
+    this.save();
+  }
+
+  updateParent(id: string, name: string, mode: "json" | "pty") {
+    const session = this.sessions.get(id);
+    if (!session?.parentSessionId || (session.parentName === name && session.parentMode === mode))
+      return false;
+    session.parentName = name;
+    session.parentMode = mode;
+    this.save();
+    return true;
+  }
+
   private reconcileLayout() {
     this.sessionLayout.reconcile(
       Array.from(this.sessions.values())
-        .filter((s) => s.kind === "agent" && s.state !== SessionState.TERMINATED)
+        .filter(
+          (s) => s.kind === "agent" && !s.parentSessionId && s.state !== SessionState.TERMINATED,
+        )
         .map((s) => s.id),
       Array.from(this.pendingPtyReconnectMetadata.values())
         .filter((s) => s.kind === "agent")
@@ -268,6 +307,7 @@ export class SessionManager {
     id?: string,
     ptyOwner?: undefined,
     nameLocked?: boolean,
+    origin?: AgentOrigin,
   ): SessionInfo;
   createSession(
     kind: "agent",
@@ -279,6 +319,7 @@ export class SessionManager {
     id: string | undefined,
     ptyOwner: "local-terminal" | "proxy-hosted",
     nameLocked?: boolean,
+    origin?: AgentOrigin,
   ): SessionInfo;
   createSession(
     kind: "terminal",
@@ -302,8 +343,10 @@ export class SessionManager {
     id?: string,
     ptyOwner?: "local-terminal" | "proxy-hosted",
     nameLocked?: boolean,
-    shellFamily?: TerminalShellFamily,
+    shellOrOrigin?: TerminalShellFamily | AgentOrigin,
   ): SessionInfo {
+    const shellFamily = typeof shellOrOrigin === "string" ? shellOrOrigin : undefined;
+    const origin = typeof shellOrOrigin === "object" ? shellOrOrigin : undefined;
     if (mode === "pty" && ptyOwner === undefined) {
       throw new TypeError("PTY session owner is required");
     }
@@ -341,6 +384,9 @@ export class SessionManager {
     const resolvedNameLocked = pendingPtyMetadata?.nameLocked ?? (nameLocked ? true : undefined);
     const common: SessionInfoCommon = {
       id: id ?? nanoid(),
+      ...origin,
+      instanceId: pendingPtyMetadata?.instanceId ?? origin?.instanceId ?? nanoid(),
+      spawnCeiling: pendingPtyMetadata?.spawnCeiling ?? origin?.spawnCeiling,
       state: SessionState.IDLE,
       createdAt: pendingPtyMetadata?.createdAt ?? now,
       updatedAt: pendingPtyMetadata?.updatedAt ?? now,
@@ -513,6 +559,7 @@ export class SessionManager {
       );
       return false;
     }
+    if (newState === SessionState.TERMINATED) this.subagents?.removing(id, false);
     session.state = newState;
     if (newState === SessionState.TERMINATED) this.reconcileLayout();
     session.updatedAt = Date.now();
@@ -524,6 +571,7 @@ export class SessionManager {
     ) {
       this.onPtyApprovalReleased?.(id);
     }
+    this.subagents?.changed(id);
     serviceLogger.info({ sessionId: id, from: oldState, to: newState }, "Session state changed");
     return true;
   }
@@ -543,6 +591,7 @@ export class SessionManager {
       return { success: false };
     }
     const pid = session.pid;
+    this.subagents?.removing(id, context?.exit?.reason === "user-terminated");
     this.recordSessionExit(id, context?.exit ?? { reason: "process-exit" });
     this.sessions.delete(id);
     this.pendingPtyReconnectMetadata.delete(id);
@@ -617,7 +666,9 @@ export class SessionManager {
     const pids: number[] = [];
     const ids = Array.from(this.sessions.keys());
     for (const id of ids) {
-      const session = this.sessions.get(id)!;
+      const session = this.sessions.get(id);
+      if (!session) continue;
+      this.subagents?.removing(id, false);
       if (session.mode === "json" && session.pid !== undefined) {
         pids.push(session.pid);
       }
@@ -695,6 +746,7 @@ export class SessionManager {
     session.name = trimmed;
     session.nameLocked = true;
     this.save();
+    this.subagents?.changed(id);
     for (const nativeSessionId of new Set([session.claudeSessionId, session.historySessionId])) {
       if (nativeSessionId) this.recordRestoreMetadata(session, nativeSessionId);
     }
@@ -764,6 +816,8 @@ export class SessionManager {
   private toPersistedRecord(s: PersistedSessionRecord | SessionInfo): PersistedSessionRecord {
     const common = {
       id: s.id,
+      instanceId: s.instanceId,
+      spawnCeiling: s.spawnCeiling,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       cwd: s.cwd,
@@ -796,6 +850,10 @@ export class SessionManager {
       ...common,
       kind: "agent",
       mode: "json",
+      parentSessionId: s.parentSessionId,
+      parentProxyId: s.parentProxyId,
+      parentMode: s.parentMode,
+      parentName: s.parentName,
       provider: s.provider,
     });
   }
@@ -942,6 +1000,7 @@ export class SessionManager {
         continue;
       }
       const info = parsedRecord.data;
+      info.instanceId ??= nanoid();
       if (info.mode === "pty") {
         const processAlive = this.isProcessAlive(info.pid);
         if (processAlive) {

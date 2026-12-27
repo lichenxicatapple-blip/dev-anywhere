@@ -1,5 +1,6 @@
 import "./node-runtime-guard.js";
 import { Command } from "commander";
+import { createSubagentCommand } from "./subagent.js";
 import { createDelegateCommand } from "./delegate.js";
 import { createWindowsDesktopCommand } from "./windows-desktop.js";
 import {
@@ -305,6 +306,7 @@ relay
 program.addCommand(relay);
 
 program.addCommand(createDelegateCommand());
+program.addCommand(createSubagentCommand());
 program.addCommand(createWindowsDesktopCommand());
 
 program
@@ -350,6 +352,6 @@ const cliArgsWithoutProfile = stripProxyProfileArgs(cliArgs);
 // rather than relying on incidental open handles to keep Node alive.
 // Reply needs to distinguish an explicit --profile from an inherited session socket.
 await program.parseAsync(
-  cliArgsWithoutProfile[0] === "delegate" ? cliArgs : cliArgsWithoutProfile,
+  ["delegate", "subagent"].includes(cliArgsWithoutProfile[0]) ? cliArgs : cliArgsWithoutProfile,
   { from: "user" },
 );

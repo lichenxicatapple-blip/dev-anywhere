@@ -1,4 +1,9 @@
-import { buildMessage, serializeControl, type MessageEnvelope } from "@dev-anywhere/shared";
+import {
+  buildMessage,
+  validToolCallId,
+  serializeControl,
+  type MessageEnvelope,
+} from "@dev-anywhere/shared";
 
 interface CodexFileChange {
   path: string;
@@ -89,7 +94,7 @@ export function mapCodexAppServerEvent(
   }
 
   if ((method === "item/started" || method === "item/completed") && item?.type === "fileChange") {
-    const id = typeof item.id === "string" ? item.id : "";
+    const id = validToolCallId(item.id);
     if (!id) return [];
     const status = typeof item.status === "string" ? item.status : "";
     const mapped: MappedCodexAppServerEvent[] = [
@@ -111,7 +116,11 @@ export function mapCodexAppServerEvent(
           "tool_result",
           sessionId,
           seq,
-          { toolId: id, result: status || "completed", isError: status === "failed" },
+          {
+            toolId: id,
+            result: status || "completed",
+            isError: status === "failed" || status === "declined" || status === "interrupted",
+          },
           "proxy",
         ),
       });
@@ -120,7 +129,7 @@ export function mapCodexAppServerEvent(
   }
 
   if (method === "item/started" && item?.type === "commandExecution") {
-    const id = typeof item.id === "string" ? item.id : "";
+    const id = validToolCallId(item.id);
     if (!id) return [];
     const command = typeof item.command === "string" ? item.command : "";
     const cwd = typeof item.cwd === "string" ? item.cwd : "";
@@ -139,7 +148,7 @@ export function mapCodexAppServerEvent(
   }
 
   if (method === "item/completed" && item?.type === "commandExecution") {
-    const id = typeof item.id === "string" ? item.id : "";
+    const id = validToolCallId(item.id);
     if (!id) return [];
     const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
     const exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
@@ -150,7 +159,15 @@ export function mapCodexAppServerEvent(
           "tool_result",
           sessionId,
           seq,
-          { toolId: id, result: output, isError: exitCode !== null && exitCode !== 0 },
+          {
+            toolId: id,
+            result: output,
+            isError:
+              item.status === "declined" ||
+              item.status === "failed" ||
+              item.status === "interrupted" ||
+              (exitCode !== null && exitCode !== 0),
+          },
           "proxy",
         ),
       },

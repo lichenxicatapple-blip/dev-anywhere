@@ -1072,12 +1072,73 @@ describe("AcpSession", () => {
         params: { sessionId: "h1", update: { sessionUpdate, content: { type: "text", text } } },
       });
     }
+    writeStdout({
+      method: "session/update",
+      params: {
+        sessionId: "h1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-denied",
+          name: "run_command",
+          kind: "execute",
+          status: "failed",
+          title: "python3 -c 'print(1)'",
+          rawInput: { CommandLine: "python3 -c 'print(1)'" },
+        },
+      },
+    });
+    for (const update of [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "manual",
+        kind: "execute",
+        title: "pwd",
+        status: "pending",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "manual",
+        status: "failed",
+        rawOutput:
+          'permission check failed for unsandboxed "pwd": user denied permission to run command:\npwd\nDo not attempt to circumvent this denial.',
+      },
+      { sessionUpdate: "tool_call_update", toolCallId: "manual", status: "pending", title: "late" },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "aborted",
+        kind: "read",
+        status: "canceled",
+        content: [{ type: "content", content: { type: "text", text: "EACCES --password hidden" } }],
+      },
+      { sessionUpdate: "tool_call", toolCallId: "unanswered", kind: "read", status: "in_progress" },
+      { sessionUpdate: "turn_completed" },
+    ])
+      writeStdout({ method: "session/update", params: { sessionId: "h1", update } });
     writeStdout({ id: load.id, result: {} });
     await expect(history).resolves.toEqual([
       { role: "system", text: "上下文已压缩" },
       { role: "user", text: "继续" },
       { role: "assistant", text: "/compact" },
       { role: "user", text: "/compact with text" },
+      {
+        role: "activity",
+        text: "运行命令：python3 -c 'print(1)'",
+        toolId: "call-denied",
+        toolName: "run_command",
+        parameters: {
+          CommandLine: "python3 -c 'print(1)'",
+          title: "python3 -c 'print(1)'",
+          kind: "execute",
+        },
+        status: "error",
+      },
+      expect.objectContaining({ toolId: "manual", status: "error", denied: true }),
+      expect.objectContaining({
+        toolId: "aborted",
+        status: "error",
+        output: "EACCES --password [redacted]",
+      }),
+      expect.objectContaining({ toolId: "unanswered", status: "done" }),
     ]);
   });
   it("does not expose arbitrary provider output via control errors", () => {

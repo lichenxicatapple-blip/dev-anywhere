@@ -1,8 +1,16 @@
 import { serviceLogger } from "../common/logger.js";
-import type { ApprovalOption, CursorAnswer, CursorPrompt, ProviderId } from "@dev-anywhere/shared";
+import {
+  validToolCallId,
+  type ApprovalOption,
+  type CursorAnswer,
+  type CursorPrompt,
+  type ProviderId,
+  type RecentDecision,
+} from "@dev-anywhere/shared";
 
 interface PermissionRequest {
   requestId: string;
+  toolCallId?: string;
   sessionId: string;
   provider: ProviderId;
   toolName: string;
@@ -21,7 +29,8 @@ export interface PermissionDecision {
 
 interface PendingPermission extends PermissionRequest {
   source: "hook" | "worker";
-  resolve: (decision: PermissionDecision) => void;
+  // Only an explicit false means the worker could not accept the response.
+  resolve: (decision: PermissionDecision) => unknown;
   createdAt: number;
   deliveredAt?: number;
 }
@@ -36,6 +45,7 @@ const DUPLICATE_DECISION: PermissionDecision = {
 function snapshot(pending: PendingPermission): PendingPermissionView {
   return {
     requestId: pending.requestId,
+    ...(pending.toolCallId ? { toolCallId: pending.toolCallId } : {}),
     sessionId: pending.sessionId,
     provider: pending.provider,
     source: pending.source,
@@ -53,24 +63,44 @@ export class PermissionBroker {
 
   constructor(private readonly onChange?: (sessionId: string) => void) {}
 
-  request(request: PermissionRequest): Promise<PermissionDecision> {
+  // Keep receipts across turn cleanup and worker socket replacement, never beyond
+  // the lifetime of this serve session. The array only contains public fields.
+  private readonly receipts = new Map<string, RecentDecision[]>();
+
+  recordDecision(sessionId: string, decision: RecentDecision): void {
+    const recent = this.recentDecisions(sessionId);
+    if (recent.some((item) => item.requestId === decision.requestId)) return;
+    this.receipts.set(sessionId, [...recent.slice(-31), decision]);
+  }
+
+  recentDecisions(sessionId: string): readonly RecentDecision[] {
+    return this.receipts.get(sessionId) ?? [];
+  }
+
+  forgetDecisions(sessionId: string): void {
+    this.receipts.delete(sessionId);
+  }
+
+  request(request: PermissionRequest, onRegistered?: () => void): Promise<PermissionDecision> {
     if (this.pending.has(request.requestId)) {
       return Promise.resolve(DUPLICATE_DECISION);
     }
     return new Promise((resolve) => {
       this.pending.set(request.requestId, {
         ...request,
+        toolCallId: validToolCallId(request.toolCallId ?? request.cursorPrompt?.toolCallId),
         source: "hook",
         resolve,
         createdAt: Date.now(),
       });
       this.onChange?.(request.sessionId);
+      onRegistered?.();
     });
   }
 
   registerWorkerRequest(
     request: PermissionRequest,
-    onDecision: (decision: PermissionDecision) => void,
+    onDecision: (decision: PermissionDecision) => unknown,
   ): boolean {
     if (this.pending.has(request.requestId)) {
       onDecision(DUPLICATE_DECISION);
@@ -78,6 +108,7 @@ export class PermissionBroker {
     }
     this.pending.set(request.requestId, {
       ...request,
+      toolCallId: validToolCallId(request.toolCallId ?? request.cursorPrompt?.toolCallId),
       source: "worker",
       resolve: onDecision,
       createdAt: Date.now(),
@@ -99,9 +130,17 @@ export class PermissionBroker {
     const pending = this.pending.get(requestId);
     if (!pending) return false;
     this.pending.delete(requestId);
-    pending.resolve(decision);
-    this.onChange?.(pending.sessionId);
-    return true;
+    try {
+      return pending.resolve(decision) !== false;
+    } catch {
+      serviceLogger.warn(
+        { sessionId: pending.sessionId, requestId },
+        "Approval response could not be delivered",
+      );
+      return false;
+    } finally {
+      this.onChange?.(pending.sessionId);
+    }
   }
 
   markDelivered(requestId: string): boolean {

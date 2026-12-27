@@ -39,6 +39,7 @@ export {
   ToolApprovePayloadSchema,
   ToolDenyPayloadSchema,
   ToolResultPayloadSchema,
+  validToolCallId,
 } from "./schemas/tool.js";
 export type {
   ApprovalOptionKind,
@@ -51,6 +52,7 @@ export type {
   ToolApprovePayload,
   ToolDenyPayload,
   ToolResultPayload,
+  RecentDecision,
 } from "./schemas/tool.js";
 export {
   ActiveSessionLayoutSchema,
@@ -71,6 +73,7 @@ export {
 export type {
   TerminalShellFamily,
   SessionInfo,
+  RemoteSubagent,
   SessionExitInfo,
   SessionListPayload,
   SessionStatusPayload,
@@ -227,7 +230,9 @@ export {
   isQuestionToolName,
   summarizeQuestions,
   summarizeToolActivity,
+  describeToolActivity,
 } from "./tool-activity-summary.js";
+export { toolErrorOutput } from "./tool-output.js";
 
 // relay control
 export {
@@ -286,6 +291,7 @@ export type ControlMessage<T extends _RelayControlMessage["type"]> = Extract<
 export type Envelope<T extends _MessageEnvelope["type"]> = Extract<_MessageEnvelope, { type: T }>;
 
 // constants
+export * from "./schemas/subagent.js";
 export { SessionState } from "./constants/session.js";
 export {
   SESSION_CREATE_CLIENT_TIMEOUT_MS,

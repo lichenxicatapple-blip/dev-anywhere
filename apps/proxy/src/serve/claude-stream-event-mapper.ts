@@ -1,4 +1,9 @@
-import { buildMessage, serializeControl, type MessageEnvelope } from "@dev-anywhere/shared";
+import {
+  buildMessage,
+  validToolCallId,
+  serializeControl,
+  type MessageEnvelope,
+} from "@dev-anywhere/shared";
 import {
   ContentBlockDeltaSchema,
   KnownContentBlockSchema,
@@ -80,7 +85,7 @@ export function mapClaudeStreamEvent(
             envelope: buildMessage("thinking", sessionId, seq, { text: block.thinking }, "proxy"),
           });
         }
-      } else if (block.type === "tool_use") {
+      } else if (block.type === "tool_use" && validToolCallId(block.id)) {
         forwardedContent = true;
         mapped.push({
           kind: "envelope",
@@ -115,7 +120,7 @@ export function mapClaudeStreamEvent(
       const blockParse = KnownContentBlockSchema.safeParse(raw);
       if (!blockParse.success) return [];
       const block = blockParse.data;
-      if (block.type !== "tool_result") return [];
+      if (block.type !== "tool_result" || !validToolCallId(block.tool_use_id)) return [];
       return [
         {
           kind: "envelope",

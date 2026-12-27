@@ -6,6 +6,8 @@ import { localIpcEndpointMayExist, removeLocalIpcEndpoint } from "../common/loca
 import type { ChildProcess } from "node:child_process";
 import {
   buildMessage,
+  validToolCallId,
+  toolErrorOutput,
   ControlErrorCode,
   type ControlMessage,
   type SessionControlsState,
@@ -214,7 +216,12 @@ export class WorkerRegistry {
       envelope.payload && typeof envelope.payload.toolId === "string"
         ? envelope.payload.toolId
         : null;
-    if (!sessionId || !requestId) return;
+    if (
+      !sessionId ||
+      !requestId ||
+      this.deps.permissionBroker.get(requestId)?.sessionId !== sessionId
+    )
+      return;
     if (
       !this.deps.permissionBroker.resolve(requestId, {
         behavior: "deny",
@@ -1308,7 +1315,7 @@ export class WorkerRegistry {
         if (mapped.envelope.type === "assistant_tool_use") {
           this.completeAssistantSnapshot(sessionId, seq);
         }
-        relay.sendEnvelope(mapped.envelope);
+        relay.sendEnvelope(this.publicToolResult(mapped.envelope));
         forwardedActivity ||= isConversationActivityEnvelope(mapped.envelope);
       } else if (mapped.kind === "control") {
         this.completeAssistantSnapshot(sessionId, seq);
@@ -1375,7 +1382,7 @@ export class WorkerRegistry {
         if (mapped.envelope.type === "assistant_tool_use") {
           this.completeAssistantSnapshot(sessionId, seq);
         }
-        relay.sendEnvelope(mapped.envelope);
+        relay.sendEnvelope(this.publicToolResult(mapped.envelope));
         forwardedActivity ||= isConversationActivityEnvelope(mapped.envelope);
       } else {
         this.completeAssistantSnapshot(sessionId, seq);
@@ -1406,7 +1413,7 @@ export class WorkerRegistry {
         ) {
           this.completeAssistantSnapshot(sessionId, seq);
         }
-        relay.sendEnvelope(mapped.envelope);
+        relay.sendEnvelope(this.publicToolResult(mapped.envelope));
         forwardedActivity ||= isConversationActivityEnvelope(mapped.envelope);
       } else if (mapped.kind === "control") {
         if (mapped.providerCommands) {
@@ -1446,7 +1453,7 @@ export class WorkerRegistry {
         ) {
           this.completeAssistantSnapshot(sessionId, seq);
         }
-        relay.sendEnvelope(mapped.envelope);
+        relay.sendEnvelope(this.publicToolResult(mapped.envelope));
         forwardedActivity ||= isConversationActivityEnvelope(mapped.envelope);
       } else if (mapped.kind === "control") {
         if (mapped.providerCommands) {
@@ -1595,16 +1602,35 @@ export class WorkerRegistry {
     return this.deps.sessionManager.getSession(sessionId)?.state === SessionState.COMPACTING;
   }
 
+  private publicToolResult(envelope: MessageEnvelope): MessageEnvelope {
+    if (envelope.type !== "tool_result") return envelope;
+    const { toolId, result, isError } = envelope.payload;
+    const denied = this.deps.permissionBroker
+      .recentDecisions(envelope.sessionId)
+      .some((receipt) => receipt.toolCallId === toolId && receipt.decisionKind === "tool_denied");
+    if (!denied && !isError) return envelope;
+    return {
+      ...envelope,
+      payload: {
+        toolId,
+        isError: true,
+        result: denied ? "" : (toolErrorOutput(result) ?? ""),
+        ...(denied ? { denied: true } : {}),
+      },
+    };
+  }
+
   private forwardApprovalRequest(
     sessionId: string,
     msg: Extract<WorkerMessage, { type: "worker_approval_request" }>,
   ): void {
     serviceLogger.info(
-      { sessionId, toolName: msg.toolName, requestId: msg.requestId },
+      { sessionId, requestId: msg.requestId },
       "Tool approval forwarding to relay",
     );
     this.deps.jsonObserver.onApprovalRequested(sessionId);
     try {
+      const toolCallId = validToolCallId(msg.toolCallId ?? msg.cursorPrompt?.toolCallId);
       const approvalSeq = this.deps.nextSeq?.(sessionId) ?? getSeqCounterFor(sessionId).next();
       const envelope = buildMessage(
         "tool_use_request",
@@ -1612,6 +1638,7 @@ export class WorkerRegistry {
         approvalSeq,
         {
           toolName: msg.toolName,
+          ...(toolCallId ? { toolCallId } : {}),
           toolId: msg.requestId,
           parameters: msg.input,
           ...(msg.options ? { options: msg.options } : {}),
@@ -1639,12 +1666,13 @@ export class WorkerRegistry {
           provider: session.provider,
           sessionId,
           toolName: msg.toolName,
+          ...(toolCallId ? { toolCallId } : {}),
           input: msg.input,
           ...(msg.options ? { options: msg.options } : {}),
           ...(msg.cursorPrompt ? { cursorPrompt: msg.cursorPrompt } : {}),
         },
         (decision: PermissionDecision) => {
-          this.send(sessionId, {
+          return this.send(sessionId, {
             type: "worker_approval_response",
             requestId: msg.requestId,
             behavior: decision.behavior,
@@ -1658,10 +1686,13 @@ export class WorkerRegistry {
       if (!registered) return;
       this.deps.relayConnection.sendEnvelope(envelope);
     } catch (err) {
-      const resolved = this.deps.permissionBroker.resolve(msg.requestId, {
-        behavior: "deny",
-        message: "Failed to forward approval request to relay.",
-      });
+      const broker = this.deps.permissionBroker;
+      const resolved =
+        broker.get(msg.requestId)?.sessionId === sessionId &&
+        broker.resolve(msg.requestId, {
+          behavior: "deny",
+          message: "Failed to forward approval request to relay.",
+        });
       if (!resolved) {
         this.send(sessionId, {
           type: "worker_approval_response",

@@ -281,7 +281,7 @@ export function RemoteDesktopHeader({
 }: RemoteDesktopToolbarProps) {
   const isLiveStage =
     session.status === "streaming" ||
-    (session.status === "reconnecting" && session.reconnectAttempt > 0) ||
+    (session.status === "reconnecting" && session.hasRenderedFrame) ||
     session.status === "error";
   const canControl = session.status === "streaming" && session.controlMode === "controlling";
 

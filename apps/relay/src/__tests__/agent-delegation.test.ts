@@ -41,6 +41,28 @@ const files = [{ fileName: "说明.png", size: 100, mtimeMs: 1 }];
 
 describe("Agent delegation", () => {
   afterEach(() => vi.useRealTimers());
+  it.each(["send", "prepare", "commit"])(
+    "rejects ambiguous plain text ownership at %s",
+    (phase) => {
+      const { a, b, request, proxy } = setup();
+      const duplicate = () => proxy("other", ["session-b"]);
+      if (phase === "send") duplicate();
+      a.handle(request);
+      if (phase !== "send") {
+        const { deliveryId } = b.last();
+        if (phase === "prepare") duplicate();
+        b.handle({ type: "agent_delegate_prepared", deliveryId });
+        if (phase === "commit") {
+          duplicate();
+          a.handle({ type: "agent_delegate_commit", deliveryId, requestId: request.requestId });
+        }
+      }
+      expect(a.last()).toMatchObject({
+        type: "agent_delegate_result",
+        status: "target_unavailable",
+      });
+    },
+  );
   it("forwards one WebRTC generation only within an authenticated, transferring pair", () => {
     const { a, b, request, proxy } = setup();
     const other = proxy("other", []);

@@ -1,3 +1,4 @@
+import { switchProxy } from "@/services/proxy-navigation";
 // layout=page 用于移动端/空壳页，选中后进入 /sessions。
 // layout=dropdown 用于桌面侧栏顶部，只切换当前绑定的开发机 proxy。
 import { useState } from "react";
@@ -5,9 +6,6 @@ import { useLocation, useNavigate } from "react-router";
 import { ChevronDown, Check, Loader2, MoreHorizontal, Trash2 } from "lucide-react";
 import { ControlErrorCode, type ProxyInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
-import { useSessionStore } from "@/stores/session-store";
-import { useSessionControlsStore } from "@/stores/session-controls-store";
-import { useFileStore } from "@/stores/file-store";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { toast } from "@/components/toast";
 import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover";
@@ -20,9 +18,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/shell/empty-state";
 import { cn } from "@/lib/utils";
-import { STORAGE_KEYS, writeStorageValue } from "@/lib/storage-keys";
-import { loadSessionHistory } from "@/services/session-history-loader";
-import { previewController } from "@/services/preview-controller";
 import {
   applyExplicitProxyRemovalState,
   clearPendingProxyRemoval,
@@ -52,103 +47,15 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
   const [removingProxyId, setRemovingProxyId] = useState<string | null>(null);
 
   async function handleSelect(proxyId: string, proxyName: string | undefined): Promise<void> {
-    if (proxySwitchTarget) return;
-    const relay = relayClientRef;
-    if (!relay) {
-      toast.error("请先连接开发机");
-      return;
-    }
-    const displayName = proxyName ?? proxyId;
-    const isChangingProxy = selectedProxyId !== null && selectedProxyId !== proxyId;
-    useAppStore.getState().setProxySwitchTarget({ proxyId, name: displayName });
-    try {
-      const result = await relay.selectProxy(proxyId);
-      if (!result.success) {
-        toast.error(`无法连接 ${displayName}：${result.error ?? "未知错误"}`);
-        return;
-      }
-      const scope = relay.getPreviewScope();
-      if (!scope || scope.proxyId !== proxyId || scope.bindingId !== result.bindingId) {
-        previewController.dispose();
-        relay.clearBoundProxy();
-        throw new Error("开发机绑定状态无效，请重试");
-      }
-      previewController.activate(relay, scope);
-      void previewController.syncWebSnapshot(scope).catch((error: unknown) => {
-        if (error instanceof Error && error.name === "AbortError") return;
-        console.error("[proxy-switcher] web preview snapshot failed", error);
-      });
-      void previewController.syncDeviceSnapshot(scope).catch((error: unknown) => {
-        if (error instanceof Error && error.name === "AbortError") return;
-        console.error("[proxy-switcher] device preview snapshot failed", error);
-      });
-      if (isChangingProxy) {
-        useSessionStore.getState().prepareForProxySwitch(displayName);
-        useFileStore.getState().prepareForProxySwitch();
-        useSessionControlsStore.getState().clear();
-      }
-      writeStorageValue("local", STORAGE_KEYS.proxyId, proxyId);
-      useAppStore.getState().setProxy(proxyId, proxyName ?? null);
-      useAppStore.getState().setProxyOnline(true);
-      useAppStore.getState().transitionToPhase("session_browsing");
-      // 绑定成功后刷新会话列表，并用 request-scoped snapshot 拉取历史和 provider 状态。
-      relay.sendControl({ type: "session_list_request" });
-      void relay
-        .requestProxyInfo()
-        .then((info) => {
-          if (
-            useAppStore.getState().selectedProxyId !== proxyId ||
-            !previewController.isActive(relay, scope)
-          ) {
-            return;
-          }
-          const fileStore = useFileStore.getState();
-          fileStore.setHomePath(info.homePath);
-          fileStore.setAgentCli(info.agentCli);
-          useAppStore.getState().setTerminalShells(info.terminalShells);
-        })
-        .catch((err: unknown) => {
-          if (!previewController.isActive(relay, scope)) return;
-          console.error("[proxy-switcher] post-bind proxy info fetch failed", err);
-        });
-      void relay
-        .requestAgentStatuses()
-        .then((statuses) => {
-          if (
-            useAppStore.getState().selectedProxyId !== proxyId ||
-            !previewController.isActive(relay, scope)
-          ) {
-            return;
-          }
-          const store = useSessionStore.getState();
-          for (const status of statuses) {
-            store.setAgentStatus(status.sessionId, status.payload);
-          }
-        })
-        .catch((err: unknown) => {
-          if (!previewController.isActive(relay, scope)) return;
-          console.error("[proxy-switcher] post-bind data fetch failed", err);
-        });
-      void loadSessionHistory(relay).then((result) => {
-        if (result.status === "failed") {
-          console.error("[proxy-switcher] post-bind data fetch failed", result.error);
-        }
-      });
+    await switchProxy(proxyId, proxyName, () => {
       setDropdownOpen(false);
-      if (layout === "page") {
-        navigate("/sessions");
-      } else if (
+      if (
+        layout === "page" ||
         location.pathname.startsWith("/chat/") ||
         location.pathname.startsWith("/preview/device/")
-      ) {
+      )
         navigate("/sessions");
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "未知错误";
-      toast.error(`无法连接 ${displayName}：${message}`);
-    } finally {
-      useAppStore.getState().setProxySwitchTarget(null);
-    }
+    });
   }
 
   function requestRemoval(proxy: ProxyInfo): void {

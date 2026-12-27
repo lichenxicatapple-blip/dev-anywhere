@@ -241,6 +241,7 @@ describe("chat-dispatcher permission flow", () => {
   it("removes a stale approval when the proxy can no longer deliver the decision", () => {
     const handle = createChatMessageHandler({ sendControl: vi.fn() });
     handle(envelope({}));
+    useChatStore.getState().markApprovalSubmitted("s1", "req-1");
 
     handle({
       type: "permission_decision_result",
@@ -253,6 +254,208 @@ describe("chat-dispatcher permission flow", () => {
 
     expect(useChatStore.getState().bySessionId.s1.pendingApprovals).toEqual([]);
     expect(toastError).toHaveBeenCalledWith("审批请求已失效，已刷新状态");
+  });
+
+  it("only notifies the submitting viewer once and restores the still-pending prompt", () => {
+    const handle = createChatMessageHandler({ sendControl: vi.fn() });
+    handle(envelope({}));
+    const failure = {
+      type: "permission_decision_result",
+      sessionId: "s1",
+      requestId: "req-1",
+      outcome: "deny",
+      delivered: false,
+    } as const;
+    handle(failure);
+    expect(toastError).not.toHaveBeenCalled();
+    const store = useChatStore.getState();
+    store.markApprovalSubmitted("s1", "req-1");
+    handle(failure);
+    handle(failure);
+    expect(toastError).toHaveBeenCalledTimes(1);
+    const pending = () => useChatStore.getState().bySessionId.s1.pendingApprovals[0];
+    expect(pending()).toMatchObject({ status: "pending", submitted: false });
+    store.markApprovalSubmitted("s1", "req-1");
+    expect(pending().submitted).toBe(true);
+    handle({
+      type: "pending_approvals_push",
+      sessionId: "s1",
+      approvals: [{ requestId: "req-1", toolName: "Bash", input: {} }],
+    });
+    expect(pending().submitted).toBeFalsy();
+  });
+
+  it.each([true, false])(
+    "merges decision, failure and delayed tool use in either order (result first = %s)",
+    (resultFirst) => {
+      const handle = createChatMessageHandler({ sendControl: vi.fn() });
+      const slice = () => useChatStore.getState().bySessionId.s1;
+      const use = envelope({
+        type: "assistant_tool_use",
+        payload: { toolName: "Bash", toolId: "call", parameters: { command: "pwd" } },
+      });
+      const failure = envelope({
+        type: "tool_result",
+        payload: { toolId: "call", isError: true, denied: true, result: "private stderr" },
+      });
+      const receipt = {
+        requestId: "rq",
+        toolCallId: "call",
+        decisionKind: "tool_denied",
+        summary: "运行命令",
+        decidedAt: 20,
+      } as const;
+      const decision = {
+        type: "permission_decision_result",
+        sessionId: "s1",
+        ...receipt,
+        outcome: "deny",
+        delivered: true,
+      } as const;
+      handle(
+        envelope({
+          payload: { toolId: "rq", toolCallId: "call", toolName: "Bash", parameters: {} },
+        }),
+      );
+      if (resultFirst) handle(failure);
+      else handle(use);
+      const originalKey = slice().messages[0].id;
+      expect(slice().pendingApprovals[0].status).toBe("pending");
+      handle(decision);
+      handle(resultFirst ? use : failure);
+      handle(decision);
+      handle(
+        envelope({
+          type: "tool_result",
+          payload: { toolId: "call", isError: false, result: "ok" },
+        }),
+      );
+      handle({
+        type: "pending_approvals_push",
+        sessionId: "s1",
+        approvals: [{ requestId: "rq", toolCallId: "call", toolName: "Bash", input: {} }],
+        recentDecisions: [receipt],
+      });
+      expect(slice().pendingApprovals).toHaveLength(0);
+      expect(slice().messages).toMatchObject([
+        {
+          id: originalKey,
+          text: "已拒绝运行命令：pwd",
+          isPartial: false,
+          activity: { status: "error", denied: true },
+        },
+      ]);
+      expect(JSON.stringify(slice().messages)).not.toContain("private stderr");
+    },
+  );
+
+  it("does not approve or deny a request merely because a tool with a colliding id finished", () => {
+    const handle = createChatMessageHandler({ sendControl: vi.fn() });
+    handle(envelope({}));
+    handle(
+      envelope({
+        type: "tool_result",
+        payload: { toolId: "req-1", result: "stderr --password hidden", isError: true },
+      }),
+    );
+    handle(
+      envelope({
+        type: "assistant_tool_use",
+        payload: { toolId: "req-1", toolName: "Read", parameters: {} },
+      }),
+    );
+    expect(useChatStore.getState().bySessionId.s1.pendingApprovals[0].status).toBe("pending");
+    handle({
+      type: "permission_decision_result",
+      sessionId: "s1",
+      requestId: "req-1",
+      outcome: "deny",
+      delivered: true,
+    });
+    const messages = useChatStore.getState().bySessionId.s1.messages;
+    expect(messages).toMatchObject([
+      { activity: { status: "error", output: "stderr --password [redacted]" } },
+    ]);
+    expect(messages[0].activity?.denied).toBeFalsy();
+  });
+
+  it("keeps an unbound hook denial, permissions and plan decisions separate without interrupting a stream", () => {
+    const handle = createChatMessageHandler({ sendControl: vi.fn() });
+    const store = useChatStore.getState();
+    store.upsertAssistantSnapshot("s1", {
+      turnId: "t",
+      revision: 1,
+      text: "partial",
+      status: "streaming",
+    });
+    const decisions = [
+      {
+        requestId: "hook",
+        decisionKind: "tool_denied" as const,
+        summary: "运行命令",
+        decidedAt: Date.now(),
+      },
+      {
+        requestId: "grant",
+        decisionKind: "tool_denied" as const,
+        summary: "权限请求",
+        decidedAt: Date.now(),
+      },
+      {
+        requestId: "yes",
+        decisionKind: "plan_accepted" as const,
+        summary: "执行计划",
+        decidedAt: Date.now(),
+      },
+      {
+        requestId: "no",
+        decisionKind: "plan_rejected" as const,
+        summary: "执行计划",
+        decidedAt: Date.now(),
+      },
+    ];
+    for (const item of decisions)
+      handle({
+        type: "permission_decision_result",
+        sessionId: "s1",
+        ...item,
+        outcome: item.decisionKind === "plan_accepted" ? "allow" : "deny",
+        delivered: true,
+      });
+    const replay = {
+      type: "pending_approvals_push" as const,
+      sessionId: "s1",
+      approvals: [],
+      recentDecisions: decisions,
+    };
+    handle(replay);
+    const rows = () => useChatStore.getState().bySessionId.s1.messages;
+    expect(rows()[0]).toMatchObject({ text: "partial", isPartial: true });
+    store.upsertAssistantSnapshot("s1", {
+      turnId: "t",
+      revision: 2,
+      text: "updated",
+      status: "streaming",
+    });
+    const expected = ["已拒绝运行命令", "已拒绝权限请求", "已接受执行计划", "已拒绝执行计划"];
+    for (const mode of ["refresh", "replace", "prepend"] as const) {
+      store.loadHistoryPage("s1", { mode, messages: [] });
+      expect(rows().map((m) => m.text)).toEqual(["updated", ...expected]);
+    }
+    store.clearSession("s1");
+    handle(replay);
+    handle(replay);
+    expect(rows().map((m) => m.text)).toEqual(expected);
+    expect(rows()[2].activity?.status).toBe("done");
+    expect(rows()[3].activity?.denied).toBe(true);
+    // The same string in the unrelated tool-id namespace must not inherit a refusal.
+    handle(
+      envelope({
+        type: "assistant_tool_use",
+        payload: { toolId: "grant", toolName: "Bash", parameters: { command: "ls" } },
+      }),
+    );
+    expect(rows().at(-1)?.activity?.status).toBe("running");
   });
 
   it("replaces stale local approvals with the pending queue replayed after refresh", () => {

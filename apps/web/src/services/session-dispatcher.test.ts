@@ -47,6 +47,54 @@ describe("session-dispatcher lifecycle reconciliation", () => {
     useChatStore.getState().clearAllSessions();
   });
 
+  it("keeps remote children out of local session caches and orders summaries within a binding", () => {
+    const preview = usePreviewStore.getState();
+    const scope = { proxyId: "proxy-1", bindingId: "binding-a" };
+    preview.activateScope(scope);
+    const remote = {
+      parentSessionId: "root",
+      relationId: "r",
+      sessionId: "child",
+      proxyId: "other",
+      proxyName: "Win",
+      proxyOnline: true,
+      closing: false,
+      provider: "codex",
+      state: "idle",
+    };
+    const handler = createSessionMessageHandler();
+    const send = (revision: number, children: unknown[]) =>
+      handler(
+        envelope(
+          "session_list",
+          {
+            sessions: revision === 2 ? [] : [session("root")],
+            remoteSubagents: children,
+            subagentRevision: revision,
+          },
+          250,
+        ),
+      );
+    try {
+      useChatStore.getState().setInputDraft("child", "wrong machine");
+      send(3, [remote]);
+      send(2, []);
+      expect(useSessionStore.getState().sessions.map((s) => s.sessionId)).toEqual(["root"]);
+      expect(useSessionStore.getState().remoteSubagents).toEqual([remote]);
+      expect(useChatStore.getState().bySessionId.child).toBeUndefined();
+      send(4, []);
+      send(3, [remote]);
+      expect(useSessionStore.getState().remoteSubagents).toEqual([]);
+      preview.activateScope({ ...scope, bindingId: "binding-b" });
+      send(1, [remote]);
+      expect(useSessionStore.getState().remoteSubagents).toEqual([remote]);
+      useSessionStore.getState().prepareForProxySwitch("Next");
+      expect(useSessionStore.getState().remoteSubagents).toEqual([]);
+    } finally {
+      usePreviewStore.setState(usePreviewStore.getInitialState(), true);
+    }
+  });
+
   it("keeps newer layout snapshots in the same millisecond, resetting revisions and pending edits on rebind", () => {
     const preview = usePreviewStore.getState();
     const scope = { proxyId: "proxy-1", bindingId: "binding-a" };

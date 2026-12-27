@@ -2,7 +2,7 @@
 // 状态点走 --color-status-* tokens; 选中态走侧栏结构光带, 不复用状态色。
 import { useRef, type ReactNode } from "react";
 import { MessageSquare, MoreHorizontal, Pin, TerminalSquare } from "lucide-react";
-import type { SessionInfo } from "@dev-anywhere/shared";
+import type { RemoteSubagent, SessionInfo } from "@dev-anywhere/shared";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -19,7 +19,9 @@ import { copyText } from "@/lib/copy-text";
 import { toast } from "@/components/toast";
 
 interface SessionRowProps {
-  session: SessionInfo;
+  session: SessionInfo | RemoteSubagent;
+  branch?: "middle" | "last";
+  expander?: ReactNode;
   selected: boolean;
   // 由父层每 60s 推进的参考 now，驱动相对时间自刷新；省略时 formatRelativeTime 回退到 Date.now()
   now?: number;
@@ -103,24 +105,28 @@ export function SessionRow({
   onRename,
   onTerminate,
   organize,
+  branch,
+  expander,
 }: SessionRowProps) {
   const homePath = useFileStore((s) => s.homePath);
-  const lastActive = session.lastActive;
-  const rawName = session.cwd;
-  const formattedName = formatSessionName(session.name, homePath);
-  const terminalPathName = formatUnlockedTerminalPathName(session, homePath);
+  const remote = "relationId" in session;
+  const child = remote || (session.mode === "json" && !!session.parentSessionId);
+  const terminal = !remote && session.kind === "terminal";
+  const rawName = remote ? session.name : session.cwd;
+  const formattedName = formatSessionName(session.name, remote ? undefined : homePath);
+  const terminalPathName = remote ? null : formatUnlockedTerminalPathName(session, homePath);
   const displayName =
-    session.nameLocked && session.name
+    (remote || session.nameLocked) && session.name
       ? session.name
       : terminalPathName
         ? terminalPathName
         : formattedName === "New Session"
           ? session.sessionId.slice(0, 8)
           : formattedName;
-  const lastActiveLabel = formatRelativeTime(lastActive, now);
-  const isLocalTerminalPty = session.mode === "pty" && session.ptyOwner === "local-terminal";
-  const terminateLabel =
-    session.kind === "terminal" ? "终止终端" : isLocalTerminalPty ? "断开远程连接" : "终止会话";
+  const lastActiveLabel = remote ? null : formatRelativeTime(session.lastActive, now);
+  const isLocalTerminalPty =
+    !remote && session.mode === "pty" && session.ptyOwner === "local-terminal";
+  const terminateLabel = terminal ? "终止终端" : isLocalTerminalPty ? "断开远程连接" : "终止会话";
   const hasMenu = Boolean(onRename || onTerminate || organize);
   const menuOpenedByPointerRef = useRef(false);
   return (
@@ -130,9 +136,11 @@ export function SessionRow({
         "min-h-[44px]",
         "hover:bg-accent",
         organize?.groupId && "pl-3.5 pr-[7px]",
+        branch && "pl-10",
         selected && "dev-sidebar-active-row",
       )}
       data-slot="session-row"
+      data-subagent={child ? "child" : undefined}
       data-layout-row={
         organize
           ? organize.pinned
@@ -147,6 +155,24 @@ export function SessionRow({
       data-session-id={session.sessionId}
       data-selected={selected}
     >
+      {branch && (
+        <span
+          aria-hidden="true"
+          data-slot="subagent-branch"
+          data-subagent={branch}
+          className="absolute inset-y-0 left-5 w-4 text-border"
+        >
+          <span
+            className={cn(
+              "absolute inset-x-0 top-0 h-[calc(50%-12px)] border-b border-l border-current",
+              branch === "last" && "rounded-bl-md",
+            )}
+          />
+          {branch === "middle" && (
+            <span className="absolute bottom-0 left-0 h-[calc(50%+12px)] border-l border-current" />
+          )}
+        </span>
+      )}
       {selected && (
         <span
           className="dev-sidebar-active-indicator absolute left-0 top-0 bottom-0 w-[2px]"
@@ -157,11 +183,12 @@ export function SessionRow({
         type="button"
         data-slot="session-row-select"
         onClick={onClick}
-        className="flex min-h-11 flex-col justify-center gap-1 flex-1 min-w-0 overflow-hidden text-left outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm md:min-h-0"
+        disabled={remote && (!session.proxyOnline || session.closing)}
+        className="flex disabled:opacity-60 min-h-11 flex-col justify-center gap-1 flex-1 min-w-0 overflow-hidden text-left outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm md:min-h-0"
         aria-pressed={selected}
       >
         <span className="flex w-full items-center gap-1.5 min-w-0">
-          {session.kind !== "terminal" && <SessionStateDot state={session.state} />}
+          {!terminal && <SessionStateDot state={session.state} />}
           <span
             className="text-sm font-normal truncate flex-1 min-w-0"
             data-layout-label=""
@@ -172,7 +199,15 @@ export function SessionRow({
           {organize?.pinned && (
             <Pin className="size-3 shrink-0 text-muted-foreground" aria-label="已置顶" />
           )}
-          {lastActiveLabel && (
+          {remote && (
+            <span
+              data-slot="subagent-proxy"
+              className="max-w-[45%] truncate rounded-full bg-foreground/[0.06] px-1.5 text-[11px] leading-5 text-muted-foreground"
+            >
+              {session.proxyName}
+            </span>
+          )}
+          {lastActiveLabel && !expander && (
             <span className="shrink-0 text-[11px] leading-4 text-muted-foreground/80 tabular-nums">
               {lastActiveLabel}
             </span>
@@ -181,27 +216,36 @@ export function SessionRow({
         <span
           className={cn(
             "flex w-full min-w-0 items-center gap-1 overflow-hidden text-xs leading-5 h-5",
-            hasMenu && "pr-7",
+            hasMenu && !expander && "pr-7",
           )}
         >
-          <SessionModeIcon mode={session.mode} />
-          {session.kind !== "terminal" ? (
+          <SessionModeIcon mode={remote ? "json" : session.mode} />
+          {!terminal ? (
             <>
               <span className="min-w-0 truncate font-mono text-muted-foreground">
                 {providerLabel(session.provider)}
               </span>
-              <span className="text-muted-foreground/60 shrink-0" aria-hidden="true">
-                ·
-              </span>
-              <span className={cn("shrink-0", STATE_STYLE[session.state].text)}>
-                {STATE_STYLE[session.state].label}
-              </span>
+              {!child && (
+                <span className="text-muted-foreground/60 shrink-0" aria-hidden="true">
+                  ·
+                </span>
+              )}
+              {remote && (session.closing || !session.proxyOnline) ? (
+                <span className="text-muted-foreground">
+                  {session.closing ? "正在终止" : "离线"}
+                </span>
+              ) : (
+                <span className={cn("shrink-0", STATE_STYLE[session.state].text)}>
+                  {STATE_STYLE[session.state].label}
+                </span>
+              )}
             </>
           ) : (
             <span className="min-w-0 truncate text-muted-foreground">终端</span>
           )}
         </span>
       </button>
+      {expander}
       {hasMenu && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -240,7 +284,7 @@ export function SessionRow({
               }
             }}
           >
-            {session.kind === "agent" && (
+            {!remote && session.kind === "agent" && (
               <DropdownMenuItem
                 data-slot="session-row-copy-id-item"
                 onSelect={(event) => {
@@ -271,6 +315,7 @@ export function SessionRow({
             {onTerminate && (
               <DropdownMenuItem
                 variant="destructive"
+                disabled={remote && session.closing}
                 data-slot="session-row-terminate-item"
                 onSelect={(event) => {
                   event.stopPropagation();

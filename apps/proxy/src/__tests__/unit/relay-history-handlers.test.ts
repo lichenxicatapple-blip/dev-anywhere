@@ -47,6 +47,7 @@ describe("RelayHistoryHandlers pending approval replay", () => {
     permissionBroker.registerWorkerRequest(
       {
         requestId: "req-3",
+        toolCallId: "tool-c",
         sessionId: "s1",
         provider: "claude",
         toolName: "Write",
@@ -55,6 +56,13 @@ describe("RelayHistoryHandlers pending approval replay", () => {
       (decision) => decisions.push(decision),
     );
     expect(permissionBroker.resolve("req-1", { behavior: "allow" })).toBe(true);
+    const decision = {
+      requestId: "x",
+      decisionKind: "tool_denied" as const,
+      decidedAt: 1,
+      summary: "运行命令",
+    };
+    permissionBroker.recordDecision("s1", decision);
 
     const sent: string[] = [];
     const handlers = new RelayHistoryHandlers({
@@ -74,6 +82,7 @@ describe("RelayHistoryHandlers pending approval replay", () => {
       .map((raw) => JSON.parse(raw) as { type?: string; approvals?: unknown[] })
       .find((msg) => msg.type === "pending_approvals_push");
 
+    expect(pendingPush).toMatchObject({ recentDecisions: [decision] });
     expect(pendingPush?.approvals).toEqual([
       {
         requestId: "req-2",
@@ -84,7 +93,12 @@ describe("RelayHistoryHandlers pending approval replay", () => {
           { optionId: "skip", name: "Skip", kind: "reject_once" },
         ],
       },
-      { requestId: "req-3", toolName: "Write", input: { file_path: "/tmp/b" } },
+      {
+        requestId: "req-3",
+        toolCallId: "tool-c",
+        toolName: "Write",
+        input: { file_path: "/tmp/b" },
+      },
     ]);
     expect(decisions).toEqual([{ behavior: "allow" }]);
   });

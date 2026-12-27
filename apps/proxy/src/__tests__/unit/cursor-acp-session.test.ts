@@ -321,6 +321,20 @@ describe("CursorAcpSession", () => {
     expect(session.getCursorSessionId()).toBe("cursor-session-1");
   });
 
+  it("omits an invalid create_plan call id without rejecting the approval", async () => {
+    const onExtensionRequest = vi.fn(async () => ({ cancelled: true }));
+    await makeReady({ onExtensionRequest });
+    writeStdout({
+      method: "cursor/create_plan",
+      id: "plan-long",
+      params: { plan: "safe", toolCallId: "x".repeat(257) },
+    });
+    await waitForStdinLines();
+    expect(onExtensionRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: { type: "create_plan", plan: "safe" } }),
+    );
+  });
+
   it("answers create_plan and cancels it when the turn is interrupted", async () => {
     let resolveDecision: ((decision: CursorAcpExtensionDecision) => void) | undefined;
     const session = await makeReady({

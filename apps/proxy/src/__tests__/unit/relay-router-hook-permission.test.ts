@@ -444,4 +444,149 @@ describe("RelayRouter hook permission decisions", () => {
       });
     },
   );
+
+  function pendingTool(
+    overrides: Partial<Parameters<PermissionBroker["registerWorkerRequest"]>[0]> = {},
+    delivery = true,
+  ) {
+    const permissionBroker = new PermissionBroker();
+    const sent: string[] = [];
+    const workerSend = vi.fn(),
+      hookResolved = vi.fn(),
+      onDecision = vi.fn(() => delivery);
+    const router = createRouter({ permissionBroker, workerSend, hookResolved, sent });
+    permissionBroker.registerWorkerRequest(
+      {
+        sessionId: "s1",
+        requestId: "rq",
+        provider: "cursor",
+        toolCallId: "call",
+        toolName: "Bash",
+        input: { command: "echo private-value" },
+        ...overrides,
+      },
+      onDecision,
+    );
+    return {
+      permissionBroker,
+      workerSend,
+      hookResolved,
+      router,
+      onDecision,
+      last: () => JSON.parse(sent.at(-1)!),
+    };
+  }
+
+  it("does not acknowledge or resolve another session's request and records only a delivered manual denial", () => {
+    const { router, permissionBroker, onDecision, last } = pendingTool();
+    router.handle({ type: "permission_request_delivered", sessionId: "wrong", requestId: "rq" });
+    for (const type of ["tool_approve", "tool_deny"] as const) {
+      router.handle({ type, sessionId: "wrong", payload: { toolId: "rq" } });
+      expect(last()).toMatchObject({ delivered: false });
+      expect(last()).not.toHaveProperty("decisionKind");
+    }
+    expect(permissionBroker.get("rq")?.deliveredAt).toBeUndefined();
+    expect(onDecision).not.toHaveBeenCalled();
+    router.handle({
+      type: "tool_deny",
+      sessionId: "s1",
+      payload: { toolId: "rq", reason: "private-reason" },
+    });
+    const [receipt] = permissionBroker.recentDecisions("s1");
+    expect(receipt).toEqual({
+      requestId: "rq",
+      toolCallId: "call",
+      decisionKind: "tool_denied",
+      summary: "运行命令",
+      decidedAt: expect.any(Number),
+    });
+    expect(last()).toMatchObject({ ...receipt, outcome: "deny", delivered: true });
+    expect(JSON.stringify(last())).not.toContain("private");
+    router.handle({ type: "tool_deny", sessionId: "s1", payload: { toolId: "rq" } });
+    expect(last().delivered).toBe(false);
+    expect(permissionBroker.recentDecisions("s1")).toHaveLength(1);
+  });
+  it.each(["tool_approve", "tool_deny"] as const)(
+    "synthesizes a public plan answer for a bare %s",
+    (type) => {
+      const { router, permissionBroker, onDecision, last } = pendingTool({
+        cursorPrompt: { type: "create_plan", plan: "private-plan" },
+      });
+      const accepted = type === "tool_approve";
+      const cursorAnswer = { type: "create_plan", outcome: accepted ? "accepted" : "rejected" };
+      router.handle({ type, sessionId: "s1", payload: { toolId: "rq" } });
+      expect(onDecision).toHaveBeenCalledWith(expect.objectContaining({ cursorAnswer }));
+      expect(last()).toMatchObject({
+        delivered: true,
+        cursorAnswer,
+        decisionKind: accepted ? "plan_accepted" : "plan_rejected",
+        toolCallId: "call",
+      });
+      expect(JSON.stringify([last(), permissionBroker.recentDecisions("s1")])).not.toContain(
+        "private",
+      );
+    },
+  );
+  it("rejects contradictory plan payloads without consuming the request", () => {
+    const { router, permissionBroker, onDecision, last } = pendingTool({
+      cursorPrompt: { type: "create_plan", plan: "test" },
+    });
+    for (const cursorAnswer of [
+      { type: "create_plan", outcome: "accepted" },
+      { type: "ask_question", outcome: "skipped" },
+    ] as const) {
+      router.handle({
+        type: "tool_deny",
+        sessionId: "s1",
+        payload: { toolId: "rq", cursorAnswer },
+      });
+      expect(last().delivered).toBe(false);
+    }
+    router.handle({
+      type: "tool_approve",
+      sessionId: "s1",
+      payload: { toolId: "rq", cursorAnswer: { type: "create_plan", outcome: "rejected" } },
+    });
+    expect(onDecision).not.toHaveBeenCalled();
+    expect(permissionBroker.get("rq")).not.toBeNull();
+    expect(permissionBroker.recentDecisions("s1")).toEqual([]);
+  });
+  it.each(["tool_approve", "tool_deny"] as const)(
+    "does not publish, remember or whitelist an undelivered %s",
+    (type) => {
+      const { router, permissionBroker, hookResolved, workerSend, last } = pendingTool({}, false);
+      router.handle({ type, sessionId: "s1", payload: { toolId: "rq", whitelistTool: true } });
+      expect(workerSend).not.toHaveBeenCalled();
+      expect(hookResolved).not.toHaveBeenCalled();
+      expect(last().delivered).toBe(false);
+      expect(last()).not.toHaveProperty("decisionKind");
+      expect(permissionBroker.recentDecisions("s1")).toEqual([]);
+    },
+  );
+  it("does not promote a one-time allow option to a whitelist entry", () => {
+    const { router, onDecision, workerSend, last } = pendingTool({
+      options: [{ optionId: "once", kind: "allow_once", name: "Yes" }],
+    });
+    router.handle({
+      type: "tool_approve",
+      sessionId: "s1",
+      payload: { toolId: "rq", optionId: "once", whitelistTool: true },
+    });
+    expect(last()).toMatchObject({ delivered: true, outcome: "allow" });
+    expect(onDecision).toHaveBeenCalledWith({ behavior: "allow", optionId: "once" });
+    expect(workerSend).not.toHaveBeenCalled();
+  });
+  it("does not label an invalid permission option as a user rejection", () => {
+    const { router, permissionBroker, last } = pendingTool({
+      options: [{ optionId: "approve", kind: "allow_once", name: "Yes" }],
+    });
+    router.handle({
+      type: "tool_deny",
+      sessionId: "s1",
+      payload: { toolId: "rq", optionId: "approve" },
+    });
+    expect(last()).toMatchObject({ delivered: true, outcome: "deny" });
+    expect(last()).not.toHaveProperty("decisionKind");
+    expect(permissionBroker.recentDecisions("s1")).toEqual([]);
+  });
 });

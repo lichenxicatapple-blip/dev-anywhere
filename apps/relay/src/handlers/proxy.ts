@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import type { SubagentBridge } from "../subagent-bridge.js";
 import type { AgentDelegation } from "../agent-delegation.js";
 import {
   compareProxyRelayProtocolVersions,
@@ -235,6 +236,7 @@ export function handleProxyConnection(
   proxyAdmissionTimeoutMs = DEFAULT_PROXY_ADMISSION_TIMEOUT_MS,
   agentDelegation?: AgentDelegation,
   desktop?: RemoteDesktopBridge,
+  subagents?: SubagentBridge,
 ): void {
   const proxyWs = ws as ProxySocket;
   proxyWs.isAlive = true;
@@ -367,6 +369,8 @@ export function handleProxyConnection(
       registrationCompleted = true;
       const connectionId = devicePreviewBridge.registerProxyConnection(proxyId, proxyWs);
       desktop?.register(proxyId, proxyWs, connectionId, result.message.remoteDesktopVersions);
+      const subagentCapable = !!result.message.subagentVersions?.includes(1);
+      subagents?.register(proxyId, proxyWs, connectionId, subagentCapable, name);
       if (status === "reconnected") {
         ptySnapshotRoutes.clearProxy(proxyId);
         sessionHistoryRoutes.clearProxy(proxyId);
@@ -381,6 +385,9 @@ export function handleProxyConnection(
           type: "proxy_register_response",
           protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
           status,
+          ...(subagents && subagentCapable
+            ? { subagentVersion: 1 as const, crossProxySubagents: subagents.trusted }
+            : {}),
           relayVersion: RELAY_VERSION,
           connectionId,
         }),
@@ -417,6 +424,7 @@ export function handleProxyConnection(
         devicePreviewBridge.clearProxy(proxyWs.proxyId);
         remoteFileBridge?.disconnectProxy(proxyWs.proxyId);
         desktop?.disconnected(proxyWs.proxyId, proxyWs);
+        subagents?.disconnect(proxyWs);
         notifyClientsProxyOffline(proxyWs.proxyId, registry, logger, chaos);
         registry.unregisterProxy(proxyWs.proxyId);
         logger.info(
@@ -432,6 +440,7 @@ export function handleProxyConnection(
     // proxy 重连后同步 session 列表，relay 据此建立 proxy-session 关联。
     if (result.kind === "control" && result.message.type === "session_sync") {
       if (!proxyWs.proxyId) return;
+      if (subagents && !subagents.sync(proxyWs.proxyId, proxyWs, result.message)) return;
       const { sessions } = result.message;
       registry.setSessionsForProxy(
         proxyWs.proxyId,
@@ -468,6 +477,10 @@ export function handleProxyConnection(
           result.message.type === "remote_desktop_result"
         )
           desktop?.fromProxy(proxyWs, result.message);
+        return;
+      }
+      if (result.message.type.startsWith("agent_subagent_")) {
+        if (proxyWs.proxyId) subagents?.handle(proxyWs.proxyId, proxyWs, result.message);
         return;
       }
       if (result.message.type.startsWith("agent_delegate_")) {
@@ -751,6 +764,7 @@ export function handleProxyConnection(
   proxyWs.on("close", (code: number, reason: Buffer) => {
     if (proxyWs.proxyId) desktop?.disconnected(proxyWs.proxyId, proxyWs);
     agentDelegation?.disconnect(proxyWs);
+    subagents?.disconnect(proxyWs);
     clearAdmissionTimeout();
     if (!proxyWs.proxyId) return;
     const closeMeta = { code, reason: reason.toString() || undefined };

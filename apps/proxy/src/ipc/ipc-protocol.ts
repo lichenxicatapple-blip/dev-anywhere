@@ -1,7 +1,9 @@
 import { z } from "zod";
 import {
+  SubagentPermissionSchema,
   ControlErrorCode,
   ApprovalOptionSchema,
+  IdSchema,
   SessionControlsStateSchema,
   CommandEntrySchema,
   CursorAnswerSchema,
@@ -102,6 +104,7 @@ export const IpcMessageSchema = z.discriminatedUnion("type", [
   // 客户端向服务端注册 PTY 会话
   z.object({
     type: z.literal("pty_register"),
+    permissionSummary: z.union([SubagentPermissionSchema, z.literal("unresolved")]).optional(),
     sessionId: z.string(),
     pid: z.number(),
   }),
@@ -335,6 +338,7 @@ export const WorkerMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("worker_approval_request"),
     requestId: z.string(),
+    toolCallId: IdSchema.optional(),
     toolName: z.string(),
     input: z.record(z.string(), z.unknown()),
     options: z.array(ApprovalOptionSchema).optional(),

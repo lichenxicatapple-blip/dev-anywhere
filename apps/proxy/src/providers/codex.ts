@@ -23,7 +23,7 @@ export class CodexApprovalPolicyUnsupportedError extends Error {
 
 interface CodexPermissionPolicy {
   approvalPolicy?: "on-request" | "never";
-  sandbox?: "danger-full-access";
+  sandbox?: "danger-full-access" | "workspace-write";
 }
 
 export function resolveCodexPermissionPolicy(permissionMode?: string): CodexPermissionPolicy {
@@ -31,6 +31,8 @@ export function resolveCodexPermissionPolicy(permissionMode?: string): CodexPerm
     case undefined:
       // 未显式选择时尊重 Codex 自己的本机配置。
       return {};
+    case "subagent-default":
+      return { approvalPolicy: "on-request", sandbox: "workspace-write" };
     case "auto":
       return { approvalPolicy: "on-request" };
     case "bypassPermissions":

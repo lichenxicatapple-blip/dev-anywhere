@@ -1,7 +1,16 @@
+import {
+  isTerminalToolStatus,
+  mergeToolState,
+  toolName,
+  toolParameters,
+  toolResult,
+  type AcpToolState,
+} from "../providers/acp-tool.js";
 import { acpPromptResult } from "./acp-prompt-result.js";
 import { acpCommands } from "../providers/acp-session-controls.js";
 import {
   buildMessage,
+  validToolCallId,
   serializeControl,
   type CommandEntry,
   type CursorSessionUi,
@@ -19,18 +28,6 @@ type MappedCursorAcpEvent =
       providerCommands?: CommandEntry[];
     }
   | { kind: "unknown_update"; updateType: string };
-
-interface CursorToolState {
-  toolCallId: string;
-  name?: string;
-  title?: string;
-  kind?: string;
-  status?: string;
-  content?: unknown[];
-  locations?: unknown[];
-  rawInput?: unknown;
-  rawOutput?: unknown;
-}
 
 const KNOWN_IGNORED_UPDATES = new Set([
   "config_option_update",
@@ -55,92 +52,6 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
 function contentText(content: unknown): string {
   if (!isRecord(content) || content.type !== "text") return "";
   return typeof content.text === "string" ? content.text : "";
-}
-
-function toolName(tool: CursorToolState): string {
-  if (tool.name) return tool.name;
-  switch (tool.kind) {
-    case "read":
-      return "Read";
-    case "edit":
-      return "Edit";
-    case "delete":
-      return "Delete";
-    case "move":
-      return "Move";
-    case "search":
-      return "Search";
-    case "execute":
-      return "Bash";
-    case "think":
-      return "Think";
-    case "fetch":
-      return "Fetch";
-    case "switch_mode":
-      return "SwitchMode";
-    default:
-      return tool.title || "Cursor Tool";
-  }
-}
-
-function toolParameters(tool: CursorToolState): Record<string, unknown> {
-  const parameters: Record<string, unknown> = isRecord(tool.rawInput)
-    ? { ...tool.rawInput }
-    : tool.rawInput === undefined
-      ? {}
-      : { input: tool.rawInput };
-  if (tool.title && !hasOwn(parameters, "title")) parameters.title = tool.title;
-  if (tool.kind && !hasOwn(parameters, "kind")) parameters.kind = tool.kind;
-  if (tool.locations?.length && !hasOwn(parameters, "locations")) {
-    parameters.locations = tool.locations;
-  }
-  return parameters;
-}
-
-function toolResult(tool: CursorToolState): unknown {
-  if (tool.rawOutput !== undefined) return tool.rawOutput;
-  if (tool.content !== undefined) return tool.content;
-  return tool.status ?? "completed";
-}
-
-function sameJsonValue(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  try {
-    return JSON.stringify(left) === JSON.stringify(right);
-  } catch {
-    return false;
-  }
-}
-
-function mergeToolState(
-  previous: CursorToolState | undefined,
-  update: Record<string, unknown>,
-): CursorToolState | null {
-  const toolCallId =
-    typeof update.toolCallId === "string" ? update.toolCallId : previous?.toolCallId;
-  if (!toolCallId) return null;
-  const next: CursorToolState = previous ? { ...previous } : { toolCallId };
-  const stringFields = ["name", "title", "kind", "status"] as const;
-  for (const field of stringFields) {
-    if (!hasOwn(update, field)) continue;
-    const value = update[field];
-    if (typeof value === "string" && value) next[field] = value;
-    else delete next[field];
-  }
-  const arrayFields = ["content", "locations"] as const;
-  for (const field of arrayFields) {
-    if (!hasOwn(update, field)) continue;
-    const value = update[field];
-    if (Array.isArray(value)) next[field] = value;
-    else delete next[field];
-  }
-  for (const field of ["rawInput", "rawOutput"] as const) {
-    if (!hasOwn(update, field)) continue;
-    const value = update[field];
-    if (value === null || value === undefined) delete next[field];
-    else next[field] = value;
-  }
-  return next;
 }
 
 function eventParams(event: Record<string, unknown>): Record<string, unknown> {
@@ -185,7 +96,7 @@ function uiControl(sessionId: string, payload: CursorSessionUi): MappedCursorAcp
 
 /** Maps Cursor ACP notifications into the existing JSON-chat wire protocol. */
 export class CursorAcpEventMapper {
-  private readonly toolsBySession = new Map<string, Map<string, CursorToolState>>();
+  private readonly toolsBySession = new Map<string, Map<string, AcpToolState>>();
   private readonly completedToolIdsBySession = new Map<string, Set<string>>();
 
   clearSession(sessionId: string): void {
@@ -205,6 +116,7 @@ export class CursorAcpEventMapper {
   map(sessionId: string, seq: number, event: Record<string, unknown>): MappedCursorAcpEvent[] {
     const method = typeof event.method === "string" ? event.method : "";
     const params = eventParams(event);
+    const toolCallId = validToolCallId(params.toolCallId);
 
     if (method === "session/prompt/result" || method === "session/prompt/error") {
       this.finishTurn(sessionId);
@@ -217,7 +129,7 @@ export class CursorAcpEventMapper {
       return [
         uiControl(sessionId, {
           kind: "todos",
-          ...(typeof params.toolCallId === "string" ? { toolCallId: params.toolCallId } : {}),
+          ...(toolCallId ? { toolCallId } : {}),
           todos,
           merge: params.merge !== false,
         }),
@@ -229,8 +141,7 @@ export class CursorAcpEventMapper {
         typeof params.description === "string" && params.description.trim()
           ? params.description
           : "Cursor Task";
-      const toolId =
-        typeof params.toolCallId === "string" ? params.toolCallId : `cursor-task-${seq}`;
+      const toolId = toolCallId ?? `cursor-task-${seq}`;
       return [
         {
           kind: "envelope",
@@ -255,7 +166,7 @@ export class CursorAcpEventMapper {
         },
         uiControl(sessionId, {
           kind: "task",
-          ...(typeof params.toolCallId === "string" ? { toolCallId: params.toolCallId } : {}),
+          ...(toolCallId ? { toolCallId } : {}),
           description,
           ...(typeof params.prompt === "string" ? { prompt: params.prompt } : {}),
           ...(params.subagentType !== undefined ? { subagentType: params.subagentType } : {}),
@@ -271,8 +182,7 @@ export class CursorAcpEventMapper {
         typeof params.description === "string" && params.description.trim()
           ? params.description
           : "Generated image";
-      const toolId =
-        typeof params.toolCallId === "string" ? params.toolCallId : `cursor-image-${seq}`;
+      const toolId = toolCallId ?? `cursor-image-${seq}`;
       const filePath = typeof params.filePath === "string" ? params.filePath : undefined;
       return [
         {
@@ -311,7 +221,7 @@ export class CursorAcpEventMapper {
           : []),
         uiControl(sessionId, {
           kind: "image",
-          ...(typeof params.toolCallId === "string" ? { toolCallId: params.toolCallId } : {}),
+          ...(toolCallId ? { toolCallId } : {}),
           description,
           ...(filePath ? { filePath } : {}),
           ...(Array.isArray(params.referenceImagePaths)
@@ -378,7 +288,7 @@ export class CursorAcpEventMapper {
     update: Record<string, unknown>,
     isInitial: boolean,
   ): MappedCursorAcpEvent[] {
-    const sessionTools = this.toolsBySession.get(sessionId) ?? new Map<string, CursorToolState>();
+    const sessionTools = this.toolsBySession.get(sessionId) ?? new Map<string, AcpToolState>();
     this.toolsBySession.set(sessionId, sessionTools);
     const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
     if (!toolCallId) return [];
@@ -391,8 +301,8 @@ export class CursorAcpEventMapper {
     sessionTools.set(toolCallId, tool);
 
     const mapped: MappedCursorAcpEvent[] = [];
-    const hasPresentationUpdate = ["name", "title", "kind", "rawInput", "locations"].some((field) =>
-      hasOwn(update, field),
+    const hasPresentationUpdate = ["name", "title", "kind", "rawInput", "args", "locations"].some(
+      (field) => hasOwn(update, field),
     );
     if (isInitial || !previous || hasPresentationUpdate) {
       mapped.push({
@@ -402,7 +312,7 @@ export class CursorAcpEventMapper {
           sessionId,
           seq,
           {
-            toolName: toolName(tool),
+            toolName: toolName(tool, "Cursor Tool"),
             toolId: tool.toolCallId,
             parameters: toolParameters(tool),
           },
@@ -411,16 +321,7 @@ export class CursorAcpEventMapper {
       });
     }
 
-    const terminal = tool.status === "completed" || tool.status === "failed";
-    const previousTerminal = previous?.status === "completed" || previous?.status === "failed";
-    const terminalResultChanged =
-      previousTerminal &&
-      (hasOwn(update, "rawOutput") || hasOwn(update, "content")) &&
-      !sameJsonValue(toolResult(previous), toolResult(tool));
-    if (
-      terminal &&
-      (!previousTerminal || previous?.status !== tool.status || terminalResultChanged)
-    ) {
+    if (isTerminalToolStatus(tool.status)) {
       mapped.push({
         kind: "envelope",
         envelope: buildMessage(
@@ -430,7 +331,7 @@ export class CursorAcpEventMapper {
           {
             toolId: tool.toolCallId,
             result: toolResult(tool),
-            isError: tool.status === "failed",
+            isError: tool.status !== "completed",
           },
           "proxy",
         ),

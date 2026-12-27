@@ -53,6 +53,10 @@ function extractSessionIdFromHash(): string | null {
   return match?.[1] ?? null;
 }
 
+function clearChildSummaries() {
+  useSessionStore.setState({ remoteSubagents: [], subagentRevision: -1 });
+}
+
 function activatePreviewBinding(relay: RelayClient, proxyId: string): PreviewScope | null {
   const scope = relay.getPreviewScope();
   if (!scope || scope.proxyId !== proxyId) {
@@ -60,6 +64,7 @@ function activatePreviewBinding(relay: RelayClient, proxyId: string): PreviewSco
     console.error("[phase-machine] Relay acknowledged a binding without a matching preview scope");
     return null;
   }
+  if (scope.bindingId !== useSessionStore.getState().layoutBindingId) clearChildSummaries();
   previewController.activate(relay, scope);
   return scope;
 }
@@ -295,6 +300,7 @@ export function handleWsStatusChange(
   // WebSocket open and Relay admission are separate phases. The raw transport may send exactly
   // one registration frame, but it must not make the application look connected or start proxy
   // restoration before a versioned client_register_response has been accepted.
+  if (!connected || !status?.protocolReady) clearChildSummaries();
   if (status?.transportOpen === true && status.protocolReady === false) {
     useAppStore.getState().setConnected(false);
     useAppStore.getState().setProxyOnline(false);
@@ -399,6 +405,7 @@ export async function handleRelayMessage(
     if (msg.proxyId === s.selectedProxyId) {
       invalidateBindingRecovery(timers);
       previewController.dispose();
+      clearChildSummaries();
       relay.clearBoundProxy(typeof msg.proxyId === "string" ? msg.proxyId : undefined);
       useAppStore.getState().setProxyOnline(false);
       toast.warning("当前开发机已离线");

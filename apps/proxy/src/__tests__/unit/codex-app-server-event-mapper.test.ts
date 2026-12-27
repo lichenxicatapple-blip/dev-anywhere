@@ -95,3 +95,19 @@ describe("mapCodexAppServerEvent", () => {
     });
   });
 });
+
+it.each(["commandExecution", "fileChange"])(
+  "treats a declined %s as a failure without inferring human intent",
+  (type) => {
+    const events = mapCodexAppServerEvent("s1", 1, {
+      type: "codex_app_server",
+      method: "item/completed",
+      params: { item: { id: "declined", type, status: "declined", command: "ls", changes: [] } },
+    });
+    expect(events.at(-1)).toMatchObject({
+      kind: "envelope",
+      envelope: { type: "tool_result", payload: { isError: true } },
+    });
+    expect(events.at(-1)).not.toHaveProperty("envelope.payload.denied");
+  },
+);

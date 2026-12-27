@@ -512,6 +512,48 @@ describe("WorkerRegistry Codex app-server events", () => {
     });
   });
 
+  it("joins only a matching delivered denial and redacts independent command failures", async () => {
+    const { relay, permissionBroker } = await createConnectedRegistry();
+    permissionBroker.recordDecision("s1", {
+      requestId: "rq",
+      toolCallId: "manual",
+      decisionKind: "tool_denied",
+      decidedAt: 1,
+    });
+    for (const [index, id] of ["manual", "other"].entries()) {
+      acceptedSocket?.write(
+        serializeWorkerMsg({
+          type: "worker_event",
+          seq: 10 + index,
+          event: {
+            type: "codex_app_server",
+            method: "item/completed",
+            params: {
+              threadId: "cx-1",
+              turnId: "turn-1",
+              item: {
+                type: "commandExecution",
+                id,
+                status: "declined",
+                aggregatedOutput: "stderr --token 'private'",
+              },
+            },
+          },
+        }),
+      );
+    }
+    await vi.waitFor(() => expect(relay.envelopes).toHaveLength(2));
+    expect(relay.envelopes[0]).toMatchObject({
+      type: "tool_result",
+      payload: { toolId: "manual", isError: true, denied: true, result: "" },
+    });
+    expect(relay.envelopes[1]).toMatchObject({
+      type: "tool_result",
+      payload: { toolId: "other", isError: true, result: "stderr --token [redacted]" },
+    });
+    expect(relay.envelopes[1]).not.toHaveProperty("payload.denied");
+  });
+
   it("maps Codex fileChange items to patch activity envelopes", async () => {
     const { relay } = await createConnectedRegistry();
 

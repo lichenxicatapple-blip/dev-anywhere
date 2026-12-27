@@ -12,6 +12,7 @@ import {
   RELAY_JSON_MESSAGE_MAX_BYTES,
   RELAY_CONTROL_PROTOCOL_VERSION,
   REMOTE_DESKTOP_VERSIONS,
+  SUBAGENT_VERSIONS,
   RelayCloseCode,
   RelayControlSchema,
   serializeControl,
@@ -171,6 +172,8 @@ export class RelayConnection extends EventEmitter {
   private protocolAdmissionDirection: ProxyProtocolAdmissionDirectionType =
     ProxyProtocolAdmissionDirection.COMPATIBLE;
   private disconnectedNotified = false;
+  subagentsEnabled = true;
+  subagentConnection?: { id: string; crossProxy: boolean; syncSeq: number };
 
   constructor(relayUrl: string, options?: RelayConnectionOptions) {
     super();
@@ -238,6 +241,7 @@ export class RelayConnection extends EventEmitter {
         socket.send(
           serializeControl({
             type: "proxy_register",
+            ...(this.subagentsEnabled ? { subagentVersions: [...SUBAGENT_VERSIONS] } : {}),
             ...(this.token && this.relayUrl.startsWith("wss://")
               ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] }
               : {}),
@@ -322,6 +326,14 @@ export class RelayConnection extends EventEmitter {
           this.reconnectAttempt = 0;
           this.recovery.resetNetwork();
           this.protocolAdmissionDirection = ProxyProtocolAdmissionDirection.COMPATIBLE;
+          this.subagentConnection =
+            this.subagentsEnabled && response.data.subagentVersion === 1
+              ? {
+                  id: connectionId,
+                  crossProxy: response.data.crossProxySubagents === true,
+                  syncSeq: 0,
+                }
+              : undefined;
           this.startHeartbeat();
           this.flushQueue();
           this.emit("relay_version", relayVersion);
@@ -589,6 +601,7 @@ export class RelayConnection extends EventEmitter {
 
   private emitDisconnectedOnce(): void {
     if (this.disconnectedNotified) return;
+    this.subagentConnection = undefined;
     this.disconnectedNotified = true;
     this.emit("disconnected");
   }
@@ -649,6 +662,8 @@ export class RelayConnection extends EventEmitter {
 
   // 发送 MessageEnvelope 到 relay，离线时自动入队
   sendEnvelope(envelope: MessageEnvelope): void {
+    // Lists are full snapshots, reconstructed on registration. Never replay a stale binding.
+    if (envelope.type === "session_list" && !this.fsm.is(RelayConnectionState.SYNCED)) return;
     const raw = JSON.stringify(envelope);
     this.sendRaw(raw);
   }

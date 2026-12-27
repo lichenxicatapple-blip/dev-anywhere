@@ -1,4 +1,4 @@
-import type { CursorPrompt } from "@dev-anywhere/shared";
+import { validToolCallId, type CursorPrompt } from "@dev-anywhere/shared";
 import type { ExtensionDecision, Interaction } from "./interactive-requests.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -33,9 +33,10 @@ function parseAskQuestionPrompt(params: Record<string, unknown>): CursorPrompt |
     ];
   });
   if (questions.length === 0) return null;
+  const toolCallId = validToolCallId(params.toolCallId);
   return {
     type: "ask_question",
-    ...(typeof params.toolCallId === "string" ? { toolCallId: params.toolCallId } : {}),
+    ...(toolCallId ? { toolCallId } : {}),
     ...(typeof params.title === "string" ? { title: params.title } : {}),
     questions,
   };
@@ -84,9 +85,10 @@ function parseCreatePlanPrompt(params: Record<string, unknown>): CursorPrompt | 
         return phaseTodos ? [{ name: candidate.name, todos: phaseTodos }] : [];
       })
     : undefined;
+  const toolCallId = validToolCallId(params.toolCallId);
   return {
     type: "create_plan",
-    ...(typeof params.toolCallId === "string" ? { toolCallId: params.toolCallId } : {}),
+    ...(toolCallId ? { toolCallId } : {}),
     ...(typeof params.name === "string" ? { name: params.name } : {}),
     ...(typeof params.overview === "string" ? { overview: params.overview } : {}),
     plan: params.plan,

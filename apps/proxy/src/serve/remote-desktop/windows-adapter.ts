@@ -7,6 +7,7 @@ import {
   validDesktopText,
   type RemoteDesktopErrorCode,
 } from "@dev-anywhere/shared";
+import { serviceLogger } from "../../common/logger.js";
 import { WINDOWS_DESKTOP_AUTH_PATH } from "../../common/paths.js";
 import {
   DesktopError,
@@ -181,18 +182,18 @@ export class WindowsDesktopAdapter implements RemoteDesktopAdapter {
         generation = 0,
         serial = 0;
       let sync: number | null = null;
-      const authTimer = setTimeout(() => finish("timeout"), 12000).unref();
+      const authTimer = setTimeout(() => finish("timeout", true, "auth"), 12000).unref();
       const policyChanged = () => {
         if (!current) return;
         void current().then(
           (valid) => {
-            if (!valid) finish("expired");
+            if (!valid) finish("expired", true, "policy");
           },
-          () => finish("expired"),
+          () => finish("expired", true, "policy"),
         );
       };
-      const abort = () => finish("expired", false);
-      const finish = (code: RemoteDesktopErrorCode, notify = true) => {
+      const abort = () => finish("expired", false, "abort");
+      const finish = (code: RemoteDesktopErrorCode, notify = true, stage?: string) => {
         if (closed) return;
         closed = true;
         clearTimeout(authTimer);
@@ -203,6 +204,9 @@ export class WindowsDesktopAdapter implements RemoteDesktopAdapter {
           op.done(false);
         }
         pending.clear();
+        if (notify) {
+          serviceLogger.warn({ code, stage, ready }, "Windows remote desktop helper closed");
+        }
         // EOF lets the worker release the user's held keys before exiting.
         channel.close();
         if (!ready) reject(new DesktopError(code));
@@ -214,18 +218,21 @@ export class WindowsDesktopAdapter implements RemoteDesktopAdapter {
         try {
           channel.stdin.write(data, (error) => {
             data.fill(0);
-            if (error) finish("disconnected");
+            if (error) finish("disconnected", true, "stdin_write");
           });
         } catch {
           data.fill(0);
-          finish("disconnected");
+          finish("disconnected", true, "stdin_write");
         }
       };
-      const acknowledged = (command: object) =>
+      const acknowledged = (command: { type: string; [key: string]: unknown }) =>
         new Promise<boolean>((done) => {
           if (closed) return done(false);
           const id = ++serial;
-          pending.set(id, { timer: setTimeout(() => finish("input_failed"), 3000).unref(), done });
+          pending.set(id, {
+            timer: setTimeout(() => finish("timeout", true, `ack_${command.type}`), 5000).unref(),
+            done,
+          });
           write({ ...command, serial: id });
         });
       const capture: DesktopCapture = {

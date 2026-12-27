@@ -39,6 +39,7 @@ type Lease = Grant & {
   revision: number;
   warmUntil?: number;
   heldDisplay?: number;
+  requestedDisplay?: { id: string; from: number };
   holdUntil?: number;
   pausing?: Promise<RemoteDesktopResult>;
 };
@@ -110,6 +111,9 @@ export class RemoteDesktopClient {
   private get session() {
     return store().byProxyId[this.scope.proxyId];
   }
+  get entered() {
+    return this.visible;
+  }
   get windows() {
     return (this.lease?.platform ?? this.session?.platform) === "win32";
   }
@@ -158,8 +162,15 @@ export class RemoteDesktopClient {
       if (v.display.displayGeneration !== e.displayGeneration) return;
       v.display.displays = e.displays;
       v.display.activeDisplayId = e.activeDisplayId;
+      const selected = v.requestedDisplay;
+      const switchingDisplay =
+        selected?.id === e.activeDisplayId &&
+        selected.from < e.displayGeneration &&
+        this.session?.status === "reconnecting" &&
+        !v.display.locked;
       const panel = e.displays.find((d) => d.id === e.activeDisplayId);
       this.update({
+        switchingDisplay,
         displays: e.displays,
         activeDisplayId: e.activeDisplayId,
         sourceResolution: panel ? { width: panel.width, height: panel.height } : null,
@@ -205,7 +216,8 @@ export class RemoteDesktopClient {
     }
     if (e.kind === "display") {
       if (e.displayGeneration <= v.display.displayGeneration) return;
-      const switching = !v.display.locked && !e.locked;
+      if (e.locked || (v.requestedDisplay && e.displayGeneration > v.requestedDisplay.from + 1))
+        v.requestedDisplay = undefined;
       this.clearPrivateInput();
       v.inputs.cancel();
       v.display = {
@@ -215,9 +227,9 @@ export class RemoteDesktopClient {
         unicodeInput: e.unicodeInput,
       };
       this.stopStream();
-      this.update({ locked: e.locked });
+      this.update({ locked: e.locked, transport: null });
       if (this.visible && !v.holdUntil) {
-        this.update({ status: "reconnecting", reconnectAttempt: 0, resuming: switching });
+        this.update({ status: "reconnecting", switchingDisplay: false });
         this.startStream();
       }
       return;
@@ -233,6 +245,7 @@ export class RemoteDesktopClient {
     if (e.grantEpoch < v.grantEpoch) return;
     const gained = e.controller && (!v.controller || e.grantEpoch !== v.grantEpoch);
     if (!e.controller || e.grantEpoch !== v.grantEpoch) this.clearPrivateInput();
+    if (!e.controller) v.requestedDisplay = undefined;
     if (!e.controller) v.inputs.revoke(v.grantEpoch);
     else v.inputs.authorize(e.grantEpoch);
     v.controller = e.controller;
@@ -282,10 +295,10 @@ export class RemoteDesktopClient {
     const v = this.lease;
     if (v) {
       const generation = ++this.generation;
-      this.update({ status: "reconnecting", resuming: true, reconnectAttempt: 0 });
+      this.update({ status: "reconnecting", switchingDisplay: false });
       void this.resume(v, generation);
     } else {
-      this.update({ status: "connecting" });
+      this.update({ status: "probing", platform: null, authMethods: [], setupReason: null });
       void this.probe(true);
     }
   }
@@ -365,8 +378,9 @@ export class RemoteDesktopClient {
     this.grant(v, { controller: false, grantEpoch: v.grantEpoch });
     const warm = !immediate;
     if (!warm) this.stopStream();
-    this.update({ status: "paused", resuming: false });
+    this.update({ status: "paused", switchingDisplay: false });
     if (v.pausing && !immediate) return;
+    v.requestedDisplay = undefined;
     v.heldDisplay = v.display.displayGeneration;
     const now = Date.now();
     v.warmUntil = warm ? (v.warmUntil ?? now + 120_000) : undefined;
@@ -461,7 +475,7 @@ export class RemoteDesktopClient {
         inputs: new OrderedInputRoute(this.scope, result.leaseId, RemoteDesktopInputAckSchema),
       };
       this.lease = v;
-      this.update({ resuming: false });
+      this.update({ switchingDisplay: false, hasRenderedFrame: false });
       this.grant(v, result);
       this.live(v);
     });
@@ -471,10 +485,13 @@ export class RemoteDesktopClient {
     if (retained && canvas) canvas.style.visibility = "";
     this.update({
       ...(retained && canvas
-        ? { resolution: { width: canvas.width, height: canvas.height }, resuming: false }
+        ? {
+            resolution: { width: canvas.width, height: canvas.height },
+            switchingDisplay: false,
+            hasRenderedFrame: true,
+          }
         : {}),
       status: retained ? "streaming" : "reconnecting",
-      reconnectAttempt: 0,
       errorMessage: null,
       displays: v.display.displays,
       activeDisplayId: v.display.activeDisplayId,
@@ -547,6 +564,9 @@ export class RemoteDesktopClient {
       input: (channel) => v.inputs.attach(channel),
       paint: (transport, width, height) => {
         if (!this.visible || v.holdUntil || this.stream !== stream) return;
+        // A final paint on the old display can race a select_display request.
+        if (v.requestedDisplay && v.display.displayGeneration > v.requestedDisplay.from)
+          v.requestedDisplay = undefined;
         canvas.style.visibility = "";
         const session = this.session;
         if (
@@ -559,10 +579,10 @@ export class RemoteDesktopClient {
         ) {
           this.update({
             status: "streaming",
-            resuming: false,
+            switchingDisplay: false,
             transport,
             resolution: { width, height },
-            reconnectAttempt: 0,
+            hasRenderedFrame: true,
           });
           // paint() follows the display ACK. A same-display transport upgrade
           // must not issue another opt-in or reset the clipboard baseline.
@@ -577,7 +597,6 @@ export class RemoteDesktopClient {
         this.release();
         this.update({
           status: "reconnecting",
-          reconnectAttempt: (this.session?.reconnectAttempt ?? 0) + 1,
         });
       },
       failed: (code) => {
@@ -587,19 +606,18 @@ export class RemoteDesktopClient {
         this.clearPrivateInput();
         this.release();
         this.stopStream();
-        this.update({ status: "error", errorMessage: errorText(code) });
+        v.requestedDisplay = undefined;
+        if (code === "expired" || code === "disconnected") return this.reset(code, true);
+        this.update({ status: "error", switchingDisplay: false, errorMessage: errorText(code) });
       },
     });
     this.stream = stream;
     stream.start();
   }
   retry() {
-    if (!this.visible || !this.lease) return;
-    this.disableSync();
-    this.clearPrivateInput();
-    this.release();
-    this.stopStream();
-    this.update({ status: "reconnecting", reconnectAttempt: 1 });
+    if (!this.visible || !this.lease || this.lease.holdUntil || this.session?.status !== "error")
+      return;
+    this.update({ status: "reconnecting", errorMessage: null });
     this.startStream();
   }
   async claim() {
@@ -641,6 +659,8 @@ export class RemoteDesktopClient {
       return;
     const { displayGeneration } = v.display;
     const { grantEpoch } = v;
+    const requested = { id: displayId, from: displayGeneration };
+    v.requestedDisplay = requested;
     const result = await this.request({
       kind: "select_display",
       leaseId: v.leaseId,
@@ -648,6 +668,7 @@ export class RemoteDesktopClient {
       displayGeneration,
       grantEpoch,
     });
+    if (result.kind === "error" && v.requestedDisplay === requested) v.requestedDisplay = undefined;
     // Only the authoritative display edge can change the current viewport.
     if (
       this.lease === v &&

@@ -80,6 +80,9 @@ describe("bundled delegation skill", () => {
     );
     const bundled = path.join(bundledDirectory, "SKILL.md");
     writeFileSync(bundled, skill);
+    const other = path.join(root, "dist", "skills", "da-subagent", "SKILL.md");
+    mkdirSync(path.dirname(other), { recursive: true });
+    writeFileSync(other, skill.replace("da-delegate", "da-subagent"));
     const installed = (...directory: string[]) =>
       path.join(home, ...directory, "skills", "da-delegate", "SKILL.md");
 
@@ -98,9 +101,24 @@ describe("bundled delegation skill", () => {
       });
     }
 
-    return { home, bundled, installed, postinstall };
+    return { home, bundled, other, installed, postinstall };
   }
 
+  it("updates both managed stamps independently and protects locally edited copies", () => {
+    const { other, installed, postinstall } = fixture();
+    postinstall();
+    const first = installed(".agents").replace("da-delegate", "da-subagent");
+    const edited = installed(".claude").replace("da-delegate", "da-subagent");
+    expect(readFileSync(first, "utf8")).toContain("DEV Anywhere da-subagent sha256:");
+    expect(readFileSync(installed(".agents"), "utf8")).toContain(
+      "DEV Anywhere da-delegate sha256:",
+    );
+    writeFileSync(edited, "custom");
+    writeFileSync(other, "New subagent policy");
+    postinstall();
+    expect(readFileSync(first, "utf8")).toContain("New subagent policy");
+    expect(readFileSync(edited, "utf8")).toBe("custom");
+  });
   it("installs for each agent and replaces the managed copy on upgrade", () => {
     const { bundled, installed, postinstall } = fixture();
     const destinations = [

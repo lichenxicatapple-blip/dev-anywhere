@@ -9,35 +9,28 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
-import type { ToolApprovalRequest } from "@/stores/chat-store";
+import { useChatStore, type ToolApprovalRequest } from "@/stores/chat-store";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { Button } from "@/components/ui/button";
-import { summarizeToolInput } from "@/utils/summarize-tool-input";
+import { describeToolActivity } from "@dev-anywhere/shared";
 import { cn } from "@/lib/utils";
 import { useAppStore } from "@/stores/app-store";
 import { toast } from "@/components/toast";
 import { getClaudeToolActivityDetails } from "@/lib/claude-activity-summary";
 import { ActivityDetailView } from "./activity-detail-view";
 
-// 工具名到图标的映射, 未知工具兜底 Wrench
-const TOOL_ICONS: Record<string, ComponentType<{ className?: string }>> = {
-  Write: FilePen,
-  Edit: FilePen,
-  MultiEdit: FilePen,
-  NotebookEdit: FilePen,
-  Read: Eye,
-  NotebookRead: Eye,
-  Bash: Terminal,
-  BashOutput: Terminal,
-  Grep: Search,
-  Glob: Search,
-  WebFetch: Globe,
-  WebSearch: Globe,
+const TOOL_ICONS: Record<
+  ReturnType<typeof describeToolActivity>["kind"],
+  ComponentType<{ className?: string }>
+> = {
+  edit: FilePen,
+  read: Eye,
+  command: Terminal,
+  search: Search,
+  web: Globe,
+  question: Wrench,
+  tool: Wrench,
 };
-
-function toolIcon(toolName: string): ComponentType<{ className?: string }> {
-  return TOOL_ICONS[toolName] ?? Wrench;
-}
 
 interface ToolApprovalCardProps {
   approval: ToolApprovalRequest;
@@ -54,17 +47,26 @@ export function ToolApprovalCard({
   queuePosition,
   queueSize,
 }: ToolApprovalCardProps) {
-  const [acted, setActed] = useState(false);
+  const [submitted, setSubmitted] = useState<ToolApprovalRequest>();
+  const acted = approval.submitted || submitted === approval;
   const [expanded, setExpanded] = useState(false);
   const transportReady = useAppStore((state) => state.connected && state.proxyOnline);
   const cardRef = useRef<HTMLDivElement>(null);
 
-  const summary = summarizeToolInput(approval.toolName, approval.input);
-  const previewDetails = getClaudeToolActivityDetails(approval.toolName, approval.input).filter(
-    (item) => item.content.length,
-  );
-  const isResolved = approval.status !== "pending";
-  const Icon = toolIcon(approval.toolName);
+  if (approval.status !== "pending") return null;
+  const action = describeToolActivity(approval.toolName, approval.input);
+  const hasInput = Object.keys(approval.input).some((key) => key !== "kind");
+  const summaryText = action.target;
+  const previewDetails = hasInput
+    ? getClaudeToolActivityDetails(approval.toolName, approval.input).filter(
+        (item) => item.content.length,
+      )
+    : [];
+  const showFullToolNameInDetails =
+    hasInput &&
+    (approval.toolName.length > 48 || /[\r\n]/u.test(approval.toolName)) &&
+    !Object.values(approval.input).some((value) => value === approval.toolName);
+  const Icon = TOOL_ICONS[action.kind];
   const queueLabel =
     queueSize && queueSize > 1 && queuePosition ? `${queuePosition}/${queueSize}` : null;
 
@@ -81,7 +83,7 @@ export function ToolApprovalCard({
   }
 
   function send(decision: "allow" | "deny", whitelistTool = false, optionId?: string) {
-    if (acted || isResolved) return;
+    if (acted) return;
     const relay = relayClientRef;
     if (!relay) return;
     if (!transportReady) {
@@ -108,29 +110,9 @@ export function ToolApprovalCard({
       toast.warning("连接恢复后再审批");
       return;
     }
-    setActed(true);
+    setSubmitted(approval);
+    useChatStore.getState().markApprovalSubmitted(sessionId, approval.requestId);
     // 状态由 proxy 的 permission_decision_result 回写，避免 UI 本地假定 provider/worker 已收到决策。
-  }
-
-  if (isResolved) {
-    const color =
-      approval.status === "approved" ? "text-[var(--color-status-success)]" : "text-destructive";
-    return renderContainer(
-      <div
-        data-slot="tool-approval-card"
-        data-status={approval.status}
-        className={cn(
-          "rounded-md border border-border bg-card px-3 py-2 text-xs",
-          container === "inline" && "w-full min-w-0 max-w-full",
-          container === "floating" && "fixed bottom-4 right-4 max-w-[360px] shadow-lg",
-        )}
-      >
-        <span className={cn("font-mono", color)}>{approval.toolName}</span>
-        <span className="text-muted-foreground ml-2">
-          {approval.status === "approved" ? "已允许" : "已拒绝"}
-        </span>
-      </div>,
-    );
   }
 
   return renderContainer(
@@ -140,12 +122,12 @@ export function ToolApprovalCard({
       data-slot="tool-approval-card"
       data-status="pending"
       className={cn(
-        "dev-chat-floating-card rounded-xl border border-[var(--color-status-warning)]/45 p-3 flex flex-col gap-3 ring-1 ring-[var(--color-status-warning)]/20",
+        "dev-chat-floating-card overflow-hidden rounded-xl border border-[var(--color-status-warning)]/45 p-3 flex flex-col gap-3 ring-1 ring-[var(--color-status-warning)]/20",
         container === "inline" && "w-full min-w-0 max-w-full",
         container === "floating" && "fixed bottom-4 right-4 w-[360px] max-w-[90vw] shadow-lg z-20",
       )}
       role="region"
-      aria-label={`工具审批: ${approval.toolName}`}
+      aria-label={`工具审批：${action.text}`}
     >
       <button
         type="button"
@@ -155,25 +137,32 @@ export function ToolApprovalCard({
         className="flex min-h-11 min-w-0 items-center gap-2 rounded p-2 text-left -m-2 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-0 md:p-1 md:-m-1"
       >
         <Icon className="size-4 shrink-0 text-[var(--color-status-warning)]" aria-hidden="true" />
-        <span className="shrink-0 font-semibold text-sm">{approval.toolName}</span>
+        <span data-slot="tool-approval-name" className="min-w-0 truncate text-sm font-semibold">
+          {action.verb}
+        </span>
         {queueLabel && (
           <span
-            className="shrink-0 rounded border border-[var(--color-status-warning)]/40 bg-[var(--color-status-warning)]/10 px-1.5 py-0.5 text-[10px] leading-none text-[var(--color-status-warning)]"
+            className="shrink-0 text-xs tabular-nums text-muted-foreground"
             aria-label={`第 ${queuePosition} 个审批，共 ${queueSize} 个`}
           >
             {queueLabel}
           </span>
         )}
-        <span
-          data-slot="tool-approval-summary"
-          className="min-w-0 text-xs text-muted-foreground flex-1 truncate font-mono"
-        >
-          {summary.summary}
-        </span>
+        {summaryText ? (
+          <span
+            data-slot="tool-approval-summary"
+            className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
+          >
+            {summaryText}
+          </span>
+        ) : null}
         {expanded ? (
-          <ChevronUp className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <ChevronUp className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         ) : (
-          <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <ChevronDown
+            className="ml-auto size-4 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
         )}
       </button>
       {expanded &&
@@ -182,6 +171,14 @@ export function ToolApprovalCard({
             data-slot="tool-approval-preview"
             className="min-w-0 space-y-2 border-t border-border pt-2 text-xs"
           >
+            {showFullToolNameInDetails ? (
+              <pre
+                data-slot="tool-approval-command"
+                className="max-h-[50vh] overflow-auto rounded bg-muted p-2 font-mono text-xs whitespace-pre-wrap break-words"
+              >
+                {approval.toolName}
+              </pre>
+            ) : null}
             {previewDetails.map((item, index) => (
               <ActivityDetailView key={`${item.title}-${index}`} detail={item} />
             ))}
@@ -191,7 +188,7 @@ export function ToolApprovalCard({
             data-slot="tool-approval-json"
             className="text-xs bg-muted rounded p-2 overflow-auto font-mono max-h-[50vh] whitespace-pre-wrap break-words"
           >
-            {JSON.stringify(approval.input, null, 2)}
+            {hasInput ? JSON.stringify(approval.input, null, 2) : approval.toolName}
           </pre>
         ))}
       {approval.options?.length ? (

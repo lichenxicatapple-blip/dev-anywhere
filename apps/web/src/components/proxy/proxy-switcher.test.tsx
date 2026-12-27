@@ -79,6 +79,7 @@ vi.mock("@/components/toast", () => ({
   },
 }));
 
+import { openRelatedSession } from "@/services/proxy-navigation";
 import { useAppStore } from "@/stores/app-store";
 import { previewController } from "@/services/preview-controller";
 import { useFileStore } from "@/stores/file-store";
@@ -234,6 +235,30 @@ describe("ProxySwitcher offline removal", () => {
       }
     },
   );
+
+  it("binds once, then navigates straight to a child or its PTY parent", async () => {
+    const first = openRelatedSession(navigateMock, "child-proxy", "child", "json", "Remote");
+    expect(useAppStore.getState().proxySwitchTarget?.proxyId).toBe("child-proxy");
+    void openRelatedSession(navigateMock, "other", "wrong", "json");
+    expect(navigateMock).not.toHaveBeenCalled();
+    await first;
+    expect(selectProxy).toHaveBeenCalledTimes(1);
+    expect(navigateMock).toHaveBeenCalledWith("/chat/child?mode=json");
+    expect(sendControl).toHaveBeenCalledWith({ type: "session_list_request" });
+    await openRelatedSession(navigateMock, "proxy-online", "parent", "pty");
+    expect(navigateMock).toHaveBeenLastCalledWith("/chat/parent?mode=pty");
+    expect(navigateMock).toHaveBeenCalledTimes(2);
+    expect(useAppStore.getState().proxySwitchTarget).toBeNull();
+  });
+
+  it("rejects a stale binding before mounting a foreign chat", async () => {
+    selectProxy.mockResolvedValueOnce({ success: true, proxyId: "other", bindingId: "stale" });
+    await openRelatedSession(navigateMock, "other", "child", "json");
+    expect(clearBoundProxy).toHaveBeenCalled();
+    expect(navigateMock).not.toHaveBeenCalled();
+    expect(useAppStore.getState().selectedProxyId).toBe("proxy-online");
+    expect(useAppStore.getState().proxySwitchTarget).toBeNull();
+  });
 
   it("does not invent an OS subtitle when a proxy has not reported one", () => {
     renderSwitcher("page");

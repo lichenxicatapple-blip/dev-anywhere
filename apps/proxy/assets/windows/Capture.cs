@@ -231,6 +231,7 @@ namespace DevAnywhere.Desktop {
         Duplication dx;
         Dib dib;
         long retry;
+        bool dxgiUnsupported;
         internal Capture(Display target,int maxHeight) {
             display = target;
             target.Size(maxHeight,out Width,out Height);
@@ -239,10 +240,15 @@ namespace DevAnywhere.Desktop {
             scaler = new CpuScale(display.Width,display.Height,Width,Height);
         }
         internal bool Update(long now) {
-            bool allowDxgi = !ConsoleOwner.OnSecureDesktop && display.Handle != IntPtr.Zero;
+            bool allowDxgi = !dxgiUnsupported && !ConsoleOwner.OnSecureDesktop && display.Handle != IntPtr.Zero;
             if (!allowDxgi && dx != null) { dx.Dispose(); dx = null; }
             if (allowDxgi && dx == null && now >= retry) {
                 try { dx = new Duplication(display,Width,Height); }
+                catch (COMException ex) {
+                    // Hybrid/Optimus systems reject DuplicateOutput under SYSTEM with DXGI_ERROR_UNSUPPORTED.
+                    if (ex.ErrorCode == unchecked((int)0x887a0004)) dxgiUnsupported = true;
+                    else retry = now + 5000;
+                }
                 catch { retry = now + 5000; }
             }
             if (dx != null) {

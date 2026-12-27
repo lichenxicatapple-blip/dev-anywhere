@@ -1,5 +1,7 @@
 import {
   serializeControl,
+  describeToolActivity,
+  type RecentDecision,
   type ApprovalOption,
   type ControlMessage,
   type CursorAnswer,
@@ -56,9 +58,38 @@ function publicQuestionAnswer(
   };
 }
 
-function decisionOptionId(payload: object): string | undefined {
-  const value = "optionId" in payload ? payload.optionId : undefined;
-  return typeof value === "string" && value ? value : undefined;
+type Pending = NonNullable<ReturnType<PermissionBroker["get"]>>;
+
+function matchesPrompt(
+  prompt: CursorPrompt | undefined,
+  answer: CursorAnswer | undefined,
+  allowed: boolean,
+) {
+  if (!answer) return true; // Voice Pilot may submit a bare allow/deny.
+  if (prompt?.type !== answer.type) return false;
+  return answer.type === "create_plan"
+    ? answer.outcome === (allowed ? "accepted" : "rejected")
+    : answer.outcome === (allowed ? "answered" : "skipped");
+}
+
+function publicDecision(pending: Pending, allowed: boolean): RecentDecision | undefined {
+  const plan = pending.cursorPrompt?.type === "create_plan";
+  if (!plan && (allowed || pending.cursorPrompt)) return;
+
+  // Reconnect snapshots outlive the interactive prompt. Keep just the action,
+  // never shell arguments, user text, plan body, or the denial reason.
+  const action = describeToolActivity(pending.toolName, pending.input);
+  const file =
+    (action.kind === "read" || action.kind === "edit") && action.target
+      ? action.target.split(/[\\/]/u).at(-1)
+      : undefined;
+  return {
+    requestId: pending.requestId,
+    ...(pending.toolCallId ? { toolCallId: pending.toolCallId } : {}),
+    decisionKind: plan ? (allowed ? "plan_accepted" : "plan_rejected") : "tool_denied",
+    summary: plan ? "执行计划" : file ? `${action.verb}：${file}`.slice(0, 512) : action.verb,
+    decidedAt: Date.now(),
+  };
 }
 
 function validateDecisionOption(
@@ -83,165 +114,125 @@ export class RelayPermissionHandlers {
   constructor(private readonly deps: RelayPermissionHandlersDeps) {}
 
   onToolApprove(msg: ControlMessage<"tool_approve">): void {
-    const { sessionId, payload } = msg;
-    if (!sessionId || !payload?.toolId) return;
-    const optionId = decisionOptionId(payload);
-
-    const pending = this.deps.permissionBroker.get(payload.toolId);
-    if (!pending) {
-      this.pushPermissionDecisionResult(
-        sessionId,
-        payload.toolId,
-        "allow",
-        false,
-        "Permission request is no longer pending.",
-      );
-      return;
-    }
-    const optionError = pending.cursorPrompt
-      ? null
-      : validateDecisionOption(pending.options, optionId, "allow");
-    if (optionError) {
-      this.resolveInvalidOption(pending, payload.toolId, optionError);
-      return;
-    }
-    if (
-      !this.deps.permissionBroker.resolve(payload.toolId, {
-        behavior: "allow",
-        ...(payload.whitelistTool && !pending.cursorPrompt ? { remember: true } : {}),
-        ...(optionId ? { optionId } : {}),
-        ...(payload.cursorAnswer ? { cursorAnswer: payload.cursorAnswer } : {}),
-      })
-    ) {
-      this.pushPermissionDecisionResult(
-        pending.sessionId,
-        payload.toolId,
-        "allow",
-        false,
-        "Permission request is no longer pending.",
-      );
-      return;
-    }
-    this.deps.hookEventRouter.onPermissionResolved(
-      pending.sessionId,
-      pending.provider,
-      payload.toolId,
-      "allow",
-      {
-        toolName: pending.toolName,
-        toolInput: pending.input,
-        ...(pending.cursorPrompt && pending.provider !== "claude" ? { continuesPrompt: true } : {}),
-        ...(this.hasPendingApprovals(pending.sessionId) ? { hasPendingApprovals: true } : {}),
-      },
-    );
-
-    if (pending.source === "worker" && !pending.cursorPrompt && payload.whitelistTool) {
-      const toolName = pending.toolName;
-      if (toolName) {
-        const whitelisted = this.deps.workerRegistry.send(pending.sessionId, {
-          type: "worker_whitelist_add",
-          toolName,
-        });
-        if (whitelisted) {
-          serviceLogger.info(
-            { sessionId: pending.sessionId, toolName },
-            "Tool added to session whitelist via relay",
-          );
-        }
-      }
-    }
-    this.pushPermissionDecisionResult(
-      pending.sessionId,
-      payload.toolId,
-      "allow",
-      true,
-      undefined,
-      publicQuestionAnswer(pending.cursorPrompt, payload.cursorAnswer),
-    );
-    serviceLogger.info(
-      { sessionId, toolId: payload.toolId, whitelistTool: payload.whitelistTool },
-      "Tool approved via relay",
-    );
+    this.decide(msg);
   }
 
   onToolDeny(msg: ControlMessage<"tool_deny">): void {
+    this.decide(msg);
+  }
+
+  private decide(msg: ControlMessage<"tool_approve"> | ControlMessage<"tool_deny">): void {
     const { sessionId, payload } = msg;
     if (!sessionId || !payload?.toolId) return;
-    const optionId = decisionOptionId(payload);
-
-    const reason = payload.reason ?? "Denied by remote user";
-    const pending = this.deps.permissionBroker.get(payload.toolId);
-    if (!pending) {
+    const { toolId: requestId, optionId, cursorAnswer } = payload;
+    const allowed = msg.type === "tool_approve";
+    const outcome = allowed ? "allow" : "deny";
+    const broker = this.deps.permissionBroker;
+    const pending = broker.get(requestId);
+    if (!pending || pending.sessionId !== sessionId) {
       this.pushPermissionDecisionResult(
         sessionId,
-        payload.toolId,
-        "deny",
+        requestId,
+        outcome,
         false,
         "Permission request is no longer pending.",
       );
       return;
     }
-    const optionError = pending.cursorPrompt
-      ? null
-      : validateDecisionOption(pending.options, optionId, "deny");
-    if (optionError) {
-      this.resolveInvalidOption(pending, payload.toolId, optionError);
-      return;
-    }
-    if (
-      !this.deps.permissionBroker.resolve(payload.toolId, {
-        behavior: "deny",
-        message: reason,
-        ...(optionId ? { optionId } : {}),
-        ...(payload.cursorAnswer ? { cursorAnswer: payload.cursorAnswer } : {}),
-      })
-    ) {
+
+    const prompt = pending.cursorPrompt;
+    if (!matchesPrompt(prompt, cursorAnswer, allowed)) {
       this.pushPermissionDecisionResult(
-        pending.sessionId,
-        payload.toolId,
-        "deny",
+        sessionId,
+        requestId,
+        outcome,
         false,
-        "Permission request is no longer pending.",
+        "Invalid prompt answer.",
       );
       return;
     }
+    const optionError = prompt ? null : validateDecisionOption(pending.options, optionId, outcome);
+    if (optionError) {
+      this.resolveInvalidOption(pending, requestId, optionError);
+      return;
+    }
+
+    const remember =
+      allowed &&
+      !prompt &&
+      msg.payload.whitelistTool &&
+      (!optionId ||
+        pending.options?.some(
+          (option) => option.optionId === optionId && option.kind === "allow_always",
+        ));
+    const planAnswer: CursorAnswer | undefined =
+      prompt?.type === "create_plan"
+        ? { type: "create_plan", outcome: allowed ? "accepted" : "rejected" }
+        : undefined;
+    const answer = cursorAnswer ?? planAnswer;
+    const delivered = broker.resolve(requestId, {
+      behavior: outcome,
+      ...(!allowed ? { message: msg.payload.reason ?? "Denied by remote user" } : {}),
+      ...(remember ? { remember: true } : {}),
+      ...(optionId ? { optionId } : {}),
+      ...(answer ? { cursorAnswer: answer } : {}),
+    });
+    if (!delivered) {
+      this.pushPermissionDecisionResult(
+        sessionId,
+        requestId,
+        outcome,
+        false,
+        "Permission response could not be delivered.",
+      );
+      return;
+    }
+    const receipt = publicDecision(pending, allowed);
+    if (receipt) broker.recordDecision(sessionId, receipt);
     this.deps.hookEventRouter.onPermissionResolved(
-      pending.sessionId,
+      sessionId,
       pending.provider,
-      payload.toolId,
-      "deny",
+      requestId,
+      outcome,
       {
         toolName: pending.toolName,
         toolInput: pending.input,
-        ...(pending.cursorPrompt && pending.provider !== "claude" ? { continuesPrompt: true } : {}),
-        ...(this.hasPendingApprovals(pending.sessionId) ? { hasPendingApprovals: true } : {}),
+        ...(prompt && pending.provider !== "claude" ? { continuesPrompt: true } : {}),
+        ...(this.hasPendingApprovals(sessionId) ? { hasPendingApprovals: true } : {}),
       },
     );
+    if (pending.source === "worker" && remember && pending.toolName) {
+      this.deps.workerRegistry.send(sessionId, {
+        type: "worker_whitelist_add",
+        toolName: pending.toolName,
+      });
+    }
+    const publicAnswer =
+      planAnswer ??
+      (prompt?.type === "ask_question" && !allowed
+        ? ({ type: "ask_question", outcome: "skipped" } as const)
+        : publicQuestionAnswer(prompt, cursorAnswer));
     this.pushPermissionDecisionResult(
-      pending.sessionId,
-      payload.toolId,
-      "deny",
+      sessionId,
+      requestId,
+      outcome,
       true,
-      reason,
-      pending.cursorPrompt?.type === "ask_question"
-        ? { type: "ask_question", outcome: "skipped" }
-        : undefined,
+      undefined,
+      publicAnswer,
+      receipt,
+      pending.toolCallId,
     );
-    serviceLogger.info({ sessionId, toolId: payload.toolId }, "Tool denied via relay");
+    serviceLogger.info({ sessionId, requestId, outcome }, "Tool approval delivered via relay");
   }
 
   onPermissionRequestDelivered(msg: ControlMessage<"permission_request_delivered">): void {
-    const { sessionId: sid, requestId } = msg;
-    if (!sid || !requestId) return;
-    const marked = this.deps.permissionBroker.markDelivered(requestId);
-    serviceLogger.info({ sessionId: sid, requestId, marked }, "Permission request delivered");
+    const { sessionId, requestId } = msg;
+    const broker = this.deps.permissionBroker;
+    if (!sessionId || !requestId || broker.get(requestId)?.sessionId !== sessionId) return;
+    broker.markDelivered(requestId);
   }
 
-  private resolveInvalidOption(
-    pending: NonNullable<ReturnType<PermissionBroker["get"]>>,
-    requestId: string,
-    message: string,
-  ): void {
+  private resolveInvalidOption(pending: Pending, requestId: string, message: string): void {
     const resolved = this.deps.permissionBroker.resolve(requestId, {
       behavior: "deny",
       message,
@@ -286,6 +277,8 @@ export class RelayPermissionHandlers {
     delivered: boolean,
     message?: string,
     cursorAnswer?: CursorAnswer,
+    receipt?: RecentDecision,
+    toolCallId?: string,
   ): void {
     this.deps.relaySend(
       serializeControl({
@@ -294,6 +287,8 @@ export class RelayPermissionHandlers {
         requestId,
         outcome,
         delivered,
+        ...(toolCallId ? { toolCallId } : {}),
+        ...receipt,
         ...(message ? { message } : {}),
         ...(cursorAnswer ? { cursorAnswer } : {}),
       }),

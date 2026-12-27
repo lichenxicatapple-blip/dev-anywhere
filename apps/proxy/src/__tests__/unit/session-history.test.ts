@@ -974,6 +974,32 @@ describe("readSessionMessages", () => {
     writeFileSync(join(sessionDir, "agents", "main", "wire.jsonl"), `${lines.join("\n")}\n`);
   }
 
+  it("distinguishes Kimi denials, ordinary failures and unfinished calls in an ended turn", async () => {
+    writeKimiConversation("session_kimi_failures", [
+      ...["user denied permission", "EACCES: permission denied", null]
+        .flatMap((error, index) => {
+          const toolCallId = `call-${index}`;
+          return [
+            { type: "tool.call", toolCallId, name: "Bash", args: { command: "pwd" } },
+            ...(error ? [{ type: "tool.result", toolCallId, result: { error } }] : []),
+          ];
+        })
+        .map((event) => JSON.stringify({ type: "context.append_loop_event", event })),
+      JSON.stringify({ type: "turn.completed" }),
+    ]);
+    const { messages } = await readSessionMessagesPage(
+      "session_kimi_failures",
+      { limit: 10 },
+      "kimi",
+    );
+    expect(messages).toMatchObject([
+      { status: "error", denied: true },
+      { status: "error", output: "EACCES: permission denied" },
+      { status: "done" },
+    ]);
+    expect(messages[1]).not.toHaveProperty("denied");
+  });
+
   it("restores each Kimi ACP prompt once alongside assistant chunks and tool calls", async () => {
     writeKimiConversation("session_kimi_history", [
       JSON.stringify({
@@ -1069,6 +1095,51 @@ describe("readSessionMessages", () => {
       { role: "user", text: "/compact other" },
     ]);
   });
+  it("reads Cursor typed error text without classifying policy errors as user decisions", async () => {
+    writeCursorAcpSession(testDir, "cursor-tool-errors", {
+      cwd: "/Users/dev/project",
+      messages: [
+        {
+          role: "assistant",
+          content: ["one", "two", "three"].map((toolCallId) => ({
+            type: "tool-call",
+            toolCallId,
+            toolName: "Read",
+            args: { path: "a" },
+          })),
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "one",
+              result: { type: "error-text", value: "Denied by remote user" },
+            },
+            {
+              type: "tool-result",
+              toolCallId: "two",
+              isError: true,
+              result: "HTTP 403 Bearer private-token",
+            },
+            { type: "tool-result", toolCallId: "three", result: "Denied by remote user" },
+          ],
+        },
+      ],
+    });
+    const { messages } = await readSessionMessagesPage(
+      "cursor-tool-errors",
+      { limit: 10 },
+      "cursor",
+    );
+    expect(messages).toMatchObject([
+      { status: "error", denied: true },
+      { status: "error", output: "HTTP 403 Bearer [redacted]" },
+      { status: "done" },
+    ]);
+    expect(messages[1]).not.toHaveProperty("denied");
+  });
+
   it("reads Cursor ACP transcripts from store.db conversation blobs", async () => {
     writeCursorAcpSession(testDir, "cursor-acp-history", {
       cwd: "/Users/dev/project",
@@ -1419,6 +1490,72 @@ describe("readSessionMessages", () => {
       ),
     );
     expect(new Set(page.messages.map((message) => message.cursor)).size).toBe(page.messages.length);
+  });
+
+  it("replays explicit rejections but never confuses default policy, OS, HTTP or successful output with human intent", async () => {
+    const dir = join(testDir, ".claude", "projects", "-test-proj");
+    mkdirSync(dir, { recursive: true });
+    const errors = [
+      "Denied by remote user",
+      "The user doesn't want to proceed with this tool use. Stop.",
+      "EACCES: permission denied",
+      "HTTP 403 --token 'sensitive'",
+      "Tool use denied by default policy.",
+      "Tool use denied",
+      "Denied by remote user",
+    ];
+    const use = (id: string) => ({
+      type: "assistant",
+      message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: "ls" } }] },
+    });
+    const records: unknown[] = errors.flatMap((text, index) => [
+      use(String(index)),
+      {
+        type: "user",
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: String(index),
+              is_error: index !== 6,
+              content: [{ type: "text", text }],
+            },
+          ],
+        },
+      },
+    ]);
+    records.push(
+      use("ended"),
+      { type: "assistant", message: { content: [], stop_reason: "end_turn" } },
+      use("still-running"),
+    );
+    writeFileSync(
+      join(dir, "receipt-history.jsonl"),
+      records.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    for (const history of [
+      await readSessionMessages("receipt-history", "claude"),
+      (await readSessionMessagesPage("receipt-history", { limit: 20 }, "claude")).messages,
+    ]) {
+      expect(history).toHaveLength(9);
+      expect(history.slice(0, 2)).toMatchObject([
+        { status: "error", denied: true },
+        { status: "error", denied: true },
+      ]);
+      for (const [offset, row] of history.slice(2, 6).entries()) {
+        expect(row).toMatchObject({
+          status: "error",
+          output: offset === 1 ? "HTTP 403 --token [redacted]" : errors[offset + 2],
+        });
+        expect(row).not.toHaveProperty("denied");
+      }
+      expect(history.slice(6)).toMatchObject([
+        { status: "done" },
+        { status: "done" },
+        { status: "running" },
+      ]);
+      expect(history[6]).not.toHaveProperty("output");
+    }
   });
 
   it("keeps unfinished and failed Claude tool history distinguishable", async () => {
@@ -2105,6 +2242,51 @@ describe("readSessionMessages", () => {
       "codex",
     );
     expect(page.messages.map(({ cursor: _cursor, ...message }) => message)).toEqual(full);
+  });
+
+  it("uses Codex exit evidence and treats declined without a human receipt as an error", async () => {
+    const call = (id: string) => ({
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "exec_command",
+        arguments: '{"cmd":"pwd"}',
+        call_id: id,
+      },
+    });
+    writeCodexConversation(
+      "codex-failed",
+      [
+        call("shell"),
+        {
+          type: "event_msg",
+          payload: {
+            type: "exec_command_end",
+            call_id: "shell",
+            exit_code: 2,
+            stderr: "failed --token sensitive",
+          },
+        },
+        {
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "shell", output: "output mirror" },
+        },
+        call("declined"),
+        {
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "declined", status: "declined" },
+        },
+        call("missing"),
+        { type: "event_msg", payload: { type: "task_complete" } },
+      ].map((record) => JSON.stringify(record)),
+    );
+    const { messages } = await readSessionMessagesPage("codex-failed", { limit: 10 }, "codex");
+    expect(messages).toMatchObject([
+      { status: "error", output: "failed --token [redacted]" },
+      { status: "error" },
+      { status: "done" },
+    ]);
+    expect(messages[1]).not.toHaveProperty("denied");
   });
 
   it("restores Codex function calls alongside visible event messages", async () => {

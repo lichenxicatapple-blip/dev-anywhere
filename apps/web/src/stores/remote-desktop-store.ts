@@ -14,6 +14,7 @@ import {
 
 export type RemoteDesktopStatus =
   | "idle"
+  | "probing"
   | "setup_required"
   | "auth"
   | "connecting"
@@ -44,11 +45,11 @@ export interface RemoteDesktopSession {
   authMethods: RemoteDesktopAuthMethod[];
   status: RemoteDesktopStatus;
   setupReason: DesktopSetupReason | null;
-  transport: RemoteDesktopTransport;
+  transport: RemoteDesktopTransport | null;
   quality: RemoteDesktopQuality;
   displays: RemoteDesktopDisplay[];
   activeDisplayId: string;
-  resuming: boolean;
+  switchingDisplay: boolean;
   unicodeRequested: boolean;
   scaleMode: RemoteDesktopScaleMode;
   controlMode: RemoteDesktopControlMode;
@@ -61,7 +62,7 @@ export interface RemoteDesktopSession {
   username: string;
   authError: string | null;
   errorMessage: string | null;
-  reconnectAttempt: number;
+  hasRenderedFrame: boolean;
   resolution: { width: number; height: number };
   sourceResolution: { width: number; height: number } | null;
 }
@@ -116,13 +117,13 @@ function createSession(
   return {
     platform: null,
     authMethods: [],
-    status: "connecting",
+    status: "probing",
     setupReason: null,
-    transport: "relay",
+    transport: null,
     quality,
     displays: [],
     activeDisplayId: "all",
-    resuming: false,
+    switchingDisplay: false,
     unicodeRequested: false,
     scaleMode,
     controlMode: "view_only",
@@ -135,7 +136,7 @@ function createSession(
     username: "",
     authError: null,
     errorMessage: null,
-    reconnectAttempt: 0,
+    hasRenderedFrame: false,
     resolution: { width: 1, height: 1 },
     sourceResolution: null,
   };

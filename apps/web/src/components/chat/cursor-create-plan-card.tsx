@@ -3,7 +3,6 @@ import type { CursorPrompt } from "@dev-anywhere/shared";
 import type { ToolApprovalRequest } from "@/stores/chat-store";
 import { Button } from "@/components/ui/button";
 import { MarkdownView } from "./markdown-view";
-import { cn } from "@/lib/utils";
 
 interface CursorCreatePlanCardProps {
   approval: ToolApprovalRequest;
@@ -18,26 +17,9 @@ function isCreatePlan(
 
 export function CursorCreatePlanCard({ approval, sessionId }: CursorCreatePlanCardProps) {
   const prompt = isCreatePlan(approval.cursorPrompt) ? approval.cursorPrompt : null;
-  const { disabled, resolved, send } = usePromptAnswer(approval, sessionId);
+  const { disabled, send } = usePromptAnswer(approval, sessionId);
 
-  if (!prompt) return null;
-
-  if (resolved) {
-    const color =
-      approval.status === "approved" ? "text-[var(--color-status-success)]" : "text-destructive";
-    return (
-      <div
-        data-slot="cursor-create-plan-card"
-        data-status={approval.status}
-        className="rounded-md border border-border bg-card px-3 py-2 text-xs [overflow-wrap:anywhere]"
-      >
-        <div className={cn("font-medium", color)}>
-          {approval.status === "approved" ? "已接受计划" : "已拒绝计划"}
-          {prompt.name ? `：${prompt.name}` : ""}
-        </div>
-      </div>
-    );
-  }
+  if (!prompt || approval.status !== "pending") return null;
 
   return (
     <div

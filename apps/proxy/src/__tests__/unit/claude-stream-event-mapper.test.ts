@@ -77,3 +77,17 @@ describe("mapClaudeStreamEvent", () => {
     });
   });
 });
+
+it("keeps unrelated text while dropping invalid provider tool ids", () => {
+  const content = [
+    { type: "tool_use", id: "x".repeat(257), name: "Bash", input: {} },
+    { type: "text", text: "ok" },
+  ];
+  expect(
+    mapClaudeStreamEvent("s", 1, {
+      event: { type: "assistant", message: { content } },
+      isStreamDeltaSession: false,
+      isCompactingSession: false,
+    }),
+  ).toEqual([{ kind: "assistant_text", text: "ok" }]);
+});

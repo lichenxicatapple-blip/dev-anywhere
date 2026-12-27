@@ -525,3 +525,131 @@ describe("chat-store per-session", () => {
     expect(slice.historyLoading).toBe(false);
   });
 });
+
+describe("decision overlays", () => {
+  const chat = useChatStore.getState;
+  const id = "history-merge";
+  const rows = () => chat().bySessionId[id].messages;
+  const tool = {
+    role: "activity",
+    toolId: "tool",
+    toolName: "Bash",
+    text: "运行命令：pwd",
+    cursor: "c1",
+    status: "running",
+  } as const;
+  const decision = {
+    requestId: "req",
+    toolCallId: "tool",
+    decisionKind: "tool_denied",
+    summary: "运行命令",
+    decidedAt: 50,
+  } as const;
+  it.each(["replace", "refresh", "prepend"] as const)(
+    "joins a missing tool, stale history and a late receipt in %s",
+    (mode) => {
+      chat().clearSession(id);
+      chat().replacePendingApprovals(id, [], [decision]);
+      const key = rows()[0].id;
+      chat().loadHistoryPage(id, { mode, messages: [tool] });
+      chat().loadHistoryPage(id, {
+        mode: "refresh",
+        messages: [tool, { ...tool, toolId: "other", cursor: "c2" }],
+      });
+      expect(rows()).toMatchObject([
+        { id: key, text: "已拒绝运行命令：pwd", activity: { denied: true, durable: true } },
+        { text: "运行命令：pwd", activity: { status: "running" } },
+      ]);
+      chat().loadHistoryPage(id, { mode: "replace", messages: [] });
+      expect(rows()).toMatchObject([{ id: key, text: "已拒绝运行命令：pwd" }]);
+    },
+  );
+  it("does not split an assistant reply around a hook decision", () => {
+    chat().clearSession(id);
+    chat().appendAssistantText(id, "first");
+    chat().replacePendingApprovals(
+      id,
+      [],
+      [{ ...decision, toolCallId: undefined, decidedAt: Date.now() + 10 }],
+    );
+    chat().appendAssistantText(id, " second");
+    expect(rows()).toMatchObject([
+      { role: "assistant", text: "first second", isPartial: true },
+      { text: "已拒绝运行命令" },
+    ]);
+  });
+  it("keeps newer decisions when an old full snapshot arrives after a live denial", () => {
+    chat().clearSession(id);
+    const recent = Array.from({ length: 33 }, (_, i) => ({
+      ...decision,
+      toolCallId: undefined,
+      requestId: `hook-${i}`,
+      decidedAt: i + 1,
+    }));
+    chat().replacePendingApprovals(id, [], recent.slice(1));
+    chat().replacePendingApprovals(id, [], recent.slice(0, 32));
+    chat().loadHistoryPage(id, { mode: "refresh", messages: [] });
+    expect(rows().map((m) => m.activity?.id)).toEqual(recent.slice(1).map((d) => d.requestId));
+  });
+  it("does not evict a live hook receipt or reinsert old refusals when paging", () => {
+    chat().clearSession(id);
+    chat().replacePendingApprovals(id, [], [{ ...decision, toolCallId: undefined }]);
+    const receiptId = rows()[0].id;
+    chat().loadHistoryPage(id, {
+      mode: "prepend",
+      messages: Array.from({ length: 40 }, (_, i) => ({
+        ...tool,
+        status: "error",
+        denied: true,
+        toolId: `old-${i}`,
+        cursor: undefined,
+      })),
+    });
+    expect(new Set(rows().map((m) => m.id)).size).toBe(41);
+    chat().loadHistoryPage(id, { mode: "replace", messages: [] });
+    expect(rows()).toMatchObject([{ id: receiptId, text: "已拒绝运行命令" }]);
+  });
+  it("merges an overlapping older page with new denial evidence in place", () => {
+    chat().clearSession(id);
+    chat().loadHistoryPage(id, { mode: "replace", messages: [tool] });
+    const key = rows()[0].id;
+    chat().loadHistoryPage(id, {
+      mode: "prepend",
+      messages: [{ ...tool, status: "error", denied: true }],
+    });
+    chat().loadHistoryPage(id, { mode: "refresh", messages: [tool] });
+    expect(rows()).toMatchObject([
+      { id: key, text: "已拒绝运行命令：pwd", activity: { denied: true } },
+    ]);
+  });
+  it("preserves a history denial on late patches and keeps the original order on replay", () => {
+    chat().clearSession(id);
+    chat().loadHistoryPage(id, {
+      mode: "replace",
+      messages: [
+        { role: "user", text: "start" },
+        { ...tool, status: "error", denied: true },
+        { role: "assistant", text: "end" },
+      ],
+    });
+    const ids = rows().map((m) => m.id);
+    chat().upsertActivityMessage(id, {
+      id: "tool",
+      kind: "tool",
+      source: "claude-native",
+      durable: false,
+      text: tool.text,
+      status: "running",
+    });
+    chat().completeActivityMessage(id, "tool", "done");
+    chat().replacePendingApprovals(id, [], [decision]);
+    expect(rows().map((m) => m.id)).toEqual(ids);
+    expect(rows()[1]).toMatchObject({
+      text: "已拒绝运行命令：pwd",
+      isPartial: false,
+      activity: { denied: true, status: "error" },
+    });
+    chat().loadHistory(id, [tool]);
+    expect(rows()[0].activity?.denied).toBe(true);
+  });
+});

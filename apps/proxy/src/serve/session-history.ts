@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   summarizeToolActivity,
+  validToolCallId,
   type ProviderId,
   type SessionHistoryMessage,
 } from "@dev-anywhere/shared";
 import { collectJsonlFiles, collectFilesNamed } from "./history/files.js";
 import { acpHistoryMessage, COMPACT_HISTORY_MARKER } from "./history/compact.js";
+import { historyOutcome, type HistoryOutcome } from "./history/tool-outcome.js";
 import { readAntigravityMessages } from "./history/acp.js";
 import { readCursorConversationRecords } from "./history/cursor.js";
 import { readGrokHistoryMessages } from "./history/grok.js";
@@ -45,7 +47,8 @@ interface ExtractedMessage {
 }
 type ExtractedHistoryItem =
   | ExtractedMessage
-  | { kind: "tool-result"; toolId: string; isError: boolean };
+  | { kind: "tool-result"; toolId: string; outcome: HistoryOutcome }
+  | { kind: "turn-end"; status: "done" | "error" };
 
 interface SessionMessagesPage {
   messages: SessionMessage[];
@@ -615,7 +618,7 @@ function toolUseHistoryItem(
   input: unknown,
   timestamp?: number,
 ): ExtractedHistoryItem | null {
-  if (!toolId || !rawToolName) return null;
+  if (!validToolCallId(toolId) || !rawToolName) return null;
   const { toolName, parameters } = normalizeHistoryToolCall(rawToolName, input);
   return {
     kind: "message",
@@ -699,7 +702,7 @@ function extractClaudeContentItems(
       items.push({
         kind: "tool-result",
         toolId: block.tool_use_id,
-        isError: block.is_error === true,
+        outcome: historyOutcome("claude", block.is_error === true, block.content),
       });
     }
   }
@@ -767,10 +770,22 @@ function extractCursorToolResults(content: unknown): ExtractedHistoryItem[] {
   for (const block of content) {
     const record = asRecord(block);
     if (record?.type !== "tool-result" || typeof record.toolCallId !== "string") continue;
+    const result = record.result ?? record.output;
     items.push({
       kind: "tool-result",
       toolId: record.toolCallId,
-      isError: record.isError === true || record.is_error === true,
+      outcome: historyOutcome(
+        "acp",
+        record.isError === true ||
+          record.is_error === true ||
+          Boolean(record.error) ||
+          asRecord(result)?.type === "error-text" ||
+          record.status === "failed" ||
+          record.status === "cancelled" ||
+          record.status === "canceled",
+        record.error ?? result,
+        record.content,
+      ),
     });
   }
   return items;
@@ -789,29 +804,41 @@ function extractCursorConversationItems(obj: unknown): ExtractedHistoryItem[] {
   return [];
 }
 
+function appendHistoryItem(
+  messages: SessionMessage[],
+  pending: Map<string, number>,
+  item: ExtractedHistoryItem,
+) {
+  if (item.kind === "tool-result") {
+    const index = pending.get(item.toolId);
+    const message = index !== undefined ? messages[index] : undefined;
+    if (index !== undefined && message?.role === "activity") {
+      messages[index] = { ...message, ...item.outcome };
+      pending.delete(item.toolId);
+    }
+    return;
+  }
+  if (item.kind === "turn-end" || item.message.role === "user") {
+    for (const index of pending.values()) {
+      const tool = messages[index];
+      if (tool?.role === "activity") tool.status = item.kind === "turn-end" ? item.status : "done";
+    }
+    pending.clear();
+    if (item.kind === "turn-end") return;
+  }
+  if (item.message.role === "activity") pending.set(item.message.toolId, messages.length);
+  messages.push(item.message);
+}
+
 function collectCursorHistoryMessages(records: unknown[]): UnpositionedSessionMessage[] {
   const messages: UnpositionedSessionMessage[] = [];
   const toolMessageIndexes = new Map<string, number>();
   for (const record of records) {
     for (const item of extractCursorConversationItems(record)) {
-      if (item.kind === "tool-result") {
-        const messageIndex = toolMessageIndexes.get(item.toolId);
-        const message = messageIndex !== undefined ? messages[messageIndex] : undefined;
-        if (messageIndex !== undefined && message?.role === "activity") {
-          messages[messageIndex] = {
-            ...message,
-            status: item.isError ? "error" : "done",
-          };
-        }
-        continue;
-      }
-      if (item.message.role === "activity") {
-        toolMessageIndexes.set(item.message.toolId, messages.length);
-      }
-      messages.push(acpHistoryMessage(item.message));
+      appendHistoryItem(messages, toolMessageIndexes, item);
     }
   }
-  return messages;
+  return messages.map(acpHistoryMessage);
 }
 
 function pageIndexedHistoryMessages(
@@ -979,6 +1006,18 @@ function extractConversationItemsFromJson(obj: unknown): ExtractedHistoryItem[] 
   };
   const timestamp = historyTimestamp(record.timestamp);
   const kimiTimestamp = historyTimestamp((record as { time?: unknown }).time);
+  if (
+    record.type === "result" ||
+    record.type === "turn.completed" ||
+    record.type === "turn.failed"
+  ) {
+    return [
+      {
+        kind: "turn-end",
+        status: record.type === "turn.failed" || asRecord(record)?.is_error ? "error" : "done",
+      },
+    ];
+  }
   if (record.type === "turn.prompt") {
     // `turn.prompt` is Kimi's durable user-turn record in both terminal and ACP sessions.
     // ACP also writes an adjacent `prompt.accepted` copy, so treating that transport-level
@@ -989,6 +1028,9 @@ function extractConversationItemsFromJson(obj: unknown): ExtractedHistoryItem[] 
   if (record.type === "context.append_loop_event") {
     const event = asRecord((record as { event?: unknown }).event);
     if (!event || typeof event.type !== "string") return [];
+    if (event.type === "turn.completed" || event.type === "turn.failed") {
+      return [{ kind: "turn-end", status: event.type === "turn.failed" ? "error" : "done" }];
+    }
     if (event.type === "content.part") {
       const part = asRecord(event.part);
       if (part?.type !== "text" || typeof part.text !== "string") return [];
@@ -1020,7 +1062,17 @@ function extractConversationItemsFromJson(obj: unknown): ExtractedHistoryItem[] 
         {
           kind: "tool-result",
           toolId: event.toolCallId,
-          isError: Boolean(result?.error) || result?.isError === true,
+          outcome: historyOutcome(
+            "acp",
+            Boolean(result?.error) ||
+              result?.isError === true ||
+              result?.is_error === true ||
+              result?.status === "failed" ||
+              result?.status === "cancelled" ||
+              result?.status === "canceled",
+            result?.error,
+            result?.output ?? result?.content,
+          ),
         },
       ];
     }
@@ -1028,6 +1080,23 @@ function extractConversationItemsFromJson(obj: unknown): ExtractedHistoryItem[] 
   }
   if (record.type === "event_msg") {
     const payload = asRecord(record.payload);
+    if (payload?.type === "task_complete" || payload?.type === "turn_aborted") {
+      return [{ kind: "turn-end", status: payload.type === "turn_aborted" ? "error" : "done" }];
+    }
+    if (
+      payload?.type === "exec_command_end" &&
+      typeof payload.call_id === "string" &&
+      typeof payload.exit_code === "number"
+    ) {
+      const failed = payload.exit_code !== 0;
+      return [
+        {
+          kind: "tool-result",
+          toolId: payload.call_id,
+          outcome: historyOutcome("codex", failed, payload.stderr, payload.aggregated_output),
+        },
+      ];
+    }
     if (payload?.type === "item_completed") {
       const item = asRecord(payload.item);
       if (!item || (item.type !== "UserMessage" && item.type !== "AgentMessage")) return [];
@@ -1071,7 +1140,24 @@ function extractConversationItemsFromJson(obj: unknown): ExtractedHistoryItem[] 
     }
     if (payload.type === "function_call_output" || payload.type === "custom_tool_call_output") {
       const toolId = typeof payload.call_id === "string" ? payload.call_id : "";
-      return toolId ? [{ kind: "tool-result", toolId, isError: payload.status === "failed" }] : [];
+      const exitCode = payload.exit_code ?? payload.exitCode;
+      const failed =
+        payload.is_error === true ||
+        payload.isError === true ||
+        Boolean(payload.error) ||
+        payload.status === "failed" ||
+        payload.status === "declined" ||
+        payload.status === "interrupted" ||
+        (typeof exitCode === "number" && exitCode !== 0);
+      return toolId
+        ? [
+            {
+              kind: "tool-result",
+              toolId,
+              outcome: historyOutcome("codex", failed, payload.error, payload.output),
+            },
+          ]
+        : [];
     }
     return [];
   }
@@ -1082,7 +1168,13 @@ function extractConversationItemsFromJson(obj: unknown): ExtractedHistoryItem[] 
   }
   if (record.type === "assistant") {
     const message = asRecord(record.message);
-    return extractClaudeContentItems("assistant", message?.content ?? record.message, timestamp);
+    const items = extractClaudeContentItems(
+      "assistant",
+      message?.content ?? record.message,
+      timestamp,
+    );
+    if (message?.stop_reason === "end_turn") items.push({ kind: "turn-end", status: "done" });
+    return items;
   }
   return [];
 }
@@ -1120,7 +1212,8 @@ async function readSessionMessagesPageFromFile(
     let position = endOffset;
     let carry: Buffer = Buffer.alloc(0);
     const collected: SessionMessage[] = [];
-    const toolResults = new Map<string, boolean>();
+    const toolResults = new Map<string, HistoryOutcome>();
+    let turnEnd: HistoryOutcome | undefined;
     let previousCodexMessage: ExtractedMessage | undefined;
 
     while (position > 0 && collected.length <= limit) {
@@ -1158,19 +1251,17 @@ async function readSessionMessagesPageFromFile(
             const item = items[itemIndex];
             if (!item) continue;
             if (item.kind === "tool-result") {
-              toolResults.set(item.toolId, item.isError);
+              toolResults.set(item.toolId, item.outcome);
               continue;
             }
+            if (item.kind === "turn-end") {
+              turnEnd = { status: item.status };
+              continue;
+            }
+            if (item.message.role === "user") turnEnd = { status: "done" };
             const message =
               item.message.role === "activity"
-                ? {
-                    ...item.message,
-                    status: toolResults.has(item.message.toolId)
-                      ? toolResults.get(item.message.toolId)
-                        ? ("error" as const)
-                        : ("done" as const)
-                      : ("running" as const),
-                  }
+                ? { ...item.message, ...(toolResults.get(item.message.toolId) ?? turnEnd) }
                 : item.message;
             collected.push({
               ...message,
@@ -1230,21 +1321,7 @@ export async function readSessionMessages(
           return;
         }
         for (const item of items) {
-          if (item.kind === "tool-result") {
-            const messageIndex = toolMessageIndexes.get(item.toolId);
-            const message = messageIndex !== undefined ? messages[messageIndex] : undefined;
-            if (messageIndex !== undefined && message?.role === "activity") {
-              messages[messageIndex] = {
-                ...message,
-                status: item.isError ? "error" : "done",
-              };
-            }
-            continue;
-          }
-          if (item.message.role === "activity") {
-            toolMessageIndexes.set(item.message.toolId, messages.length);
-          }
-          messages.push(item.message);
+          appendHistoryItem(messages, toolMessageIndexes, item);
         }
       } catch {
         previousCodexMessage = undefined;

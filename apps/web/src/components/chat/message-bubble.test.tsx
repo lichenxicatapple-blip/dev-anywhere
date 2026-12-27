@@ -150,7 +150,7 @@ describe("MessageBubble", () => {
     expect(activityText?.getAttribute("data-wrap")).toBe("anywhere");
   });
 
-  it("uses warning styling for errored activity bubbles instead of destructive red", () => {
+  it("keeps ordinary failures neutral and uses a static alert instead of the approval dot", () => {
     const { container } = render(
       <MessageBubble
         message={makeMessage({
@@ -171,7 +171,10 @@ describe("MessageBubble", () => {
 
     const activity = container.querySelector<HTMLElement>('[data-slot="activity-bubble"]');
     expect(activity?.getAttribute("data-status")).toBe("error");
-    expect(activity?.getAttribute("data-tone")).toBe("warning");
+    expect(activity?.getAttribute("data-tone")).toBe("neutral");
+    expect(activity?.querySelector(".lucide-circle-alert")).not.toBeNull();
+    expect(activity?.querySelector('[data-slot="activity-dot"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "展开工具详情" })).toBeNull();
   });
 
   it("keeps raw activity details collapsed behind a chevron", () => {
@@ -675,5 +678,64 @@ describe("MessageBubble", () => {
     expect(container.querySelector('[data-slot="inline-file-download-link"]')).toBeNull();
     expect(container.querySelector('a[href^="mailto:"]')).toBeNull();
     expect(container.textContent).toContain(remote);
+  });
+});
+
+describe("tool status indicator", () => {
+  const base = {
+    id: "tool",
+    kind: "tool",
+    text: "运行命令：pwd",
+    status: "running",
+    source: "claude-native",
+    durable: false,
+  } as const;
+  it("keeps working, waiting and rejected tools on the same axis with distinct accessible states", () => {
+    const message = makeMessage({ role: "activity", activity: base, text: base.text });
+    const { container, rerender } = render(<MessageBubble message={message} />);
+    const bubble = () => container.querySelector('[data-slot="activity-bubble"]')!;
+    expect(bubble().querySelector('[data-slot="activity-dot"]')?.className).toContain(
+      "motion-safe:animate-pulse",
+    );
+    rerender(<MessageBubble message={message} waitingApproval />);
+    expect(bubble()).toHaveAttribute("data-status", "waiting_approval");
+    expect(screen.getByText("待审批")).toBeInTheDocument();
+    expect(bubble().querySelector('[data-slot="activity-dot"]')?.className).not.toContain(
+      "animate",
+    );
+    rerender(
+      <MessageBubble
+        message={{
+          ...message,
+          text: "已拒绝运行命令：pwd",
+          activity: { ...base, status: "error", denied: true },
+        }}
+      />,
+    );
+    expect(bubble()).toHaveAttribute("data-status", "denied");
+    expect(bubble().querySelector(".lucide-ban")).toBeInTheDocument();
+    expect(bubble().querySelector('[data-slot="activity-status-indicator"]')).toHaveClass("size-3");
+    expect(screen.getByText("用户拒绝了操作")).toBeInTheDocument();
+    expect(bubble().className).not.toContain("warning");
+  });
+  it("puts failure output above the expandable parameters", () => {
+    const { container } = render(
+      <MessageBubble
+        message={makeMessage({
+          role: "activity",
+          activity: {
+            ...base,
+            status: "error",
+            output: "HTTP 403",
+            details: [{ title: "参数", content: "pwd" }],
+          },
+        })}
+      />,
+    );
+    expect(screen.queryByText("HTTP 403")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开工具详情" }));
+    const details = container.querySelector('[data-slot="activity-details"]')!.textContent!;
+    expect(details).toContain("HTTP 403");
+    expect(details.indexOf("错误输出")).toBeLessThan(details.indexOf("参数"));
   });
 });

@@ -18,24 +18,27 @@ import { RemoteDesktopSection } from "@/components/remote-desktop/remote-desktop
 import { RemoteDesktopPage } from "./remote-desktop";
 
 const attachInput = vi.hoisted(() => vi.fn<(channel: RTCDataChannel) => void>());
-const { commands, request, handlers, flags, paint, reconnecting, stop, warn } = vi.hoisted(() => ({
-  commands: [] as RemoteDesktopAction[],
-  handlers: new Set<(message: InboundMessage) => void>(),
-  request: vi.fn<(action: RemoteDesktopAction) => Promise<RemoteDesktopResult>>(),
-  flags: {
-    unicodeInput: "ready" as RemoteDesktopUnicodeInput,
-    precise: false,
-    multi: false,
-    mobile: false,
-    landscape: false,
-    utf8: true,
-    resumable: false,
-  },
-  paint: vi.fn<(source?: "p2p" | "relay", width?: number, height?: number) => void>(),
-  reconnecting: vi.fn<() => void>(),
-  stop: vi.fn(),
-  warn: vi.fn(),
-}));
+const { commands, request, handlers, flags, paint, reconnecting, failed, stop, warn } = vi.hoisted(
+  () => ({
+    commands: [] as RemoteDesktopAction[],
+    handlers: new Set<(message: InboundMessage) => void>(),
+    request: vi.fn<(action: RemoteDesktopAction) => Promise<RemoteDesktopResult>>(),
+    flags: {
+      unicodeInput: "ready" as RemoteDesktopUnicodeInput,
+      precise: false,
+      multi: false,
+      mobile: false,
+      landscape: false,
+      utf8: true,
+      resumable: false,
+    },
+    paint: vi.fn<(source?: "p2p" | "relay", width?: number, height?: number) => void>(),
+    reconnecting: vi.fn<() => void>(),
+    failed: vi.fn<(code: "expired" | "transport") => void>(),
+    stop: vi.fn(),
+    warn: vi.fn(),
+  }),
+);
 vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: {
     requestDesktop: (_scope: unknown, action: RemoteDesktopAction) => {
@@ -55,12 +58,14 @@ vi.mock("@/services/remote-desktop-stream", () => ({
       input: (channel: RTCDataChannel) => void;
       paint: (path: string, w: number, h: number) => void;
       reconnecting: () => void;
+      failed: (code: "expired" | "transport") => void;
     }) {
       attachInput.mockImplementation(options.input);
       paint.mockImplementation((source = "p2p", width = 1280, height = 800) =>
         options.paint(source, width, height),
       );
       reconnecting.mockImplementation(options.reconnecting);
+      failed.mockImplementation(options.failed);
     }
     start() {}
     continuity() {
@@ -223,6 +228,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   localStorage.removeItem(preference);
   localStorage.removeItem(desktopPreferences);
@@ -231,6 +237,71 @@ afterEach(() => {
   expect(handlers.size).toBe(0);
 });
 describe("Windows desktop", () => {
+  it("never guesses a platform during a slow probe or when a binding changes", async () => {
+    const view = page(true);
+    await screen.findByPlaceholderText("macOS 账户名");
+    let reply!: (value: RemoteDesktopResult) => void;
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        }),
+    );
+    view.route(true, "replacement");
+    expect(slot("probing")).toHaveTextContent("连接到 Mac");
+    expect(slot("auth")).toBeNull();
+    expect(slot("row-select")).toHaveTextContent("连接中");
+    expect(useRemoteDesktopStore.getState().byProxyId.mac).toMatchObject({
+      platform: null,
+      authMethods: [],
+    });
+    await act(async () =>
+      reply({
+        kind: "probe",
+        platform: "win32",
+        authMethods: ["access_password"],
+        username: "PC",
+        state: "ready",
+      }),
+    );
+    const input = screen.getByPlaceholderText("输入访问口令");
+    fireEvent.change(input, { target: { value: "example" } });
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        }),
+    );
+    fireEvent.click(slot("auth-submit"));
+    expect(slot("page")).toHaveAttribute("data-status", "connecting");
+    expect(screen.getByPlaceholderText("输入访问口令")).toBe(input);
+    expect(input).toBeDisabled();
+    await act(async () => reply({ kind: "error", code: "auth_failed" }));
+    expect(input).toBeEnabled();
+  });
+  it("silently cancels a probe and ignores its late response", async () => {
+    let reply!: (value: RemoteDesktopResult) => void;
+    request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        }),
+    );
+    page(true);
+    fireEvent.click(within(slot("probing")).getByText("取消"));
+    await act(async () =>
+      reply({
+        kind: "probe",
+        platform: "win32",
+        authMethods: ["access_password"],
+        username: "PC",
+        state: "ready",
+      }),
+    );
+    expect(slot("auth")).toBeNull();
+    expect(slot("row")).toBeNull();
+    expect(toast.info).not.toHaveBeenCalled();
+  });
   function windows(ready = true) {
     request.mockImplementation(async (action) => {
       if (action.kind === "probe")
@@ -335,6 +406,7 @@ describe("remote desktop page", () => {
       flags.mobile = mobile;
       page(true);
       await waitForPicture();
+      act(() => reconnecting());
       const overlay = within(slot("reconnecting-overlay"));
       expect(overlay.getByRole("status").textContent).toBe("正在连接远程桌面");
       expect(overlay.getAllByRole("button").map((button) => button.textContent)).toEqual(["取消"]);
@@ -349,24 +421,39 @@ describe("remote desktop page", () => {
   );
 
   it.each([false, true])(
-    "shows the retry count and keeps the last canvas during reconnect (mobile=%s)",
+    "debounces the entire recovery without restarting the handshake (mobile=%s)",
     async (mobile) => {
       flags.mobile = mobile;
       await login();
       const canvas = slot("canvas");
+      vi.useFakeTimers();
       act(() => reconnecting());
+      act(() => vi.advanceTimersByTime(200));
       act(() => reconnecting());
+      act(() => vi.advanceTimersByTime(99));
+      expect(slot("reconnecting-overlay")).toBeNull();
+      act(() => vi.advanceTimersByTime(1));
       const overlay = within(slot("reconnecting-overlay"));
-      expect(overlay.getByText("正在重新连接")).toBeTruthy();
-      expect(overlay.getByText("第 2 次尝试")).toBeTruthy();
-      expect(overlay.getByRole("button", { name: "断开" })).toBeTruthy();
-      fireEvent.click(overlay.getByRole("button", { name: "立即重试" }));
-      expect(stop).toHaveBeenCalledOnce();
+      expect(overlay.getByRole("status")).toHaveTextContent("正在恢复画面…");
+      expect(overlay.getAllByRole("button").map((b) => b.textContent)).toEqual(["断开"]);
+      expect(stop).not.toHaveBeenCalled();
       act(() => paint("relay"));
       expect(slot("canvas")).toBe(canvas);
       expect(slot("reconnecting-overlay")).toBeNull();
     },
   );
+
+  it("only offers retry for an exhausted stream with a valid lease", async () => {
+    await login();
+    act(() => failed("transport"));
+    expect(slot("error-overlay")).toHaveTextContent("连接已中断");
+    fireEvent.click(slot("error-retry"));
+    expect(slot("error-overlay")).toBeNull();
+    expect(slot("page")).toHaveAttribute("data-status", "reconnecting");
+    act(() => failed("expired"));
+    expect(slot("error-overlay")).toBeNull();
+    expect(slot("auth")).toBeTruthy();
+  });
 
   it.each([false, true])("offers four qualities after login (mobile=%s)", async (mobile) => {
     flags.resumable = true;
@@ -777,6 +864,8 @@ describe("remote desktop page", () => {
       });
       const session = () => useRemoteDesktopStore.getState().byProxyId.mac!;
       expect(session().activeDisplayId).toBe("42");
+      act(() => paint());
+      emit({ kind: "displays", displayGeneration: 1, displays: panels, activeDisplayId: "42" });
       const canvas = slot("canvas");
       emit({ kind: "display", locked: false, displayGeneration: 2, unicodeInput: "ready" });
       expect(canvas.style.visibility).toBe("hidden");
@@ -804,6 +893,8 @@ describe("remote desktop page", () => {
         height: 720,
       });
       expect(session().activeDisplayId).toBe(displayId);
+      expect(session().switchingDisplay).toBe(true);
+      expect(await screen.findByText("正在切换显示器")).toBeInTheDocument();
       expect(session().sourceResolution?.width).not.toBe(1920);
       act(() => paint());
       if (!flags.mobile) {
@@ -813,6 +904,7 @@ describe("remote desktop page", () => {
       }
       emit({ kind: "display", locked: false, displayGeneration: 3, unicodeInput: "ready" });
       emit({ kind: "displays", displayGeneration: 3, displays: [], activeDisplayId: "all" });
+      expect(session().switchingDisplay).toBe(false);
       act(() => paint());
       expect(slot("display-select")).toBeNull();
       if (flags.mobile) {

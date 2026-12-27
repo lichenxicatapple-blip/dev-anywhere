@@ -96,13 +96,20 @@ export class RelayHistoryHandlers {
 
     const approvals = this.deps.permissionBroker.listSession(sid).map((approval) => ({
       requestId: approval.requestId,
+      ...(approval.toolCallId ? { toolCallId: approval.toolCallId } : {}),
       toolName: approval.toolName,
       input: approval.input,
       ...(approval.options ? { options: approval.options } : {}),
       ...(approval.cursorPrompt ? { cursorPrompt: approval.cursorPrompt } : {}),
     }));
+    const recentDecisions = this.deps.permissionBroker.recentDecisions(sid);
     this.deps.relaySend(
-      serializeControl({ type: "pending_approvals_push", sessionId: sid, approvals }),
+      serializeControl({
+        type: "pending_approvals_push",
+        sessionId: sid,
+        approvals,
+        ...(recentDecisions.length ? { recentDecisions: [...recentDecisions] } : {}),
+      }),
     );
     serviceLogger.info({ sessionId: sid, count: approvals.length }, "Pending approvals pushed");
   }

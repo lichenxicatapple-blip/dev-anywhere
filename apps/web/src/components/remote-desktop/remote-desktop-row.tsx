@@ -18,6 +18,12 @@ import {
   type RemoteDesktopStatus,
 } from "@/stores/remote-desktop-store";
 
+const connecting = {
+  dot: "bg-[var(--color-status-working)] animate-pulse",
+  text: "text-[var(--color-status-working)]",
+  label: "连接中",
+};
+
 const STATUS_STYLE: Record<
   Exclude<RemoteDesktopStatus, "idle">,
   { dot: string; text: string; label: string }
@@ -32,11 +38,8 @@ const STATUS_STYLE: Record<
     text: "text-[var(--color-status-warning)]",
     label: "等待验证",
   },
-  connecting: {
-    dot: "bg-[var(--color-status-working)] animate-pulse",
-    text: "text-[var(--color-status-working)]",
-    label: "连接中",
-  },
+  probing: connecting,
+  connecting,
   streaming: {
     dot: "bg-[var(--color-status-success)]",
     text: "text-[var(--color-status-success)]",
@@ -73,7 +76,7 @@ export function RemoteDesktopSection() {
   if (!selectedProxyId || !session) return null;
 
   const statusKey =
-    session.status === "reconnecting" && !session.reconnectAttempt
+    session.status === "reconnecting" && !session.hasRenderedFrame
       ? "connecting"
       : (session.status as Exclude<RemoteDesktopStatus, "idle">);
   const style = STATUS_STYLE[statusKey];
@@ -88,7 +91,7 @@ export function RemoteDesktopSection() {
     if (!selectedProxyId) return;
     if (client) client.disconnect();
     else disconnect(selectedProxyId);
-    toast.info("已断开远程桌面连接", { duration: 1800 });
+    if (session?.hasRenderedFrame) toast.info("已断开远程桌面连接", { duration: 1800 });
     if (selected) {
       navigate("/sessions");
     }

@@ -32,7 +32,7 @@ export interface ControlMessageHandlers {
   setProviderCommands(sessionId: string, commands: CommandEntry[]): void;
   setSessionControls(sessionId: string, controls: SessionControlsState): void;
   pushFileTree(sessionId: string, workDir: string): Promise<void>;
-  reinitializeOnReconnect(): Promise<void>;
+  reinitializeOnReconnect(sync?: () => void): Promise<void>;
   cleanup(sessionId: string): void;
 }
 
@@ -403,16 +403,18 @@ export function createControlMessageHandlers(
     },
 
     // relay 重连时同步 session 列表并重新推送控制数据
-    async reinitializeOnReconnect(): Promise<void> {
+    async reinitializeOnReconnect(sync?: () => void): Promise<void> {
       const activeSessions = sessionManager.listSessions().filter((s) => s.state !== "terminated");
 
       // 先同步 session 列表，relay 据此建立 proxy-session 关联
-      send(
-        serializeControl({
-          type: "session_sync",
-          sessions: activeSessions.map(toSessionSyncEntry),
-        }),
-      );
+      if (sync) sync();
+      else
+        send(
+          serializeControl({
+            type: "session_sync",
+            sessions: activeSessions.map(toSessionSyncEntry),
+          }),
+        );
       serviceLogger.info({ count: activeSessions.length }, "Session list synced to relay");
 
       for (const session of activeSessions) {

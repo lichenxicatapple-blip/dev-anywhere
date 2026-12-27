@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRemoteDesktopClient } from "@/components/remote-desktop/remote-desktop-binding";
 import { useNavigate } from "react-router";
-import { Info, Monitor, X } from "lucide-react";
+import { Info, Loader2, Monitor, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { SidebarToggle } from "@/components/shell/sidebar-toggle";
 import { toast } from "@/components/toast";
@@ -107,7 +107,11 @@ export function RemoteDesktopPage() {
   }, []);
 
   useEffect(() => {
-    if (session?.status === "auth" || session?.status === "setup_required") {
+    if (
+      session?.status === "probing" ||
+      session?.status === "auth" ||
+      session?.status === "setup_required"
+    ) {
       if (fullscreen) exitFullscreen();
       setMobileMoreOpen(false);
     }
@@ -143,16 +147,57 @@ export function RemoteDesktopPage() {
     );
   }
 
-  if (!session) {
-    return null;
-  }
-
   function handleDisconnect() {
     exitFullscreen();
     client?.disconnect();
-    toast.info("已断开远程桌面连接", { duration: 1800 });
+    if (session?.hasRenderedFrame) toast.info("已断开远程桌面连接", { duration: 1800 });
     navigate("/sessions");
   }
+
+  // A replacement binding renders once before its enter effect resets the shared store.
+  if (
+    !session ||
+    (!client.entered && session.status !== "paused") ||
+    session.status === "probing" ||
+    ((session.status === "auth" || session.status === "connecting") && !session.platform)
+  ) {
+    return (
+      <div
+        className="relative flex h-full items-center justify-center p-6"
+        data-slot="remote-desktop-page"
+        data-status="probing"
+      >
+        <SidebarToggle placement="corner" />
+        <div
+          data-slot="remote-desktop-probing"
+          className="flex w-full max-w-[380px] items-center gap-3 rounded-xl border border-border bg-card p-6"
+        >
+          <Loader2
+            className="size-5 shrink-0 animate-spin text-muted-foreground"
+            aria-hidden="true"
+          />
+          <div role="status" className="min-w-0 flex-1 space-y-0.5">
+            <h1 className="truncate text-base font-semibold leading-snug tracking-tight">
+              连接到 {proxyName}
+            </h1>
+            <p className="text-xs leading-5 text-muted-foreground">正在连接…</p>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              client.disconnect();
+              navigate("/sessions");
+            }}
+          >
+            取消
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   function handleQualityChange(quality: RemoteDesktopQuality) {
     void client?.quality(quality);
   }
@@ -234,7 +279,7 @@ export function RemoteDesktopPage() {
         />
       ) : null}
 
-      {session.status === "auth" || session.status === "connecting" ? (
+      {session.platform && (session.status === "auth" || session.status === "connecting") ? (
         <RemoteDesktopAuthCard
           key={selectedProxyId}
           platform={session.platform}

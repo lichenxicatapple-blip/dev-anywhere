@@ -7,6 +7,9 @@ import { serializeControl } from "@dev-anywhere/shared";
 import { flushLogger } from "@dev-anywhere/shared/logger";
 import { serviceLogger } from "./common/logger.js";
 import { startMacKeepAwake } from "./common/macos-keep-awake.js";
+import { Subagents } from "./serve/subagents.js";
+import { subagentPath } from "./serve/subagent-journal.js";
+import { terminateSessionByOwnership } from "./serve/session-termination.js";
 import { SessionManager } from "./serve/session-manager.js";
 import { RelayConnection } from "./serve/relay-connection.js";
 import {
@@ -152,6 +155,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
 
   const permissionBroker = new PermissionBroker((sessionId) => {
     const waiting = permissionBroker.listSession(sessionId).length > 0;
+    sessionManager.subagents?.changed(sessionId);
     if (!waiting) ptyDelegations.onApprovalChange(sessionId);
     const socket = terminalSockets.get(sessionId);
     if (socket?.writable) {
@@ -196,6 +200,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     allowSessionRuntimeHandover,
     onPtyApprovalReleased: (id) => ptyDelegations.onApprovalChange(id),
     onSessionRemoved: (id, context) => {
+      permissionBroker.forgetDecisions(id);
       if (!context?.preserveProviderHooks) {
         unregisterHookSession(id);
       }
@@ -396,19 +401,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     previewRuntime.register(connectionId);
   });
 
-  relayConnection.connect();
-  serviceLogger.info(
-    {
-      relayName: proxyConfig.relayName,
-      profile: PROFILE_NAME,
-      relayUrl,
-      proxyName,
-      tokenSet: !!relayToken,
-      relayUrlSource: proxyConfig.sources.relayUrl,
-    },
-    "Connecting to relay server",
-  );
-
   const relayRouter = new RelayRouter({
     sessionManager,
     workerRegistry,
@@ -437,6 +429,34 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     previewRuntime,
   });
 
+  try {
+    const proxyId = relayConnection.getProxyId();
+    relayRouter.subagents = new Subagents({
+      proxyId,
+      name: proxyName || proxyId,
+      key: delegationKey,
+      sessions: sessionManager,
+      relay: relayConnection,
+      path: subagentPath(SESSIONS_PATH, proxyId, relayUrl),
+      creator: relayRouter.sessionCreateHandler,
+      getProviderEnv,
+      ptyConnected: (id) => terminalSockets.get(id)?.writable === true,
+      canSend: (id) => workerRegistry.canSend(id),
+      terminate: (id) =>
+        terminateSessionByOwnership({ sessionManager, workerRegistry, terminalSockets }, id)
+          .success,
+      pendingSince: (id) => {
+        const approvals = permissionBroker.listSession(id);
+        return approvals.length ? Math.min(...approvals.map((a) => a.createdAt)) : undefined;
+      },
+      publishRoutes: () => broadcastSessionSync(relayConnection, sessionManager),
+      broadcast: () => broadcastSessionList(relayConnection, sessionManager),
+    });
+  } catch {
+    relayConnection.subagentsEnabled = false;
+    serviceLogger.error("Cannot load subagent journal. Child creation disabled.");
+  }
+
   relayConnection.on("message", (msg: Record<string, unknown>) => relayRouter.handle(msg));
   relayConnection.on("connected", () => {
     relayFileChannel.request();
@@ -444,20 +464,23 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     // 或 schema 校验错误会变 unhandledRejection，Node 默认终止整个 serve 进程。
     // 失败影响面: agent-cli-status / proxy_register_response 后的状态推送丢失, client 在
     // reconnect 后看到陈旧状态。属于服务降级而非健康降级, 用 error 级别让 ops 能接到告警。
-    void controlHandlers.reinitializeOnReconnect().catch((err: unknown) => {
-      serviceLogger.error(
-        {
-          error: err instanceof Error ? err.message : String(err),
-          stack: err instanceof Error ? err.stack : undefined,
-        },
-        "reinitializeOnReconnect failed: client may see stale state until next manual sync",
-      );
-    });
+    void controlHandlers
+      .reinitializeOnReconnect(() => broadcastSessionSync(relayConnection, sessionManager))
+      .catch((err: unknown) => {
+        serviceLogger.error(
+          {
+            error: err instanceof Error ? err.message : String(err),
+            stack: err instanceof Error ? err.stack : undefined,
+          },
+          "reinitializeOnReconnect failed: client may see stale state until next manual sync",
+        );
+      });
     broadcastBridgeStatus(true);
   });
   relayConnection.on("disconnected", () => {
     desktop?.disconnect();
     agentDelegation.disconnect();
+    relayRouter.subagents?.disconnect();
     previewRuntime.disconnectRelay();
     directFileTransfers.closeAll();
     relayFileChannel.close();
@@ -473,6 +496,21 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   }
 
   await workerRegistry.reconnectAll();
+  relayRouter.subagents?.restore();
+
+  // Publish this connection's first route snapshot only after worker handover.
+  relayConnection.connect();
+  serviceLogger.info(
+    {
+      relayName: proxyConfig.relayName,
+      profile: PROFILE_NAME,
+      relayUrl,
+      proxyName,
+      tokenSet: !!relayToken,
+      relayUrlSource: proxyConfig.sources.relayUrl,
+    },
+    "Connecting to relay server",
+  );
 
   const terminalAdmission = createTerminalIpcAdmissionController({
     terminalProtocolVersion: TERMINAL_IPC_PROTOCOL_VERSION,
@@ -571,6 +609,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   control = await startServiceControl({
     socketPath: SERVICE_CONTROL_PATH,
     onStop: stop,
+    subagent: relayRouter.subagents ? (input) => relayRouter.subagents!.execute(input) : undefined,
     delegate: (input, context) => agentDelegation.send(input, context),
     getStatus: () => ({
       pid: process.pid,

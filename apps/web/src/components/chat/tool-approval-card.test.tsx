@@ -211,4 +211,87 @@ describe("ToolApprovalCard", () => {
       container.querySelectorAll('[data-slot="activity-diff-row"][data-kind="add"]'),
     ).toHaveLength(1);
   });
+
+  it("re-enables a submitted card on a fresh pending snapshot and preserves the original option id", () => {
+    markTransportReady();
+    const approval = makeApproval({
+      toolName: "custom-bin --help",
+      input: { kind: "execute" },
+      options: [{ kind: "reject_once", name: "No", optionId: "vendor:42" }],
+    });
+    const { rerender } = render(
+      <ToolApprovalCard
+        approval={approval}
+        sessionId="s1"
+        container="inline"
+        queuePosition={1}
+        queueSize={2}
+      />,
+    );
+    expect(screen.getByText("运行命令")).toBeInTheDocument();
+    expect(screen.getByText("custom-bin --help")).toBeInTheDocument();
+    expect(screen.getByText("1/2")).toBeInTheDocument();
+    const deny = screen.getByRole("button", { name: "No" });
+    fireEvent.click(deny);
+    expect(sendControl).toHaveBeenCalledWith({
+      type: "tool_deny",
+      sessionId: "s1",
+      payload: { toolId: "tool-1", optionId: "vendor:42" },
+    });
+    expect(deny).toBeDisabled();
+    rerender(<ToolApprovalCard approval={{ ...approval }} sessionId="s1" container="inline" />);
+    expect(screen.getByRole("button", { name: "No" })).toBeEnabled();
+  });
+
+  it("truncates multiline ACP command titles inside the card and reveals the full command on expand", () => {
+    const longCommand =
+      'python3 -c \'assert 333 * 444 == 147852, "mismatch"; print("Verified: 333 * 444 = 147852")\' && dev-anywhere delegate reply --message-id="YMD80Y" --mode=directive <<\'RESULT\'\n333 * 444 = 147852\nRESULT';
+
+    const { container, rerender } = render(
+      <ToolApprovalCard
+        approval={makeApproval({
+          toolName: longCommand,
+          input: {},
+          options: [
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+          ],
+        })}
+        sessionId="s1"
+        container="inline"
+      />,
+    );
+
+    const card = container.querySelector('[data-slot="tool-approval-card"]');
+    const nameEl = container.querySelector('[data-slot="tool-approval-name"]');
+    expect(card?.className).toContain("overflow-hidden");
+    expect(nameEl?.className).toContain("min-w-0");
+    expect(nameEl?.className).toContain("truncate");
+    expect(nameEl?.className).not.toContain("shrink-0");
+    expect(nameEl?.textContent).not.toContain("\n");
+    expect(nameEl?.textContent).toBe("运行命令");
+    const summary = container.querySelector('[data-slot="tool-approval-summary"]');
+    expect(summary?.textContent).toContain("python3 -c");
+    expect(summary?.className).toContain("truncate");
+    expect(summary?.textContent).not.toContain("\n");
+
+    fireEvent.click(screen.getByRole("button", { name: "展开详情" }));
+
+    const expandedPre = container.querySelector('[data-slot="tool-approval-json"]');
+    expect(expandedPre?.textContent).toBe(longCommand);
+
+    rerender(
+      <ToolApprovalCard
+        approval={makeApproval({
+          toolName: longCommand,
+          input: {},
+          status: "approved",
+        })}
+        sessionId="s1"
+        container="inline"
+      />,
+    );
+
+    expect(container.querySelector('[data-slot="tool-approval-card"]')).toBeNull();
+  });
 });

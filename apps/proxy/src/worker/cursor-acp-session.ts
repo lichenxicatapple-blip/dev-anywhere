@@ -1,3 +1,4 @@
+import { isTerminalToolStatus } from "../providers/acp-tool.js";
 import { SessionControlError } from "../common/session-control-error.js";
 import { AcpPromptQueue } from "../providers/acp-prompt-queue.js";
 import { InteractiveRequests, type ExtensionHandler } from "../providers/interactive-requests.js";
@@ -738,7 +739,7 @@ export class CursorAcpSession {
     if (!isRecord(params.update) || typeof params.update.toolCallId !== "string") return;
     const previous = this.toolCalls.get(params.update.toolCallId) ?? {};
     const next = { ...previous, ...params.update };
-    if (next.status === "completed" || next.status === "failed") {
+    if (isTerminalToolStatus(next.status)) {
       this.toolCalls.delete(params.update.toolCallId);
       return;
     }

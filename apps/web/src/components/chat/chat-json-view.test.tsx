@@ -15,7 +15,13 @@ const rows = vi.hoisted(() => ({
 vi.mock("@tanstack/react-virtual", () => ({ useVirtualizer: () => rows }));
 vi.mock("@/hooks/use-relay-setup", () => ({ relayClientRef: null }));
 vi.mock("./message-bubble", () => ({
-  MessageBubble: ({ message }: { message: { text: string } }) => <div>{message.text}</div>,
+  MessageBubble: ({
+    message,
+    waitingApproval,
+  }: {
+    message: { text: string };
+    waitingApproval: boolean;
+  }) => <div data-waiting={waitingApproval}>{message.text}</div>,
 }));
 
 const id = "voice-scroll";
@@ -124,6 +130,31 @@ describe("ChatJsonView output following", () => {
     resizes.clear();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+  it("derives waiting from every pending request for the same call, not from status alone", () => {
+    chat().upsertActivityMessage(id, {
+      id: "call",
+      source: "claude-native",
+      kind: "tool",
+      text: "运行命令",
+      status: "running",
+      durable: false,
+    });
+    for (const requestId of ["one", "two"])
+      chat().addApprovalRequest(id, {
+        requestId,
+        toolCallId: "call",
+        toolName: "Bash",
+        input: {},
+        status: "pending",
+      });
+    const { container } = render(<ChatJsonView sessionId={id} />);
+    const waiting = () => container.querySelector('[data-waiting="true"]');
+    expect(waiting()).not.toBeNull();
+    act(() => chat().updateApprovalStatus(id, "one", "approved"));
+    expect(waiting()).not.toBeNull();
+    act(() => chat().updateApprovalStatus(id, "two", "approved"));
+    expect(waiting()).toBeNull();
   });
   it("pins the last line as the question tray opens and grows, even if scroll precedes resize", () => {
     const { list, button, openTray, resizeTray, pinned } = mount();

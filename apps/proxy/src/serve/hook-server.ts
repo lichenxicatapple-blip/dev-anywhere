@@ -7,7 +7,8 @@ import {
   claudeQuestionDecision,
   parseClaudeAskQuestionInput,
 } from "../providers/label-questions.js";
-import type { CursorPrompt } from "@dev-anywhere/shared";
+import { isSafeDevAnywhereApproval } from "../common/safe-da-command.js";
+import { validToolCallId, type CursorPrompt } from "@dev-anywhere/shared";
 import { PermissionBroker } from "./permission-broker.js";
 import { asProvider, asRecord, toolNameFromPayload } from "./hook-payload-helpers.js";
 
@@ -26,6 +27,7 @@ export interface AuthenticatedHookEvent {
   provider: HookProviderId;
   event: string;
   requestId?: string;
+  toolCallId?: string;
   cursorPrompt?: CursorPrompt;
   payload: Record<string, unknown>;
 }
@@ -146,17 +148,14 @@ export class HookServer {
     }
 
     const payload = asRecord(parsed.payload);
-    const requestId =
-      typeof parsed.requestId === "string"
-        ? parsed.requestId
-        : typeof payload.tool_use_id === "string"
-          ? payload.tool_use_id
-          : undefined;
+    const toolCallId = validToolCallId(payload.tool_use_id);
+    const requestId = validToolCallId(parsed.requestId) ?? toolCallId;
     const event: AuthenticatedHookEvent = {
       sessionId: binding.sessionId,
       provider: binding.provider,
       event: parsed.event,
       ...(requestId !== undefined ? { requestId } : {}),
+      ...(toolCallId ? { toolCallId } : {}),
       payload,
     };
 
@@ -173,26 +172,31 @@ export class HookServer {
     event: AuthenticatedHookEvent,
     res: ServerResponse,
   ): Promise<void> {
-    const requestId =
-      event.requestId ??
-      (typeof event.payload.tool_use_id === "string" ? event.payload.tool_use_id : undefined) ??
-      this.nextFallbackRequestId(event.sessionId);
+    const requestId = event.requestId ?? this.nextFallbackRequestId(event.sessionId);
     const toolName = toolNameFromPayload(event.payload);
     const input = asRecord(event.payload.input ?? event.payload.tool_input);
 
     const cursorPrompt =
       event.provider === "claude"
-        ? parseClaudeAskQuestionInput(toolName, input, event.payload.tool_use_id)
+        ? parseClaudeAskQuestionInput(toolName, input, event.toolCallId)
         : undefined;
-    this.options.onEvent?.({ ...event, requestId, ...(cursorPrompt ? { cursorPrompt } : {}) });
-    const decision = await this.options.permissionBroker.request({
-      requestId,
-      sessionId: event.sessionId,
-      provider: event.provider,
-      toolName,
-      input,
-      ...(cursorPrompt ? { cursorPrompt } : {}),
-    });
+    if (!cursorPrompt && isSafeDevAnywhereApproval(toolName, input)) {
+      this.writeJson(res, 200, this.toProviderDecision(event.event, { behavior: "allow" }));
+      return;
+    }
+    const decision = await this.options.permissionBroker.request(
+      {
+        requestId,
+        sessionId: event.sessionId,
+        provider: event.provider,
+        toolName,
+        input,
+        ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
+        ...(cursorPrompt ? { cursorPrompt } : {}),
+      },
+      () =>
+        this.options.onEvent?.({ ...event, requestId, ...(cursorPrompt ? { cursorPrompt } : {}) }),
+    );
     const response = cursorPrompt
       ? claudeQuestionDecision(
           input,

@@ -2,10 +2,7 @@ import "@testing-library/jest-dom/vitest";
 
 function createStorageMock(): Storage {
   const values = new Map<string, string>();
-  return {
-    get length() {
-      return values.size;
-    },
+  const proto: Omit<Storage, "length"> = {
     clear() {
       values.clear();
     },
@@ -22,6 +19,10 @@ function createStorageMock(): Storage {
       values.set(key, String(value));
     },
   };
+  return Object.defineProperty(Object.create(proto) as Storage, "length", {
+    enumerable: true,
+    get: () => values.size,
+  });
 }
 
 function hasUsableStorage(storage: unknown): storage is Storage {

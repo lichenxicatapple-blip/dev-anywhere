@@ -503,9 +503,14 @@ describe("desktop tool initialization", () => {
         refineBitrate: 14_400_000,
       });
       const enabled = capture.clipboardSync!(1);
-      const commands = proc.stdin
-        .read()
-        .toString()
+      const drainStdin = () => {
+        let out = "";
+        for (let chunk = proc.stdin.read(); chunk !== null; chunk = proc.stdin.read()) {
+          out += chunk.toString();
+        }
+        return out;
+      };
+      const commands = drainStdin()
         .trim()
         .split("\n")
         .map((s: string) => JSON.parse(s));

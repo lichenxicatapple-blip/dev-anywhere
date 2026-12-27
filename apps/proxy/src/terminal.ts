@@ -12,6 +12,7 @@ import {
   waitForMessage,
 } from "./terminal/serve-bootstrap.js";
 import { createIdleChecker, type IdleChecker } from "./common/pty-idle-checker.js";
+import { terminalPermission } from "./common/subagent-permissions.js";
 import { ReconnectSupervisor } from "./common/reconnect-supervisor.js";
 import {
   requestTerminalAdmission,
@@ -170,7 +171,12 @@ class TerminalSession {
     this.startPtyManager(initialSize);
 
     this.socket.write(
-      serializeIpc({ type: "pty_register", sessionId: this.sessionId!, pid: process.pid }),
+      serializeIpc({
+        type: "pty_register",
+        permissionSummary: terminalPermission(this.provider.id, this.providerArgs),
+        sessionId: this.sessionId!,
+        pid: process.pid,
+      }),
     );
     this.registeredSocket = this.socket;
     this.flushCwd();
@@ -587,7 +593,12 @@ class TerminalSession {
             if (resp.success) {
               this.sessionId = resp.sessionId;
               this.socket.write(
-                serializeIpc({ type: "pty_register", sessionId: this.sessionId, pid: process.pid }),
+                serializeIpc({
+                  type: "pty_register",
+                  permissionSummary: terminalPermission(this.provider.id, this.providerArgs),
+                  sessionId: this.sessionId,
+                  pid: process.pid,
+                }),
               );
               this.registeredSocket = this.socket;
               this.flushCwd();

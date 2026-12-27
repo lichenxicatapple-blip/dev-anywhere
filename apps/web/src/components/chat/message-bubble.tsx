@@ -1,4 +1,4 @@
-import { ChevronDown, Clock3 } from "lucide-react";
+import { Ban, ChevronDown, CircleAlert, Clock3 } from "lucide-react";
 import { memo, useState } from "react";
 import type { ReactNode } from "react";
 import type { ChatMessage } from "@/stores/chat-store";
@@ -11,6 +11,7 @@ interface MessageBubbleProps {
   message: ChatMessage;
   contentFontSize?: number;
   turnControl?: ReactNode;
+  waitingApproval?: boolean;
   findState?: "match" | "active";
 }
 
@@ -18,6 +19,7 @@ export const MessageBubble = memo(function MessageBubble({
   message,
   contentFontSize,
   turnControl,
+  waitingApproval,
   findState,
 }: MessageBubbleProps) {
   const role = message.role;
@@ -56,13 +58,21 @@ export const MessageBubble = memo(function MessageBubble({
   }
 
   if (role === "activity") {
-    const status = message.activity?.status ?? (message.isPartial ? "running" : "done");
+    const status = waitingApproval
+      ? "waiting_approval"
+      : message.activity?.denied
+        ? "denied"
+        : (message.activity?.status ?? (message.isPartial ? "running" : "done"));
     const isActive = status === "running";
     const activityClass =
-      status === "error"
-        ? "border-[var(--color-status-warning)]/40 bg-[var(--color-status-warning)]/10 text-[var(--color-status-warning)]"
-        : "border-border bg-muted/60 text-muted-foreground";
+      status === "denied"
+        ? "border-destructive/30 bg-destructive/[0.08] text-foreground"
+        : status === "waiting_approval"
+          ? "border-[var(--color-status-warning)]/50 bg-muted/60 text-foreground"
+          : "border-border bg-muted/60 text-muted-foreground";
     const activityDetails = message.activity?.details?.filter((item) => item.content.length) ?? [];
+    if (status === "error" && message.activity?.output)
+      activityDetails.unshift({ title: "错误输出", content: message.activity.output });
     const detailsId = `${message.id}-activity-details`;
     return (
       <article data-slot="message-bubble" data-role="activity" className="dev-chat-rail-inset py-1">
@@ -76,7 +86,13 @@ export const MessageBubble = memo(function MessageBubble({
           <div
             data-slot="activity-bubble"
             data-status={status}
-            data-tone={status === "error" ? "warning" : "neutral"}
+            data-tone={
+              status === "waiting_approval"
+                ? "warning"
+                : status === "denied"
+                  ? "destructive"
+                  : "neutral"
+            }
             className={`w-fit max-w-[88%] min-w-0 rounded-md border px-3 py-1.5 text-xs ${activityClass}`}
             aria-live={isActive ? "polite" : undefined}
             style={contentStyle}
@@ -88,13 +104,27 @@ export const MessageBubble = memo(function MessageBubble({
                 className="relative flex size-3 shrink-0 items-center justify-center text-current"
                 aria-hidden="true"
               >
-                {isActive ? (
-                  <span className="absolute size-2 rounded-full bg-current opacity-40 animate-ping" />
-                ) : null}
-                <span
-                  data-slot="activity-dot"
-                  className={`size-1.5 rounded-full bg-current ${isActive ? "opacity-80" : "opacity-60"}`}
-                />
+                {status === "denied" ? (
+                  <Ban className="size-3 text-destructive" />
+                ) : status === "error" ? (
+                  <CircleAlert className="size-3 text-destructive" />
+                ) : (
+                  <span
+                    data-slot="activity-dot"
+                    className={`size-1.5 rounded-full ${isActive ? "bg-[var(--color-status-working)] motion-safe:animate-pulse" : status === "waiting_approval" ? "bg-[var(--color-status-warning)]" : "bg-current opacity-50"}`}
+                  />
+                )}
+              </span>
+              <span className="sr-only">
+                {
+                  {
+                    running: "执行中",
+                    waiting_approval: "待审批",
+                    done: "已完成",
+                    error: "工具执行失败",
+                    denied: "用户拒绝了操作",
+                  }[status]
+                }
               </span>
               <span
                 data-slot="activity-text"

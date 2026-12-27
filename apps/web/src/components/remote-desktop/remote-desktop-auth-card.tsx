@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils";
 import type { RemoteDesktopAuthMethod, RemoteDesktopPlatform } from "@dev-anywhere/shared";
 
 interface RemoteDesktopAuthCardProps {
-  platform: RemoteDesktopPlatform | null;
+  platform: RemoteDesktopPlatform;
   authMethods: RemoteDesktopAuthMethod[];
   proxyName: string;
   username: string;
@@ -88,9 +88,7 @@ export function RemoteDesktopAuthCard({
                   ? "输入在开发机上设置的独立访问口令"
                   : windows
                     ? "请输入 Windows 账户密码，PIN 不可用于验证"
-                    : platform
-                      ? "输入开发机 macOS 账户密码"
-                      : "正在检测开发机"}
+                    : "输入开发机 macOS 账户密码"}
               </p>
             </div>
           </div>

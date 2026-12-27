@@ -1,3 +1,4 @@
+import { lastTurnMessage } from "@/stores/activity-decisions";
 import type { ChatMessage } from "@/stores/chat-store";
 
 interface TurnControlTarget {
@@ -6,7 +7,8 @@ interface TurnControlTarget {
 }
 
 function isRunningActivity(message: ChatMessage): boolean {
-  if (message.role !== "activity") return false;
+  if (message.role !== "activity" || message.activity?.denied || message.activity?.decisionKind)
+    return false;
   const status = message.activity?.status ?? (message.isPartial ? "running" : "done");
   return status === "running";
 }
@@ -31,7 +33,7 @@ export function getTurnControlTarget({
     }
   }
 
-  const lastMessage = messages[messages.length - 1];
+  const lastMessage = lastTurnMessage(messages);
   if (lastMessage?.role === "assistant" && lastMessage.isPartial) {
     return { messageId: lastMessage.id, showThinking: false };
   }

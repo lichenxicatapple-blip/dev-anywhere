@@ -114,6 +114,7 @@ requireFile("dist/terminal-worker.js");
 requireFile("dist/preview-worker.js");
 requireFile("dist/update-runner.js");
 requireFile("dist/skills/da-delegate/SKILL.md");
+requireFile("dist/skills/da-subagent/SKILL.md");
 requireFile("scripts/install-delegation-skill.cjs");
 requireFile("scripts/postinstall.cjs");
 requireFile("assets/fonts/sarasa-fixed-sc/result.css");

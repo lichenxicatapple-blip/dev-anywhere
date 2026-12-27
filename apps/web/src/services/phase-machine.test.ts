@@ -11,7 +11,7 @@ import { useAppStore } from "@/stores/app-store";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { getSessionListScrollTop, setSessionListScrollTop } from "@/stores/session-list-view-state";
 import { useFileStore } from "@/stores/file-store";
-import { useChatStore } from "@/stores/chat-store";
+import { EMPTY_SLICE, useChatStore } from "@/stores/chat-store";
 import { useCommandStore } from "@/stores/command-store";
 import { router } from "@/lib/router";
 import { getPendingProxyRemovals, markPendingProxyRemoval } from "@/services/proxy-removal-state";
@@ -900,22 +900,8 @@ describe("phase-machine explicit proxy removal", () => {
     useChatStore.setState({
       bySessionId: {
         s1: {
-          messages: [],
-          readingScrollTop: null,
-          followLatestRequest: 0,
-          turnCompletionVersion: 0,
-          historyInitialized: false,
-          historyHasMore: false,
-          historyNextBefore: null,
-          historyLoading: false,
-          workingToolName: "",
-          thinkingRevision: 0,
-          pendingApprovals: [],
-          cursorTodos: [],
-          quotedMessage: null,
+          ...EMPTY_SLICE,
           inputDraft: "draft",
-          draftAttachments: [],
-          pendingAttachmentUploads: 0,
         },
       },
     });

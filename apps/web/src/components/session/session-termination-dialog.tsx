@@ -1,4 +1,4 @@
-import type { SessionInfo } from "@dev-anywhere/shared";
+import type { RemoteSubagent, SessionInfo } from "@dev-anywhere/shared";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -9,11 +9,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
-interface SessionTerminationDialogProps {
+interface SessionTerminationDialogProps<T extends SessionInfo | RemoteSubagent> {
   open: boolean;
-  session: SessionInfo | null;
+  session: T | null;
   onOpenChange: (open: boolean) => void;
-  onConfirm: (session: SessionInfo) => void;
+  onConfirm: (session: T) => void;
 }
 
 function isLocalTerminalPty(session: SessionInfo | null): boolean {
@@ -61,13 +61,13 @@ export function sessionTerminationCopy(session: SessionInfo | null): {
   };
 }
 
-export function SessionTerminationDialog({
+export function SessionTerminationDialog<T extends SessionInfo | RemoteSubagent>({
   open,
   session,
   onOpenChange,
   onConfirm,
-}: SessionTerminationDialogProps) {
-  const copy = sessionTerminationCopy(session);
+}: SessionTerminationDialogProps<T>) {
+  const copy = sessionTerminationCopy(session && "relationId" in session ? null : session);
 
   function handleConfirm() {
     if (!session) return;

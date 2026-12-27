@@ -10,7 +10,7 @@ import { readDelegationEnvironment } from "./common/delegation-identity.js";
 import { SERVICE_CONTROL_PATH } from "./common/paths.js";
 import { requestDelegation, type DelegationInput } from "./common/service-control.js";
 
-type Options = { file: string[]; mode: DelegationMode; profile?: string };
+type Options = { file: string[]; message?: string; mode: DelegationMode; profile?: string };
 
 export function createDelegateCommand() {
   const delegate = new Command("delegate").description(
@@ -25,6 +25,7 @@ export function createDelegateCommand() {
         (path: string, files: string[]) => [...files, path],
         [],
       )
+      .option("-m, --message <text>", "Message text (alternative to stdin)")
       .addOption(
         new Option("--mode <mode>", "Communication mode")
           .choices(DelegationModeSchema.options)
@@ -70,14 +71,15 @@ async function runDelegate(
       if (!raw) throw new Error("请提供附件路径");
       return delegationAttachmentPath(resolve(process.cwd(), raw));
     });
-    let body = "";
-    if (!process.stdin.isTTY) {
+    let body = options.message ?? "";
+    if (options.message === undefined && !process.stdin.isTTY) {
       process.stdin.setEncoding("utf8");
       for await (const chunk of process.stdin) {
         body += chunk;
         if (body.length > 32 * 1024) throw new Error("消息正文超过 32,768 个字符");
       }
     }
+    if (body.length > 32 * 1024) throw new Error("消息正文超过 32,768 个字符");
     const text = DelegationTextSchema.safeParse(body);
     if (!text.success || (!text.data && !files.length))
       throw new Error("请通过标准输入传入有效的纯文本消息正文，或用 --file 指定附件");
@@ -102,7 +104,14 @@ async function runDelegate(
     console.log(JSON.stringify({ deliveries }));
     if (deliveries.some(({ status }) => status !== "delivered")) process.exitCode = 1;
   } catch (error) {
-    console.error(error instanceof Error ? error.message : "协作消息发送失败");
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EPERM" || code === "EACCES") {
+      console.error(
+        "无法连接本机 DEV Anywhere 服务 Socket（当前命令可能处于终端沙箱内，请在沙箱外执行）",
+      );
+    } else {
+      console.error(error instanceof Error ? error.message : "协作消息发送失败");
+    }
     process.exitCode = 1;
   }
 }

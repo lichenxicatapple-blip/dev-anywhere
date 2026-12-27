@@ -1945,6 +1945,7 @@ describe("RelayRouter input routing", () => {
       expect.any(String),
       "proxy-hosted",
       true,
+      { spawnCeiling: "default" },
     );
     const msg = RelayControlSchema.parse(JSON.parse(relaySend.mock.calls[0][0]));
     expect(msg).toMatchObject({

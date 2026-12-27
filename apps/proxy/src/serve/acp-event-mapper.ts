@@ -1,3 +1,11 @@
+import {
+  isTerminalToolStatus,
+  mergeToolState,
+  toolName,
+  toolParameters,
+  toolResult,
+  type AcpToolState,
+} from "../providers/acp-tool.js";
 import { acpPromptResult } from "./acp-prompt-result.js";
 import { acpCommands } from "../providers/acp-session-controls.js";
 import {
@@ -19,18 +27,6 @@ type MappedAcpEvent =
       providerCommands?: CommandEntry[];
     }
   | { kind: "unknown_update"; updateType: string };
-
-interface AcpToolState {
-  toolCallId: string;
-  name?: string;
-  title?: string;
-  kind?: string;
-  status?: string;
-  content?: unknown[];
-  locations?: unknown[];
-  rawInput?: unknown;
-  rawOutput?: unknown;
-}
 
 const KNOWN_IGNORED_UPDATES = new Set([
   "config_option_update",
@@ -63,92 +59,6 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
 function contentText(content: unknown): string {
   if (!isRecord(content) || content.type !== "text") return "";
   return typeof content.text === "string" ? content.text : "";
-}
-
-function toolName(tool: AcpToolState, fallback: string): string {
-  if (tool.name) return tool.name;
-  switch (tool.kind) {
-    case "read":
-      return "Read";
-    case "edit":
-      return "Edit";
-    case "delete":
-      return "Delete";
-    case "move":
-      return "Move";
-    case "search":
-      return "Search";
-    case "execute":
-      return "Bash";
-    case "think":
-      return "Think";
-    case "fetch":
-      return "Fetch";
-    case "switch_mode":
-      return "SwitchMode";
-    default:
-      return tool.title || fallback;
-  }
-}
-
-function toolParameters(tool: AcpToolState): Record<string, unknown> {
-  const parameters: Record<string, unknown> = isRecord(tool.rawInput)
-    ? { ...tool.rawInput }
-    : tool.rawInput === undefined
-      ? {}
-      : { input: tool.rawInput };
-  if (tool.title && !hasOwn(parameters, "title")) parameters.title = tool.title;
-  if (tool.kind && !hasOwn(parameters, "kind")) parameters.kind = tool.kind;
-  if (tool.locations?.length && !hasOwn(parameters, "locations")) {
-    parameters.locations = tool.locations;
-  }
-  return parameters;
-}
-
-function toolResult(tool: AcpToolState): unknown {
-  if (tool.rawOutput !== undefined) return tool.rawOutput;
-  if (tool.content !== undefined) return tool.content;
-  return tool.status ?? "completed";
-}
-
-function sameJsonValue(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  try {
-    return JSON.stringify(left) === JSON.stringify(right);
-  } catch {
-    return false;
-  }
-}
-
-function mergeToolState(
-  previous: AcpToolState | undefined,
-  update: Record<string, unknown>,
-): AcpToolState | null {
-  const toolCallId =
-    typeof update.toolCallId === "string" ? update.toolCallId : previous?.toolCallId;
-  if (!toolCallId) return null;
-  const next: AcpToolState = previous ? { ...previous } : { toolCallId };
-  const stringFields = ["name", "title", "kind", "status"] as const;
-  for (const field of stringFields) {
-    if (!hasOwn(update, field)) continue;
-    const value = update[field];
-    if (typeof value === "string" && value) next[field] = value;
-    else delete next[field];
-  }
-  const arrayFields = ["content", "locations"] as const;
-  for (const field of arrayFields) {
-    if (!hasOwn(update, field)) continue;
-    const value = update[field];
-    if (Array.isArray(value)) next[field] = value;
-    else delete next[field];
-  }
-  for (const field of ["rawInput", "rawOutput"] as const) {
-    if (!hasOwn(update, field)) continue;
-    const value = update[field];
-    if (value === null || value === undefined) delete next[field];
-    else next[field] = value;
-  }
-  return next;
 }
 
 function eventParams(event: Record<string, unknown>): Record<string, unknown> {
@@ -255,8 +165,8 @@ export class AcpEventMapper {
     sessionTools.set(toolCallId, tool);
 
     const mapped: MappedAcpEvent[] = [];
-    const hasPresentationUpdate = ["name", "title", "kind", "rawInput", "locations"].some((field) =>
-      hasOwn(update, field),
+    const hasPresentationUpdate = ["name", "title", "kind", "rawInput", "args", "locations"].some(
+      (field) => hasOwn(update, field),
     );
     if (isInitial || !previous || hasPresentationUpdate) {
       mapped.push({
@@ -275,16 +185,7 @@ export class AcpEventMapper {
       });
     }
 
-    const terminal = tool.status === "completed" || tool.status === "failed";
-    const previousTerminal = previous?.status === "completed" || previous?.status === "failed";
-    const terminalResultChanged =
-      previousTerminal &&
-      (hasOwn(update, "rawOutput") || hasOwn(update, "content")) &&
-      !sameJsonValue(toolResult(previous), toolResult(tool));
-    if (
-      terminal &&
-      (!previousTerminal || previous?.status !== tool.status || terminalResultChanged)
-    ) {
+    if (isTerminalToolStatus(tool.status)) {
       mapped.push({
         kind: "envelope",
         envelope: buildMessage(
@@ -294,7 +195,7 @@ export class AcpEventMapper {
           {
             toolId: tool.toolCallId,
             result: toolResult(tool),
-            isError: tool.status === "failed",
+            isError: tool.status !== "completed",
           },
           "proxy",
         ),

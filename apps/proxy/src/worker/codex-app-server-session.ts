@@ -1,3 +1,4 @@
+import { validToolCallId } from "@dev-anywhere/shared";
 import { SessionControlError } from "../common/session-control-error.js";
 import { codexUserInput } from "../providers/label-questions.js";
 import { InteractiveRequests, type ExtensionHandler } from "../providers/interactive-requests.js";
@@ -58,7 +59,9 @@ function normalizeApprovalInput(params: unknown): Record<string, unknown> {
   if (!isRecord(params)) return {};
   const input = { ...params };
   if (Array.isArray(input.command)) {
-    input.command = input.command.map((part) => String(part)).join(" ");
+    const argv = input.command.map((part) => String(part));
+    input.commandArgv = argv;
+    input.command = argv.join(" ");
   }
   return input;
 }
@@ -450,7 +453,13 @@ export class CodexAppServerSession {
     const input = normalizeApprovalInput(params);
     let decision: Awaited<ReturnType<ApprovalStrategy>>;
     try {
-      decision = await this.approvalStrategy(toolName, input, pending.signal);
+      // JSON-RPC request ids are not item ids. Legacy calls may carry callId instead.
+      const toolCallId =
+        validToolCallId(input.itemId) ??
+        (style === "legacy" ? validToolCallId(input.callId) : undefined);
+      decision = toolCallId
+        ? await this.approvalStrategy(toolName, input, pending.signal, toolCallId)
+        : await this.approvalStrategy(toolName, input, pending.signal);
     } catch (err) {
       decision = { behavior: "deny", message: err instanceof Error ? err.message : String(err) };
     }

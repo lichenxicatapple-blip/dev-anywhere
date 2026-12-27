@@ -138,8 +138,11 @@ describe("HookServer", () => {
     expect(events).toEqual([]);
   });
 
-  it("holds PermissionRequest until the broker resolves it", async () => {
-    const { registry, permissionBroker, url } = await createTestServer();
+  it("registers a PermissionRequest before notifying the UI and keeps both ids", async () => {
+    const seen = vi.fn();
+    const { registry, permissionBroker, url } = await createTestServer((event) =>
+      seen(permissionBroker.get(event.requestId!)?.toolCallId),
+    );
     const credentials = registry.registerSession("s1", "claude");
 
     const responsePromise = fetch(url, {
@@ -154,12 +157,13 @@ describe("HookServer", () => {
         marker: credentials.marker,
         event: "PermissionRequest",
         requestId: "req-1",
-        payload: { toolName: "Bash", input: { command: "pwd" } },
+        payload: { tool_use_id: "real-call", toolName: "Bash", input: { command: "pwd" } },
       }),
     });
 
     await waitForPendingPermission(permissionBroker, "s1");
     expect(permissionBroker.listSession("s1")).toHaveLength(1);
+    expect(seen).toHaveBeenCalledWith("real-call");
     expect(permissionBroker.resolve("req-1", { behavior: "allow" })).toBe(true);
 
     const response = await responsePromise;

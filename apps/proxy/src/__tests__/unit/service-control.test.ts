@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   requestDelegation,
+  requestSubagent,
   requestServiceControl,
   startServiceControl,
   type ServiceStatus,
@@ -70,6 +71,32 @@ afterEach(() => {
 });
 
 describe("service control", () => {
+  it("routes only authenticated structured subagent commands and filters IPC-only fields", async () => {
+    const path = socketPath();
+    const input = {
+      requestId: "q",
+      sessionId: "caller",
+      proof: "z".repeat(43),
+      action: { kind: "list", all: true },
+    } as const;
+    const subagent = vi.fn(async () => ({ requestId: "q", children: [], proof: input.proof }));
+    const server = await startServiceControl({
+      socketPath: path,
+      getStatus: () => status,
+      onStop: vi.fn(),
+      subagent,
+    });
+    cleanups.push(() => server.close());
+    expect(await requestSubagent(path, input)).toEqual({ requestId: "q", children: [] });
+    expect(subagent).toHaveBeenCalledWith(input);
+    const invalid = JSON.stringify({
+      version: 1,
+      action: "subagent",
+      input: { ...input, action: { ...input.action, force: true } },
+    });
+    expect(await rawRequest(path, invalid + "\n")).not.toContain(input.proof);
+    expect(subagent).toHaveBeenCalledOnce();
+  });
   it("reports a missing endpoint as absent", async () => {
     await expect(requestServiceControl(socketPath(), "status")).resolves.toBeNull();
   });

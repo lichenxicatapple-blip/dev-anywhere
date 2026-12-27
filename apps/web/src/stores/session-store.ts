@@ -8,6 +8,7 @@ import type {
   ActiveSessionLayoutChange,
   AgentStatusPayload,
   SessionInfo,
+  RemoteSubagent,
   SessionExitInfo,
   HistorySession,
   PtyStatePayload,
@@ -91,8 +92,16 @@ function revokeProxyPreferences(state: SessionStoreState, proxyId: string) {
   return { ptyAutoYesBySessionKey, ...forgetVoicePreferences(state, undefined, proxyId) };
 }
 
-type LayoutSnapshot = { layout?: ActiveSessionLayout; revision: number; bindingId?: string };
+type LayoutSnapshot = {
+  layout?: ActiveSessionLayout;
+  revision: number;
+  bindingId?: string;
+  remoteSubagents?: RemoteSubagent[];
+  subagentRevision?: number;
+};
 const emptyLayoutState = {
+  remoteSubagents: [] as RemoteSubagent[],
+  subagentRevision: -1,
   sessionLayout: undefined as ActiveSessionLayout | undefined,
   layoutRevision: 0,
   layoutBindingId: undefined as string | undefined,
@@ -178,8 +187,13 @@ export const useSessionStore = create<SessionStoreState>()(
       setSessions: (sessions, recentExits, snapshot) =>
         set((state) => {
           const activeSessionIds = new Set(sessions.map((session) => session.sessionId));
+          const reset = !state.sessionListLoaded || state.layoutBindingId !== snapshot?.bindingId;
           return {
             sessions,
+            ...((reset || (snapshot?.subagentRevision ?? -1) > state.subagentRevision) && {
+              remoteSubagents: snapshot?.remoteSubagents ?? [],
+              subagentRevision: snapshot?.subagentRevision ?? -1,
+            }),
             sessionLayout: snapshot?.layout,
             layoutRevision: snapshot?.revision ?? 0,
             layoutBindingId: snapshot?.bindingId,

@@ -21,7 +21,9 @@ function readTarget(row: HTMLElement): DropTarget | null {
 }
 
 function hitTest(root: HTMLElement, source: DragSource, x: number, y: number) {
-  const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-layout-row]");
+  const hit = document.elementFromPoint(x, y);
+  if (hit?.closest("[data-subagent]")) return null;
+  const row = hit?.closest<HTMLElement>("[data-layout-row]");
   if (!row || !root.contains(row)) return null;
   const target = readTarget(row);
   if (!target) return null;
@@ -92,7 +94,7 @@ export function useSessionLayoutDrag(commit: (action: DropAction) => void) {
       return;
     if (
       event.target.closest(
-        '[data-slot="session-row-menu-trigger"],[data-slot="session-group-menu-trigger"],input',
+        '[data-slot="session-row-menu-trigger"],[data-slot="session-group-menu-trigger"],[data-subagent],input',
       )
     )
       return;

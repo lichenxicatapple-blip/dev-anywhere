@@ -50,7 +50,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/shell/empty-state";
 import { cn } from "@/lib/utils";
-import type { SessionInfo, TerminalShell, TerminalShellOption } from "@dev-anywhere/shared";
+import { openRelatedSession } from "@/services/proxy-navigation";
+import type {
+  RemoteSubagent,
+  SessionInfo,
+  TerminalShell,
+  TerminalShellOption,
+} from "@dev-anywhere/shared";
 import { ActiveSessionList } from "./active-session-list";
 import { SessionRow } from "./session-row";
 import { SessionSectionHeading } from "./session-section-heading";
@@ -100,7 +106,8 @@ export function SessionList({ layout }: SessionListProps) {
   const [createShellOpen, setCreateShellOpen] = useState(false);
   const [createPreviewOpen, setCreatePreviewOpen] = useState(false);
   const [pendingRename, setPendingRename] = useState<SessionInfo | null>(null);
-  const [pendingTermination, setPendingTermination] = useState<SessionInfo | null>(null);
+  type Termination = SessionInfo | (RemoteSubagent & { bindingId: string });
+  const [pendingTermination, setPendingTermination] = useState<Termination | null>(null);
   const { creatingTerminal, creatingShell, createTerminal } = useTerminalCreator();
   const {
     sections: { terminal: terminalExpanded },
@@ -143,17 +150,53 @@ export function SessionList({ layout }: SessionListProps) {
     setSessionListScrollTop(layout, selectedProxyId, event.currentTarget.scrollTop);
   }
 
-  function handleRowClick(sessionId: string, mode: "pty" | "json") {
+  function handleRowClick(sessionId: string, mode: "pty" | "json", remote?: RemoteSubagent) {
+    if (remote) {
+      if (remote.proxyOnline && !remote.closing)
+        void openRelatedSession(navigate, remote.proxyId, sessionId, mode, remote.proxyName);
+      return;
+    }
     if (mode === "json" && sessionId !== activeSessionId) voice?.startOnEntry(sessionId, "gesture");
     // URL 更新但不触发页面级 transition；AppShell 是父路由，Outlet 内直接切换。
     navigate(`/chat/${sessionId}?mode=${mode}`, { replace: false });
   }
 
-  function handleTerminate(session: SessionInfo) {
+  function confirmTermination(session: SessionInfo | RemoteSubagent) {
+    if (!("relationId" in session)) return setPendingTermination(session);
+    const bindingId = useSessionStore.getState().layoutBindingId;
+    if (bindingId && !session.closing) setPendingTermination({ ...session, bindingId });
+  }
+
+  function handleTerminate(session: Termination) {
     const sessionId = session.sessionId;
     const relay = relayClientRef;
     if (!relay) {
       toast.error("请先连接开发机");
+      return;
+    }
+    if ("relationId" in session) {
+      const scope = relay.getPreviewScope();
+      const app = useAppStore.getState();
+      const current = useSessionStore
+        .getState()
+        .remoteSubagents.find((c) => c.relationId === session.relationId);
+      if (!current || current.closing) return;
+      if (
+        !scope ||
+        app.proxySwitchTarget ||
+        !app.proxyOnline ||
+        !app.connected ||
+        scope.proxyId !== app.selectedProxyId ||
+        scope.bindingId !== session.bindingId ||
+        !relay.sendControl({
+          type: "subagent_close",
+          bindingId: scope.bindingId,
+          relationId: session.relationId,
+          parentSessionId: session.parentSessionId,
+        })
+      ) {
+        toast.error("无法终止子会话，请检查开发机连接");
+      }
       return;
     }
     relay.sendControl({ type: "session_terminate", sessionId });
@@ -300,7 +343,7 @@ export function SessionList({ layout }: SessionListProps) {
         now={now}
         onOpen={handleRowClick}
         onRename={setPendingRename}
-        onTerminate={setPendingTermination}
+        onTerminate={confirmTermination}
       />
       {terminals.length > 0 && (
         <section aria-label="终端">

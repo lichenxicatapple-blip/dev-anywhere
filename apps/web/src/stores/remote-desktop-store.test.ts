@@ -86,7 +86,7 @@ describe("remote desktop display state", () => {
       ...defaults,
       quality: "smooth",
       username: "",
-      status: "connecting",
+      status: "probing",
       clipboardSync: false,
     });
   });
@@ -110,7 +110,7 @@ describe("remote desktop display state", () => {
   it("waits for the probe and keeps the selected input mode across visits", () => {
     state().open("a");
     expect(session()).toMatchObject({
-      status: "connecting",
+      status: "probing",
       username: "",
       controlMode: "view_only",
       touchMode: "trackpad",
@@ -125,7 +125,7 @@ describe("remote desktop display state", () => {
     state().returnToAuth("a");
     expect(session()).toBeNull();
     state().open("a");
-    expect(session()?.status).toBe("connecting");
+    expect(session()?.status).toBe("probing");
   });
   it("retains each developer machine's entry until its own explicit disconnect", () => {
     state().open("a");
@@ -142,7 +142,7 @@ describe("remote desktop display state", () => {
     state().update("a", { status: "streaming" });
     state().returnToAuth("a");
     expect(session()).toBeNull();
-    expect(session("b")?.status).toBe("connecting");
+    expect(session("b")?.status).toBe("probing");
     state().disconnect("b");
     expect(session("b")).toBeNull();
   });

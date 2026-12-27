@@ -34,6 +34,11 @@ export function createSessionIdentitySchema<T extends z.ZodRawShape>(commonField
       ...commonFields,
       kind: z.literal("agent"),
       mode: z.literal("json"),
+      parentSessionId: IdSchema.optional(),
+      parentProxyId: IdSchema.optional(),
+      parentName: z.string().max(256).optional(),
+      parentMode: z.enum(["json", "pty"]).optional(),
+      approvalSince: z.number().int().nonnegative().optional(),
       provider: z.enum(providerValues),
       ptyOwner: z.never().optional(),
     }),
@@ -81,9 +86,29 @@ export const SessionExitInfoSchema = z.object({
 });
 export type SessionExitInfo = z.infer<typeof SessionExitInfoSchema>;
 
+// Remote children are navigation summaries only. They are never local writers.
+const RemoteSubagentSchema = z
+  .object({
+    relationId: IdSchema,
+    sessionId: IdSchema,
+    provider: z.enum(providerValues),
+    parentSessionId: IdSchema,
+    name: z.string().max(256).optional(),
+    state: z.enum(sessionStateValues),
+    approvalSince: z.number().int().nonnegative().optional(),
+    proxyId: IdSchema,
+    proxyName: z.string().max(256),
+    proxyOnline: z.boolean(),
+    closing: z.boolean(),
+  })
+  .strict();
+export type RemoteSubagent = z.infer<typeof RemoteSubagentSchema>;
+
 // 会话列表
 export const SessionListPayloadSchema = z.object({
   sessions: z.array(SessionInfoSchema),
+  remoteSubagents: z.array(RemoteSubagentSchema).optional(),
+  subagentRevision: z.number().int().nonnegative().optional(),
   layout: ActiveSessionLayoutSchema.optional(),
   recentExits: z.array(SessionExitInfoSchema).max(50).optional(),
 });

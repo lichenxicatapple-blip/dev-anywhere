@@ -142,6 +142,7 @@ export class HookEventRouter {
       {
         toolName,
         toolId: requestId,
+        ...(event.toolCallId ? { toolCallId: event.toolCallId } : {}),
         parameters: input,
         ...(event.cursorPrompt ? { cursorPrompt: event.cursorPrompt } : {}),
       },

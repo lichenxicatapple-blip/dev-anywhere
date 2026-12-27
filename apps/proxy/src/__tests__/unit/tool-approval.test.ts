@@ -48,6 +48,19 @@ describe("createRelayApprovalStrategy", () => {
     vi.restoreAllMocks();
   });
 
+  it("passes the Claude tool use id to the relay strategy without truncating invalid ids", async () => {
+    const forward = vi.fn().mockResolvedValue({ behavior: "deny" });
+    const strategy = createRelayApprovalStrategy(new ToolWhitelist(), forward);
+    await strategy("Bash", {}, undefined, "toolu-abc");
+    expect(forward).toHaveBeenLastCalledWith(
+      "Bash",
+      {},
+      expect.objectContaining({ toolCallId: "toolu-abc" }),
+    );
+    await strategy("Bash", {}, undefined, "z".repeat(257));
+    expect(forward).toHaveBeenLastCalledWith("Bash", {});
+  });
+
   it("returns a function that calls the provided forwardToRelay callback", async () => {
     const wl = new ToolWhitelist();
     const forwardToRelay = vi.fn().mockResolvedValue({ behavior: "allow" as const });

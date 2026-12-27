@@ -6,6 +6,7 @@ import {
   ProxyToClientRelayControlTypes,
   RELAY_CONTROL_PROTOCOL_VERSION,
   RelayControlSchema,
+  SessionHistoryMessageSchema,
 } from "../relay-control.js";
 
 describe("RelayControlSchema", () => {
@@ -1994,4 +1995,48 @@ describe("RelayControlSchema", () => {
     expect(isProxyToClientRelayControlType("latency_relay_proxy_response")).toBe(false);
     expect(isProxyToClientRelayControlType("latency_relay_proxy_pong")).toBe(false);
   });
+});
+
+it("keeps tool failures compatible and bounds the public approval replay", () => {
+  const row = {
+    role: "activity",
+    toolId: "call",
+    toolName: "Bash",
+    text: "运行命令",
+    status: "error",
+    denied: true,
+  };
+  expect(SessionHistoryMessageSchema.parse(row)).toEqual(row);
+  expect(SessionHistoryMessageSchema.safeParse({ ...row, status: "denied" }).success).toBe(false);
+  expect(SessionHistoryMessageSchema.safeParse({ ...row, output: "x".repeat(2049) }).success).toBe(
+    false,
+  );
+  const receipt = {
+    requestId: "request",
+    toolCallId: "call",
+    decisionKind: "tool_denied",
+    decidedAt: 100,
+    summary: "运行命令",
+  };
+  const result = {
+    type: "permission_decision_result",
+    sessionId: "s1",
+    delivered: true,
+    outcome: "deny",
+    ...receipt,
+  };
+  expect(RelayControlSchema.parse(result)).toMatchObject(result);
+  expect(RelayControlSchema.safeParse({ ...result, summary: "x".repeat(513) }).success).toBe(false);
+  const push = {
+    type: "pending_approvals_push",
+    sessionId: "s1",
+    approvals: [{ requestId: "other", toolCallId: "later", toolName: "Edit", input: {} }],
+    recentDecisions: [{ ...receipt, input: "private", cursorAnswer: "private", stderr: "private" }],
+  };
+  const parsed = RelayControlSchema.parse(push);
+  expect(parsed).toMatchObject({ recentDecisions: [receipt], approvals: push.approvals });
+  expect(JSON.stringify(parsed)).not.toContain("private");
+  expect(
+    RelayControlSchema.safeParse({ ...push, recentDecisions: Array(33).fill(receipt) }).success,
+  ).toBe(false);
 });

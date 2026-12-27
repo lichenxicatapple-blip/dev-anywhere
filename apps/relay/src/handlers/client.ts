@@ -1260,6 +1260,22 @@ export function handleClientConnection(
         }
         const proxyWs = registry.getProxy(targetProxyId);
         if (proxyWs && proxyWs.readyState === WebSocket.OPEN) {
+          if (msg.type === "subagent_close") {
+            const guard = () =>
+              !!clientWs.clientId &&
+              registry.isCurrentClientBinding(clientWs.clientId, clientWs, {
+                proxyId: targetProxyId,
+                bindingId: msg.bindingId,
+              }) &&
+              registry.getProxy(targetProxyId) === proxyWs &&
+              proxyWs.readyState === WebSocket.OPEN;
+            if (!guard()) return;
+            const request = serializeControl(msg);
+            if (chaos)
+              chaos.send(proxyWs, request, { direction: "client_to_proxy", type: msg.type, guard });
+            else proxyWs.send(request);
+            return;
+          }
           if (msg.type === "session_history_request") {
             const registration = sessionHistoryRoutes.register(
               targetProxyId,

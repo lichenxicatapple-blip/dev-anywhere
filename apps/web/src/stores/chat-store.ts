@@ -1,13 +1,23 @@
 // 聊天状态管理: 按 sessionId 切片, 每个 slice 含消息/审批/引用/输入草稿
 import { create } from "zustand";
+import { toolErrorOutput } from "@dev-anywhere/shared";
 import { devtools } from "zustand/middleware";
 import type {
   ApprovalOption,
   AssistantMessagePayload,
   CursorPrompt,
   CursorTodo,
+  RecentDecision,
   SessionHistoryMessage,
 } from "@dev-anywhere/shared";
+import {
+  completedTool,
+  emptyActivityIndex,
+  lastTurnMessage,
+  projectDecisions,
+  settleActivity,
+  type ActivityIndex,
+} from "./activity-decisions";
 import type { ChatActivityDetail } from "@/lib/chat-activity-detail";
 import { getClaudeToolActivityDetails } from "@/lib/claude-activity-summary";
 
@@ -20,6 +30,8 @@ export interface ToolCallInfo {
 
 export interface ToolApprovalRequest {
   requestId: string;
+  toolCallId?: string;
+  submitted?: boolean;
   toolName: string;
   input: Record<string, unknown>;
   options?: ApprovalOption[];
@@ -54,6 +66,11 @@ export interface ChatActivityInfo {
   durable: boolean;
   toolName?: string;
   details?: ChatActivityDetail[];
+  output?: string;
+  denied?: boolean;
+  decisionKind?: RecentDecision["decisionKind"];
+  placeholder?: boolean;
+  receiptOnly?: boolean;
   questionState?: "pending" | "resolved";
 }
 
@@ -69,6 +86,7 @@ export interface ChatMessage {
   quotedMessage?: QuotedMessage;
   activity?: ChatActivityInfo;
   revision?: number;
+  historyId?: string;
 }
 
 interface ChatSessionSlice {
@@ -84,6 +102,8 @@ interface ChatSessionSlice {
   workingToolName: string;
   thinkingRevision: number;
   pendingApprovals: ToolApprovalRequest[];
+  activityIndex: ActivityIndex;
+  resolvedRequestIds: string[];
   cursorTodos: CursorTodo[];
   quotedMessage: QuotedMessage | null;
   inputDraft: string;
@@ -103,6 +123,8 @@ export const EMPTY_SLICE: ChatSessionSlice = {
   workingToolName: "",
   thinkingRevision: 0,
   pendingApprovals: [],
+  activityIndex: emptyActivityIndex,
+  resolvedRequestIds: [],
   cursorTodos: [],
   quotedMessage: null,
   inputDraft: "",
@@ -121,6 +143,7 @@ interface ChatStoreState {
     sessionId: string,
     activityId: string,
     status: Extract<ChatActivityStatus, "done" | "error">,
+    result?: { denied?: boolean; output?: string },
   ) => void;
   addUserMessage: (sessionId: string, message: ChatMessage) => void;
   upsertUserMessage: (sessionId: string, message: ChatMessage) => void;
@@ -136,12 +159,19 @@ interface ChatStoreState {
   ) => void;
   toggleToolCollapse: (sessionId: string, messageId: string, toolIndex: number) => void;
   addApprovalRequest: (sessionId: string, request: ToolApprovalRequest) => void;
-  replacePendingApprovals: (sessionId: string, requests: ToolApprovalRequest[]) => void;
+  replacePendingApprovals: (
+    sessionId: string,
+    requests: ToolApprovalRequest[],
+    decisions?: RecentDecision[],
+  ) => void;
+  markApprovalSubmitted: (sessionId: string, requestId: string) => void;
+  resetApproval: (sessionId: string, requestId: string, expired: boolean) => void;
   applyCursorTodos: (sessionId: string, todos: CursorTodo[], merge: boolean) => void;
   updateApprovalStatus: (
     sessionId: string,
     requestId: string,
     status: "approved" | "denied",
+    decision?: RecentDecision,
   ) => void;
   setWorkingTool: (sessionId: string, toolName: string) => void;
   recordThinkingActivity: (sessionId: string) => void;
@@ -191,6 +221,7 @@ function hashHistoryText(text: string): string {
 
 function historyMessageId(sessionId: string, message: SessionHistoryMessage): string {
   if (message.cursor) return `history-${sessionId}-${message.cursor}`;
+  if (message.role === "activity") return `history-${sessionId}-tool-${message.toolId}`;
   return `history-${sessionId}-${message.timestamp ?? "na"}-${message.role}-${hashHistoryText(
     message.text,
   )}`;
@@ -200,6 +231,7 @@ function toHistoryChatMessage(sessionId: string, message: SessionHistoryMessage)
   if (message.role === "activity") {
     return {
       id: historyMessageId(sessionId, message),
+      historyId: historyMessageId(sessionId, message),
       role: "activity",
       text: message.text,
       isPartial: message.status === "running",
@@ -210,6 +242,10 @@ function toHistoryChatMessage(sessionId: string, message: SessionHistoryMessage)
         source: "claude-native",
         kind: "tool",
         status: message.status,
+        ...(message.denied ? { denied: true } : {}),
+        ...(message.status === "error" && message.output
+          ? { output: toolErrorOutput(message.output) }
+          : {}),
         text: message.text,
         toolName: message.toolName,
         details: getClaudeToolActivityDetails(message.toolName, message.parameters ?? {}),
@@ -228,11 +264,23 @@ function toHistoryChatMessage(sessionId: string, message: SessionHistoryMessage)
 }
 
 function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
-  const existingIds = new Set(existing.map((message) => message.id));
-  return [...incoming.filter((message) => !existingIds.has(message.id)), ...existing];
+  const existingIds = new Set(existing.map((message) => message.historyId ?? message.id));
+  const denials = new Set(incoming.flatMap((m) => (m.activity?.denied ? [m.activity.id] : [])));
+  const current = denials.size
+    ? existing.map((m) =>
+        m.activity && !m.activity.receiptOnly && denials.has(m.activity.id)
+          ? { ...m, activity: { ...m.activity, denied: true } }
+          : m,
+      )
+    : existing;
+  return [...incoming.filter((message) => !existingIds.has(message.id)), ...current];
 }
 
 function isExactHistoryDuplicate(message: ChatMessage, history: ChatMessage[]): boolean {
+  if (message.activity)
+    return (
+      !message.activity.receiptOnly && history.some((m) => m.activity?.id === message.activity?.id)
+    );
   return history.some(
     (candidate) =>
       candidate.role === message.role &&
@@ -319,7 +367,7 @@ export const useChatStore = create<ChatStoreState>()(
 
       appendAssistantText: (sessionId, text) => {
         const slice = useChatStore.getState().bySessionId[sessionId];
-        const last = slice?.messages.at(-1);
+        const last = lastTurnMessage(slice?.messages);
         if (last?.role === "assistant" && last.isPartial && last.revision !== undefined) {
           useChatStore.getState().upsertAssistantSnapshot(sessionId, {
             turnId: last.id.slice(`${sessionId}-assistant-`.length),
@@ -337,11 +385,18 @@ export const useChatStore = create<ChatStoreState>()(
         });
       },
 
-      upsertActivityMessage: (sessionId, activity) =>
+      upsertActivityMessage: (sessionId, incoming) =>
         set((state) =>
           updateSlice(state, sessionId, (slice) => {
-            const messageId = activityMessageId(sessionId, activity.id);
-            const existingIndex = slice.messages.findIndex((m) => m.activity?.id === activity.id);
+            const messageId = activityMessageId(sessionId, incoming.id);
+            const existingIndex = slice.messages.findIndex(
+              (m) => !m.activity?.receiptOnly && m.activity?.id === incoming.id,
+            );
+            const activity = settleActivity(
+              incoming,
+              slice.activityIndex,
+              slice.messages[existingIndex]?.activity,
+            );
             if (existingIndex >= 0) {
               // A provider may patch the original tool input after the form or its
               // answer arrived. Such patches contain less information than either.
@@ -355,7 +410,6 @@ export const useChatStore = create<ChatStoreState>()(
                 role: "activity",
                 text: activity.text,
                 isPartial: activity.status === "running",
-                timestamp: Date.now(),
                 activity,
               };
               return { ...slice, messages: next };
@@ -373,20 +427,38 @@ export const useChatStore = create<ChatStoreState>()(
           }),
         ),
 
-      completeActivityMessage: (sessionId, activityId, status) =>
+      completeActivityMessage: (sessionId, activityId, status, result) =>
         set((state) =>
-          updateSlice(state, sessionId, (slice) => ({
-            ...slice,
-            messages: slice.messages.map((m) =>
-              m.role === "activity" && m.activity?.id === activityId
-                ? {
-                    ...m,
-                    isPartial: false,
-                    activity: { ...m.activity, status },
-                  }
-                : m,
-            ),
-          })),
+          updateSlice(state, sessionId, (slice) => {
+            const activityIndex = completedTool(slice.activityIndex, activityId, {
+              status,
+              ...result,
+            });
+            if (result?.denied)
+              return {
+                ...slice,
+                ...projectDecisions(sessionId, { ...slice, activityIndex }, slice.messages),
+              };
+            return {
+              ...slice,
+              activityIndex,
+              messages: slice.messages.map((m) => {
+                if (
+                  !m.activity ||
+                  m.activity.receiptOnly ||
+                  m.activity.id !== activityId ||
+                  m.activity.decisionKind ||
+                  m.activity.denied
+                )
+                  return m;
+                return {
+                  ...m,
+                  isPartial: false,
+                  activity: { ...m.activity, status, output: result?.output },
+                };
+              }),
+            };
+          }),
         ),
 
       addUserMessage: (sessionId, message) =>
@@ -498,16 +570,48 @@ export const useChatStore = create<ChatStoreState>()(
         set((state) =>
           updateSlice(state, sessionId, (slice) => {
             const existing = slice.pendingApprovals.find((a) => a.requestId === request.requestId);
-            if (existing) return slice;
+            if (existing || slice.resolvedRequestIds.includes(request.requestId)) return slice;
             return { ...slice, pendingApprovals: [...slice.pendingApprovals, request] };
           }),
         ),
 
-      replacePendingApprovals: (sessionId, requests) =>
+      replacePendingApprovals: (sessionId, requests, decisions = []) =>
+        set((state) =>
+          updateSlice(state, sessionId, (slice) => {
+            const resolvedRequestIds = [
+              ...new Set([...slice.resolvedRequestIds, ...decisions.map((d) => d.requestId)]),
+            ].slice(-64);
+            return {
+              ...slice,
+              ...(decisions.length
+                ? projectDecisions(sessionId, slice, slice.messages, decisions)
+                : {}),
+              resolvedRequestIds,
+              pendingApprovals: requests.filter((r) => !resolvedRequestIds.includes(r.requestId)),
+            };
+          }),
+        ),
+
+      markApprovalSubmitted: (sessionId, requestId) =>
         set((state) =>
           updateSlice(state, sessionId, (slice) => ({
             ...slice,
-            pendingApprovals: requests,
+            pendingApprovals: slice.pendingApprovals.map((a) =>
+              a.requestId === requestId && a.status === "pending" ? { ...a, submitted: true } : a,
+            ),
+          })),
+        ),
+      resetApproval: (sessionId, requestId, expired) =>
+        set((state) =>
+          updateSlice(state, sessionId, (slice) => ({
+            ...slice,
+            pendingApprovals: slice.pendingApprovals.flatMap((a) =>
+              a.requestId !== requestId || a.status !== "pending"
+                ? [a]
+                : expired
+                  ? []
+                  : [{ ...a, submitted: false }],
+            ),
           })),
         ),
 
@@ -521,12 +625,14 @@ export const useChatStore = create<ChatStoreState>()(
           }),
         ),
 
-      updateApprovalStatus: (sessionId, requestId, status) =>
+      updateApprovalStatus: (sessionId, requestId, status, decision) =>
         set((state) =>
           updateSlice(state, sessionId, (slice) => ({
             ...slice,
+            ...(decision ? projectDecisions(sessionId, slice, slice.messages, [decision]) : {}),
+            resolvedRequestIds: [...new Set([...slice.resolvedRequestIds, requestId])].slice(-64),
             pendingApprovals: slice.pendingApprovals.map((a) =>
-              a.requestId === requestId ? { ...a, status } : a,
+              a.requestId === requestId ? { ...a, status, submitted: false } : a,
             ),
           })),
         ),
@@ -609,12 +715,12 @@ export const useChatStore = create<ChatStoreState>()(
             );
             const liveMessages = slice.messages.filter(
               (m) =>
-                !m.id.startsWith(`history-${sessionId}-`) &&
+                !(m.historyId ?? m.id).startsWith(`history-${sessionId}-`) &&
                 (m.deliveryStatus === "queued" || (m.role === "assistant" && m.isPartial)),
             );
             return {
               ...slice,
-              messages: [...historyMessagesNext, ...liveMessages],
+              ...projectDecisions(sessionId, slice, [...historyMessagesNext, ...liveMessages]),
               historyInitialized: true,
               historyHasMore: false,
               historyNextBefore: null,
@@ -636,11 +742,11 @@ export const useChatStore = create<ChatStoreState>()(
               // 拉取开始后通过实时通道到达的消息，避免陈旧 partial/activity 永久留在界面。
               // 如果用户之前翻页加载过更老历史，则保留最新页首个重叠项之前的部分。
               const currentHistory = slice.messages.filter((message) =>
-                message.id.startsWith(historyPrefix),
+                (message.historyId ?? message.id).startsWith(historyPrefix),
               );
               const refreshedIds = new Set(historyMessages.map((message) => message.id));
               const firstOverlapIndex = currentHistory.findIndex((message) =>
-                refreshedIds.has(message.id),
+                refreshedIds.has(message.historyId ?? message.id),
               );
               const refreshedHistory = [
                 ...(firstOverlapIndex >= 0 ? currentHistory.slice(0, firstOverlapIndex) : []),
@@ -649,7 +755,7 @@ export const useChatStore = create<ChatStoreState>()(
               const preserveLiveSince = page.preserveLiveSince ?? Number.POSITIVE_INFINITY;
               const liveMessages = slice.messages.filter(
                 (message) =>
-                  !message.id.startsWith(historyPrefix) &&
+                  !(message.historyId ?? message.id).startsWith(historyPrefix) &&
                   (message.deliveryStatus === "queued" ||
                     (message.role === "assistant" && message.isPartial) ||
                     (message.timestamp >= preserveLiveSince &&
@@ -662,7 +768,7 @@ export const useChatStore = create<ChatStoreState>()(
                 ...historyMessages,
                 ...slice.messages.filter(
                   (m) =>
-                    !m.id.startsWith(historyPrefix) &&
+                    !(m.historyId ?? m.id).startsWith(historyPrefix) &&
                     (m.deliveryStatus === "queued" ||
                       (m.role === "assistant" && m.isPartial) ||
                       (m.timestamp >= preserveLiveSince &&
@@ -672,7 +778,7 @@ export const useChatStore = create<ChatStoreState>()(
             }
             return {
               ...slice,
-              messages: nextMessages,
+              ...projectDecisions(sessionId, slice, nextMessages),
               historyInitialized: true,
               historyHasMore: page.hasMore ?? false,
               historyNextBefore: page.nextBefore ?? null,

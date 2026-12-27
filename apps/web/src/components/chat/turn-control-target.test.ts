@@ -49,6 +49,32 @@ describe("getTurnControlTarget", () => {
     ).toEqual({ messageId: null, showThinking: false });
   });
 
+  it("keeps the streaming answer as the stop target when a receipt follows it", () => {
+    expect(
+      getTurnControlTarget({
+        messages: [
+          message({ id: "reply", isPartial: true }),
+          message({
+            id: "decision",
+            role: "activity",
+            activity: {
+              id: "hook-1",
+              source: "claude-native",
+              kind: "tool",
+              status: "error",
+              text: "已拒绝运行命令",
+              decisionKind: "tool_denied",
+              denied: true,
+              durable: false,
+            },
+          }),
+        ],
+        isWorking: true,
+        hasPendingApprovals: false,
+      }),
+    ).toEqual({ messageId: "reply", showThinking: false });
+  });
+
   it("moves the control to the latest running activity", () => {
     const activity = (id: string, status: "running" | "done"): ChatMessage =>
       message({
@@ -101,4 +127,24 @@ describe("getTurnControlTarget", () => {
       }),
     ).toEqual({ messageId: null, showThinking: true });
   });
+});
+
+it("never targets a settled receipt, even during a stale running patch", () => {
+  const settled = message({
+    role: "activity",
+    isPartial: true,
+    activity: {
+      id: "t",
+      kind: "tool",
+      status: "running",
+      source: "claude-native",
+      durable: false,
+      text: "已拒绝运行命令",
+      denied: true,
+    },
+  });
+  expect(
+    getTurnControlTarget({ messages: [settled], isWorking: true, hasPendingApprovals: false })
+      .messageId,
+  ).toBeNull();
 });

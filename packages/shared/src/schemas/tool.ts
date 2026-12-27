@@ -135,10 +135,29 @@ export const CursorSessionUiSchema = z.discriminatedUnion("kind", [
 
 export type CursorSessionUi = z.infer<typeof CursorSessionUiSchema>;
 
+/** Provider call IDs are optional. Never truncate one into another call's identity. */
+export function validToolCallId(value: unknown): string | undefined {
+  const id = IdSchema.safeParse(value);
+  return id.success ? id.data : undefined;
+}
+
+export const ToolDecisionKindSchema = z.enum(["tool_denied", "plan_accepted", "plan_rejected"]);
+
+// A receipt can be replayed to another viewer. Never include inputs, answers or output.
+export const RecentDecisionSchema = z.object({
+  requestId: IdSchema,
+  toolCallId: IdSchema.optional(),
+  decisionKind: ToolDecisionKindSchema,
+  summary: z.string().max(512).optional(),
+  decidedAt: z.number(),
+});
+export type RecentDecision = z.infer<typeof RecentDecisionSchema>;
+
 // 工具调用请求
 export const ToolUseRequestPayloadSchema = z.object({
   toolName: z.string(),
   toolId: IdSchema,
+  toolCallId: IdSchema.optional(),
   parameters: z.record(z.string(), z.unknown()),
   options: z.array(ApprovalOptionSchema).optional(),
   cursorPrompt: CursorPromptSchema.optional(),
@@ -171,6 +190,7 @@ export const ToolResultPayloadSchema = z.object({
   toolId: IdSchema,
   result: z.unknown(),
   isError: z.boolean(),
+  denied: z.boolean().optional(),
 });
 
 export type ToolResultPayload = z.infer<typeof ToolResultPayloadSchema>;

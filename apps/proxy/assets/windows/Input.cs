@@ -114,15 +114,15 @@ namespace DevAnywhere.Desktop {
         bool ReleaseKeys() {
             var list=new List<Entry>();
             for (int i=held.Count-1;i>=0;--i) list.Add(Key(held[i],false));
-            if (!Send(list)) return false;
             held.Clear();
-            return true;
+            return Send(list);
         }
         internal bool Release() {
             horizontal=vertical=0;
             bool keys=ReleaseKeys();
-            if (buttons!=0 && !Send(new List<Entry>{new Entry{MouseFlags=ChangeButtons(buttons,0)}})) return false;
+            int prevButtons=buttons;
             buttons=0;
+            if (prevButtons!=0 && !Send(new List<Entry>{new Entry{MouseFlags=ChangeButtons(prevButtons,0)}})) return false;
             return keys;
         }
         static bool L(int key) { return key=='L' || key=='l'; }

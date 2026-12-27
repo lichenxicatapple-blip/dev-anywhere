@@ -14,10 +14,22 @@ const ACTIVITY_STATUS_PUSH_INTERVAL_MS = 15_000;
 type SessionListEntry = SessionListPayload["sessions"][number];
 type SessionSyncEntry = ControlMessage<"session_sync">["sessions"][number];
 
+function parentMetadata(s: SessionInfo) {
+  return s.parentSessionId
+    ? {
+        parentSessionId: s.parentSessionId,
+        parentProxyId: s.parentProxyId,
+        parentName: s.parentName,
+        parentMode: s.parentMode,
+        approvalSince: s.approvalSince,
+      }
+    : {};
+}
+
 function toSessionListPayload(s: SessionInfo): SessionListEntry {
   const common = {
     sessionId: s.id,
-    state: s.state,
+    state: s.approvalSince !== undefined ? SessionState.WAITING_APPROVAL : s.state,
     lastActive: s.updatedAt,
     cwd: s.cwd,
     ...(s.name !== undefined ? { name: s.name } : {}),
@@ -42,12 +54,13 @@ function toSessionListPayload(s: SessionInfo): SessionListEntry {
       ptyOwner: s.ptyOwner,
     };
   }
-  return { ...common, kind: "agent", mode: "json", provider: s.provider };
+  return { ...common, ...parentMetadata(s), kind: "agent", mode: "json", provider: s.provider };
 }
 
 export function toSessionSyncEntry(s: SessionInfo): SessionSyncEntry {
   const common = {
     id: s.id,
+    instanceId: s.instanceId,
     cwd: s.cwd,
     state: s.state,
     ...(s.name !== undefined ? { name: s.name } : {}),
@@ -72,7 +85,7 @@ export function toSessionSyncEntry(s: SessionInfo): SessionSyncEntry {
       ptyOwner: s.ptyOwner,
     };
   }
-  return { ...common, kind: "agent", mode: "json", provider: s.provider };
+  return { ...common, ...parentMetadata(s), kind: "agent", mode: "json", provider: s.provider };
 }
 
 function pushSessionStatus(
@@ -87,7 +100,11 @@ function pushSessionStatus(
       "session_status",
       session.id,
       Date.now(),
-      { sessionId: session.id, state: session.state, lastActive: session.updatedAt },
+      {
+        sessionId: session.id,
+        state: session.approvalSince !== undefined ? SessionState.WAITING_APPROVAL : session.state,
+        lastActive: session.updatedAt,
+      },
       "proxy",
     );
     relay.sendEnvelope(envelope);
@@ -107,6 +124,7 @@ export function broadcastSessionList(relay: RelayConnection, sessionManager: Ses
       layout,
       sessions: sessionManager.listSessions().map(toSessionListPayload),
       recentExits: sessionManager.listRecentExits(),
+      ...sessionManager.subagents?.summaries(),
     },
     "proxy",
   );
@@ -118,13 +136,25 @@ export function broadcastSessionList(relay: RelayConnection, sessionManager: Ses
  * `session_sync` is authoritative (Relay uses set semantics), so sending only the session that
  * changed would silently remove every other active association.
  */
-export function broadcastSessionSync(relay: RelayConnection, sessionManager: SessionManager): void {
-  relay.sendRaw(
-    serializeControl({
-      type: "session_sync",
-      sessions: sessionManager.listSessions().map(toSessionSyncEntry),
-    }),
+export function broadcastSessionSync(
+  relay: RelayConnection,
+  sessionManager: SessionManager,
+): number | undefined {
+  const connection = relay.subagentConnection;
+  const sessions = sessionManager
+    .listSessions()
+    .filter((s) => s.state !== SessionState.TERMINATED)
+    .map(toSessionSyncEntry);
+  if (!connection) {
+    if (sessionManager.subagents && !relay.getStatus().connected) return;
+    relay.sendRaw(serializeControl({ type: "session_sync", sessions }));
+    return;
+  }
+  const syncSeq = ++connection.syncSeq;
+  const sent = relay.sendRawNow(
+    serializeControl({ type: "session_sync", connectionId: connection.id, syncSeq, sessions }),
   );
+  return sent ? syncSeq : undefined;
 }
 
 export function changeSessionState(

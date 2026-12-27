@@ -188,7 +188,7 @@ export const RemoteDesktopMobileStage = forwardRef<
   const [moreSheetView, setMoreSheetView] = useState<"main" | "guide">("main");
 
   const canControl = session.status === "streaming" && session.controlMode === "controlling";
-  const connecting = session.status === "reconnecting" && !session.reconnectAttempt;
+  const connecting = session.status === "reconnecting" && !session.transport;
   const isTrackpad = session.touchMode === "trackpad";
 
   const { pointer, triggerShortcut, release, canvasRef } = useDesktopSurface(
@@ -1005,9 +1005,8 @@ export const RemoteDesktopMobileStage = forwardRef<
 
         {session.status === "reconnecting" ? (
           <RemoteDesktopConnectionOverlay
-            attempt={session.reconnectAttempt}
-            delayed={session.resuming}
-            onRetry={onRetryConnection}
+            recovering={session.hasRenderedFrame}
+            switching={session.switchingDisplay}
             onDisconnect={onDisconnect}
           />
         ) : null}

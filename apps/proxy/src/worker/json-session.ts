@@ -4,7 +4,13 @@ import {
   claudeQuestionDecision,
   parseClaudeAskQuestionInput,
 } from "../providers/label-questions.js";
-import type { CursorAnswer, CursorPrompt, SessionControlsState } from "@dev-anywhere/shared";
+import { isSafeDevAnywhereApproval } from "../common/safe-da-command.js";
+import {
+  validToolCallId,
+  type CursorAnswer,
+  type CursorPrompt,
+  type SessionControlsState,
+} from "@dev-anywhere/shared";
 import type { ChildProcess } from "node:child_process";
 import { spawnCommand } from "../common/command-launch.js";
 import { terminateOwnedProcessTree } from "../common/process-termination.js";
@@ -87,23 +93,26 @@ export function createRelayApprovalStrategy(
   forwardToRelay: (
     toolName: string,
     input: Record<string, unknown>,
-    context?: { signal?: AbortSignal; cursorPrompt?: CursorPrompt },
+    context?: { signal?: AbortSignal; cursorPrompt?: CursorPrompt; toolCallId?: string },
   ) => Promise<{ behavior: "allow" | "deny"; message?: string; cursorAnswer?: CursorAnswer }>,
 ): ApprovalStrategy {
   return async (toolName, input, signal, toolUseId) => {
-    const cursorPrompt = parseClaudeAskQuestionInput(toolName, input, toolUseId);
+    const toolCallId = validToolCallId(toolUseId);
+    const cursorPrompt = parseClaudeAskQuestionInput(toolName, input, toolCallId);
     if (cursorPrompt) {
-      const decision = await forwardToRelay(toolName, input, { cursorPrompt, signal });
+      const decision = await forwardToRelay(toolName, input, { cursorPrompt, signal, toolCallId });
       return claudeQuestionDecision(
         input,
         cursorPrompt,
         decision.behavior === "allow" ? decision.cursorAnswer : undefined,
       );
     }
-    if (whitelist.has(toolName)) {
+    if (whitelist.has(toolName) || isSafeDevAnywhereApproval(toolName, input)) {
       return { behavior: "allow", message: "Auto-approved by session whitelist" };
     }
-    return signal ? forwardToRelay(toolName, input, { signal }) : forwardToRelay(toolName, input);
+    return signal || toolCallId
+      ? forwardToRelay(toolName, input, { signal, ...(toolCallId ? { toolCallId } : {}) })
+      : forwardToRelay(toolName, input);
   };
 }
 
@@ -440,7 +449,7 @@ export class JsonSession {
       request.tool_name,
       request.input,
       pending.signal,
-      typeof request.tool_use_id === "string" ? request.tool_use_id : undefined,
+      validToolCallId(request.tool_use_id),
     )
       .then((decision) => {
         if (!pending.finish()) return;

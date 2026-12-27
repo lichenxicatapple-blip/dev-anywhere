@@ -31,11 +31,13 @@ export default defineConfig({
     js: "#!/usr/bin/env node",
   },
   async onSuccess() {
-    const skillDirectory = resolve("dist/skills/da-delegate");
-    await mkdir(skillDirectory, { recursive: true });
-    await copyFile(
-      resolve("../../skills/da-delegate/SKILL.md"),
-      resolve(skillDirectory, "SKILL.md"),
-    );
+    for (const name of ["da-delegate", "da-subagent"]) {
+      const skillDirectory = resolve("dist/skills", name);
+      await mkdir(skillDirectory, { recursive: true });
+      await copyFile(
+        resolve("../../skills", name, "SKILL.md"),
+        resolve(skillDirectory, "SKILL.md"),
+      );
+    }
   },
 });

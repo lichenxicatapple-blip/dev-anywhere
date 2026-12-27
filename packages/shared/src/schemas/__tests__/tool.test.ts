@@ -7,6 +7,7 @@ import {
   ToolApprovePayloadSchema,
   ToolDenyPayloadSchema,
   ToolResultPayloadSchema,
+  validToolCallId,
 } from "../tool.js";
 
 describe("interactive questions", () => {
@@ -177,4 +178,16 @@ describe("ToolResultPayloadSchema", () => {
       }),
     ).toThrow();
   });
+});
+
+it("keeps a valid provider call id separate from the approval request and never truncates", () => {
+  const request = { toolId: "request", toolCallId: "call", toolName: "Bash", parameters: {} };
+  expect(ToolUseRequestPayloadSchema.parse(request)).toEqual(request);
+  for (const invalid of [null, 42, "", "x".repeat(257)])
+    expect(validToolCallId(invalid)).toBeUndefined();
+  expect(validToolCallId("x".repeat(256))).toHaveLength(256);
+  expect(
+    ToolResultPayloadSchema.parse({ toolId: "call", result: "", isError: true, denied: true })
+      .denied,
+  ).toBe(true);
 });

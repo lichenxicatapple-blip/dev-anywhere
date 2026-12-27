@@ -1,8 +1,15 @@
-import { providerValues, TerminalShellFamilySchema } from "@dev-anywhere/shared";
+import {
+  SubagentPermissionSchema,
+  IdSchema,
+  providerValues,
+  TerminalShellFamilySchema,
+} from "@dev-anywhere/shared";
 import { z } from "zod";
 
 const persistedSessionFields = {
   id: z.string().min(1),
+  instanceId: IdSchema.optional(),
+  spawnCeiling: z.union([SubagentPermissionSchema, z.literal("unresolved")]).optional(),
   createdAt: z.number().finite().nonnegative(),
   updatedAt: z.number().finite().nonnegative(),
   name: z.string().optional(),
@@ -28,6 +35,10 @@ export const PersistedSessionRecordSchema = z.union([
       ...persistedSessionFields,
       kind: z.literal("agent"),
       mode: z.literal("json"),
+      parentSessionId: IdSchema.optional(),
+      parentProxyId: IdSchema.optional(),
+      parentMode: z.enum(["json", "pty"]).optional(),
+      parentName: z.string().max(256).optional(),
       provider: z.enum(providerValues),
     })
     .strict(),

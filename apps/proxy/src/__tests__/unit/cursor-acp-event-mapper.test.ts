@@ -87,3 +87,35 @@ describe("CursorAcpEventMapper", () => {
     });
   });
 });
+
+it.each(["cancelled", "canceled"])(
+  "settles %s once without inventing a human decision",
+  (status) => {
+    const mapper = new CursorAcpEventMapper();
+    mapper.map(
+      "s",
+      1,
+      update("tool_call", {
+        toolCallId: "call",
+        title: "rg hello",
+        kind: "execute",
+        status: "pending",
+      }),
+    );
+    const terminal = mapper.map("s", 2, update("tool_call_update", { toolCallId: "call", status }));
+    expect(terminal).toMatchObject([
+      {
+        kind: "envelope",
+        envelope: { type: "tool_result", payload: { toolId: "call", isError: true } },
+      },
+    ]);
+    expect(terminal[0]).not.toHaveProperty("envelope.payload.denied");
+    expect(
+      mapper.map(
+        "s",
+        3,
+        update("tool_call_update", { toolCallId: "call", status: "pending", title: "late" }),
+      ),
+    ).toEqual([]);
+  },
+);

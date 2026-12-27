@@ -98,6 +98,7 @@ describe("forwardApprovalRequest (real CLI control_request data)", () => {
     const ipcMsg = {
       type: "worker_approval_request" as const,
       requestId: fixtureReq.request_id,
+      toolCallId: "real-call",
       toolName: fixtureReq.request.tool_name,
       input: fixtureReq.request.input,
     };
@@ -118,6 +119,7 @@ describe("forwardApprovalRequest (real CLI control_request data)", () => {
     expect(parsed.data.source).toBe("proxy");
     expect(parsed.data.payload.toolName).toBe(fixtureReq.request.tool_name);
     expect(parsed.data.payload.toolId).toBe(fixtureReq.request_id);
+    expect(parsed.data.payload.toolCallId).toBe("real-call");
     // input 里 { file_path, content } 等 CLI 生成的嵌套结构必须原样 passthrough
     expect(parsed.data.payload.parameters).toEqual(fixtureReq.request.input);
 
@@ -126,11 +128,14 @@ describe("forwardApprovalRequest (real CLI control_request data)", () => {
     expect(pending).toHaveLength(1);
     expect(pending[0]).toMatchObject({
       requestId: fixtureReq.request_id,
+      toolCallId: "real-call",
       provider: "claude",
       source: "worker",
       toolName: fixtureReq.request.tool_name,
       input: fixtureReq.request.input,
     });
+    vi.spyOn(registry, "send").mockReturnValue(false);
+    expect(permissionBroker.resolve(fixtureReq.request_id, { behavior: "deny" })).toBe(false);
   });
 
   it("denies an approval request when its current session no longer exists", async () => {

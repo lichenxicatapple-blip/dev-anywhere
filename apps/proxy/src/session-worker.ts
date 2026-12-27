@@ -22,6 +22,7 @@ import {
   type AcpPermissionOption,
 } from "./providers/acp-session.js";
 import { createApprovalRequestIdFactory } from "./common/approval-request-id.js";
+import { isSafeDevAnywhereApproval } from "./common/safe-da-command.js";
 import { SeqCounter } from "./common/seq-counter.js";
 import {
   WORKER_IPC_PROTOCOL_VERSION,
@@ -37,6 +38,7 @@ import { readServeConnection } from "./worker/serve-connection.js";
 import type { ProviderHookContext, ProviderId } from "./providers/index.js";
 import {
   ControlErrorCode,
+  validToolCallId,
   isProviderId,
   type CursorAnswer,
   type CursorPrompt,
@@ -114,6 +116,7 @@ const pendingApprovals = new Map<
     resolve: (decision: WorkerApprovalDecision) => void;
     toolName: string;
     input: Record<string, unknown>;
+    toolCallId?: string;
     options?: WorkerApprovalOption[];
     cursorPrompt?: CursorPrompt;
   }
@@ -216,6 +219,7 @@ function replayServeState(socket: Socket | null): void {
         type: "worker_approval_request",
         requestId,
         toolName: pending.toolName,
+        ...(pending.toolCallId ? { toolCallId: pending.toolCallId } : {}),
         input: pending.input,
         ...(pending.options ? { options: pending.options } : {}),
         ...(pending.cursorPrompt ? { cursorPrompt: pending.cursorPrompt } : {}),
@@ -231,14 +235,17 @@ const forwardToRelay = async (
   {
     options,
     cursorPrompt,
+    toolCallId: callId,
     signal,
   }: {
+    toolCallId?: string;
     options?: WorkerApprovalOption[];
     cursorPrompt?: CursorPrompt;
     signal?: AbortSignal;
   } = {},
 ): Promise<WorkerApprovalDecision> => {
   if (signal?.aborted) return { behavior: "deny", cancelled: true };
+  const toolCallId = validToolCallId(callId ?? cursorPrompt?.toolCallId);
   return new Promise((resolve) => {
     const requestId = nextApprovalRequestId();
     const cancel = () => {
@@ -256,12 +263,14 @@ const forwardToRelay = async (
       input,
       options,
       cursorPrompt,
+      toolCallId,
     });
     sendToServe({
       type: "worker_approval_request",
       requestId,
       toolName,
       input,
+      ...(toolCallId ? { toolCallId } : {}),
       ...(options ? { options } : {}),
       ...(cursorPrompt ? { cursorPrompt } : {}),
     });
@@ -363,8 +372,16 @@ async function handleAcpPermissionRequest(
     );
   }
   if (whitelist.has(request.toolName)) return { behavior: "allow_always" };
+  if (isSafeDevAnywhereApproval(request.toolName, request.input)) return { behavior: "allow_once" };
   const options = workerApprovalOptions(request.options);
-  const decision = await forwardToRelay(request.toolName, request.input, {
+  // Keep the exact name and input for permission policy. Add the ACP presentation
+  // hint only to the request forwarded to viewers.
+  const input =
+    Object.keys(request.input).length === 0 && typeof request.toolCall.kind === "string"
+      ? { kind: request.toolCall.kind }
+      : request.input;
+  const decision = await forwardToRelay(request.toolName, input, {
+    toolCallId: validToolCallId(request.toolCall.toolCallId),
     options: options.length > 0 ? options : undefined,
     signal,
   });

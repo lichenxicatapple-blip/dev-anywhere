@@ -6,11 +6,14 @@
 //   Control 层: pending_approvals_push / session_history_messages / turn_result
 import {
   MESSAGE_ENVELOPE_VERSION,
+  toolErrorOutput,
+  type RecentDecision,
   type CursorAnswer,
   type MessageEnvelope,
   type RelayControlMessage,
 } from "@dev-anywhere/shared";
 import { useChatStore, type ChatMessage, type ToolApprovalRequest } from "@/stores/chat-store";
+import { lastTurnMessage } from "@/stores/activity-decisions";
 import { useSessionStore } from "@/stores/session-store";
 import type { RelayClient } from "@/services/relay-client";
 import {
@@ -87,7 +90,7 @@ function upsertQuestion(
   const prompt = approval.cursorPrompt;
   if (prompt?.type !== "ask_question") return;
   useChatStore.getState().upsertActivityMessage(sessionId, {
-    id: prompt.toolCallId ?? approval.requestId,
+    id: approval.toolCallId ?? prompt.toolCallId ?? approval.requestId,
     source: "claude-native",
     kind: "tool",
     toolName: approval.toolName,
@@ -103,9 +106,10 @@ function handleToolUseRequest(
   relay: ChatRelay | null,
 ) {
   const store = useChatStore.getState();
-  // 审批 ID = toolId (ToolUseRequestPayloadSchema)
+  // The request id and the provider call id belong to separate namespaces.
   const approval: ToolApprovalRequest = {
     requestId: env.payload.toolId,
+    toolCallId: env.payload.toolCallId ?? env.payload.cursorPrompt?.toolCallId,
     toolName: env.payload.toolName,
     input: env.payload.parameters,
     ...(env.payload.options ? { options: env.payload.options } : {}),
@@ -113,7 +117,8 @@ function handleToolUseRequest(
     status: "pending",
   };
   store.addApprovalRequest(env.sessionId, approval);
-  upsertQuestion(env.sessionId, approval);
+  if (!store.bySessionId[env.sessionId]?.resolvedRequestIds.includes(approval.requestId))
+    upsertQuestion(env.sessionId, approval);
   relay?.sendControl({
     type: "permission_request_delivered",
     sessionId: env.sessionId,
@@ -122,14 +127,12 @@ function handleToolUseRequest(
 }
 
 function handleToolResult(env: Extract<MessageEnvelope, { type: "tool_result" }>) {
-  // 工具结果到达 => 对应 approval 已执行完成, 标记为 approved (被拒绝的不会有 tool_result)
-  const store = useChatStore.getState();
-  store.updateApprovalStatus(env.sessionId, env.payload.toolId, "approved");
-  store.completeActivityMessage(
-    env.sessionId,
-    env.payload.toolId,
-    env.payload.isError ? "error" : "done",
-  );
+  const { toolId, isError, result, denied } = env.payload;
+  useChatStore
+    .getState()
+    .completeActivityMessage(env.sessionId, toolId, denied || isError ? "error" : "done", {
+      ...(denied ? { denied: true } : isError ? { output: toolErrorOutput(result) } : {}),
+    });
 }
 
 function handleAssistantToolUse(env: Extract<MessageEnvelope, { type: "assistant_tool_use" }>) {
@@ -155,14 +158,15 @@ function handlePendingApprovalsPush(
   const store = useChatStore.getState();
   const approvals = msg.approvals.map((appr) => ({
     requestId: appr.requestId,
+    toolCallId: appr.toolCallId ?? appr.cursorPrompt?.toolCallId,
     toolName: appr.toolName,
     input: appr.input,
     ...(appr.options ? { options: appr.options } : {}),
     ...(appr.cursorPrompt ? { cursorPrompt: appr.cursorPrompt } : {}),
     status: "pending" as const,
   }));
-  store.replacePendingApprovals(msg.sessionId, approvals);
-  for (const appr of approvals) {
+  store.replacePendingApprovals(msg.sessionId, approvals, msg.recentDecisions);
+  for (const appr of useChatStore.getState().bySessionId[msg.sessionId].pendingApprovals) {
     upsertQuestion(msg.sessionId, appr);
     relay?.sendControl({
       type: "permission_request_delivered",
@@ -179,20 +183,23 @@ function handlePermissionDecisionResult(
   const approvals = store.bySessionId[msg.sessionId]?.pendingApprovals ?? [];
   const approval = approvals.find((item) => item.requestId === msg.requestId);
   if (!msg.delivered) {
-    if (approval?.cursorPrompt?.type === "ask_question") {
+    if (approval?.status !== "pending") return;
+    const expired =
+      msg.message === "Permission request is no longer pending." ||
+      msg.message === "Permission response could not be delivered.";
+    if (expired && approval.cursorPrompt?.type === "ask_question") {
       store.completeActivityMessage(
         msg.sessionId,
-        approval.cursorPrompt.toolCallId ?? msg.requestId,
+        approval.toolCallId ?? approval.cursorPrompt.toolCallId ?? msg.requestId,
         "error",
       );
     }
-    store.replacePendingApprovals(
-      msg.sessionId,
-      approvals.filter((approval) => approval.requestId !== msg.requestId),
-    );
-    toast.error("审批请求已失效，已刷新状态");
+    store.resetApproval(msg.sessionId, msg.requestId, expired);
+    if (approval.submitted)
+      toast.error(expired ? "审批请求已失效，已刷新状态" : "审批未送达，请重试");
     return;
   }
+  if (store.bySessionId[msg.sessionId]?.resolvedRequestIds.includes(msg.requestId)) return;
   if (approval?.cursorPrompt?.type === "ask_question") {
     if (msg.outcome === "deny") {
       upsertQuestion(msg.sessionId, approval, { type: "ask_question", outcome: "skipped" });
@@ -202,15 +209,30 @@ function handlePermissionDecisionResult(
       // Older proxies acknowledge approval without returning the selection.
       store.completeActivityMessage(
         msg.sessionId,
-        approval.cursorPrompt.toolCallId ?? msg.requestId,
+        approval.toolCallId ?? approval.cursorPrompt.toolCallId ?? msg.requestId,
         "done",
       );
     }
   }
+  // Automatic cancellations and invalid options have an outcome but no human decision.
+  const kind = msg.decisionKind;
+  const decision: RecentDecision | undefined =
+    kind &&
+    approval?.cursorPrompt?.type !== "ask_question" &&
+    (kind === "plan_accepted") === (msg.outcome === "allow")
+      ? {
+          requestId: msg.requestId,
+          decisionKind: kind,
+          toolCallId: msg.toolCallId ?? approval?.toolCallId,
+          summary: msg.summary,
+          decidedAt: msg.decidedAt ?? Date.now(),
+        }
+      : undefined;
   store.updateApprovalStatus(
     msg.sessionId,
     msg.requestId,
     msg.outcome === "allow" ? "approved" : "denied",
+    decision,
   );
 }
 
@@ -245,7 +267,7 @@ function handleTurnResult(
     // reason unless the proxy already emitted that exact text as the final assistant snapshot.
     const failureText = resultText.trim() || "本轮执行失败";
     const slice = store.bySessionId[msg.sessionId];
-    const last = slice?.messages[slice.messages.length - 1];
+    const last = lastTurnMessage(slice?.messages);
     const reasonAlreadyVisible = last?.role === "assistant" && last.text.trim() === failureText;
     if (!msg.compactStartFailed && !reasonAlreadyVisible) {
       store.upsertAssistantSnapshot(msg.sessionId, {
@@ -259,7 +281,7 @@ function handleTurnResult(
   } else {
     if (resultText.trim()) {
       const slice = store.bySessionId[msg.sessionId];
-      const last = slice?.messages[slice.messages.length - 1];
+      const last = lastTurnMessage(slice?.messages);
       const lastAssistantHasText = last?.role === "assistant" && last.text.trim().length > 0;
       if (!lastAssistantHasText) {
         store.upsertAssistantSnapshot(msg.sessionId, {

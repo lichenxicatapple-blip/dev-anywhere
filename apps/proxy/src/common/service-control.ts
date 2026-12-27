@@ -2,6 +2,11 @@ import { setLocalIpcEndpointPermissions } from "./local-ipc-endpoint.js";
 import { connect, createServer, type Socket } from "node:net";
 import { z } from "zod";
 import {
+  SubagentActionSchema,
+  SubagentPermissionSchema,
+  SubagentCloseReasonSchema,
+  providerValues,
+  SubagentSnapshotSchema,
   DELEGATION_IDLE_MS,
   DelegationModeSchema,
   DelegationResultSchema,
@@ -151,7 +156,57 @@ function trackProgress(input: DelegationInput) {
   };
 }
 
+const subagentInput = z
+  .object({
+    sessionId: IdSchema,
+    proof: z.string().length(43),
+    requestId: IdSchema,
+    action: SubagentActionSchema,
+  })
+  .strict();
+export type SubagentInput = z.infer<typeof subagentInput>;
+const childSummary = z.object({
+  requestId: IdSchema,
+  sessionId: IdSchema,
+  proxyId: IdSchema,
+  provider: z.enum(providerValues),
+  mode: z.literal("json"),
+  effectivePermission: SubagentPermissionSchema,
+  status: z.enum(["starting", "ready", "offline_pending", "closing", "closed"]),
+  state: SubagentSnapshotSchema.shape.state,
+  name: z.string().optional(),
+  closeReason: SubagentCloseReasonSchema.optional(),
+});
+const subagentReply = childSummary.partial().extend({
+  requestId: IdSchema,
+  error: z.string().optional(),
+  code: z.string().optional(),
+  retryable: z.boolean().optional(),
+  children: z.array(childSummary).optional(),
+  targets: z
+    .array(
+      z.object({
+        proxyId: IdSchema,
+        name: z.string(),
+        current: z.boolean(),
+        status: z.string(),
+        platform: z.string().optional(),
+        home: z.string().optional(),
+        providers: z.array(z.enum(providerValues)).optional(),
+      }),
+    )
+    .optional(),
+});
+export type SubagentReply = z.infer<typeof subagentReply>;
+
 const requestSchema = z.union([
+  z
+    .object({
+      version: z.literal(CONTROL_VERSION),
+      action: z.literal("subagent"),
+      input: subagentInput,
+    })
+    .strict(),
   z.object({ version: z.literal(CONTROL_VERSION), action: z.enum(["status", "stop"]) }),
   z
     .object({
@@ -184,6 +239,21 @@ export function requestServiceControl(
     const parsed = responseSchema.parse(value);
     return "error" in parsed ? parsed : { value: parsed.service };
   });
+}
+
+export function requestSubagent(socketPath: string, input: SubagentInput) {
+  return requestControl<SubagentReply>(
+    socketPath,
+    { version: CONTROL_VERSION, action: "subagent", input: subagentInput.parse(input) },
+    47_000,
+    (data) => {
+      const response = z
+        .object({ version: z.literal(CONTROL_VERSION), result: subagentReply })
+        .parse(data);
+      if (response.result.requestId !== input.requestId) throw new Error("Mismatched request");
+      return { value: response.result };
+    },
+  );
 }
 
 export function requestDelegation(
@@ -270,6 +340,7 @@ interface ServiceControlServerOptions {
   socketPath: string;
   getStatus(): ServiceStatus;
   onStop(): void;
+  subagent?(input: SubagentInput): Promise<SubagentReply>;
   delegate?(input: DelegationInput, context: DelegationContext): Promise<DelegationResult[]>;
 }
 
@@ -327,6 +398,25 @@ export async function startServiceControl(
         const request = requestSchema.parse(
           JSON.parse(received.subarray(0, newline).toString("utf8")),
         );
+        if (request.action === "subagent") {
+          const failed = () =>
+            respond({
+              version: CONTROL_VERSION,
+              result: {
+                error: "子会话服务暂不可用",
+                code: "service_unavailable",
+                requestId: request.input.requestId,
+                retryable: true,
+              },
+            });
+          if (stopping || !options.subagent) return failed();
+          clearTimeout(timer);
+          timer = setTimeout(() => socket.destroy(), 46_000);
+          void options
+            .subagent(request.input)
+            .then((result) => respond({ version: CONTROL_VERSION, result }), failed);
+          return;
+        }
         if (request.action === "delegate_v2") {
           if (stopping || !options.delegate) {
             respond({ version: CONTROL_VERSION, error: "会话协作暂不可用" });

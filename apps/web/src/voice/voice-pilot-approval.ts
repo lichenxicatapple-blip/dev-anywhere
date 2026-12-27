@@ -1,7 +1,7 @@
 import type { RelayControlMessage, VoiceCopilotAction } from "@dev-anywhere/shared";
 import type { IndexedQuestionApproval } from "@/services/relay-client";
 import type { ToolApprovalRequest } from "@/stores/chat-store";
-import { summarizeToolInput } from "@/utils/summarize-tool-input";
+import { summarizeToolActivity } from "@dev-anywhere/shared";
 
 const MAX_SPOKEN_RESULT_CHARS = 3600;
 
@@ -54,9 +54,7 @@ export function approvalDescription(approval: ToolApprovalRequest, questionIndex
         (prompt.name || "开发计划") +
         "」" +
         summarizeAgentResult(prompt.overview || prompt.plan).slice(0, 300)
-      : [approval.toolName, summarizeToolInput(approval.toolName, approval.input).summary]
-          .filter((value) => value && value !== "{}")
-          .join(" ");
+      : summarizeToolActivity(approval.toolName, approval.input);
   if (approval.options?.length)
     return subject + "。" + numbered(approval.options.map((option) => option.name));
   return "是否允许" + subject + "？可以说允许、始终允许或拒绝。";

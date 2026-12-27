@@ -56,6 +56,9 @@ describe("CodexAppServerSession", () => {
   beforeEach(async () => {
     vi.stubEnv("CODEX_BIN", "codex");
     vi.stubEnv("DEV_ANYWHERE_DELEGATE_CONTEXT", undefined);
+    vi.stubEnv("DEV_ANYWHERE_DELEGATE_SESSION", undefined);
+    vi.stubEnv("DEV_ANYWHERE_DELEGATE_SOCKET", undefined);
+    vi.stubEnv("DEV_ANYWHERE_DELEGATE_PROOF", undefined);
     mockChild = createChildProcessFake();
     const { spawn } = await import("node:child_process");
     vi.mocked(spawn).mockClear();
@@ -621,7 +624,7 @@ describe("CodexAppServerSession", () => {
     writeStdout({
       id: "approval-1",
       method: "item/commandExecution/requestApproval",
-      params: { command: "pnpm test", cwd: "/tmp/project" },
+      params: { itemId: "cmd-id", command: "pnpm test", cwd: "/tmp/project" },
     });
     await waitForCondition(
       () => approvalStrategy.mock.calls.length === 1 && mockChild.mockStdin.readableLength > 0,
@@ -631,10 +634,12 @@ describe("CodexAppServerSession", () => {
     expect(approvalStrategy).toHaveBeenCalledWith(
       "Bash",
       {
+        itemId: "cmd-id",
         command: "pnpm test",
         cwd: "/tmp/project",
       },
       expect.any(AbortSignal),
+      "cmd-id",
     );
     expect(readStdinLines()[0]).toMatchObject({
       jsonrpc: "2.0",
@@ -655,7 +660,7 @@ describe("CodexAppServerSession", () => {
     writeStdout({
       id: "legacy-approval-1",
       method: "execCommandApproval",
-      params: { command: ["pnpm", "test"], cwd: "/tmp/project" },
+      params: { callId: "cmd-id", command: ["pnpm", "test"], cwd: "/tmp/project" },
     });
     await waitForCondition(
       () => approvalStrategy.mock.calls.length === 1 && mockChild.mockStdin.readableLength > 0,
@@ -665,10 +670,13 @@ describe("CodexAppServerSession", () => {
     expect(approvalStrategy).toHaveBeenCalledWith(
       "Bash",
       {
+        callId: "cmd-id",
+        commandArgv: ["pnpm", "test"],
         command: "pnpm test",
         cwd: "/tmp/project",
       },
       expect.any(AbortSignal),
+      "cmd-id",
     );
     expect(readStdinLines()[0]).toMatchObject({
       jsonrpc: "2.0",
@@ -676,6 +684,27 @@ describe("CodexAppServerSession", () => {
       result: { decision: "denied" },
     });
   });
+
+  it.each(["item/fileChange/requestApproval", "applyPatchApproval"])(
+    "links a %s by the provider item id",
+    async (method) => {
+      const approvalStrategy = vi.fn(async () => ({ behavior: "deny" as const }));
+      const session = new CodexAppServerSession({ cwd: "/tmp/project", approvalStrategy });
+      session.start();
+      readStdinLines();
+      writeStdout({ id: "rpc-id", method, params: { itemId: "patch-item" } });
+      await waitForCondition(
+        () => approvalStrategy.mock.calls.length === 1,
+        "patch approval timed out",
+      );
+      expect(approvalStrategy).toHaveBeenCalledWith(
+        "Patch",
+        { itemId: "patch-item" },
+        expect.any(AbortSignal),
+        "patch-item",
+      );
+    },
+  );
 
   it("responds to Codex permission profile approval requests with granted permissions", async () => {
     const approvalStrategy = vi.fn(async () => ({ behavior: "allow" as const }));
@@ -693,7 +722,7 @@ describe("CodexAppServerSession", () => {
     writeStdout({
       id: "permission-approval-1",
       method: "item/permissions/requestApproval",
-      params: { reason: "Need project access", permissions },
+      params: { itemId: "related-command", reason: "Need project access", permissions },
     });
     await waitForCondition(
       () => approvalStrategy.mock.calls.length === 1 && mockChild.mockStdin.readableLength > 0,
@@ -703,6 +732,7 @@ describe("CodexAppServerSession", () => {
     expect(approvalStrategy).toHaveBeenCalledWith(
       "Permissions",
       {
+        itemId: "related-command",
         reason: "Need project access",
         permissions,
       },

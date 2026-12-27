@@ -273,11 +273,6 @@ export default defineConfig({
         ws: true,
         changeOrigin: true,
       },
-      "/proxy": {
-        target: relayTarget.ws,
-        ws: true,
-        changeOrigin: true,
-      },
       "/voice": {
         target: relayTarget.ws,
         ws: true,

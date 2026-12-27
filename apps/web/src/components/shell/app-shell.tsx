@@ -48,6 +48,7 @@ function AppShellContents() {
   useDocumentScrollLock();
   const location = useLocation();
   const navigate = useNavigate();
+  const switchingProxy = useAppStore((s) => s.proxySwitchTarget !== null);
   const isChatRoute = location.pathname.startsWith("/chat/");
   const isDevicePreviewRoute = location.pathname.startsWith("/preview/device/");
   const isRemoteDesktopRoute = location.pathname === "/remote-desktop";
@@ -172,7 +173,7 @@ function AppShellContents() {
   }, [isChatRoute, location.pathname, location.search]);
 
   return (
-    <RelayInteractionBoundary blocked={showRelayUnavailable}>
+    <RelayInteractionBoundary blocked={showRelayUnavailable || switchingProxy}>
       <div
         className="flex flex-col bg-background text-foreground"
         style={{
@@ -181,7 +182,7 @@ function AppShellContents() {
         }}
         data-slot="app-shell"
         data-standalone-display={standaloneDisplay ? "true" : undefined}
-        inert={showRelayUnavailable ? true : undefined}
+        inert={showRelayUnavailable || switchingProxy ? true : undefined}
         aria-hidden={showRelayUnavailable ? true : undefined}
       >
         {!isFocusRoute && (

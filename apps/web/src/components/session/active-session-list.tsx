@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ChevronRight, Folder, FolderOpen, MoreHorizontal, Pin } from "lucide-react";
 import type {
   ActiveSessionLayout,
   ActiveSessionLayoutChange,
   SessionInfo,
+  RemoteSubagent,
 } from "@dev-anywhere/shared";
 import { Button } from "@/components/ui/button";
 import { CollapsibleSection } from "@/components/ui/collapsible-section";
@@ -96,7 +97,7 @@ function GroupTitle({
   onEdit,
 }: {
   group: Group;
-  members: SessionInfo[];
+  members: ReadonlyArray<Pick<SessionInfo, "state">>;
   pinned: boolean;
   collapsed: boolean;
   onToggle: () => void;
@@ -277,20 +278,64 @@ export function ActiveSessionList({
   sessions: SessionInfo[];
   activeSessionId: string | null;
   now: number;
-  onOpen: (id: string, mode: SessionInfo["mode"]) => void;
+  onOpen: (id: string, mode: SessionInfo["mode"], remote?: RemoteSubagent) => void;
   onRename: (session: SessionInfo) => void;
-  onTerminate: (session: SessionInfo) => void;
+  onTerminate: (session: SessionInfo | RemoteSubagent) => void;
 }) {
   const saved = useSessionStore((state) => state.sessionLayout);
   const edits = useSessionStore((state) => state.pendingLayoutChanges);
   const proxyId = useAppStore((state) => state.selectedProxyId);
   const { sections, toggleSection, setGroupCollapsed } = useSidebarSections(proxyId);
   const [editing, setEditing] = useState<string | null>(null);
-  const { layout, pinned, pinnedGroups, byId, ungroupedIds, membership } = projectActiveSessions(
-    sessions,
-    saved,
-    edits,
-  );
+  const remote = useSessionStore((state) => state.remoteSubagents);
+  const [expandedParents, setExpandedParents] = useState<ReadonlySet<string>>(new Set());
+  const { layout, pinned, pinnedGroups, byId, ungroupedIds, membership, branches, standalone } =
+    projectActiveSessions(sessions, saved, edits, proxyId, remote);
+  const urgent = (child: SessionInfo | RemoteSubagent) =>
+    child.sessionId === activeSessionId ||
+    child.state === "waiting_approval" ||
+    child.state === "error";
+  const reveal = new Set([...branches].filter(([, list]) => list.some(urgent)).map(([id]) => id));
+  // Folding an automatically revealed path only dismisses this particular
+  // selection/alert. Never overwrite the user's saved sidebar preferences.
+  const attention = [...branches.values()].flat().concat(standalone).filter(urgent);
+  const revealKey = JSON.stringify([
+    proxyId,
+    attention.map((child) => [
+      child.sessionId,
+      child.sessionId === activeSessionId,
+      child.state,
+      child.approvalSince,
+    ]),
+  ]);
+  const [temporary, setTemporary] = useState<{ key: string; folded: Set<string> } | null>(null);
+  if (temporary && temporary.key !== revealKey) setTemporary(null);
+  function toggleTemporary(id: string) {
+    const folded = new Set(temporary?.folded);
+    if (!folded.delete(id)) folded.add(id);
+    setTemporary({ key: revealKey, folded });
+  }
+  const revealActive = attention.length > 0;
+  const activeOpen = revealActive ? !temporary?.folded.has("active") : sections.active;
+  const count = byId.size + standalone.length;
+
+  function childRow(child: SessionInfo | RemoteSubagent, branch?: "last" | "middle") {
+    const remote = "relationId" in child;
+    return (
+      <SessionRow
+        key={remote ? child.relationId : child.sessionId}
+        branch={branch}
+        session={child}
+        now={now}
+        selected={!remote && child.sessionId === activeSessionId}
+        onClick={() =>
+          remote ? onOpen(child.sessionId, "json", child) : onOpen(child.sessionId, child.mode)
+        }
+        onRename={remote ? undefined : () => onRename(child)}
+        onTerminate={() => onTerminate(child)}
+      />
+    );
+  }
 
   function createGroup(sessionId: string, withSessionId?: string) {
     const first = byId.get(sessionId);
@@ -320,32 +365,82 @@ export function ActiveSessionList({
       groupId,
       groupPinned: groupId ? pinnedGroups.has(groupId) : false,
     };
+    const children = branches.get(id);
+    const expanded = reveal.has(id)
+      ? !temporary?.folded.has(`parent:${id}`)
+      : expandedParents.has(id);
+    const childAttention = !expanded && children ? groupAttention(children) : undefined;
     return (
-      <SessionRow
-        key={`session:${id}`}
-        session={session}
-        selected={id === activeSessionId}
-        now={now}
-        onClick={() => onOpen(id, session.mode)}
-        onRename={() => onRename(session)}
-        onTerminate={() => onTerminate(session)}
-        organize={{
-          ...placement,
-          menu: (
-            <OrganizeMenu
-              {...placement}
-              sessionId={id}
-              groups={layout.groups}
-              onCreate={() => createGroup(id)}
-            />
-          ),
-        }}
-      />
+      <Fragment key={`session:${id}`}>
+        <SessionRow
+          expander={
+            children && (
+              <button
+                type="button"
+                data-slot="subagent-toggle"
+                data-subagent="toggle"
+                aria-label={`${expanded ? "收起" : "展开"} ${children.length} 个子会话`}
+                aria-expanded={expanded}
+                className={cn(
+                  "group/subtoggle -mb-2 inline-flex min-h-11 min-w-11 shrink-0 items-end justify-end self-end pb-1.5 text-xs tabular-nums text-muted-foreground outline-none focus-visible:ring-0 md:-mb-0.5 md:mr-7 md:h-6 md:min-h-0 md:min-w-0 md:items-center md:pb-0",
+                  groupId ? "mr-9" : "mr-8",
+                )}
+                onClick={() =>
+                  reveal.has(id)
+                    ? toggleTemporary(`parent:${id}`)
+                    : setExpandedParents((current) => {
+                        const next = new Set(current);
+                        if (expanded) next.delete(id);
+                        else next.add(id);
+                        return next;
+                      })
+                }
+              >
+                <span className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 transition-colors group-hover/subtoggle:bg-foreground/[0.06] group-hover/subtoggle:text-foreground group-focus-visible/subtoggle:ring-2 group-focus-visible/subtoggle:ring-ring/75">
+                  {childAttention && <SessionStateDot state={childAttention} />}
+                  {children.length}
+                  <ChevronRight
+                    aria-hidden="true"
+                    className={cn(
+                      "size-3.5 transition-transform motion-reduce:transition-none",
+                      expanded && "rotate-90",
+                    )}
+                  />
+                </span>
+              </button>
+            )
+          }
+          session={session}
+          selected={id === activeSessionId}
+          now={now}
+          onClick={() => onOpen(id, session.mode)}
+          onRename={() => onRename(session)}
+          onTerminate={() => onTerminate(session)}
+          organize={{
+            ...placement,
+            menu: (
+              <OrganizeMenu
+                {...placement}
+                sessionId={id}
+                groups={layout.groups}
+                onCreate={() => createGroup(id)}
+              />
+            ),
+          }}
+        />
+        {expanded &&
+          children?.map((child, i) =>
+            childRow(child, i === children.length - 1 ? "last" : "middle"),
+          )}
+      </Fragment>
     );
   }
   function renderGroup(group: Group) {
     const { groupId, sessionIds: ids } = group;
-    const folded = sections.collapsedGroups.includes(groupId);
+    const revealed = ids.some((id) => reveal.has(id));
+    const folded = revealed
+      ? !!temporary?.folded.has(`group:${groupId}`)
+      : sections.collapsedGroups.includes(groupId);
     const groupPinned = pinnedGroups.has(groupId);
     return (
       <li
@@ -362,12 +457,14 @@ export function ActiveSessionList({
         >
           <GroupTitle
             group={group}
-            members={ids.map((id) => byId.get(id)!)}
+            members={ids.flatMap((id) => [byId.get(id)!, ...(branches.get(id) ?? [])])}
             pinned={groupPinned}
             collapsed={folded}
             editing={editing === groupId}
             onEdit={(edit) => setEditing(edit ? groupId : null)}
-            onToggle={() => setGroupCollapsed(groupId, !folded)}
+            onToggle={() =>
+              revealed ? toggleTemporary(`group:${groupId}`) : setGroupCollapsed(groupId, !folded)
+            }
           />
           <CollapsibleSection open={!folded}>
             <ul className="min-w-0 border-t border-border/80">{ids.map(row)}</ul>
@@ -386,22 +483,22 @@ export function ActiveSessionList({
     >
       <SessionSectionHeading
         section="active"
-        count={byId.size}
-        expanded={sections.active}
-        onToggle={() => toggleSection("active")}
+        count={count}
+        expanded={activeOpen}
+        onToggle={() => (revealActive ? toggleTemporary("active") : toggleSection("active"))}
       />
-      {byId.size === 0 ? (
+      {count === 0 ? (
         <div className="px-4 py-3 text-sm text-muted-foreground/70" data-slot="active-empty">
           暂无活跃会话
         </div>
       ) : (
-        <CollapsibleSection open={sections.active}>
+        <CollapsibleSection open={activeOpen}>
           <ul
             role="list"
             className={cn("flex w-full min-w-0 flex-col", layout.groups.length > 0 && "pt-1.5")}
           >
             {layout.groups.map(renderGroup)}
-            {layout.groups.length > 0 && ungroupedIds.length > 0 && (
+            {layout.groups.length > 0 && ungroupedIds.length + standalone.length > 0 && (
               <li
                 data-slot="ungrouped-session-label"
                 data-layout-row="divider"
@@ -412,6 +509,7 @@ export function ActiveSessionList({
               </li>
             )}
             {ungroupedIds.map(row)}
+            {standalone.map((session) => childRow(session))}
             <li data-layout-row="end" aria-hidden="true" className="h-2" />
           </ul>
         </CollapsibleSection>

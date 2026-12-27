@@ -129,8 +129,7 @@ export class AgentDelegation {
   private targetIssue({ request, targetId }: PendingDelivery) {
     const owners = this.registry.getProxiesForSession(request.targetSessionId);
     if (!owners.length) return "session_missing";
-    if (!owners.includes(targetId) || (request.files.length && owners.length !== 1))
-      return "target_unavailable";
+    if (owners.length !== 1 || !owners.includes(targetId)) return "target_unavailable";
   }
 
   private current(delivery: PendingDelivery) {
@@ -144,17 +143,17 @@ export class AgentDelegation {
 
   private send(proxyId: string, source: WebSocket, request: Send): void {
     const owners = this.registry.getProxiesForSession(request.targetSessionId);
-    const targetId = owners[0];
+    if (!owners.length) return this.result(source, request.requestId, "session_missing");
+    if (owners.length !== 1) return this.result(source, request.requestId, "target_unavailable");
+    const [targetId] = owners;
     if (
       request.sourceSessionId === request.targetSessionId ||
       (!request.text && !request.files.length) ||
-      (request.files.length && owners.length > 1) ||
       (!request.replyProof &&
         !this.registry.getSessionsForProxy(proxyId).includes(request.sourceSessionId))
     ) {
       return this.result(source, request.requestId, "target_unavailable");
     }
-    if (!targetId) return this.result(source, request.requestId, "session_missing");
     if (request.replyProof) {
       const supplied = Buffer.from(request.replyProof, "utf8");
       const expected = this.replyProof(
