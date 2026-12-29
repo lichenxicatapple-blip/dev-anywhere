@@ -58,6 +58,7 @@ const TUNNEL_PROVIDER_META: Record<
   TunnelProvider,
   { label: string; executable: string; installUrl?: string }
 > = {
+  relay: { label: "私密直连", executable: "relay" },
   cloudflare: {
     label: "Cloudflare Tunnel",
     executable: "cloudflared",

@@ -80,9 +80,57 @@ describe("web preview schemas", () => {
   });
 
   it("accepts only supported tunnel provider ids", () => {
+    expect(TunnelProviderSchema.parse("relay")).toBe("relay");
     expect(TunnelProviderSchema.parse("cloudflare")).toBe("cloudflare");
     expect(TunnelProviderSchema.parse("cpolar")).toBe("cpolar");
     expect(TunnelProviderSchema.safeParse("other").success).toBe(false);
+  });
+
+  it("accepts Relay native preview capabilities and subdomain/port/loopback URLs while blocking cross-provider impersonation", () => {
+    expect(
+      WebPreviewCapabilitySchema.parse({
+        relay: {
+          available: true,
+          mode: "subdomain",
+          probeUrl: "https://p1.preview.example.com/.well-known/da-preview/ping",
+        },
+        cloudflared: { available: false, error: "not found" },
+        cpolar: { available: false, error: "not found" },
+      }).relay,
+    ).toEqual({
+      available: true,
+      mode: "subdomain",
+      probeUrl: "https://p1.preview.example.com/.well-known/da-preview/ping",
+    });
+
+    for (const publicUrl of [
+      "https://p1.preview.example.com/app",
+      "https://example.com:8443/app",
+      "http://127.0.0.1:3101/app",
+    ]) {
+      expect(
+        PreviewSummarySchema.parse({
+          ...readyPreview,
+          tunnelProvider: "relay",
+          publicUrl,
+        }).publicUrl,
+      ).toBe(publicUrl);
+    }
+
+    for (const invalidUrl of [
+      "https://quiet-river-42.trycloudflare.com/app",
+      "https://preview-42.cpolar.top/app",
+      "http://example.com:8443/app",
+      "https://user:pass@example.com:8443/app",
+    ]) {
+      expect(
+        PreviewSummarySchema.safeParse({
+          ...readyPreview,
+          tunnelProvider: "relay",
+          publicUrl: invalidUrl,
+        }).success,
+      ).toBe(false);
+    }
   });
 
   it.each([

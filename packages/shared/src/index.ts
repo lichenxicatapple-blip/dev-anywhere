@@ -153,10 +153,13 @@ export {
   WebPreviewCapabilitySchema,
   WebPreviewNameSchema,
   WebPreviewPathSchema,
+  WebPreviewRelayModeSchema,
+  WebPreviewRelayStatusSchema,
   WebPreviewSourceInputSchema,
   WebPreviewTunnelStatusSchema,
   previewStateValues,
   tunnelProviderValues,
+  webPreviewRelayModeValues,
 } from "./schemas/web-preview.js";
 export {
   DevicePreviewCapabilitySchema,
@@ -212,6 +215,8 @@ export type {
   PreviewSummary,
   TunnelProvider,
   WebPreviewCapability,
+  WebPreviewRelayMode,
+  WebPreviewRelayStatus,
   WebPreviewSourceInput,
   WebPreviewTunnelStatus,
 } from "./schemas/web-preview.js";

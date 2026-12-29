@@ -10,7 +10,7 @@ const WEB_PREVIEW_HTML_ENTRY_MAX_COUNT = 1_000;
 
 export const WebPreviewNameSchema = z.string().trim().min(1).max(WEB_PREVIEW_NAME_MAX_LENGTH);
 
-export const tunnelProviderValues = ["cloudflare", "cpolar"] as const;
+export const tunnelProviderValues = ["relay", "cloudflare", "cpolar"] as const;
 export const TunnelProviderSchema = z.enum(tunnelProviderValues);
 export type TunnelProvider = z.infer<typeof TunnelProviderSchema>;
 
@@ -36,6 +36,15 @@ const LoopbackHttpUrlSchema = z
     return url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
   }, "Local preview URL must use http:// with a loopback host and no credentials");
 
+function isHttpsOrLoopbackHttpUrl(url: URL): boolean {
+  if (url.username !== "" || url.password !== "") return false;
+  if (url.protocol === "https:") return true;
+  return (
+    url.protocol === "http:" &&
+    (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")
+  );
+}
+
 const PublicPreviewUrlSchema = z
   .string()
   .min(1)
@@ -44,10 +53,8 @@ const PublicPreviewUrlSchema = z
   .refine((value) => {
     const url = parseUrlSafely(value);
     if (!url) return false;
-    return (
-      url.protocol === "https:" && url.username === "" && url.password === "" && url.port === ""
-    );
-  }, "Preview public URL must use standard HTTPS without credentials");
+    return isHttpsOrLoopbackHttpUrl(url);
+  }, "Preview URL must use HTTPS (or loopback HTTP for local Relay preview) without credentials");
 
 const DNS_LABEL_PATTERN = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
 const CLOUDFLARE_PUBLIC_HOST_PATTERN = new RegExp(
@@ -82,7 +89,28 @@ export const WebPreviewTunnelStatusSchema = z.discriminatedUnion("available", [
 ]);
 export type WebPreviewTunnelStatus = z.infer<typeof WebPreviewTunnelStatusSchema>;
 
+export const webPreviewRelayModeValues = ["subdomain", "port"] as const;
+export const WebPreviewRelayModeSchema = z.enum(webPreviewRelayModeValues);
+export type WebPreviewRelayMode = z.infer<typeof WebPreviewRelayModeSchema>;
+
+export const WebPreviewRelayStatusSchema = z.discriminatedUnion("available", [
+  z.object({
+    available: z.literal(true),
+    mode: WebPreviewRelayModeSchema,
+    probeUrl: PublicPreviewUrlSchema,
+    error: z.never().optional(),
+  }),
+  z.object({
+    available: z.literal(false),
+    mode: z.never().optional(),
+    probeUrl: z.never().optional(),
+    error: z.string().min(1).max(WEB_PREVIEW_ERROR_MAX_LENGTH),
+  }),
+]);
+export type WebPreviewRelayStatus = z.infer<typeof WebPreviewRelayStatusSchema>;
+
 export const WebPreviewCapabilitySchema = z.object({
+  relay: WebPreviewRelayStatusSchema.optional(),
   cloudflared: WebPreviewTunnelStatusSchema,
   cpolar: WebPreviewTunnelStatusSchema,
 });
@@ -179,9 +207,15 @@ export const PreviewSummarySchema = z
     const hostname = publicUrl.hostname;
     const provider = preview.tunnelProvider;
     const valid =
-      provider === "cloudflare"
-        ? CLOUDFLARE_PUBLIC_HOST_PATTERN.test(hostname)
-        : CPOLAR_PUBLIC_HOST_PATTERN.test(hostname);
+      provider === "relay"
+        ? isHttpsOrLoopbackHttpUrl(publicUrl) &&
+          !CLOUDFLARE_PUBLIC_HOST_PATTERN.test(hostname) &&
+          !CPOLAR_PUBLIC_HOST_PATTERN.test(hostname)
+        : publicUrl.protocol === "https:" &&
+          publicUrl.port === "" &&
+          (provider === "cloudflare"
+            ? CLOUDFLARE_PUBLIC_HOST_PATTERN.test(hostname)
+            : CPOLAR_PUBLIC_HOST_PATTERN.test(hostname));
     if (!valid) {
       context.addIssue({
         code: "custom",
