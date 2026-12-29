@@ -45,9 +45,14 @@ import { WebPreviewRouteRegistry } from "./web-preview-route-registry.js";
 import { E2eeRelay } from "./e2ee.js";
 import { RemoteDesktopBridge } from "./remote-desktop-bridge.js";
 import { DevicePreviewBridge } from "./device-preview-bridge.js";
+import { WebPreviewBridge } from "./web-preview-bridge.js";
+import { PREVIEW_SOCKET_OPTIONS } from "./preview-transport.js";
 
 export interface RelayServerOptions {
   port?: number;
+  previewOrigins?: readonly string[];
+  // Omit for an embedded server that calls previewServer.listen() itself.
+  previewPort?: number;
   heartbeatInterval?: number;
   // Maximum time a raw /proxy WebSocket may occupy resources before completing registration.
   // Primarily configurable for embedding and deterministic integration tests.
@@ -82,6 +87,7 @@ export interface RelayServerOptions {
 
 export interface RelayServer {
   httpServer: Server;
+  previewServer?: Server;
   registry: RelayRegistry;
   close: () => Promise<void>;
 }
@@ -140,6 +146,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   const ptySnapshotRoutes = new PtySnapshotRouteRegistry();
   const sessionHistoryRoutes = new SessionHistoryRouteRegistry();
   const webPreviewRoutes = new WebPreviewRouteRegistry();
+  const webPreviewBridge = new WebPreviewBridge(registry, auth, options.previewOrigins ?? []);
   const remoteFileBridge = new RemoteFileBridge({
     delegationFiles: agentDelegation.files,
     registry,
@@ -233,6 +240,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     ptySnapshotRoutes.clearProxy(proxyId);
     sessionHistoryRoutes.clearProxy(proxyId);
     webPreviewRoutes.clearProxy(proxyId);
+    webPreviewBridge.disconnectProxy(proxyId);
     devicePreviewBridge.revokeProxy(proxyId);
     remoteFileBridge.revokeProxy(proxyId);
     remoteFileBridge.disconnectProxy(proxyId);
@@ -267,12 +275,13 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       },
       onRevoked(device, reason) {
         if (!device.proxyId) {
+          webPreviewBridge.revokeClient(device.deviceId);
           remoteFileBridge.revokeClientDevice(device.deviceId);
           closeClients(device.deviceId, reason);
           return;
         }
         // Include upgrades which raced revocation but have not registered yet.
-        for (const server of [proxyWss, devicePreviewStreamWss]) {
+        for (const server of [proxyWss, devicePreviewStreamWss, webPreviewWss]) {
           for (const ws of server.clients) {
             if ((ws as AuthenticatedSocket).authDeviceId === device.deviceId) {
               ws.close(RelayCloseCode.PROXY_AUTH_REVOKED, "auth_revoked");
@@ -283,6 +292,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       },
     }),
   );
+  webPreviewBridge.mount(app);
   app.get("/api/remote-files/:token", (req, res) => remoteFileBridge.handleHttpRequest(req, res));
   const handleUpload = remoteFileBridge.handleUploadHttpRequest.bind(remoteFileBridge);
   app.get("/api/remote-uploads/:token", handleUpload);
@@ -313,6 +323,18 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
 
   // 使用 createServer 而非 app.listen，确保 WebSocket upgrade 可在同一端口上处理
   const httpServer = createServer(app);
+  const previewServer = webPreviewBridge.server;
+  const previewPort = options.previewPort;
+  if (previewServer && previewPort !== undefined) {
+    httpServer.once("listening", () => {
+      if (previewServer.listening) return;
+      const address = httpServer.address();
+      previewServer.listen(
+        previewPort,
+        typeof address === "object" && address ? address.address : undefined,
+      );
+    });
+  }
 
   const proxyWss = new WebSocketServer({
     noServer: true,
@@ -336,6 +358,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     maxPayload: DEVICE_PREVIEW_FRAME_MAX_BYTES + 512,
     perMessageDeflate: false,
   });
+  const webPreviewWss = new WebSocketServer({ noServer: true, ...PREVIEW_SOCKET_OPTIONS });
   const fileStreamWss = new WebSocketServer({
     noServer: true,
     maxPayload: DATA_CHANNEL_MAX_PAYLOAD_BYTES,
@@ -402,14 +425,24 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       return;
     }
 
-    if (pathname === "/proxy" || pathname === "/proxy-stream") {
+    if (pathname === "/proxy" || pathname === "/proxy-stream" || pathname === "/proxy-preview") {
       const ticket = firstHeaderValue(request.headers["x-proxy-ticket"]);
-      const grant = ticket ? auth.takeTicket(ticket, pathname === "/proxy-stream") : undefined;
-      if (!grant && (auth.required || ticket !== undefined)) {
+      const grant = ticket ? auth.takeTicket(ticket, pathname !== "/proxy") : undefined;
+      if (
+        (!grant && (auth.required || ticket !== undefined)) ||
+        (grant &&
+          pathname === "/proxy-preview" &&
+          !webPreviewBridge.isCurrent(grant.proxyId, grant.streamConnectionId!))
+      ) {
         socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
         return;
       }
-      const targetWss = pathname === "/proxy" ? proxyWss : devicePreviewStreamWss;
+      const targetWss =
+        pathname === "/proxy"
+          ? proxyWss
+          : pathname === "/proxy-preview"
+            ? webPreviewWss
+            : devicePreviewStreamWss;
       targetWss.handleUpgrade(request, socket, head, (ws) => {
         if (grant)
           Object.assign(ws, {
@@ -464,8 +497,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       subagents,
       (proxyId) => auth.admitProxy(ws, proxyId),
       e2ee,
+      webPreviewBridge,
     );
   });
+
+  webPreviewWss.on("connection", (ws) => webPreviewBridge.connect(ws));
 
   devicePreviewStreamWss.on("connection", (ws) => {
     devicePreviewBridge.handleStreamTransportConnection(ws, (id, connectionId) =>
@@ -531,6 +567,10 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     logger,
     peerType: "desktop-stream",
   });
+  const webPreviewHeartbeat = setupHeartbeat(webPreviewWss, heartbeatInterval, {
+    logger,
+    peerType: "web-preview",
+  });
   const fileStreamHeartbeat = setupHeartbeat(fileStreamWss, heartbeatInterval, {
     logger,
     peerType: "file-stream",
@@ -545,9 +585,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     clearInterval(proxyHeartbeat);
     clearInterval(clientHeartbeat);
     clearInterval(devicePreviewStreamHeartbeat);
+    clearInterval(webPreviewHeartbeat);
     clearInterval(fileStreamHeartbeat);
     clearInterval(voiceHeartbeat);
     webPreviewRoutes.dispose();
+    const previewClosed = webPreviewBridge.dispose();
     devicePreviewBridge.dispose();
     clearInterval(desktopHeartbeat);
     desktop.dispose();
@@ -562,6 +604,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     for (const ws of devicePreviewStreamWss.clients) {
       ws.terminate();
     }
+    for (const ws of webPreviewWss.clients) ws.terminate();
     for (const ws of fileStreamWss.clients) {
       ws.terminate();
     }
@@ -570,6 +613,10 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     }
 
     await Promise.all([
+      previewClosed,
+      new Promise<void>((resolve, reject) => {
+        webPreviewWss.close((err) => (err ? reject(err) : resolve()));
+      }),
       new Promise<void>((resolve, reject) => {
         desktopWss.close((err) => (err ? reject(err) : resolve()));
       }),
@@ -614,5 +661,5 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     auth.close();
   }
 
-  return { httpServer, registry, close };
+  return { httpServer, previewServer, registry, close };
 }

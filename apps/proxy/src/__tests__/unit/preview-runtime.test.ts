@@ -27,6 +27,24 @@ const stream = vi.hoisted(() => ({
   sendH264Packet: vi.fn(async () => undefined),
 }));
 
+const webChannel = vi.hoisted(() => ({
+  register: vi.fn(),
+  disconnect: vi.fn(),
+  inspect: vi.fn(async () => ({
+    available: true,
+    mode: "port",
+    probeUrl: "https://relay.invalid:8443/ping",
+  })),
+}));
+vi.mock("#src/serve/preview/relay-preview-connection.js", async (original) => ({
+  ...(await original<typeof import("#src/serve/preview/relay-preview-connection.js")>()),
+  RelayPreviewConnection: class {
+    register = webChannel.register;
+    disconnect = webChannel.disconnect;
+    inspect = webChannel.inspect;
+  },
+}));
+
 vi.mock("#src/serve/device-preview/device-preview-stream-connection.js", () => ({
   DevicePreviewStreamConnection: class {
     constructor(options: unknown) {
@@ -128,7 +146,10 @@ afterEach(async () => {
   }
 });
 
-async function fixture(onState?: (message: Record<string, unknown>) => void) {
+async function fixture(
+  onState?: (message: Record<string, unknown>) => void,
+  webHandoff?: ConstructorParameters<typeof PreviewRuntime>[0]["webHandoff"],
+) {
   const directory = await realpath(
     await mkdtemp(join(tmpdir(), "dev-anywhere-preview-runtime-test-")),
   );
@@ -153,6 +174,7 @@ async function fixture(onState?: (message: Record<string, unknown>) => void) {
   const startTunnel = vi.fn(() => tunnel);
   const messages: Record<string, unknown>[] = [];
   const runtime = new PreviewRuntime({
+    webHandoff,
     web: {
       persistPath: join(directory, "previews.json"),
       runtimeRoot: join(directory, "run"),
@@ -256,6 +278,48 @@ async function startViewer(runtime: PreviewRuntime, previewId: string, leaseId: 
 }
 
 describe("PreviewRuntime command binding", () => {
+  it("keeps an old owner in charge while hiding Relay capability and refusing native creates", async () => {
+    const forward = vi.fn(async () =>
+      JSON.stringify({
+        type: "preview_capability_response",
+        success: true,
+        capability: {},
+      }),
+    );
+    const handoff = { active: true, forward };
+    const { runtime, binding, messages } = await fixture(undefined, handoff);
+    binding.configure(RELAY);
+    expect(webChannel.register).toHaveBeenCalledWith(expect.objectContaining(RELAY));
+    await binding.handle({
+      type: "preview_capability_request",
+      scope: SCOPE,
+      requestId: "cap",
+      refreshPath: false,
+    });
+    expect(messages.at(-1)).toMatchObject({
+      capability: { relay: { available: false, error: expect.stringContaining("旧版") } },
+    });
+    await binding.handle({
+      type: "preview_create_request",
+      scope: SCOPE,
+      requestId: "create",
+      operationId: "create",
+      tunnelProvider: "relay",
+      source: { kind: "local", url: "http://127.0.0.1:5678" },
+    });
+    expect(messages.at(-1)).toMatchObject({
+      accepted: false,
+      error: expect.stringContaining("旧版"),
+    });
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect((await runtime.web.inspectCapabilities()).relay?.available).toBe(false);
+    expect(webChannel.inspect).not.toHaveBeenCalled();
+    handoff.active = false;
+    expect((await runtime.web.inspectCapabilities()).relay?.available).toBe(true);
+    runtime.disconnect();
+    expect(webChannel.disconnect).toHaveBeenCalled();
+  });
+
   it("joins an early peer to the exact stream, confirms only a painted JPEG and fails back to its open HTTP anchor", async () => {
     const { runtime, binding, frameCallbacks, messages, backend } = await fixture();
     binding.configure({ ...RELAY, supportsDirectPreview: true });

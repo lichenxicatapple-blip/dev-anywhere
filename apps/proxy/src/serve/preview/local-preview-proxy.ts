@@ -1,4 +1,4 @@
-import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { Agent, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { connect, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
@@ -25,6 +25,29 @@ function requestPath(request: IncomingMessage): string | null {
   return path.startsWith("/") && !path.includes("\0") && !path.includes("\\") ? path : null;
 }
 
+function publicAddress(headers: IncomingHttpHeaders) {
+  const host = headers.host ?? "";
+  const forwardedProto = headers["x-forwarded-proto"];
+  const forwardedPort = headers["x-forwarded-port"];
+  const hostPort = /:(\d+)$/u.exec(host)?.[1];
+  const loopback = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/iu.test(host);
+  const proto =
+    forwardedProto === "https" || forwardedProto === "http"
+      ? forwardedProto
+      : loopback
+        ? "http"
+        : "https";
+  const defaultPort = proto === "https" ? "443" : "80";
+  const port =
+    typeof forwardedPort === "string" &&
+    /^[1-9]\d{0,4}$/u.test(forwardedPort) &&
+    Number(forwardedPort) <= 65535
+      ? forwardedPort
+      : (hostPort ?? defaultPort);
+  const hostname = hostPort ? host.slice(0, -(hostPort.length + 1)) : host;
+  return { proto, port, authority: port === defaultPort ? hostname : hostname + ":" + port };
+}
+
 function forwardRequestHeaders(
   headers: IncomingHttpHeaders,
   upstreamAuthority: string,
@@ -34,9 +57,10 @@ function forwardRequestHeaders(
     if (value === undefined || HOP_BY_HOP_HEADERS.has(name.toLowerCase())) continue;
     forwarded[name] = value;
   }
-  if (headers.host) forwarded["x-forwarded-host"] = headers.host;
-  forwarded["x-forwarded-proto"] = "https";
-  forwarded["x-forwarded-port"] = "443";
+  const { proto, port, authority } = publicAddress(headers);
+  if (headers.host) forwarded["x-forwarded-host"] = authority;
+  forwarded["x-forwarded-proto"] = proto;
+  forwarded["x-forwarded-port"] = port;
   forwarded.host = upstreamAuthority;
   if (headers.origin) forwarded.origin = `http://${upstreamAuthority}`;
   return forwarded;
@@ -64,10 +88,12 @@ function rewriteLoopbackLocation(
   if (!loopback || location.protocol !== "http:" || port !== upstreamPort) return value;
   if (!request.headers.host) return value;
   try {
-    return new URL(
-      `${location.pathname}${location.search}${location.hash}`,
-      `https://${request.headers.host}`,
-    ).toString();
+    const { proto, authority } = publicAddress(request.headers);
+    const target = new URL(`${proto}://${authority}`);
+    target.pathname = location.pathname;
+    target.search = location.search;
+    target.hash = location.hash;
+    return target.toString();
   } catch {
     return value;
   }
@@ -96,7 +122,10 @@ function copyResponseHeaders(
 }
 
 export class LocalPreviewProxy {
-  private readonly sockets = new Set<Socket>();
+  // The global agent could lend an idle socket to a different preview of this
+  // target. Closing one gateway must never interrupt another project's streams.
+  private readonly agent = new Agent({ keepAlive: true, maxFreeSockets: 16 });
+  private readonly upgrades = new Set<Socket>();
 
   constructor(
     private readonly host: "127.0.0.1" | "::1",
@@ -113,6 +142,7 @@ export class LocalPreviewProxy {
 
     const upstream = httpRequest(
       {
+        agent: this.agent,
         hostname: this.host,
         port: this.port,
         method: request.method,
@@ -123,22 +153,21 @@ export class LocalPreviewProxy {
         response.statusCode = upstreamResponse.statusCode ?? 502;
         if (upstreamResponse.statusMessage) response.statusMessage = upstreamResponse.statusMessage;
         copyResponseHeaders(upstreamResponse, request, response, this.port);
+        response.flushHeaders();
         upstreamResponse.once("error", () => response.destroy());
         upstreamResponse.pipe(response);
       },
     );
 
-    upstream.once("socket", (socket) => {
-      this.sockets.add(socket);
-      socket.once("close", () => this.sockets.delete(socket));
-    });
     upstream.once("error", () => {
       if (response.headersSent) response.destroy();
       else sendPreviewError(response, 502, "本地网页暂时无法访问");
     });
     request.once("aborted", () => upstream.destroy());
     request.once("error", () => upstream.destroy());
-    response.once("close", () => upstream.destroy());
+    response.once("close", () => {
+      if (!response.writableFinished) upstream.destroy();
+    });
     request.pipe(upstream);
   }
 
@@ -150,8 +179,8 @@ export class LocalPreviewProxy {
     }
 
     const upstreamSocket = connect({ host: this.host, port: this.port });
-    this.sockets.add(upstreamSocket);
-    upstreamSocket.once("close", () => this.sockets.delete(upstreamSocket));
+    this.upgrades.add(upstreamSocket);
+    upstreamSocket.once("close", () => this.upgrades.delete(upstreamSocket));
     upstreamSocket.once("connect", () => {
       const headers = forwardRequestHeaders(request.headers, this.upstreamAuthority);
       headers.connection = "Upgrade";
@@ -180,7 +209,8 @@ export class LocalPreviewProxy {
   }
 
   close(): void {
-    for (const socket of this.sockets) socket.destroy();
-    this.sockets.clear();
+    this.agent.destroy();
+    for (const socket of this.upgrades) socket.destroy();
+    this.upgrades.clear();
   }
 }

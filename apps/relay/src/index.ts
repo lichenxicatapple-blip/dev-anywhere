@@ -18,6 +18,8 @@ Options:
 
 Environment:
   PORT                 HTTP/WebSocket listen port (default: 3100)
+  PREVIEW_PORT         Separate preview listener (default: 3101 when configured)
+  PREVIEW_ORIGINS      Comma-separated preview origins (empty disables previews)
   RELAY_CLIENT_TOKEN   Bootstrap password for enrolling browser devices
   RELAY_REQUIRE_DEVICE_AUTH  Set to 1 to require device authentication and persistent DATA_DIR
   RELAY_PROXY_TOKEN    Deprecated. Its presence enables device auth but it cannot authenticate
@@ -53,6 +55,8 @@ const logger = createLogger({
 
 const relay = createRelayServer({
   port: env.port,
+  previewPort: env.previewPort,
+  previewOrigins: env.previewOrigins,
   logger,
   dataDir: env.dataDir,
   heartbeatInterval: env.heartbeatInterval,

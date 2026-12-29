@@ -26,6 +26,8 @@
 #                   REGISTRY_BASE=ghcr.io/lichenxicatapple-blip
 #   IMAGE_TAG     — image tag to pull (default: latest).
 #   DEV_ANYWHERE_RELAY_PORT — loopback relay port on the VPS (default: 3100).
+#   DEV_ANYWHERE_PREVIEW_PORT — loopback preview port on the VPS (default: 3101).
+#   DEV_ANYWHERE_PREVIEW_HTTPS_PORT — public fallback HTTPS port (default: 8443).
 #
 # Layout created on the VPS:
 #   /opt/dev-anywhere/
@@ -86,6 +88,8 @@ if [ "${1:-}" = "--ssh" ]; then
     "REGISTRY_BASE=${REGISTRY_BASE:-}" \
     "IMAGE_TAG=${IMAGE_TAG:-}" \
     "DEV_ANYWHERE_RELAY_PORT=${DEV_ANYWHERE_RELAY_PORT:-}" \
+    "DEV_ANYWHERE_PREVIEW_PORT=${DEV_ANYWHERE_PREVIEW_PORT:-}" \
+    "DEV_ANYWHERE_PREVIEW_HTTPS_PORT=${DEV_ANYWHERE_PREVIEW_HTTPS_PORT:-}" \
     "bash" "-s" "--" \
     "$PUBLIC_HOST_ARG" "$PROXY_TOKEN_ARG" "$CLIENT_TOKEN_ARG"; do
     REMOTE_COMMAND+="$(quote_remote_arg "$argument") "
@@ -114,6 +118,8 @@ CERTBOT_WORK_DIR="/var/lib/letsencrypt"
 CERTBOT_LOGS_DIR="/var/log/letsencrypt"
 CERT_LIVE_ROOT="$CERTBOT_CONFIG_DIR/live"
 DEV_ANYWHERE_RELAY_PORT="${DEV_ANYWHERE_RELAY_PORT:-3100}"
+DEV_ANYWHERE_PREVIEW_PORT="${DEV_ANYWHERE_PREVIEW_PORT:-3101}"
+DEV_ANYWHERE_PREVIEW_HTTPS_PORT="${DEV_ANYWHERE_PREVIEW_HTTPS_PORT:-8443}"
 # REGISTRY_BASE is the "registry/namespace" prefix. Production defaults to the
 # public Aliyun ACR image mirror used by the China VPS deployment path.
 REGISTRY_BASE="${REGISTRY_BASE:-crpi-ibzynlurwxb2ye5w.cn-guangzhou.personal.cr.aliyuncs.com/lichenxicatapple-blip}"
@@ -130,10 +136,24 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+for port in "$DEV_ANYWHERE_RELAY_PORT" "$DEV_ANYWHERE_PREVIEW_PORT" "$DEV_ANYWHERE_PREVIEW_HTTPS_PORT"; do
+  if ! dev_anywhere_valid_port "$port" || [ "$port" = 80 ] || [ "$port" = 443 ]; then
+    echo "error: invalid or reserved port '$port'" >&2
+    exit 1
+  fi
+done
+if [ "$DEV_ANYWHERE_RELAY_PORT" = "$DEV_ANYWHERE_PREVIEW_PORT" ]; then
+  echo "error: Relay and preview loopback ports must be different" >&2
+  exit 1
+fi
+dev_anywhere_configure_preview "$PUBLIC_HOST" "$INSTALL_DIR/.env"
+
 echo "==> public host:  $PUBLIC_HOST ($TARGET_KIND)"
 echo "==> install dir:  $INSTALL_DIR"
 echo "==> relay image:  $RELAY_IMAGE"
 echo "==> relay port:   127.0.0.1:$DEV_ANYWHERE_RELAY_PORT"
+echo "==> preview:      127.0.0.1:$DEV_ANYWHERE_PREVIEW_PORT ($PREVIEW_MODE)"
+echo "==> origins:      $PREVIEW_ORIGINS"
 echo "==> nginx site:   $NGINX_SITE_PATH"
 
 if ! declare -F render_dev_anywhere_compose >/dev/null 2>&1; then
@@ -234,15 +254,8 @@ CERT_PATH="$CERT_LIVE_ROOT/$CERT_NAME/fullchain.pem"
 NEED_CERT=0
 if [ ! -f "$CERT_PATH" ]; then
   NEED_CERT=1
-elif [ "$TARGET_KIND" = "ip" ]; then
-  if ! openssl x509 -in "$CERT_PATH" -noout -checkip "$PUBLIC_HOST" >/dev/null 2>&1; then
-    echo "==> existing cert name '$CERT_NAME' does not cover $PUBLIC_HOST; renewing"
-    NEED_CERT=1
-  else
-    echo "==> cert already covers $PUBLIC_HOST at $CERT_LIVE_ROOT/$CERT_NAME"
-  fi
-elif ! openssl x509 -in "$CERT_PATH" -noout -checkhost "$PUBLIC_HOST" >/dev/null 2>&1; then
-  echo "==> existing cert name '$CERT_NAME' does not cover $PUBLIC_HOST; renewing"
+elif ! dev_anywhere_certificate_covers "$CERT_PATH" "$PUBLIC_HOST" "$PREVIEW_MODE"; then
+  echo "==> existing cert '$CERT_NAME' lacks required names for $PUBLIC_HOST ($PREVIEW_MODE); renewing"
   NEED_CERT=1
 else
   echo "==> cert already covers $PUBLIC_HOST at $CERT_LIVE_ROOT/$CERT_NAME"
@@ -250,7 +263,7 @@ fi
 
 if [ "$NEED_CERT" -eq 1 ]; then
   echo "==> preparing nginx ACME challenge route"
-  render_dev_anywhere_nginx_challenge_conf "$PUBLIC_HOST" > "$NGINX_SITE_PATH"
+  render_dev_anywhere_nginx_challenge_conf "$PUBLIC_HOST" "$PREVIEW_MODE" > "$NGINX_SITE_PATH"
   nginx -t
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable nginx >/dev/null 2>&1 || true
@@ -268,7 +281,8 @@ if [ "$NEED_CERT" -eq 1 ]; then
     "$CERT_NAME" \
     "$CERTBOT_CONFIG_DIR" \
     "$CERTBOT_WORK_DIR" \
-    "$CERTBOT_LOGS_DIR"
+    "$CERTBOT_LOGS_DIR" \
+    "$PREVIEW_MODE"
 fi
 
 # Step 4: write host nginx route and docker deployment manifest. No build, no Dockerfile.
@@ -278,6 +292,9 @@ render_dev_anywhere_nginx_conf \
   "$CERT_NAME" \
   "$DEV_ANYWHERE_RELAY_PORT" \
   "$CERT_LIVE_ROOT" \
+  "$PREVIEW_MODE" \
+  "$DEV_ANYWHERE_PREVIEW_PORT" \
+  "$PREVIEW_HTTPS_PORTS" \
   > "$NGINX_SITE_PATH"
 nginx -t
 if command -v systemctl >/dev/null 2>&1; then
@@ -328,7 +345,7 @@ fi
 mkdir -p "$INSTALL_DIR"
 cd "$INSTALL_DIR"
 
-render_dev_anywhere_compose "$RELAY_IMAGE" "$DEV_ANYWHERE_RELAY_PORT" > docker-compose.yml
+render_dev_anywhere_compose "$RELAY_IMAGE" "$DEV_ANYWHERE_RELAY_PORT" "$DEV_ANYWHERE_PREVIEW_PORT" > docker-compose.yml
 
 # Step 5: reuse or generate the Relay bootstrap client token.
 # Also keep a non-empty RELAY_PROXY_TOKEN guard in .env so an accidental rollback to a pre-0.22
@@ -351,7 +368,7 @@ if [ -z "$CLIENT_TOKEN" ]; then
 fi
 EXTRA_ENV=""
 if [ -f .env ]; then
-  EXTRA_ENV=$(grep -Ev '^(RELAY_PROXY_TOKEN|RELAY_CLIENT_TOKEN|RELAY_REQUIRE_DEVICE_AUTH|PORT|LOG_LEVEL|DATA_DIR|HEARTBEAT_INTERVAL)=' .env || true)
+  EXTRA_ENV=$(grep -Ev '^(# DEV_ANYWHERE_GENERATED_PREVIEW_ORIGINS=|[[:space:]]*(RELAY_PROXY_TOKEN|RELAY_CLIENT_TOKEN|RELAY_REQUIRE_DEVICE_AUTH|PORT|PREVIEW_PORT|PREVIEW_ORIGINS|LOG_LEVEL|DATA_DIR|HEARTBEAT_INTERVAL)[[:space:]]*=)' .env || true)
 fi
 umask 077
 {
@@ -364,6 +381,7 @@ LOG_LEVEL=info
 DATA_DIR=/data
 HEARTBEAT_INTERVAL=30000
 EOF
+  render_dev_anywhere_preview_env
   if [ -n "$EXTRA_ENV" ]; then
     printf '%s\n' "$EXTRA_ENV"
   fi
@@ -392,6 +410,10 @@ if [ -n "$HEALTH_JSON" ] &&
   echo "=== dev-anywhere deployed ==="
   echo "  Web UI:       https://$PUBLIC_HOST/"
   echo "  Health:       https://$PUBLIC_HOST/health"
+  echo "  Preview:      $PREVIEW_ORIGINS"
+  if [ -n "$PREVIEW_HTTPS_PORTS" ]; then
+    echo "  Allow inbound TCP port(s) $PREVIEW_HTTPS_PORTS in the firewall and security group for previews."
+  fi
   echo "  Relay token:  $CLIENT_TOKEN"
   echo
   echo "Next, on your development machine:"

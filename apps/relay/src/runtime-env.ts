@@ -10,6 +10,8 @@ const DEFAULT_HEARTBEAT_INTERVAL = 30000;
 
 interface RelayRuntimeEnv {
   port: number;
+  previewPort?: number;
+  previewOrigins: string[];
   // DATA_DIR 显式置 "" 表示关闭持久化目录；未设置时回落到 ~/.dev-anywhere/relay-data。
   dataDir: string | undefined;
   heartbeatInterval: number;
@@ -55,8 +57,20 @@ export function loadRelayRuntimeEnv(env: NodeJS.ProcessEnv = process.env): Relay
   const dataDirRaw = env.DATA_DIR ?? DEFAULT_DATA_DIR;
   const speaker = env.VOLCENGINE_SPEAKER?.trim();
   const resourceId = env.VOLCENGINE_RESOURCE_ID?.trim();
+  const previewOrigins = (env.PREVIEW_ORIGINS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const port = parsePort(env.PORT, DEFAULT_PORT, "PORT");
+  const previewPort =
+    env.PREVIEW_PORT || previewOrigins.length
+      ? parsePort(env.PREVIEW_PORT, 3101, "PREVIEW_PORT")
+      : undefined;
+  if (previewPort === port) throw new Error("PREVIEW_PORT must be different from PORT");
   return {
-    port: parsePort(env.PORT, DEFAULT_PORT, "PORT"),
+    port,
+    previewPort,
+    previewOrigins,
     dataDir: dataDirRaw.length > 0 ? dataDirRaw : undefined,
     heartbeatInterval: parsePositiveInt(
       env.HEARTBEAT_INTERVAL,
