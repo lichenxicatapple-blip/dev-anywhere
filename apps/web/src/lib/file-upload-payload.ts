@@ -55,7 +55,11 @@ export async function uploadFilesAndShowToast(
       const result =
         opts.clipboard && CLIPBOARD_IMAGE_TYPES.has(file.type)
           ? await opts.relay.uploadClipboardImage(opts.sessionId, prepared, options)
-          : await opts.relay.uploadFile(opts.sessionId, prepared, options);
+          : await opts.relay.uploadFile(
+              opts.sessionId,
+              prepared,
+              opts.clipboard ? { ...options, clipboard: true } : options,
+            );
       if (!result.success || !result.path) {
         failures.push(`${file.name}：${result.error || "上传失败"}`);
         continue;

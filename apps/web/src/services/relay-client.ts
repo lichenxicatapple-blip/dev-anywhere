@@ -4,6 +4,8 @@ import { createClientUuid } from "@/lib/client-operation-id";
 import type { WebSocketManager } from "@/services/websocket";
 import {
   MessageEnvelopeSchema,
+  CLIPBOARD_CHUNK_BYTES,
+  encodeClipboardChunk,
   FileVersionConflict,
   RELAY_CONTROL_PROTOCOL_VERSION,
   REMOTE_DESKTOP_VERSIONS,
@@ -155,7 +157,11 @@ type RelayTransport = Pick<
   | "onStatusChange"
   | "send"
   | "sendAdmission"
-> & { readonly secureDesktopTransport?: boolean };
+> & {
+  readonly clipboardTransport?: WebSocketManager["clipboardTransport"];
+  readonly secureDesktopTransport?: boolean;
+  desktopCipher?: WebSocketManager["desktopCipher"];
+};
 type SessionCreateRequest = Extract<RelayControlMessage, { type: "session_create" }>;
 type SessionCreateResponse = Extract<RelayControlMessage, { type: "session_create_response" }>;
 type SessionCreateInput<T> = T extends unknown
@@ -420,6 +426,11 @@ export class RelayClient {
       }
       if (parsed.type === "proxy_offline" && parsed.proxyId === this.boundProxyId) {
         this.resetFileRoutes();
+      }
+      if (parsed.type === "proxy_online" && parsed.bindingId && parsed.e2eeRequired) {
+        this.resetFileRoutes();
+        this.boundProxyId = parsed.proxyId;
+        this.previewScope = Object.freeze({ proxyId: parsed.proxyId, bindingId: parsed.bindingId });
       }
       if (parsed.type === "proxy_online" && parsed.proxyId === this.boundProxyId) {
         this.startDirectFileRoute();
@@ -754,7 +765,7 @@ export class RelayClient {
   uploadFile(
     sessionId: string,
     file: File,
-    options?: FileTransferOptions,
+    options?: FileTransferOptions & { clipboard?: boolean },
   ): Promise<FileUploadResult> {
     return this.uploadRemoteFile(sessionId, file, "file", options);
   }
@@ -790,7 +801,7 @@ export class RelayClient {
     sessionId: string,
     file: File,
     kind: RemoteFileUploadKind,
-    options?: FileTransferOptions,
+    options?: FileTransferOptions & { clipboard?: boolean },
   ): Promise<FileUploadResult> {
     const signal = options?.signal;
     signal?.throwIfAborted();
@@ -802,6 +813,66 @@ export class RelayClient {
       mimeType: file.type || "application/octet-stream",
       size: file.size,
     };
+    const send = this.ws.clipboardTransport;
+    if (send && (kind === "clipboard_image" || options?.clipboard)) {
+      if (!scope) throw new Error("未绑定开发机");
+      const current = () => scope === this.previewScope;
+      let offset = 0;
+      options?.onTransport?.("relay");
+      try {
+        // A separate finish after the last acknowledged write prevents a cancelled
+        // upload from being published by a late chunk.
+        for (;;) {
+          signal?.throwIfAborted();
+          if (!current()) throw new Error("开发机连接已切换");
+          const requestId = nextRequestId("clipboard");
+          const finish = offset === file.size;
+          const bytes = finish
+            ? undefined
+            : new Uint8Array(
+                await file.slice(offset, offset + CLIPBOARD_CHUNK_BYTES).arrayBuffer(),
+              );
+          const packet = encodeClipboardChunk(
+            {
+              ...upload,
+              sessionId,
+              requestId,
+              offset,
+              action: finish ? "finish" : "append",
+            },
+            bytes,
+          );
+          const receipt = await this.waitForMessage(
+            (msg): msg is ControlMessage<"clipboard_upload_result"> =>
+              msg.type === "clipboard_upload_result" && msg.requestId === requestId,
+            () => current() && send(scope, packet),
+            "等待开发机确认剪贴板上传超时",
+            30_000,
+            requestId,
+            signal,
+          );
+          if (!receipt.success) throw new Error(receipt.error ?? "剪贴板上传失败");
+          if (receipt.offset !== offset + (bytes?.length ?? 0) || finish !== !!receipt.path)
+            throw new Error("剪贴板上传确认无效");
+          if (finish) return { sessionId, success: true, path: receipt.path };
+          offset = receipt.offset;
+          options?.onProgress?.(offset, file.size);
+        }
+      } catch (error) {
+        if (current())
+          send(
+            scope,
+            encodeClipboardChunk({
+              ...upload,
+              sessionId,
+              requestId: nextRequestId("discard"),
+              offset,
+              action: "discard",
+            }),
+          );
+        throw error;
+      }
+    }
     let attempted = false;
     let url: string | undefined;
     const cancel = async () => {
@@ -1384,6 +1455,11 @@ export class RelayClient {
             errorCode: resp.errorCode,
           },
     );
+  }
+
+  desktopCipher(scope: PreviewScope, leaseId: string) {
+    if (!this.ws.desktopCipher) throw new Error("Secure desktop unavailable");
+    return this.ws.desktopCipher(scope, leaseId);
   }
 
   requestDesktop(

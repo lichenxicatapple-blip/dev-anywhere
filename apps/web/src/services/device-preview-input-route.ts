@@ -2,6 +2,7 @@ import {
   DevicePreviewInputAckSchema,
   type ControlMessage,
   type PreviewScope,
+  type DesktopCipher,
 } from "@dev-anywhere/shared";
 import { samePreviewScope } from "./preview-scope";
 
@@ -35,6 +36,7 @@ export class OrderedInputRoute<
   private closed = false;
   private lastSeq?: number;
   private authorized?: number;
+  private writing = Promise.resolve();
 
   authorize(grantEpoch: number) {
     if (this.authorized === grantEpoch) return;
@@ -53,6 +55,7 @@ export class OrderedInputRoute<
     private readonly scope: PreviewScope,
     private readonly leaseId: string,
     private readonly ackSchema: { parse(value: unknown): A },
+    private readonly cipher: DesktopCipher | "device_preview",
   ) {}
 
   attach(channel: RTCDataChannel) {
@@ -64,22 +67,38 @@ export class OrderedInputRoute<
     };
     channel.addEventListener("close", stop, { once: true });
     channel.addEventListener("error", stop, { once: true });
+    const accept = (value: unknown) => {
+      if (this.channel !== channel) return;
+      const ack = this.ackSchema.parse(value);
+      const request = this.pending.get(ack.inputSeq);
+      if (
+        !request ||
+        ack.leaseId !== this.leaseId ||
+        !samePreviewScope(this.scope, ack.scope) ||
+        request.event.grantEpoch !== ack.grantEpoch
+      )
+        return;
+      request.cleanup();
+      request.resolve(ack);
+      this.flush();
+    };
+    let receiving = Promise.resolve();
+    let queued = 0;
     channel.addEventListener("message", ({ data }) => {
       if (this.channel !== channel) return;
       try {
         if (typeof data !== "string" || data.length > 8192) return stop();
-        const ack = this.ackSchema.parse(JSON.parse(data));
-        const request = this.pending.get(ack.inputSeq);
-        if (
-          !request ||
-          ack.leaseId !== this.leaseId ||
-          !samePreviewScope(this.scope, ack.scope) ||
-          request.event.grantEpoch !== ack.grantEpoch
-        )
-          return;
-        request.cleanup();
-        request.resolve(ack);
-        this.flush();
+        const cipher = this.cipher;
+        if (cipher === "device_preview") return accept(JSON.parse(data));
+        if (++queued > MAX_PENDING * 2) return stop();
+        receiving = receiving
+          .then(async () => {
+            if (this.channel === channel) accept(await cipher.openInput(data));
+          })
+          .catch(stop)
+          .finally(() => {
+            queued--;
+          });
       } catch {
         stop();
       }
@@ -135,6 +154,19 @@ export class OrderedInputRoute<
       };
       this.pending.set(event.inputSeq, request);
       signal.addEventListener("abort", abort, { once: true });
+      const cipher = this.cipher;
+      if (cipher !== "device_preview") {
+        this.writing = this.writing
+          .then(async () => {
+            const frame = await cipher.sealInput(event);
+            if (this.channel === channel && this.pending.get(event.inputSeq) === request)
+              channel.send(frame);
+          })
+          .catch(() => {
+            if (this.channel === channel) this.fallback();
+          });
+        return;
+      }
       try {
         channel.send(JSON.stringify(event));
       } catch {
@@ -194,6 +226,6 @@ export class OrderedInputRoute<
 
 export class DevicePreviewInputRoute extends OrderedInputRoute<Event, Ack> {
   constructor(scope: PreviewScope, leaseId: string) {
-    super(scope, leaseId, DevicePreviewInputAckSchema);
+    super(scope, leaseId, DevicePreviewInputAckSchema, "device_preview");
   }
 }

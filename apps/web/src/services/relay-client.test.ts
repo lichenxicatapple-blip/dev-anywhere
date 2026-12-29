@@ -1,6 +1,9 @@
+import { File as NodeFile } from "node:buffer";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DirectFileChannel,
+  CLIPBOARD_CHUNK_BYTES,
+  decodeClipboardChunk,
   RELAY_CONTROL_PROTOCOL_VERSION,
   type PreviewScope,
   type RelayProtocolRejectReasonType,
@@ -118,7 +121,7 @@ describe("RelayClient request handling", () => {
     });
     const registered = {
       type: "client_register_response",
-      protocolVersion: 5,
+      protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "restored",
       ...scope,
       remoteDesktopVersions: [6],
@@ -167,7 +170,7 @@ describe("RelayClient request handling", () => {
     const advertise = (remoteDesktopVersions: number[]) =>
       ws.emit({
         type: "client_register_response",
-        protocolVersion: 5,
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         status: "restored",
         ...scope,
         remoteDesktopVersions,
@@ -740,7 +743,61 @@ describe("RelayClient request handling", () => {
     });
   });
 
-  it("uploads clipboard images through a remote upload URL", async () => {
+  it.each(["image", "file", "cancel"])(
+    "encrypts pasted %s chunks with receipt backpressure and never falls back to a URL",
+    async (kind) => {
+      const { relay, ws } = createClient();
+      const scope = restorePreviewScope(relay, ws);
+      const chunks: ReturnType<typeof decodeClipboardChunk>[] = [];
+      const send = (binding: PreviewScope, payload: Uint8Array) => {
+        expect(binding).toEqual(scope);
+        chunks.push(decodeClipboardChunk(payload));
+        return true;
+      };
+      Object.assign(ws, { clipboardTransport: send });
+      const bytes = new Uint8Array(CLIPBOARD_CHUNK_BYTES + 21).fill(43);
+      const file = new NodeFile([bytes], "screenshot.png", {
+        type: "image/png",
+      }) as unknown as File;
+      const abort = new AbortController();
+      const onProgress = vi.fn();
+      const options = { signal: abort.signal, onProgress };
+      const result =
+        kind === "file"
+          ? relay.uploadFile("s1", file, { ...options, clipboard: true })
+          : relay.uploadClipboardImage("s1", file, options);
+      await vi.waitFor(() => expect(chunks).toHaveLength(1));
+      expect(chunks[0]!.data.length).toBe(CLIPBOARD_CHUNK_BYTES);
+      expect(chunks[0]!.request).toMatchObject({
+        offset: 0,
+        action: "append",
+        kind: kind === "file" ? "file" : "clipboard_image",
+      });
+      if (kind === "cancel") {
+        abort.abort();
+        await expect(result).rejects.toMatchObject({ name: "AbortError" });
+        expect(chunks[1]!.request.action).toBe("discard");
+      } else {
+        for (const [i, offset] of [CLIPBOARD_CHUNK_BYTES, bytes.length, bytes.length].entries()) {
+          await vi.waitFor(() => expect(chunks).toHaveLength(i + 1));
+          const { request } = chunks[i]!;
+          expect(request.uploadId).toBe(chunks[0]!.request.uploadId);
+          expect(request.action).toBe(i === 2 ? "finish" : "append");
+          ws.emit({
+            type: "clipboard_upload_result",
+            requestId: request.requestId,
+            offset,
+            success: true,
+            ...(i === 2 ? { path: "/private/image" } : {}),
+          });
+        }
+        expect(await result).toEqual({ sessionId: "s1", success: true, path: "/private/image" });
+        expect(onProgress).toHaveBeenLastCalledWith(bytes.length, bytes.length);
+      }
+      expect(ws.sent.join("")).not.toContain("remote_file_upload_url_request");
+    },
+  );
+  it("retains the clipboard upload URL for unpaired development fixtures", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(Response.json({ success: true, offset: 3 }))

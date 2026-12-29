@@ -226,6 +226,7 @@ describe("uploadFilesAndShowToast", () => {
     expect(uploadFile.mock.calls.map((call) => call.slice(0, 2))).toEqual(
       files.slice(4).map((file) => ["s1", file]),
     );
+    for (const [, , options] of uploadFile.mock.calls) expect(options.clipboard).toBe(true);
     expect(result.map(({ file }) => file)).toEqual(files);
     expect(result.map(({ path }) => path)).toEqual(
       types.map((_, index) => `${index < 4 ? "clipboard" : "uploads"}/file-${index}`),

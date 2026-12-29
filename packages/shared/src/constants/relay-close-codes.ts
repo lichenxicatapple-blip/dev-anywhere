@@ -15,6 +15,7 @@ export const RelayProtocolRejectReason = {
   PAGE_OUTDATED: "page_outdated",
   SERVICE_OUTDATED: "service_outdated",
   PROTOCOL_MISMATCH: "protocol_mismatch",
+  E2EE_FAILED: "e2ee_failed",
 } as const;
 
 export type RelayProtocolRejectReasonType =

@@ -274,7 +274,9 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     await flushLogger(serviceLogger);
     process.exit(1);
   }
+  const uploads = new FileUploadReceiver();
   const relayConnection = new RelayConnection(relayUrl, {
+    clipboard: { sessions: sessionManager, uploads },
     name: proxyName,
     version: PROXY_VERSION,
     proxyIdPath: PROXY_ID_PATH,
@@ -369,7 +371,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
   const terminalWorkerSpawner = new TerminalWorkerSpawner();
   const terminalSubscriptionBacklog = new TerminalSubscriptionBacklog();
-  const uploads = new FileUploadReceiver();
   const agentDelegation = new AgentDelegation(
     delegationKey,
     sessionManager,

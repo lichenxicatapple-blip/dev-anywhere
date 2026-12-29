@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   existsSync,
   mkdirSync,
@@ -14,16 +14,31 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startVoiceCapture } from "./voice-capture.js";
+import { createVoiceTurnLogger } from "./turn-log.js";
 
 describe("voice capture", () => {
   let dir: string;
   let captures: string;
   const session = { sessionId: "../../test-session", dialogId: "dialog-test" };
   beforeEach(() => {
+    vi.stubEnv("RELAY_VOICE_DIAGNOSTICS", "1");
     dir = mkdtempSync(join(tmpdir(), "relay-record-"));
     captures = join(dir, "voice-captures");
   });
-  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([undefined, "", "0", "true", "01"])(
+    "does not record without explicit opt-in (%s)",
+    (value) => {
+      vi.stubEnv("RELAY_VOICE_DIAGNOSTICS", value);
+      expect(startVoiceCapture(dir, session)).toBeUndefined();
+      expect(createVoiceTurnLogger(dir)).toBeUndefined();
+      expect(readdirSync(dir)).toEqual([]);
+    },
+  );
 
   it("creates a private PCM WAV and checkpoints actual lengths without overwriting samples", () => {
     const capture = startVoiceCapture(dir, session)!;

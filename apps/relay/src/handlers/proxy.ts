@@ -15,6 +15,7 @@ import {
   type RelayControlMessage,
 } from "@dev-anywhere/shared";
 import type { Logger } from "@dev-anywhere/shared/logger";
+import type { E2eeRelay } from "../e2ee.js";
 import type { RelayRegistry } from "../registry.js";
 import { parseMessage, routeProxyMessage } from "../router.js";
 import type { RelayChaos } from "../chaos.js";
@@ -153,10 +154,21 @@ function notifyClientsProxyOnline(
   registry: RelayRegistry,
   logger: Logger,
   chaos?: RelayChaos,
+  e2ee?: E2eeRelay,
 ): void {
   const clients = registry.getClientsForProxy(proxyId);
-  const msg = JSON.stringify({ type: "proxy_online", proxyId });
-  for (const clientWs of clients) {
+  for (const raw of clients) {
+    const clientWs = raw as BoundClientSocket;
+    // Even a hot replacement without an offline edge must rotate keys.
+    if (e2ee?.protectedClient(clientWs) && clientWs.clientId) {
+      const scope = registry.restoreClientBinding(clientWs.clientId, clientWs);
+      if (!scope) continue;
+      const security = e2ee.selection(clientWs, proxyId, scope.bindingId);
+      if (!security) continue;
+      clientWs.send(serializeControl({ type: "proxy_online", ...scope, ...security }));
+      continue;
+    }
+    const msg = JSON.stringify({ type: "proxy_online", proxyId });
     if (chaos) chaos.send(clientWs, msg, { direction: "proxy_to_client", type: "proxy_online" });
     else clientWs.send(msg);
   }
@@ -238,6 +250,7 @@ export function handleProxyConnection(
   desktop?: RemoteDesktopBridge,
   subagents?: SubagentBridge,
   admitProxy?: (proxyId: string) => boolean,
+  e2ee?: E2eeRelay,
 ): void {
   const proxyWs = ws as ProxySocket;
   proxyWs.isAlive = true;
@@ -287,6 +300,7 @@ export function handleProxyConnection(
         );
         return;
       }
+      if (e2ee?.protectedProxy(proxyWs)) return e2ee.frame(proxyWs, data, "p2c");
       if (data.length < 2 || data.length > RELAY_BINARY_FRAME_MAX_BYTES) {
         logger.warn({ size: data.length }, "Binary frame rejected: invalid size");
         return;
@@ -352,7 +366,8 @@ export function handleProxyConnection(
         return;
       }
     }
-    const result = parseMessage(raw);
+    const protectedSocket = e2ee?.protectedProxy(proxyWs);
+    const result = parseMessage(raw, protectedSocket ? "proxy" : undefined);
 
     if (result.kind === "control" && result.message.type === "proxy_register") {
       if (registrationCompleted) {
@@ -402,7 +417,7 @@ export function handleProxyConnection(
       );
 
       if (status === "reconnected") {
-        notifyClientsProxyOnline(proxyId, registry, logger, chaos);
+        notifyClientsProxyOnline(proxyId, registry, logger, chaos, e2ee);
       }
 
       broadcastProxyList(registry, chaos);
@@ -422,6 +437,14 @@ export function handleProxyConnection(
         "Message from superseded Proxy socket dropped",
       );
       return;
+    }
+
+    if (e2ee && protectedSocket) {
+      if (result.kind === "control" && result.message.type === "e2ee_ack")
+        return e2ee.ack(proxyWs, result.message);
+      if (result.kind === "control" && result.message.type === "e2ee_close")
+        return e2ee.failed(proxyWs, result.message);
+      if (result.kind !== "control") return e2ee.reject(proxyWs);
     }
 
     if (result.kind === "control" && result.message.type === "proxy_disconnect") {
@@ -479,14 +502,6 @@ export function handleProxyConnection(
 
     // proxy 发给 client 的控制消息：直接转发给绑定的客户端，不进 session buffer
     if (result.kind === "control") {
-      if (result.message.type.startsWith("remote_desktop_")) {
-        if (
-          result.message.type === "remote_desktop_event" ||
-          result.message.type === "remote_desktop_result"
-        )
-          desktop?.fromProxy(proxyWs, result.message);
-        return;
-      }
       if (result.message.type.startsWith("agent_subagent_")) {
         if (proxyWs.proxyId) subagents?.handle(proxyWs.proxyId, proxyWs, result.message);
         return;
@@ -770,6 +785,7 @@ export function handleProxyConnection(
   });
 
   proxyWs.on("close", (code: number, reason: Buffer) => {
+    e2ee?.disconnected(proxyWs);
     if (proxyWs.proxyId) desktop?.disconnected(proxyWs.proxyId, proxyWs);
     agentDelegation?.disconnect(proxyWs);
     subagents?.disconnect(proxyWs);

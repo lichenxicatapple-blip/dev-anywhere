@@ -58,6 +58,7 @@ export type BrowserAuth =
       deviceId: string;
       networkId?: string;
       canApprovePairing: boolean;
+      openDevelopment?: true;
     };
 
 export interface PairRequest extends DevicePublicKeys {

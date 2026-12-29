@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -82,6 +82,7 @@ describe("voice websocket endpoints", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await relay.close();
     await upstream.close();
   });
@@ -184,13 +185,45 @@ describe("voice websocket endpoints", () => {
     expect(upstream.synthesizers[0].frames.map((f) => f.event)).toEqual([1]);
   });
 
+  it("removes old diagnostics on startup and leaves unrelated files alone", async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv("RELAY_VOICE_DIAGNOSTICS", undefined);
+    await relay.close();
+    const dir = mkdtempSync(join(tmpdir(), "relay-private-"));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, "voice-captures"));
+    for (const file of [
+      "voice-captures/old.wav",
+      "voice-captures/old.frames.ndjson",
+      "voice-turns.ndjson",
+      "voice-turns.ndjson.1",
+      "unrelated",
+    ]) {
+      writeFileSync(join(dir, file), "private");
+    }
+    await listen(true, undefined, dir);
+    const diagnostics = () => readdirSync(dir).filter((name) => name.startsWith("voice-"));
+    expect(diagnostics()).toEqual([]);
+    expect(readFileSync(join(dir, "unrelated"), "utf8")).toBe("private");
+    await ready();
+    send(Buffer.alloc(640, 3));
+    await syncSocket(ws);
+    ws.close();
+    await once(ws, "close");
+    expect(diagnostics()).toEqual([]);
+  });
+
   it("archives only unpaused browser PCM, raw SAUC frames and every action under one dialog", async ({
     onTestFinished,
   }) => {
     await relay.close();
     const dir = mkdtempSync(join(tmpdir(), "relay-capture-"));
+    vi.stubEnv("RELAY_VOICE_DIAGNOSTICS", "1");
+    writeFileSync(join(dir, "voice-turns.ndjson.1"), "keep");
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     await listen(true, undefined, dir);
+    expect(readFileSync(join(dir, "voice-turns.ndjson.1"), "utf8")).toBe("keep");
     await connect();
     const first = Buffer.alloc(640, 3);
     const last = Buffer.alloc(640, 5);

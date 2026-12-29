@@ -1,5 +1,10 @@
+import { generateKeyPairSync, sign } from "node:crypto";
+import { getOrCreateBrowserIdentity, registerBrowserIdentity } from "@/lib/browser-identity";
+import { browserSession, installIdentityStorage } from "@/test/device-auth";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  acceptE2ee,
+  E2eeVerifiedInitSchema,
   encodeBinaryFrame,
   RELAY_CONTROL_PROTOCOL_VERSION,
   RelayCloseCode,
@@ -17,14 +22,16 @@ class FakeWebSocket extends EventTarget {
   binaryType: BinaryType = "arraybuffer";
   readyState = FakeWebSocket.CONNECTING;
   sent: string[] = [];
+  encrypted: Uint8Array[] = [];
 
   constructor(readonly url: string) {
     super();
     sockets.push(this);
   }
 
-  send(data: string): void {
-    this.sent.push(data);
+  send(data: string | Uint8Array): void {
+    if (typeof data === "string") this.sent.push(data);
+    else this.encrypted.push(data);
   }
 
   close(): void {
@@ -62,10 +69,75 @@ function openAndAdmit(manager: WebSocketManager, socket: FakeWebSocket): void {
   manager.markProtocolReady();
 }
 
+async function pairedSocket(protocol = "https:", url = "wss://relay/client") {
+  installIdentityStorage();
+  vi.stubGlobal("location", { protocol, host: "relay" });
+  globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  const identity = await getOrCreateBrowserIdentity();
+  const { deviceId, networkId } = browserSession;
+  await registerBrowserIdentity(identity, deviceId, networkId);
+  expect(identity.ed25519PrivateKey.extractable).toBe(false);
+  const signing = generateKeyPairSync("ed25519");
+  const agreement = generateKeyPairSync("x25519");
+  const spki = { type: "spki", format: "der" } as const;
+  const self = { networkId, deviceId: "proxy-device", proxyId: "workspace" };
+  const selection = {
+    type: "client_register_response",
+    protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+    status: "restored",
+    proxyId: self.proxyId,
+    bindingId: "bound",
+    e2eeRequired: true,
+    clientDeviceId: deviceId,
+    networkId,
+    peerDevice: {
+      deviceId: self.deviceId,
+      authEpoch: 1,
+      ed25519PublicKey: signing.publicKey.export(spki).toString("base64url"),
+      x25519PublicKey: agreement.publicKey.export(spki).toString("base64url"),
+    },
+  };
+  const manager = new WebSocketManager({
+    device: () => ({ ...browserSession, required: true }),
+    probeConnectionAfterBackground: false,
+  });
+  const relay = new RelayClient(manager, "client");
+  const status = vi.fn();
+  manager.onStatusChange(status);
+  manager.connect(url);
+  const socket = sockets.at(-1)!;
+  socket.open();
+  relay.register();
+  const respond = async (target = socket) => {
+    const outgoing = () =>
+      target.sent
+        .map((raw) => JSON.parse(raw))
+        .reverse()
+        .find((msg) => msg.type === "e2ee_init");
+    await vi.waitFor(() => expect(outgoing()).toBeDefined());
+    const init = E2eeVerifiedInitSchema.parse({
+      ...outgoing(),
+      clientId: "client",
+      e2eeRequired: true,
+      peerDevice: {
+        deviceId,
+        authEpoch: 1,
+        ed25519PublicKey: identity.ed25519PublicKey,
+        x25519PublicKey: identity.x25519PublicKey,
+      },
+    });
+    return acceptE2ee(init, self, (text) =>
+      sign(null, Buffer.from(text), signing.privateKey).toString("base64url"),
+    );
+  };
+  return { socket, manager, relay, status, selection, respond };
+}
+
 describe("WebSocketManager", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     sockets.length = 0;
     globalThis.WebSocket = originalWebSocket;
   });
@@ -118,23 +190,232 @@ describe("WebSocketManager", () => {
     ["https:", "wss://elsewhere/client", false],
     ["https:", "wss://relay:8443/client", false],
     ["http:", "wss://relay/client", false],
-  ] as const)("checks desktop security after admission from %s to %s", (protocol, url, allowed) => {
-    vi.stubGlobal("location", { protocol, host: "relay" });
-    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
-    const manager = new WebSocketManager({ probeConnectionAfterBackground: false });
+  ] as const)(
+    "checks desktop security after admission from %s to %s",
+    async (protocol, url, allowed) => {
+      const { socket, manager, selection, respond } = await pairedSocket(protocol, url);
+      try {
+        socket.receive(JSON.stringify(selection));
+        const { ack } = await respond();
+        expect(manager.secureDesktopTransport).toBe(false);
+        socket.receive(JSON.stringify(ack));
+        await vi.waitFor(() => expect(manager.isConnected()).toBe(true));
+        expect(manager.secureDesktopTransport).toBe(allowed);
+        socket.readyState = FakeWebSocket.CLOSING;
+        expect(manager.secureDesktopTransport).toBe(false);
+      } finally {
+        manager.close();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+  it("holds first-selection input before the response and rejects late input while switching machines", async () => {
+    const { socket, manager, relay, selection, respond } = await pairedSocket();
     try {
-      manager.connect(url);
+      socket.receive(
+        JSON.stringify({
+          type: "client_register_response",
+          protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+          status: "new",
+          e2eeRequired: true,
+        }),
+      );
+      const selected = relay.selectProxy(selection.proxyId);
+      const requestId = JSON.parse(socket.sent[1]!).requestId;
+      const input = JSON.stringify({
+        type: "remote_input_raw",
+        sessionId: "tty",
+        data: "echo PRIVATE_FIRST",
+      });
+      expect(manager.send(input)).toBe(true);
+      socket.receive(
+        JSON.stringify({ ...selection, type: "proxy_select_response", requestId, success: true }),
+      );
+      const { ack, channel } = await respond();
+      expect(manager.send(input)).toBe(true);
+      expect(socket.encrypted).toHaveLength(0);
+      socket.receive(JSON.stringify(ack));
+      await expect(selected).resolves.toMatchObject({ success: true, bindingId: "bound" });
+      await vi.waitFor(() => expect(socket.encrypted).toHaveLength(2));
+      for (const frame of socket.encrypted) expect((await channel.open(frame)).payload).toBe(input);
+      const switching = relay.selectProxy("different");
+      const select = JSON.parse(socket.sent.at(-1)!);
+      expect(manager.send(input)).toBe(false);
       expect(manager.secureDesktopTransport).toBe(false);
-      const socket = sockets[0]!;
-      openAndAdmit(manager, socket);
-      expect(manager.secureDesktopTransport).toBe(allowed);
-      socket.readyState = FakeWebSocket.CLOSING;
-      expect(manager.secureDesktopTransport).toBe(false);
+      socket.receive(
+        JSON.stringify({
+          type: "proxy_select_response",
+          requestId: select.requestId,
+          success: false,
+        }),
+      );
+      await expect(switching).resolves.toMatchObject({ success: false });
+      expect(manager.secureDesktopTransport).toBe(true);
+      expect(socket.sent.join("")).not.toContain("PRIVATE_FIRST");
     } finally {
       manager.close();
-      vi.unstubAllGlobals();
     }
   });
+  it("holds restored PTY input until ACK verification, then decrypts binary output before dispatch", async () => {
+    const { socket, manager, selection, respond } = await pairedSocket();
+    try {
+      const input = JSON.stringify({
+        type: "remote_input_raw",
+        sessionId: "tty",
+        data: "echo PRIVATE_71193",
+      });
+      const output = vi.fn();
+      manager.subscribeBinary("tty", output);
+      socket.receive(JSON.stringify(selection));
+      manager.send(input, { queueWhenDisconnected: true });
+      const { ack, channel } = await respond();
+      expect(manager.isConnected()).toBe(false);
+      expect(socket.encrypted).toHaveLength(0);
+      socket.receive(JSON.stringify(ack));
+      const bytes = new Uint8Array([13, 24, 42]);
+      socket.receiveBinary((await channel.seal(encodeBinaryFrame("tty", 7, bytes))).buffer);
+      await vi.waitFor(() => expect(output).toHaveBeenCalledWith(bytes, 7));
+      expect(socket.sent.join("")).not.toContain("PRIVATE_71193");
+      expect((await channel.open(socket.encrypted[0]!)).payload).toBe(input);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it.each([false, true])(
+    "pins retry-period input across a fresh Relay registration (device epoch changed %s)",
+    async (rotated) => {
+      const { manager, socket, relay, selection, respond } = await pairedSocket();
+      try {
+        socket.receive(JSON.stringify(selection));
+        socket.receive(JSON.stringify((await respond()).ack));
+        await vi.waitFor(() => expect(manager.isConnected()).toBe(true));
+        socket.close();
+        const input = JSON.stringify({
+          type: "remote_input_raw",
+          sessionId: "tty",
+          data: "PRIVATE_RETRY",
+        });
+        manager.send(input, { queueWhenDisconnected: true });
+        manager.connect(socket.url);
+        const fresh = sockets.at(-1)!;
+        fresh.open();
+        relay.register();
+        fresh.receive(
+          JSON.stringify({
+            type: "client_register_response",
+            protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+            status: "new",
+            e2eeRequired: true,
+          }),
+        );
+        const selected = relay.selectProxy(selection.proxyId);
+        const { requestId } = JSON.parse(fresh.sent.at(-1)!);
+        fresh.receive(
+          JSON.stringify({
+            ...selection,
+            bindingId: "fresh",
+            type: "proxy_select_response",
+            requestId,
+            success: true,
+            peerDevice: { ...selection.peerDevice, authEpoch: rotated ? 2 : 1 },
+          }),
+        );
+        const { ack, channel } = await respond(fresh);
+        expect(fresh.encrypted).toHaveLength(0);
+        fresh.receive(JSON.stringify(ack));
+        await expect(selected).resolves.toMatchObject({ success: true, bindingId: "fresh" });
+        const live = JSON.stringify({
+          type: "remote_input_raw",
+          sessionId: "tty",
+          data: "PRIVATE_LIVE",
+        });
+        expect(manager.send(live)).toBe(true);
+        await vi.waitFor(() => expect(fresh.encrypted).toHaveLength(rotated ? 1 : 2));
+        if (!rotated) expect((await channel.open(fresh.encrypted[0]!)).payload).toBe(input);
+        expect((await channel.open(fresh.encrypted.at(-1)!)).payload).toBe(live);
+        expect(fresh.sent.join("")).not.toContain("PRIVATE");
+      } finally {
+        manager.close();
+      }
+    },
+  );
+
+  it("keeps Relay admission usable if the Proxy drops while restoring, and ignores its late ACK", async () => {
+    const { manager, socket, selection, respond } = await pairedSocket();
+    try {
+      socket.receive(JSON.stringify(selection));
+      const stale = await respond();
+      socket.receive(JSON.stringify({ type: "proxy_offline", proxyId: selection.proxyId }));
+      socket.receive(JSON.stringify(stale.ack));
+      expect(manager.isConnected()).toBe(true);
+      expect(manager.secureDesktopTransport).toBe(false);
+      expect(manager.send(JSON.stringify({ type: "remote_input_raw", data: "PRIVATE" }))).toBe(
+        false,
+      );
+      socket.receive(
+        JSON.stringify({ ...selection, type: "proxy_online", bindingId: "replacement" }),
+      );
+      await vi.waitFor(() =>
+        expect(socket.sent.filter((raw) => JSON.parse(raw).type === "e2ee_init")).toHaveLength(2),
+      );
+      socket.receive(JSON.stringify((await respond()).ack));
+      await vi.waitFor(() => expect(manager.secureDesktopTransport).toBe(true));
+      expect(socket.sent.join("")).not.toContain("PRIVATE");
+    } finally {
+      manager.close();
+    }
+  });
+
+  it.each(["no negotiation", "wrong peer", "invalid signature", "timeout", "cleartext response"])(
+    "closes without plaintext fallback on %s",
+    async (fault) => {
+      const { socket, manager, selection, status, respond } = await pairedSocket();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        manager.send(
+          JSON.stringify({ type: "remote_input_raw", sessionId: "tty", data: "PRIVATE" }),
+          { queueWhenDisconnected: true },
+        );
+        if (fault === "no negotiation")
+          socket.receive(JSON.stringify({ ...selection, e2eeRequired: false }));
+        else if (fault === "wrong peer")
+          socket.receive(JSON.stringify({ ...selection, clientDeviceId: "other" }));
+        else if (fault === "timeout") {
+          vi.useFakeTimers();
+          socket.receive(JSON.stringify(selection));
+          await vi.advanceTimersByTimeAsync(8100);
+        } else {
+          socket.receive(JSON.stringify(selection));
+          const { ack } = await respond();
+          if (fault === "invalid signature")
+            socket.receive(JSON.stringify({ ...ack, signature: "A".repeat(86) }));
+          else {
+            socket.receive(JSON.stringify(ack));
+            await vi.waitFor(() => expect(manager.isConnected()).toBe(true));
+            socket.receive(
+              JSON.stringify({
+                type: "remote_desktop_response",
+                scope: { bindingId: "bound", proxyId: "workspace" },
+                requestId: "untrusted",
+                result: { kind: "ok" },
+              }),
+            );
+          }
+        }
+        await vi.waitFor(() => expect(socket.readyState).toBe(FakeWebSocket.CLOSED));
+        expect(status.mock.calls.at(-1)?.[1]).toMatchObject({
+          willReconnect: false,
+          disconnectReason: "e2ee_failed",
+        });
+        expect(socket.sent.join("")).not.toContain("PRIVATE");
+        expect(manager.isConnected()).toBe(false);
+      } finally {
+        manager.close();
+      }
+    },
+  );
+
   it("keeps ordinary traffic behind admission and flushes it after registration", () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
     const manager = new WebSocketManager();

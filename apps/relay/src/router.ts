@@ -1,4 +1,10 @@
-import { MessageEnvelopeSchema, RelayControlSchema, RelayErrorCode } from "@dev-anywhere/shared";
+import {
+  MessageEnvelopeSchema,
+  RelayControlSchema,
+  RelayErrorCode,
+  relayVisible,
+  SessionSyncWireSchema,
+} from "@dev-anywhere/shared";
 import type { RelayControlMessage } from "@dev-anywhere/shared";
 import type { MessageEnvelope } from "@dev-anywhere/shared";
 import { WebSocket } from "ws";
@@ -13,12 +19,32 @@ type ParseResult =
   | { kind: "invalid"; error: string };
 
 // 解析 WebSocket 消息，按优先级尝试 RelayControl 和 MessageEnvelope
-export function parseMessage(data: string): ParseResult {
+export function parseMessage(data: string, protectedSide?: "client" | "proxy"): ParseResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(data);
   } catch {
     return { kind: "invalid", error: "Invalid JSON" };
+  }
+
+  // Desktop controls arrive exclusively as authenticated binary records.
+  const type = (parsed as { type?: unknown } | null)?.type;
+  if (typeof type === "string" && type.startsWith("remote_desktop_"))
+    return { kind: "invalid", error: "Encrypted desktop required" };
+
+  if (protectedSide) {
+    // Reject plaintext before invoking any chat, desktop or PTY schemas.
+    const handshake =
+      protectedSide === "client"
+        ? type === "e2ee_init"
+        : type === "e2ee_ack" || type === "e2ee_close";
+    if (typeof type !== "string" || (!handshake && !relayVisible(type)))
+      return { kind: "invalid", error: "Encrypted binding required" };
+    const schema = type === "session_sync" ? SessionSyncWireSchema : RelayControlSchema;
+    const message = schema.safeParse(parsed);
+    return message.success
+      ? { kind: "control", message: message.data }
+      : { kind: "invalid", error: "Invalid Relay control" };
   }
 
   const envelopeResult = MessageEnvelopeSchema.safeParse(parsed);

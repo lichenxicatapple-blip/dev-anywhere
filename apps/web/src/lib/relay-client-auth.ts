@@ -39,6 +39,10 @@ export async function checkRelayClientPreflight(
   if (protocolIssue) return protocolIssue;
 
   const tokenRequired = health.auth?.clientTokenRequired === true;
+  const openDevelopment =
+    !tokenRequired && health.auth?.deviceAuthRequired === false
+      ? { openDevelopment: true as const }
+      : {};
   const unsupported: BrowserAuth = {
     authMode: "unsupported",
     required: tokenRequired || health.auth?.deviceAuthRequired === true,
@@ -54,6 +58,7 @@ export async function checkRelayClientPreflight(
         deviceId: client.deviceId,
         networkId: health.networkId,
         canApprovePairing: client.canApprovePairing === true,
+        ...openDevelopment,
       };
     }
   } catch (error) {
@@ -135,5 +140,6 @@ export async function checkRelayClientPreflight(
     deviceId: session.deviceId,
     networkId: session.networkId,
     canApprovePairing: true,
+    ...openDevelopment,
   };
 }

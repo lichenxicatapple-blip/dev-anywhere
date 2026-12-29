@@ -4,6 +4,7 @@ import {
   validDesktopText,
   RemoteDesktopInputAckSchema,
   type RemoteDesktopAction,
+  type DesktopCipher,
   type RemoteDesktopAuthMethod,
   type RemoteDesktopQuality,
   type RemoteDesktopDirectInput,
@@ -32,6 +33,7 @@ import type { RelayClient } from "./relay-client";
 
 type Grant = Extract<RemoteDesktopResult, { kind: "authorized" }>;
 type Lease = Grant & {
+  cipher: DesktopCipher;
   inputs: OrderedInputRoute<RemoteDesktopDirectInput, RemoteDesktopInputAck>;
   queue?: DesktopInputQueue;
   seq: number;
@@ -43,7 +45,10 @@ type Lease = Grant & {
   holdUntil?: number;
   pausing?: Promise<RemoteDesktopResult>;
 };
-type Connection = Pick<RelayClient, "requestDesktop" | "fileDirect" | "onMessage">;
+type Connection = Pick<
+  RelayClient,
+  "requestDesktop" | "fileDirect" | "onMessage" | "desktopCipher"
+>;
 const store = useRemoteDesktopStore.getState;
 const errors: Partial<Record<RemoteDesktopErrorCode, string>> = {
   desktop_login_required: "开发机尚未登录桌面，请先在 Mac 上登录账户",
@@ -467,12 +472,25 @@ export class RemoteDesktopClient {
         void this.request({ kind: "disconnect", leaseId: result.leaseId });
         return this.reset("protocol");
       }
+      let cipher;
+      try {
+        cipher = this.relay.desktopCipher(this.scope, result.leaseId);
+      } catch {
+        void this.request({ kind: "disconnect", leaseId: result.leaseId });
+        return this.reset("protocol");
+      }
       const v: Lease = {
         ...result,
+        cipher,
         seq: 0,
         revision: 0,
         signal: new AbortController(),
-        inputs: new OrderedInputRoute(this.scope, result.leaseId, RemoteDesktopInputAckSchema),
+        inputs: new OrderedInputRoute(
+          this.scope,
+          result.leaseId,
+          RemoteDesktopInputAckSchema,
+          cipher,
+        ),
       };
       this.lease = v;
       this.update({ switchingDisplay: false, hasRenderedFrame: false });
@@ -553,6 +571,7 @@ export class RemoteDesktopClient {
     )
       return;
     const stream: RemoteDesktopStream = new RemoteDesktopStream({
+      cipher: v.cipher,
       route: this.relay.fileDirect,
       displayGeneration: v.display.displayGeneration,
       rtt: () => this.rttMs,
@@ -633,13 +652,17 @@ export class RemoteDesktopClient {
       v.display !== display
     )
       return false;
+    if (result.kind !== "authorized") {
+      this.warn(errorText(result.kind === "error" ? result.code : "forbidden"));
+      return false;
+    }
+    // These capabilities are part of the authenticated lease and hidden from Relay.
     if (
-      result.kind !== "authorized" ||
       result.platform !== v.platform ||
       result.leaseId !== v.leaseId ||
       result.preciseScroll !== v.preciseScroll
     ) {
-      this.warn(errorText(result.kind === "error" ? result.code : "forbidden"));
+      this.reset("protocol", true);
       return false;
     }
     if (result.display.displayGeneration === v.display.displayGeneration)

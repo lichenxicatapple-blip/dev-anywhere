@@ -58,34 +58,17 @@ function toSessionListPayload(s: SessionInfo): SessionListEntry {
 }
 
 export function toSessionSyncEntry(s: SessionInfo): SessionSyncEntry {
-  const common = {
+  // Only active sessions are synchronized. The subagent bridge additionally
+  // checks the type and the exact instance/parent relationship before routing.
+  return {
     id: s.id,
     instanceId: s.instanceId,
-    cwd: s.cwd,
-    state: s.state,
-    ...(s.name !== undefined ? { name: s.name } : {}),
-    ...(s.nameLocked !== undefined ? { nameLocked: s.nameLocked } : {}),
+    kind: s.kind,
+    mode: s.mode,
+    ...(s.kind === "agent" && s.mode === "json" && s.parentSessionId
+      ? { parentSessionId: s.parentSessionId, parentProxyId: s.parentProxyId }
+      : {}),
   };
-  if (s.kind === "terminal") {
-    return {
-      ...common,
-      kind: "terminal",
-      mode: "pty",
-      provider: "claude",
-      ptyOwner: "proxy-hosted",
-      ...(s.shellFamily !== undefined ? { shellFamily: s.shellFamily } : {}),
-    };
-  }
-  if (s.mode === "pty") {
-    return {
-      ...common,
-      kind: "agent",
-      mode: "pty",
-      provider: s.provider,
-      ptyOwner: s.ptyOwner,
-    };
-  }
-  return { ...common, ...parentMetadata(s), kind: "agent", mode: "json", provider: s.provider };
 }
 
 function pushSessionStatus(

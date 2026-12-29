@@ -93,11 +93,11 @@ export class DevicePreviewHttpFrameParser extends DevicePreviewRecordParser<Devi
 }
 
 export class DevicePreviewHttpH264PacketParser extends DevicePreviewRecordParser<DevicePreviewHttpH264Packet> {
-  constructor() {
+  constructor(encrypted = false) {
     super(
       DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES,
       (bytes) => {
-        const header = decodeDevicePreviewH264HttpPacketHeader(bytes);
+        const header = decodeDevicePreviewH264HttpPacketHeader(bytes, encrypted);
         if (!header) throw new RangeError("Invalid H.264 device preview packet header");
         const data = new Uint8Array(header.annexBLength);
         return {

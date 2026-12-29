@@ -3,6 +3,7 @@ import type { DataChannel } from "node-datachannel";
 import {
   DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES,
   type RemoteDesktopAction,
+  type DesktopCipher,
   encodeDevicePreviewH264ProxyPacket,
   encodeDevicePreviewH264HttpPacket,
   RemoteDesktopDirectInputSchema,
@@ -14,6 +15,8 @@ import {
 } from "@dev-anywhere/shared";
 import type { DeliverySample } from "./desktop-rate.js";
 import { forwardDirectMedia, type DirectMediaSink } from "../direct-media.js";
+
+export type DesktopMediaCipher = Pick<DesktopCipher, "packet" | "openInput" | "sealInput">;
 
 export interface DesktopPeer {
   clientId: string;
@@ -34,6 +37,9 @@ type Receipt = Extract<RemoteDesktopAction, { kind: "display_ack" }>;
 function counters() {
   return {
     keyframes: new Set<number>(),
+    encrypting: Promise.resolve(),
+    pending: 0,
+    droppedThrough: 0,
     sentBytes: 0,
     sentFrames: 0,
     last: 0,
@@ -45,6 +51,7 @@ function counters() {
   };
 }
 type Route = ReturnType<typeof counters> & {
+  streamId: string;
   close: () => void;
   send: (config: DevicePreviewH264Packet | undefined, frame: DevicePreviewH264Packet) => void;
   blocked: boolean;
@@ -65,6 +72,8 @@ export class DesktopMedia {
   private closed = false;
   constructor(
     private readonly hooks: {
+      cipher: DesktopMediaCipher;
+      generation: () => number;
       changed: () => void;
       resync: () => void;
       input: (event: RemoteDesktopDirectInput) => Promise<RemoteDesktopInputAck>;
@@ -178,14 +187,20 @@ export class DesktopMedia {
     if (route.needsKeyframe) this.hooks.resync();
   }
   push(config: DevicePreviewH264Packet | undefined, frame: DevicePreviewH264Packet) {
-    const send = (route: Route) => {
+    const send = (
+      route: Route,
+      config: DevicePreviewH264Packet | undefined,
+      frame: DevicePreviewH264Packet,
+    ) => {
       if (route.blocked) {
         route.pressure = true;
         route.needsKeyframe = true;
         return;
       }
       if (route.needsKeyframe && !config) return;
-      route.needsKeyframe = false;
+      // An older IDR can finish encryption after a subsequent frame was
+      // dropped. It must not clear the recovery barrier for that gap.
+      route.needsKeyframe = frame.packetSequence <= route.droppedThrough;
       try {
         if (config) {
           route.keyframes.add(frame.packetSequence);
@@ -202,8 +217,38 @@ export class DesktopMedia {
         route.close();
       }
     };
-    if (this.direct) send(this.direct);
-    if (this.relay && !this.direct?.confirmed) send(this.relay);
+    const enqueue = (route: Route, path: "p2p" | "relay") => {
+      const { cipher } = this.hooks;
+      // Bound the work before WebCrypto as well as after it. Dropping a
+      // dependency makes the leg wait for a fresh configuration + IDR.
+      if (route.blocked || route.pending >= 4) {
+        route.pressure = true;
+        route.droppedThrough = frame.packetSequence;
+        route.needsKeyframe = true;
+        return;
+      }
+      const generation = this.hooks.generation();
+      const current = () =>
+        !this.closed &&
+        generation === this.hooks.generation() &&
+        (path === "p2p" ? this.direct === route : this.relay === route && !this.direct?.confirmed);
+      route.pending++;
+      route.encrypting = route.encrypting
+        .then(async () => {
+          if (!current() || (route.needsKeyframe && !config)) return;
+          const protect = (p: DevicePreviewH264Packet) =>
+            cipher.packet(path, generation, route.streamId, p);
+          const [header, picture] = await Promise.all([config && protect(config), protect(frame)]);
+          if (current()) send(route, header, picture);
+        })
+        .catch(() => route.close())
+        .finally(() => {
+          if (--route.pending === 0 && route.needsKeyframe && !route.blocked && current())
+            this.hooks.resync();
+        });
+    };
+    if (this.direct) enqueue(this.direct, "p2p");
+    if (this.relay && !this.direct?.confirmed) enqueue(this.relay, "relay");
   }
 
   openRelay(base: string, msg: ControlMessage<"remote_desktop_stream_start">) {
@@ -239,13 +284,14 @@ export class DesktopMedia {
     };
     const write = (packet: DevicePreviewH264Packet) =>
       socket.send(
-        encodeDevicePreviewH264ProxyPacket(msg.streamId, packet),
+        encodeDevicePreviewH264ProxyPacket(msg.streamId, packet, true),
         { binary: true, compress: false },
         (err) => {
           if (err) route.close();
         },
       );
     const route: Route = {
+      streamId: msg.streamId,
       ...counters(),
       blocked: false,
       needsKeyframe: true,
@@ -290,6 +336,7 @@ export class DesktopMedia {
   }
   private attach(peer: DesktopPeer, sink: DirectMediaSink) {
     const route: DirectRoute = {
+      streamId: peer.peerId,
       peerId: peer.peerId,
       ...counters(),
       confirmed: false,
@@ -298,9 +345,9 @@ export class DesktopMedia {
       close: sink.close,
       send: (config, frame) => {
         if (!peer.valid()) return sink.close();
-        const bytes = encodeDevicePreviewH264HttpPacket(frame);
+        const bytes = encodeDevicePreviewH264HttpPacket(frame, true);
         if (config) {
-          sink.write(Buffer.concat([encodeDevicePreviewH264HttpPacket(config), bytes]));
+          sink.write(Buffer.concat([encodeDevicePreviewH264HttpPacket(config, true), bytes]));
         } else sink.write(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
       },
     };
@@ -361,6 +408,8 @@ export class DesktopMedia {
     lifetime.addEventListener("abort", close, { once: true });
     channel.onClosed(close);
     channel.onError(close);
+    let pending = 0;
+    let tail = Promise.resolve();
     channel.onMessage((raw) => {
       if (
         this.inputClose !== close ||
@@ -370,20 +419,22 @@ export class DesktopMedia {
         raw.length > 4096
       )
         return close();
-      try {
-        const message = RemoteDesktopDirectInputSchema.parse(JSON.parse(raw));
-        if (message.input.kind === "text") return close();
-        void this.hooks
-          .input(message)
-          .then((ack) => {
-            if (closed || !peer.valid()) return;
-            if (!channel.isOpen() || channel.bufferedAmount() > 65536) return close();
-            channel.sendMessage(JSON.stringify(ack));
-          })
-          .catch(close);
-      } catch {
-        close();
-      }
+      if (++pending > 64) return close();
+      const { cipher } = this.hooks;
+      tail = tail
+        .then(async () => {
+          const message = RemoteDesktopDirectInputSchema.parse(await cipher.openInput(raw));
+          if (closed || !peer.valid() || message.input.kind === "text") return close();
+          const ack = await this.hooks.input(message);
+          const reply = await cipher.sealInput(ack);
+          if (closed || !peer.valid()) return;
+          if (!channel.isOpen() || channel.bufferedAmount() > 65536) return close();
+          channel.sendMessage(reply);
+        })
+        .catch(close)
+        .finally(() => {
+          pending--;
+        });
     });
   }
   detach() {

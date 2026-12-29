@@ -1,6 +1,7 @@
 import { desktopChannelId } from "@dev-anywhere/shared";
 import type {
   RemoteDesktopAction,
+  DesktopCipher,
   RemoteDesktopResult,
   RemoteDesktopErrorCode,
 } from "@dev-anywhere/shared";
@@ -26,6 +27,7 @@ type Leg = {
   ack?: (n: number) => void;
 };
 interface StreamOptions {
+  cipher: Pick<DesktopCipher, "packet">;
   route: Pick<DirectFileRoute, "watchDesktop" | "ready">;
   leaseId: string;
   displayGeneration: number;
@@ -41,7 +43,7 @@ interface StreamOptions {
 }
 const leg = (source: Source): Leg => ({
   source,
-  parser: new DevicePreviewHttpH264PacketParser(),
+  parser: new DevicePreviewHttpH264PacketParser(true),
   last: 0,
   lastFrame: 0,
   receivedBytes: 0,
@@ -119,17 +121,36 @@ export class RemoteDesktopStream {
         next.ack = ack;
         return async (bytes) => {
           if (this.direct !== next) return false;
-          this.read(next, bytes);
+          await this.read(next, bytes, this.peer ?? "", this.life.signal);
           return this.active === next;
         };
       },
     );
   }
-  private read(path: Leg, data: Uint8Array) {
+  private async read(path: Leg, data: Uint8Array, streamId: string, signal: AbortSignal) {
     if (this.life.signal.aborted) return;
     path.receivedBytes += data.byteLength;
     for (const packet of path.parser.push(data)) {
       if (packet.sequence <= path.last) throw new Error("Invalid desktop sequence");
+      const opened = await this.options.cipher.packet(
+        path.source,
+        this.options.displayGeneration,
+        streamId,
+        {
+          packetSequence: packet.sequence,
+          configuration: packet.kind === "configuration",
+          keyframe: packet.keyframe,
+          durationMs: packet.durationMs,
+          annexB: packet.data,
+        },
+      );
+      if (
+        signal.aborted ||
+        this.life.signal.aborted ||
+        (path.source === "p2p" && path !== this.direct)
+      )
+        return;
+      packet.data = opened.annexB;
       path.last = packet.sequence;
       if (packet.kind === "configuration") {
         if (path.config) throw new Error("Repeated desktop configuration");
@@ -360,7 +381,7 @@ export class RemoteDesktopStream {
         const { value, done } = await reader.read();
         signal.throwIfAborted();
         if (done) throw new Error("Desktop stream closed");
-        this.read(path, value);
+        await this.read(path, value, ticket.streamId, signal);
         if (this.active === path) started();
       }
     } finally {

@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DevicePreviewInputRoute } from "./device-preview-input-route";
+import {
+  DesktopCipher,
+  RemoteDesktopInputAckSchema,
+  type RemoteDesktopDirectInput,
+  type RemoteDesktopInputAck,
+} from "@dev-anywhere/shared";
+import { DevicePreviewInputRoute, OrderedInputRoute } from "./device-preview-input-route";
 
 const scope = { bindingId: "binding", proxyId: "proxy" };
 const event = { grantEpoch: 2, inputSeq: 1, input: { kind: "button", button: "home" } } as const;
@@ -41,6 +47,52 @@ function fixture() {
 
 describe("ordered device input", () => {
   afterEach(() => vi.useRealTimers());
+  it("seals ordered desktop keys and falls back through the binding on an unauthenticated ACK", async () => {
+    const secret = await crypto.subtle.importKey(
+      "raw",
+      crypto.getRandomValues(new Uint8Array(32)),
+      "HKDF",
+      false,
+      ["deriveKey"],
+    );
+    const web = new DesktopCipher(secret, scope.bindingId, "l", "c2p");
+    const proxy = new DesktopCipher(secret, scope.bindingId, "l", "p2c");
+    const route = new OrderedInputRoute<RemoteDesktopDirectInput, RemoteDesktopInputAck>(
+      scope,
+      "l",
+      RemoteDesktopInputAckSchema,
+      web,
+    );
+    const channel = new InputChannel();
+    const signal = new AbortController().signal;
+    const key = {
+      displayGeneration: 1,
+      grantEpoch: 2,
+      inputSeq: 1,
+      input: { kind: "key", keysym: 0xffe9, down: true },
+    } as const;
+    const receipt = { scope, leaseId: "l", grantEpoch: 2, inputSeq: 1, success: true };
+    const fallback = vi.fn(async () => ({ ...receipt, inputSeq: 2 }));
+    route.authorize(2);
+    route.attach(channel as unknown as RTCDataChannel);
+    const first = route.send(key, signal, fallback);
+    const release = { ...key, inputSeq: 2, input: { ...key.input, down: false } };
+    const second = route.send(release, signal, fallback);
+    await vi.waitFor(() => expect(channel.send).toHaveBeenCalledTimes(2));
+    for (const [index, expected] of [key, release].entries()) {
+      const wire = channel.send.mock.calls[index]![0];
+      expect(wire).not.toContain("keysym");
+      expect(await proxy.openInput(wire)).toEqual(expected);
+    }
+    channel.dispatchEvent(new MessageEvent("message", { data: await proxy.sealInput(receipt) }));
+    await expect(first).resolves.toEqual(receipt);
+    expect(fallback).not.toHaveBeenCalled();
+    channel.receive({ ...receipt, inputSeq: 2, success: false });
+    await expect(second).resolves.toMatchObject({ inputSeq: 2, success: true });
+    expect(fallback).toHaveBeenCalledOnce();
+    expect(channel.close).toHaveBeenCalledOnce();
+    route.close();
+  });
   it("sends hot events without WS and ignores stale identities and epochs", async () => {
     const { channel, input, send } = fixture();
     const key = input(1);

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DesktopCipher,
   RemoteDesktopInputAckSchema,
   type RemoteDesktopDirectInput,
   type RemoteDesktopErrorCode,
@@ -172,10 +173,19 @@ describe("desktop input admission", () => {
     vi.useFakeTimers();
     const scope = { bindingId: "binding", proxyId: "proxy" };
     const ack = { scope, grantEpoch: 2, leaseId: "lease" };
+    const secret = await crypto.subtle.importKey(
+      "raw",
+      crypto.getRandomValues(new Uint8Array(32)),
+      "HKDF",
+      false,
+      ["deriveKey"],
+    );
+    const proxy = new DesktopCipher(secret, scope.bindingId, ack.leaseId, "p2c");
     const route = new OrderedInputRoute<RemoteDesktopDirectInput, RemoteDesktopInputAck>(
       scope,
       ack.leaseId,
       RemoteDesktopInputAckSchema,
+      new DesktopCipher(secret, scope.bindingId, ack.leaseId, "c2p"),
     );
     const channel = Object.assign(new EventTarget(), {
       readyState: "open",
@@ -204,7 +214,7 @@ describe("desktop input admission", () => {
     void queue.send(key(true));
     const blur = queue.send(release);
     const late = new MessageEvent("message", {
-      data: JSON.stringify({ ...ack, inputSeq: 2, success: false, code: "input_failed" }),
+      data: await proxy.sealInput({ ...ack, inputSeq: 2, success: false, code: "input_failed" }),
     });
     channel.dispatchEvent(late);
     expect(await blur).toBe(false);

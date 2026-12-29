@@ -18,7 +18,7 @@ type VoiceTurnLogger = (
 ) => void;
 
 export function createVoiceTurnLogger(dataDir?: string): VoiceTurnLogger | undefined {
-  if (!dataDir) return undefined;
+  if (!dataDir || process.env.RELAY_VOICE_DIAGNOSTICS !== "1") return undefined;
   const file = join(dataDir, "voice-turns.ndjson");
   let dirReady = false;
 

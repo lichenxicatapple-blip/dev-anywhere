@@ -1,4 +1,10 @@
 // schemas
+export * from "./schemas/e2ee.js";
+export * from "./e2ee.js";
+export * from "./e2ee-client.js";
+export * from "./e2ee-clipboard.js";
+export * from "./e2ee-desktop.js";
+export * from "./e2ee-media.js";
 export { PTY_DEFAULT_FOREGROUND, PTY_DEFAULT_BACKGROUND } from "./constants/terminal-colors.js";
 export { IdSchema } from "./schemas/id.js";
 export {
@@ -253,6 +259,7 @@ export {
   SessionHistoryMessageSchema,
   DevicePreviewInputAckSchema,
   RelayControlSchema,
+  SessionSyncWireSchema,
   isDelegationPeerMessage,
   type DelegationPeerMessage,
   isDelegationFileMessage,

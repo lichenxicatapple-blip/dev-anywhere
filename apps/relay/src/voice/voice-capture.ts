@@ -5,6 +5,7 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -22,6 +23,16 @@ function bestEffort(fn: () => void) {
     fn();
   } catch {
     // Audio and control delivery must survive disk errors, including a full volume.
+  }
+}
+
+// Run once at startup even if no voice socket is ever opened. Remove only the
+// diagnostic artifacts. rmSync unlinks a symlink instead of following it.
+export function cleanupVoiceDiagnostics(dataDir?: string): void {
+  if (!dataDir || process.env.RELAY_VOICE_DIAGNOSTICS === "1") return;
+  bestEffort(() => rmSync(join(dataDir, DIRECTORY), { recursive: true, force: true }));
+  for (const name of ["voice-turns.ndjson", "voice-turns.ndjson.1"]) {
+    bestEffort(() => unlinkSync(join(dataDir, name)));
   }
 }
 
@@ -87,7 +98,7 @@ export function startVoiceCapture(
   dataDir: string | undefined,
   session: CaptureSession,
 ): VoiceCapture | undefined {
-  if (!dataDir) return;
+  if (!dataDir || process.env.RELAY_VOICE_DIAGNOSTICS !== "1") return;
   const dir = resolve(dataDir, DIRECTORY);
   const startedAt = new Date().toISOString();
   const slice = (id: string) => id.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12);

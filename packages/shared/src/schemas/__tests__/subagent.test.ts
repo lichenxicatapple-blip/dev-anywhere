@@ -30,11 +30,11 @@ describe("subagent controls", () => {
   it("negotiates on registration without changing the outer protocol", () => {
     const registration = {
       type: "proxy_register",
-      protocolVersion: 5,
+      protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       proxyId: "a",
       proxyVersion: "0.21.0",
     };
-    expect(RELAY_CONTROL_PROTOCOL_VERSION).toBe(5);
+    expect(RELAY_CONTROL_PROTOCOL_VERSION).toBe(6);
     expect(SUBAGENT_VERSIONS).toEqual([1]);
     for (const versions of [undefined, [1], [2, 1]])
       expect(

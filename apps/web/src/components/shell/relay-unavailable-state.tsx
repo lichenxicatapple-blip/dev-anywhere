@@ -2,19 +2,19 @@ import { Loader2 } from "lucide-react";
 import type { RelayConnectionIssue } from "@/stores/app-store";
 import { Button } from "@/components/ui/button";
 
+const messages: Record<RelayConnectionIssue, string> = {
+  unreachable: "暂时无法连接",
+  disconnected: "连接已断开",
+  page_outdated: "当前页面版本较旧，请刷新后重试",
+  service_outdated: "服务端版本较旧，请更新服务后重试",
+  protocol_mismatch: "页面与服务端版本不一致，请刷新后重试",
+  e2ee_failed: "端到端加密验证失败，已断开连接。请确认设备身份后重试。",
+};
+
 export function RelayUnavailableState({ issue }: { issue: RelayConnectionIssue }) {
-  const message =
-    issue === "unreachable"
-      ? "暂时无法连接"
-      : issue === "page_outdated"
-        ? "当前页面版本较旧，请刷新后重试"
-        : issue === "service_outdated"
-          ? "服务端版本较旧，请更新服务后重试"
-          : issue === "protocol_mismatch"
-            ? "页面与服务端版本不一致，请刷新后重试"
-            : "连接已断开";
+  const message = messages[issue];
   const actionLabel =
-    issue === "page_outdated" || issue === "protocol_mismatch"
+    issue === "page_outdated" || issue === "protocol_mismatch" || issue === "e2ee_failed"
       ? "刷新页面"
       : issue === "service_outdated"
         ? "重新检测"

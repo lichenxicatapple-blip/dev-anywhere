@@ -25,11 +25,15 @@ import {
   RelayControlSchema,
   serializeControl,
   type MessageEnvelope,
+  type PreviewScope,
+  E2EE_MAX_FRAME_BYTES,
   type ProxyProtocolAdmissionDirectionType,
   type ProxyProtocolRejectDirection,
 } from "@dev-anywhere/shared";
 import { atomicWriteFileSync } from "../common/atomic-write.js";
 import { serviceLogger } from "../common/logger.js";
+import type { ClipboardReceiver } from "./clipboard-upload.js";
+import { ProxyE2ee } from "./e2ee.js";
 import { MemoryMessageQueue } from "./message-queue.js";
 import { RelayRecovery } from "./relay-recovery.js";
 import { PROXY_VERSION } from "../version.js";
@@ -56,7 +60,7 @@ const WAKE_PROBE_TIMEOUT_MS = 1_800;
 // never admits this Proxy is no more usable than one which never opens.
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
 export const RELAY_CONNECTION_WEBSOCKET_OPTIONS = {
-  maxPayload: 10 * 1024 * 1024,
+  maxPayload: E2EE_MAX_FRAME_BYTES,
   perMessageDeflate: {
     clientNoContextTakeover: true,
     serverNoContextTakeover: true,
@@ -119,6 +123,7 @@ const RELAY_TRANSITIONS: Record<RelayConnectionState, readonly RelayConnectionSt
 };
 
 interface RelayConnectionOptions {
+  clipboard?: ClipboardReceiver;
   // 自定义 proxyId 文件路径，测试时使用临时目录
   proxyIdPath?: string;
   // proxy 显示名称，注册时发送给 relay
@@ -169,6 +174,16 @@ export class RelayConnection extends EventEmitter {
   private name?: string;
   private readonly profileDir: string;
   private identity?: DeviceIdentity;
+  private e2ee?: ProxyE2ee;
+  private readonly clipboard?: ClipboardReceiver;
+  desktopCipher(scope: PreviewScope, leaseId: string) {
+    if (!this.e2ee) throw new Error("Desktop requires a secure binding");
+    return this.e2ee.desktop(scope, leaseId);
+  }
+  private clearBindings() {
+    this.e2ee?.destroy();
+    this.e2ee = undefined;
+  }
   private identityError?: InvalidIdentity;
   private ticketRequest?: AbortController;
   private blockedByAuth = false;
@@ -184,6 +199,7 @@ export class RelayConnection extends EventEmitter {
 
   constructor(relayUrl: string, options?: RelayConnectionOptions) {
     super();
+    this.clipboard = options?.clipboard;
     this.relayUrl = relayTarget(relayUrl).ws;
     this.now = options?.now ?? Date.now;
     this.recovery = new RelayRecovery(this.now, options?.networkInterfaces);
@@ -237,6 +253,10 @@ export class RelayConnection extends EventEmitter {
 
   get usingDevice(): boolean {
     return !!this.identity;
+  }
+
+  get deviceIdentity(): DeviceIdentity | undefined {
+    return this.identity;
   }
 
   async bootstrapTicket(signal?: AbortSignal): Promise<string | undefined> {
@@ -375,6 +395,7 @@ export class RelayConnection extends EventEmitter {
             return;
           }
           this.recordInbound();
+          if (this.e2ee) return this.e2ee.frame(buf);
           serviceLogger.warn(
             { bytes: buf.length },
             "Unexpected binary message on Relay control connection",
@@ -445,6 +466,19 @@ export class RelayConnection extends EventEmitter {
                   syncSeq: 0,
                 }
               : undefined;
+          if (this.identity) {
+            this.e2ee = new ProxyE2ee(
+              this.identity,
+              (wire) => {
+                if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+                socket.send(wire, { binary: typeof wire !== "string", compress: false });
+              },
+              (message) => {
+                if (this.ws === socket) this.emit("message", message);
+              },
+              this.clipboard,
+            );
+          }
           this.startHeartbeat();
           this.flushQueue();
           this.emit("relay_version", relayVersion);
@@ -458,7 +492,8 @@ export class RelayConnection extends EventEmitter {
           return;
         }
         this.recordInbound();
-        if (msg.type === "remote_desktop_command" && Buffer.isBuffer(buf)) buf.fill(0);
+        if (this.e2ee) return this.e2ee.control(msg);
+        if (msg.type === "remote_desktop_command") return;
         this.emit("message", msg);
       });
 
@@ -725,6 +760,7 @@ export class RelayConnection extends EventEmitter {
   }
 
   private emitDisconnectedOnce(): void {
+    this.clearBindings();
     if (this.disconnectedNotified) return;
     this.subagentConnection = undefined;
     this.disconnectedNotified = true;
@@ -734,7 +770,7 @@ export class RelayConnection extends EventEmitter {
   // 将队列中缓存的消息依次发送到 relay
   private flushQueue(): void {
     for (const raw of this.queue.drain()) {
-      this.ws?.send(raw);
+      this.sendRawNow(raw);
     }
   }
 
@@ -803,7 +839,8 @@ export class RelayConnection extends EventEmitter {
       this.fsm.current() === RelayConnectionState.SYNCED &&
       this.ws?.readyState === WebSocket.OPEN
     ) {
-      this.ws.send(data, { binary: true, compress: false });
+      if (this.identity) this.e2ee?.binary(data);
+      else this.ws.send(data, { binary: true, compress: false });
     }
     // binary 帧无队列，断线丢弃
   }
@@ -813,6 +850,7 @@ export class RelayConnection extends EventEmitter {
     if (!this.fsm.is(RelayConnectionState.SYNCED) || this.ws?.readyState !== WebSocket.OPEN) {
       return false;
     }
+    if (this.identity) return this.e2ee?.raw(raw) ?? false;
     this.ws.send(raw);
     return true;
   }
@@ -822,7 +860,7 @@ export class RelayConnection extends EventEmitter {
       this.fsm.current() === RelayConnectionState.SYNCED &&
       this.ws?.readyState === WebSocket.OPEN
     ) {
-      this.ws.send(raw);
+      this.sendRawNow(raw);
     } else if (this.blockedByAuth) {
       this.emit("envelope_dropped", raw);
     } else if (this.fsm.current() === RelayConnectionState.CLOSED) {
@@ -848,6 +886,7 @@ export class RelayConnection extends EventEmitter {
     if (this.fsm.is(RelayConnectionState.CLOSED)) return;
     const wasSynced = this.fsm.is(RelayConnectionState.SYNCED);
     this.fsm.tryTransitionTo(RelayConnectionState.CLOSED);
+    this.clearBindings();
     this.stopTimers();
     const socket = this.ws;
     this.ws = null;

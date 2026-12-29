@@ -1,5 +1,7 @@
+import { webcrypto } from "node:crypto";
 import { describe, it, vi, beforeEach, afterEach, expect } from "vitest";
 import {
+  DesktopCipher,
   encodeDevicePreviewH264HttpPacket,
   type RemoteDesktopAction,
   type RemoteDesktopResult,
@@ -27,13 +29,16 @@ class Channel extends EventTarget {
 function packet(sequence: number, kind: "config" | "key" | "delta") {
   const config = kind === "config",
     key = kind === "key";
-  return encodeDevicePreviewH264HttpPacket({
-    packetSequence: sequence,
-    annexB: Uint8Array.of(0, 0, 0, 1, config ? 103 : key ? 101 : 65),
-    configuration: config,
-    keyframe: key,
-    durationMs: config ? 0 : 16,
-  });
+  return encodeDevicePreviewH264HttpPacket(
+    {
+      packetSequence: sequence,
+      annexB: new Uint8Array([0, 0, 0, 1, config ? 103 : key ? 101 : 65, ...new Uint8Array(16)]),
+      configuration: config,
+      keyframe: key,
+      durationMs: config ? 0 : 16,
+    },
+    true,
+  );
 }
 function gop(seq: number) {
   const a = packet(seq, "config"),
@@ -44,7 +49,14 @@ function gop(seq: number) {
   return records;
 }
 const streams: RemoteDesktopStream[] = [];
-function fixture(ready: boolean, displayGeneration = 1, background?: () => boolean) {
+function fixture(
+  ready: boolean,
+  displayGeneration = 1,
+  background?: () => boolean,
+  cipher: Pick<DesktopCipher, "packet"> = {
+    packet: async (_path, _generation, _id, p) => ({ ...p, annexB: p.annexB.slice(0, -16) }),
+  },
+) {
   let open!: Parameters<DirectFileRoute["watchDesktop"]>[2];
   const http: ReadableStreamDefaultController<Uint8Array>[] = [];
   const fetchMock = vi.fn(async (_url: string, opts: RequestInit) => {
@@ -73,6 +85,7 @@ function fixture(ready: boolean, displayGeneration = 1, background?: () => boole
   const clear = vi.fn();
   Object.defineProperty(canvas, "getContext", { value: () => ({ clearRect: clear }) });
   const stream = new RemoteDesktopStream({
+    cipher,
     route: {
       ready,
       watchDesktop: (_id, _signal, fn) => {
@@ -131,6 +144,64 @@ describe("desktop route handoff", () => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
+  it.each(["relay", "p2p"] as const)(
+    "only feeds authenticated %s NAL units to playback",
+    async (path) => {
+      vi.useRealTimers();
+      vi.stubGlobal("crypto", webcrypto);
+      const base = await crypto.subtle.importKey(
+        "raw",
+        crypto.getRandomValues(new Uint8Array(32)),
+        "HKDF",
+        false,
+        ["deriveKey"],
+      );
+      const producer = new DesktopCipher(base, "binding", "lease", "p2c");
+      const viewer = new DesktopCipher(base, "binding", "lease", "c2p");
+      const f = fixture(path === "p2p", 9, undefined, viewer);
+      const channel = path === "p2p" ? f.direct() : undefined;
+      if (!channel) await vi.waitFor(() => expect(f.http).toHaveLength(1));
+      const send = (data: Uint8Array) => {
+        if (channel) channel.receive(data.slice().buffer);
+        else f.http[0]!.enqueue(data);
+      };
+      const config = new Uint8Array([0, 0, 0, 1, 103, 66, 7, 9]);
+      const key = new Uint8Array([0, 0, 0, 1, 101, 11, 12, 13, 14, 15]);
+      const seal = async (packetSequence: number, annexB: Uint8Array) => {
+        const encrypted = await producer.packet(path, 9, channel ? "peer" : "stream", {
+          configuration: packetSequence === 1,
+          keyframe: packetSequence === 2,
+          packetSequence,
+          annexB,
+          durationMs: packetSequence === 1 ? 0 : 16,
+        });
+        return encodeDevicePreviewH264HttpPacket(encrypted, true);
+      };
+      const first = await seal(1, config);
+      send(first.slice(0, 5));
+      send(first.slice(5));
+      send(await seal(2, key));
+      await vi.waitFor(() => expect(desktopPlayback).toHaveBeenCalledTimes(1));
+      const player = vi.mocked(desktopPlayback).mock.results[0]!.value;
+      expect(player.feed).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ data: config, sequence: 1 }),
+      );
+      expect(player.feed).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ data: key, sequence: 2 }),
+      );
+      const corrupt = await seal(3, new Uint8Array([0, 0, 0, 1, 65, 99]));
+      corrupt[corrupt.length - 1] ^= 1;
+      send(corrupt);
+      await vi.waitFor(() => {
+        if (channel) expect(channel.close).toHaveBeenCalled();
+        else expect(f.reconnecting).toHaveBeenCalled();
+      });
+      expect(player.feed).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("binds the paint barrier and cumulative feedback to the current display only", async () => {
     const f = fixture(true, 9);
     const channel = f.direct();

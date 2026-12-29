@@ -5,23 +5,21 @@ import {
   decodeDevicePreviewH264ProxyPacket,
   encodeDevicePreviewH264HttpPacket,
   desktopVersion,
-  REMOTE_DESKTOP_VERSIONS,
-  supportsDesktopInput,
   serializeControl,
-  type ControlMessage,
+  type DesktopRoute,
   type PreviewScope,
-  type RemoteDesktopAction,
-  type RemoteDesktopPlatform,
   type RemoteDesktopResult,
 } from "@dev-anywhere/shared";
 import type { RelayRegistry } from "./registry.js";
 
-type ClientRequest = ControlMessage<"remote_desktop_request">;
+type Routed<K extends DesktopRoute["type"]> = Extract<DesktopRoute, { type: K }> & {
+  scope: PreviewScope;
+};
+type ClientRequest = Routed<"request">;
+type RelayReply = Extract<RemoteDesktopResult, { kind: "error" | "ok" | "relay" }>;
 type Generation = { socket: WebSocket; connectionId: string; versions: number[] };
 type Binding = { client: WebSocket; scope: PreviewScope; clientId: string; generation: Generation };
 type Viewer = Binding & {
-  platform: RemoteDesktopPlatform;
-  preciseScroll?: true;
   displayGeneration: number;
   transition: number;
   background: boolean;
@@ -41,7 +39,7 @@ type Pending = Binding & {
   enablingSyncId?: number;
   requestId: string;
   leaseId?: string;
-  kind: RemoteDesktopAction["kind"];
+  kind: ClientRequest["action"]["kind"];
   timer: NodeJS.Timeout;
 };
 type Stream = {
@@ -120,7 +118,7 @@ export class RemoteDesktopBridge {
     client: WebSocket,
     b: Pick<Binding, "scope" | "clientId" | "client">,
     requestId: string,
-    result: RemoteDesktopResult,
+    result: RelayReply,
   ) {
     if (this.currentClient(b))
       client.send(
@@ -162,18 +160,27 @@ export class RemoteDesktopBridge {
     v.offer = undefined;
     if (v.stream) this.close(v.stream);
   }
-  fromClient(clientId: string, client: WebSocket, msg: ClientRequest, secure: boolean) {
+  fromClient(
+    clientId: string,
+    client: WebSocket,
+    msg: ClientRequest,
+    secure: boolean,
+    frame: Buffer,
+  ) {
     const { requestId, action } = msg;
     if (!this.registry.isCurrentClientBinding(clientId, client, msg.scope)) return;
     const current = this.registry.getClientBinding(clientId)!;
     const scope = { bindingId: current.bindingId, proxyId: current.proxyId };
     const base = { client, clientId, scope };
-    const reply = (result: RemoteDesktopResult) => this.reply(client, base, requestId, result);
+    const reply = (result: RelayReply) => this.reply(client, base, requestId, result);
     const generation = this.proxies.get(scope.proxyId);
     if (!generation) return reply(closeCode);
     const version = desktopVersion(generation.versions, msg.remoteDesktopVersions);
     if (!version) return reply({ kind: "error", code: "unsupported" });
     if (!secure) return reply({ kind: "error", code: "insecure" });
+    // AEAD covers the request ID. Namespace it locally, never rewrite the frame.
+    const id = JSON.stringify([scope.bindingId, requestId]);
+    if (this.pending.has(id)) return reply({ kind: "error", code: "busy" });
     const identity = { ...base, generation };
     if (!this.valid(identity)) return reply(closeCode);
     const viewer = this.viewers.get(scope.bindingId);
@@ -182,19 +189,18 @@ export class RemoteDesktopBridge {
       (!viewer || viewer.leaseId !== action.leaseId || !this.valid(viewer))
     )
       return reply({ kind: "error", code: "expired" });
-    if (action.kind === "input" && !supportsDesktopInput(action.input, viewer?.preciseScroll))
-      return reply({ kind: "error", code: "protocol" });
     if (
       viewer &&
       "displayGeneration" in action &&
       action.displayGeneration !== viewer.displayGeneration
     )
       return reply({ kind: "error", code: "expired" });
+    const clipboardSyncId = action.kind === "input" ? action.clipboardSyncId : undefined;
     if (
       viewer &&
       (action.kind === "select_display" ||
         action.kind === "request_unicode_access" ||
-        (action.kind === "input" && action.input.kind === "text" && action.input.clipboard))
+        (action.kind === "input" && clipboardSyncId !== undefined))
     ) {
       if (
         viewer.paused ||
@@ -204,9 +210,8 @@ export class RemoteDesktopBridge {
       )
         return reply({ kind: "error", code: "forbidden" });
       if (
-        action.kind === "input" &&
-        action.input.kind === "text" &&
-        (!viewer.sync?.confirmed || viewer.sync.id !== action.input.syncId)
+        clipboardSyncId !== undefined &&
+        (!viewer.sync?.confirmed || viewer.sync.id !== clipboardSyncId)
       )
         return reply({ kind: "error", code: "forbidden" });
     }
@@ -285,7 +290,6 @@ export class RemoteDesktopBridge {
       viewer.lastSyncId = action.syncId;
       viewer.sync = action.enabled ? { id: action.syncId, confirmed: false } : undefined;
     }
-    const id = nanoid();
     const timer = setTimeout(
       () => this.timeout(id),
       kind === "probe" ? 90_000 : kind === "auth" ? 20_000 : 6000,
@@ -300,16 +304,7 @@ export class RemoteDesktopBridge {
       timer,
       leaseId: "leaseId" in action ? action.leaseId : undefined,
     });
-    generation.socket.send(
-      serializeControl({
-        type: "remote_desktop_command",
-        requestId: id,
-        clientId,
-        scope,
-        action,
-        desktopVersion: version,
-      }),
-    );
+    generation.socket.send(frame, { binary: true, compress: false });
   }
   private cancelEnable(p: Pending) {
     if (p.enablingSyncId === undefined) return;
@@ -327,13 +322,14 @@ export class RemoteDesktopBridge {
   }
   fromProxy(
     socket: WebSocket,
-    msg: ControlMessage<"remote_desktop_result" | "remote_desktop_event">,
+    msg: Routed<"event"> | (Routed<"result"> & { clientId: string }),
+    frame: Buffer,
   ) {
     const { bindingId, proxyId } = msg.scope;
     const gen = this.proxies.get(proxyId);
     if (!gen || gen.socket !== socket) return;
     const viewer = this.viewers.get(bindingId);
-    if (msg.type === "remote_desktop_event") {
+    if (msg.type === "event") {
       if (
         !viewer ||
         viewer.leaseId !== msg.leaseId ||
@@ -375,10 +371,11 @@ export class RemoteDesktopBridge {
       )
         return;
       if (event.kind === "closed") this.remove(viewer);
-      viewer.client.send(serializeControl(msg));
+      viewer.client.send(frame, { binary: true, compress: false });
       return;
     }
-    const p = this.pending.get(msg.requestId);
+    const id = JSON.stringify([bindingId, msg.requestId]);
+    const p = this.pending.get(id);
     if (
       !p ||
       p.generation !== gen ||
@@ -387,7 +384,7 @@ export class RemoteDesktopBridge {
       !this.valid(p)
     )
       return;
-    this.finish(msg.requestId, p);
+    this.finish(id, p);
     if (p.leaseId && p.leaseId !== viewer?.leaseId)
       return this.reply(p.client, p, p.requestId, closeCode);
     if (
@@ -413,21 +410,6 @@ export class RemoteDesktopBridge {
       if (result.kind !== expected)
         return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
       if (result.kind === "authorized") {
-        if (
-          result.desktopVersion !== REMOTE_DESKTOP_VERSIONS[0] ||
-          !result.display ||
-          (p.kind !== "auth" &&
-            viewer &&
-            (viewer.preciseScroll !== result.preciseScroll || viewer.platform !== result.platform))
-        ) {
-          if (p.kind === "auth") this.revoke(p, result.leaseId);
-          else if (viewer) {
-            // A different OS or input contract cannot inherit a live grant.
-            this.revoke(viewer, viewer.leaseId);
-            this.remove(viewer);
-          }
-          return this.reply(p.client, p, p.requestId, { kind: "error", code: "protocol" });
-        }
         if (p.kind === "auth") {
           if (viewer) return this.reply(p.client, p, p.requestId, { kind: "error", code: "busy" });
           this.viewers.set(bindingId, {
@@ -436,9 +418,7 @@ export class RemoteDesktopBridge {
             clientId: p.clientId,
             generation: gen,
             leaseId: result.leaseId,
-            platform: result.platform,
             paused: false,
-            preciseScroll: result.preciseScroll,
             transition: 0,
             background: false,
             lastSyncId: 0,
@@ -471,7 +451,7 @@ export class RemoteDesktopBridge {
       }
       if (viewer && p.kind === "disconnect") this.remove(viewer);
     }
-    this.reply(p.client, p, p.requestId, result);
+    p.client.send(frame, { binary: true, compress: false });
   }
 
   handleHttpRequest(req: Request, res: Response, authDeviceId: string) {
@@ -542,12 +522,12 @@ export class RemoteDesktopBridge {
           !this.valid(stream.viewer)
         )
           return this.close(stream);
-        const packet = decodeDevicePreviewH264ProxyPacket(data);
+        const packet = decodeDevicePreviewH264ProxyPacket(data, true);
         if (!packet || packet.streamId !== stream.id || packet.packetSequence <= stream.seq)
           return this.close(stream);
         if (stream.config && packet.packetSequence !== stream.seq + 1) return this.close(stream);
         stream.seq = packet.packetSequence;
-        const record = encodeDevicePreviewH264HttpPacket(packet);
+        const record = encodeDevicePreviewH264HttpPacket(packet, true);
         if (packet.configuration) {
           if (stream.config) return this.close(stream);
           stream.config = record;

@@ -27,7 +27,11 @@ import {
   type DesktopCapture,
   type RemoteDesktopAdapter,
 } from "./adapter.js";
-import { DesktopMedia, type DesktopChannelHandler } from "./desktop-media.js";
+import {
+  DesktopMedia,
+  type DesktopMediaCipher,
+  type DesktopChannelHandler,
+} from "./desktop-media.js";
 
 import { DesktopRateControl, outputSize } from "./desktop-rate.js";
 
@@ -169,7 +173,9 @@ export class RemoteDesktopManager {
   private resyncTimer?: NodeJS.Timeout;
   private lastKeyRequest = -Infinity;
   constructor(
-    private readonly relay: Pick<RelayConnection, "sendRawNow" | "getProxyId">,
+    private readonly relay: Pick<RelayConnection, "sendRawNow" | "getProxyId"> & {
+      desktopCipher(scope: PreviewScope, leaseId: string): DesktopMediaCipher;
+    },
     private readonly url: string,
     private readonly adapter: RemoteDesktopAdapter,
   ) {}
@@ -307,6 +313,8 @@ export class RemoteDesktopManager {
       quality,
       expiresAt: 0,
       media: new DesktopMedia({
+        cipher: this.relay.desktopCipher(identity.scope, leaseId),
+        generation: () => v.displayGeneration,
         changed: () => {
           if ((!v.media.active || !v.media.painted) && this.controller === v) {
             this.stopSync(v);
@@ -945,7 +953,8 @@ export class RemoteDesktopManager {
   }
   private packet(packet: DesktopPacket) {
     if (this.maxHeight === undefined) return;
-    const frame = { packetSequence: ++this.sequence, ...packet };
+    if (this.sequence >= 0xffffffff) return this.closeAll("protocol");
+    const frame = { ...packet, packetSequence: ++this.sequence };
     if (frame.configuration) {
       this.config = frame;
       return;

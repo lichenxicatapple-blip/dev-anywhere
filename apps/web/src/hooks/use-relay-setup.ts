@@ -231,6 +231,12 @@ export function useRelaySetup(): void {
     initialTokenRef.current ??= consumeInitialRelayClientToken();
 
     const ws = new WebSocketManager({
+      device() {
+        const auth = useAppStore.getState().relayAuth;
+        return auth?.authMode === "device"
+          ? { deviceId: auth.deviceId, networkId: auth.networkId, required: !auth.openDevelopment }
+          : undefined;
+      },
       onReconnect() {
         if (useAppStore.getState().relayAuth?.authMode !== "device") return false;
         // Route timer retries and foreground wakeups through the same abortable

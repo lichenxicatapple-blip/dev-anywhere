@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLogger } from "@dev-anywhere/shared/logger";
 import { createRelayServer, type RelayServer } from "@dev-anywhere/relay/server";
-import { buildMessage, RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
+import {
+  buildMessage,
+  E2EE_MAX_FRAME_BYTES,
+  RELAY_CONTROL_PROTOCOL_VERSION,
+} from "@dev-anywhere/shared";
 import {
   RELAY_CONNECTION_WEBSOCKET_OPTIONS,
   RelayConnection,
@@ -46,7 +50,7 @@ describe("RelayConnection", () => {
 
   it("uses bounded, context-free compression for large relay JSON messages", () => {
     expect(RELAY_CONNECTION_WEBSOCKET_OPTIONS).toEqual({
-      maxPayload: 10 * 1024 * 1024,
+      maxPayload: E2EE_MAX_FRAME_BYTES,
       perMessageDeflate: {
         clientNoContextTakeover: true,
         serverNoContextTakeover: true,

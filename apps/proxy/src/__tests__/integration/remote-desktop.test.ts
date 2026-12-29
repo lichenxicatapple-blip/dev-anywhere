@@ -1,15 +1,20 @@
 import { localApprover } from "#src/common/local-pairing.js";
 import { requestProxyTicket } from "#src/common/device-auth.js";
 import { pairDevice } from "#src/common/pair-device.js";
-import { once } from "node:events";
+import { once, type EventEmitter } from "node:events";
+import { TestBrowser, enrollBrowser, observeRelay } from "./e2ee-fixture.js";
+import { ProxyE2ee } from "#src/serve/e2ee.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WebSocket } from "ws";
 import { describe, it, afterEach, beforeEach, vi, expect } from "vitest";
 import { createRelayServer, type RelayServer } from "@dev-anywhere/relay/server";
-import { createLogger } from "@dev-anywhere/shared/logger";
 import {
+  RELAY_CONTROL_PROTOCOL_VERSION,
+  DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES,
+  decodeDevicePreviewH264HttpPacketHeader,
+  type DesktopCipher,
   REMOTE_DESKTOP_INPUT_PREFIX,
   REMOTE_DESKTOP_MEDIA_PREFIX,
   RelayControlSchema,
@@ -23,7 +28,7 @@ import { loadFileRtc } from "#src/serve/native-file-channel.js";
 import { RemoteDesktopManager } from "#src/serve/remote-desktop/manager.js";
 import type { DesktopCallbacks, DesktopLayout } from "#src/serve/remote-desktop/adapter.js";
 
-function next<T extends RelayControlMessage["type"]>(ws: WebSocket, type: T) {
+function next<T extends RelayControlMessage["type"]>(ws: EventEmitter, type: T) {
   return new Promise<ControlMessage<T>>((resolve, reject) => {
     const timer = setTimeout(() => {
       ws.off("message", read);
@@ -40,11 +45,22 @@ function next<T extends RelayControlMessage["type"]>(ws: WebSocket, type: T) {
   });
 }
 const proxyId = "desktop-test";
+const canary = {
+  username: "DesktopUser-Z9h15",
+  password: "CanaryPass!99",
+  frame: "H264-canary-93bd5",
+  copy: "Copy-canary-9fb7a",
+  paste: "Paste-canary-bf149",
+  text: "Input-canary-ca322",
+  probe: "SuggestedUser-FC4be",
+  display: "Display-ID-F876f",
+  label: "Private display 8b579",
+};
 const auth = {
   kind: "auth",
   method: "system_password",
-  username: "fixture",
-  password: "sample",
+  username: canary.username,
+  password: canary.password,
   quality: "auto",
 } as const;
 const config = {
@@ -54,7 +70,7 @@ const config = {
   durationMs: 0,
 };
 const key = {
-  annexB: Buffer.from([0, 0, 0, 1, 101, 20]),
+  annexB: Buffer.concat([Buffer.from([0, 0, 0, 1, 101, 20]), Buffer.from(canary.frame)]),
   configuration: false,
   keyframe: true,
   durationMs: 16,
@@ -67,7 +83,9 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     manager: RemoteDesktopManager,
     events: DesktopCallbacks;
   const sockets: WebSocket[] = [];
-  let browser: Awaited<ReturnType<typeof localApprover>>;
+  let observed: ReturnType<typeof observeRelay>;
+  let browser: Awaited<ReturnType<typeof enrollBrowser>>;
+  const viewers = new Set<TestBrowser>();
   let device: Awaited<ReturnType<typeof pairDevice>>;
   let ticket: string | undefined;
   const capture = {
@@ -101,24 +119,41 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       "x-proxy-ticket": await requestProxyTicket(device),
     });
     const registered = next(ws, "proxy_register_response");
+    const rekeys = Array.from(viewers, (viewer) => next(viewer, "proxy_online"));
     ws.send(
       serializeControl({
         type: "proxy_register",
-        protocolVersion: 5,
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         proxyId,
         proxyVersion: "0.20.9",
         remoteDesktopVersions: supported ? versions : undefined,
       }),
     );
     const { connectionId } = await registered;
+    const bindings = new ProxyE2ee(
+      device,
+      (data) => ws.send(data),
+      (message) => {
+        const parsed = RelayControlSchema.safeParse(message);
+        if (!parsed.success) return;
+        const msg = parsed.data;
+        if (msg.type === "remote_desktop_stream_start") ticket = msg.ticket;
+        if (
+          msg.type === "remote_desktop_command" ||
+          msg.type === "remote_desktop_revoke" ||
+          msg.type === "remote_desktop_stream_start"
+        )
+          local.handle(msg);
+      },
+    );
     manager = new RemoteDesktopManager(
       {
         sendRawNow: (raw) => {
           if (ws.readyState !== WebSocket.OPEN) return false;
-          ws.send(raw);
-          return true;
+          return bindings.raw(raw);
         },
         getProxyId: () => proxyId,
+        desktopCipher: (scope, leaseId) => bindings.desktop(scope, leaseId),
       },
       url,
       {
@@ -130,11 +165,12 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           authMethods:
             platform === "win32" ? ["access_password", "system_password"] : ["system_password"],
           state: "ready",
-          username: "fixture",
+          username: canary.probe,
         }),
         open: async (_, hooks) => {
           if (platform === "win32")
             expect(_).toEqual({ method: "access_password", username: "", password: "test-only" });
+          else expect(_).toMatchObject({ username: canary.username, password: canary.password });
           events = hooks;
           return capture;
         },
@@ -143,46 +179,32 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     );
     const local = manager;
     local.register(connectionId);
-    ws.on("close", () => local.disconnect());
-    ws.on("message", (bytes) => {
-      const parsed = RelayControlSchema.safeParse(JSON.parse(bytes.toString()));
-      if (!parsed.success) return;
-      const msg = parsed.data;
-      if (msg.type === "remote_desktop_stream_start") ticket = msg.ticket;
-      if (
-        msg.type === "remote_desktop_command" ||
-        msg.type === "remote_desktop_revoke" ||
-        msg.type === "remote_desktop_stream_start"
-      )
-        local.handle(msg);
+    ws.on("close", () => {
+      local.disconnect();
+      bindings.destroy();
     });
+    ws.on("message", (bytes: Buffer, binary) => {
+      if (binary) bindings.frame(bytes);
+      else bindings.control(JSON.parse(bytes.toString()));
+    });
+    await Promise.all(rekeys);
   }
   async function client(id: string, secure = true, remoteDesktopVersions = [6]) {
-    const session = secure ? browser : await localApprover(url, "c");
-    const ws = await connect("/client", secure, session.headers);
-    const registration = next(ws, "client_register_response");
-    ws.send(
-      serializeControl({
-        type: "client_register",
-        protocolVersion: 5,
-        remoteDesktopVersions,
-        clientId: id,
-        browserName: "Safari",
-        osName: "macOS",
-        deviceKind: "desktop",
-      }),
-    );
-    expect((await registration).remoteDesktopVersions).toEqual([6]);
-    const select = next(ws, "proxy_select_response");
-    ws.send(serializeControl({ type: "proxy_select", proxyId }));
-    const response = await select;
-    if (!response.success) throw new Error("failed binding");
-    const scope = { bindingId: response.bindingId, proxyId };
+    const session = secure ? browser : await enrollBrowser(url, "c");
+    const socket = await connect("/client", secure, session.headers);
+    const ws = await new TestBrowser(socket, session).init(id, proxyId, remoteDesktopVersions);
+    viewers.add(ws);
+    socket.on("close", () => viewers.delete(ws));
+    expect(ws.received[0].remoteDesktopVersions).toEqual([6]);
     let n = 0;
     return {
       ws,
-      scope,
+      get scope() {
+        return ws.scope;
+      },
+      cipher: (leaseId: string) => ws.secure.desktop(ws.scope, leaseId),
       async request(action: RemoteDesktopAction) {
+        const { scope } = ws;
         const answer = next(ws, "remote_desktop_response");
         const requestId = String(++n);
         ws.send(
@@ -207,9 +229,10 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     capture.preciseScroll = false;
     capture.layout = undefined;
     dir = mkdtempSync(join(tmpdir(), "da-desktop-"));
+    observed = observeRelay(dir);
     relay = createRelayServer({
       port: 0,
-      logger: createLogger({ name: "desktop", silent: true }),
+      logger: observed.logger,
       dataDir: dir,
       webAssetDir: false,
       clientToken: "c",
@@ -218,21 +241,24 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     const address = relay.httpServer.address();
     if (!address || typeof address === "string") throw new Error("no port");
     url = `ws://127.0.0.1:${address.port}`;
-    browser = await localApprover(url, "c", true);
+    browser = await enrollBrowser(url, "c", true);
+    const approver = await localApprover(url, "c");
     device = await pairDevice({
       relayUrl: url,
       deviceName: "desktop",
       osName: "macOS",
       requestedProxyId: proxyId,
       timeoutMs: 5000,
-      onPending: browser.approve,
+      onPending: approver.approve,
     });
     await register(true);
   });
   afterEach(async () => {
+    viewers.clear();
     manager?.dispose();
     for (const ws of sockets.splice(0)) ws.terminate();
     await relay.close();
+    observed.restore();
     rmSync(dir, { recursive: true, force: true });
   });
   it("routes a name-free Windows access password and reissues the same OS on foreground", async () => {
@@ -298,7 +324,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         sourceHeight: 1080,
         displays: [
           { id: "first", label: "显示器 1", width: 1920, height: 1080, primary: true },
-          { id: "second", label: "显示器 2", width: 1920, height: 1080, primary: false },
+          { id: canary.display, label: canary.label, width: 1920, height: 1080, primary: false },
         ],
       };
       capture.layout = layout;
@@ -308,6 +334,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         return true;
       });
       const viewer = await client("monitors");
+      expect(await viewer.request({ kind: "probe" })).toMatchObject({ username: canary.probe });
       const grant = await viewer.request(auth);
       if (grant.kind !== "authorized") throw new Error("missing grant");
       const { leaseId, grantEpoch } = grant;
@@ -336,12 +363,20 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           encodeDevicePreviewH264HttpPacket({ ...key, packetSequence: displayGeneration * 2 }),
         ]);
         let received = Buffer.alloc(0);
-        while (received.length < expected.length) {
+        while (received.length < expected.length + 32) {
           const { value, done } = await reader.read();
           if (done) break;
           received = Buffer.concat([received, value]);
         }
-        expect(received).toEqual(expected);
+        expect(
+          await decryptRecords(
+            received,
+            viewer.cipher(leaseId),
+            "relay",
+            offer.streamId,
+            displayGeneration,
+          ),
+        ).toEqual(expected);
         return reader;
       };
       const ack = (displayGeneration: number) =>
@@ -372,7 +407,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       expect(
         await viewer.request({
           kind: "select_display",
-          displayId: "second",
+          displayId: canary.display,
           leaseId,
           grantEpoch,
           displayGeneration: 1,
@@ -390,6 +425,9 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       expect(await input(2, 4)).toEqual({ kind: "ok" });
       expect(capture.input).toHaveBeenLastCalledWith(intent);
       await second.cancel();
+      expect(capture.selectDisplay).toHaveBeenCalledWith(canary.display);
+      expect(observed.http().length).toBeGreaterThan(0);
+      observed.assertBlind(Object.values(canary));
     },
   );
   it("streams a large IDR and ordered input on native DataChannels, then reopens Relay from a fresh IDR", async () => {
@@ -463,8 +501,13 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       ]);
       events.packet(config);
       events.packet(large);
-      await vi.waitFor(() => expect(received).toBe(expected.length), { timeout: 3000 });
-      expect(Buffer.concat(parts).equals(expected)).toBe(true);
+      await vi.waitFor(() => expect(received).toBe(expected.length + 32), { timeout: 3000 });
+      const cipher = viewer.cipher(leaseId);
+      expect(expected.includes(canary.frame)).toBe(true);
+      expect(Buffer.concat(parts).includes(canary.frame)).toBe(false);
+      expect(
+        (await decryptRecords(Buffer.concat(parts), cipher, "p2p", peer.peerId)).equals(expected),
+      ).toBe(true);
       expect(ticket).toBeUndefined();
       expect(
         await viewer.request({
@@ -486,17 +529,20 @@ describe("desktop control and dedicated media via isolated Relay", () => {
           syncId: 7,
         }),
       ).toEqual({ kind: "ok" });
-      events.event({ kind: "clipboard_text", text: "模拟复制", syncId: 1 });
+      events.event({ kind: "clipboard_text", text: canary.copy, syncId: 1 });
       expect((await change).event).toMatchObject({
         kind: "clipboard_text",
-        text: "模拟复制",
+        text: canary.copy,
         syncId: 7,
       });
       media.sendMessage("ack:2");
       const input = receiver.createDataChannel(REMOTE_DESKTOP_INPUT_PREFIX + channelId);
       let reply: unknown;
       input.onMessage((msg) => {
-        if (typeof msg === "string") reply = JSON.parse(msg);
+        if (typeof msg === "string")
+          void cipher.openInput(msg).then((value) => {
+            reply = value;
+          });
       });
       await vi.waitFor(() => expect(input.isOpen()).toBe(true));
       const inputEvent = {
@@ -505,7 +551,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         grantEpoch,
         input: { kind: "scroll" as const, x: 1, y: 0, buttons: 0, dx: -97, dy: 2 },
       };
-      input.sendMessage(JSON.stringify(inputEvent));
+      input.sendMessage(await cipher.sealInput(inputEvent));
       await vi.waitFor(() =>
         expect(reply).toMatchObject({ leaseId, grantEpoch, success: true, inputSeq: 1 }),
       );
@@ -546,7 +592,14 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       const response = await http;
       const reader = response.body!.getReader();
       const start = encodeDevicePreviewH264HttpPacket({ ...config, packetSequence: 4 });
-      expect((await reader.read()).value!.subarray(0, start.length)).toEqual(start);
+      const pair = await readPair(
+        reader,
+        start.length + encodeDevicePreviewH264HttpPacket({ ...key, packetSequence: 5 }).length,
+      );
+      expect(observed.http().includes(pair)).toBe(true);
+      const restored = await decryptRecords(pair, cipher, "relay", access.streamId);
+      expect(restored.subarray(0, start.length)).toEqual(Buffer.from(start));
+      expect(restored.includes(canary.frame)).toBe(true);
       expect(
         await viewer.request({
           kind: "display_ack",
@@ -606,15 +659,18 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       const edit = {
         ...inputEvent,
         inputSeq: 3,
-        input: { kind: "text" as const, text: "中文🙂", clipboard: false },
+        input: { kind: "text" as const, text: "中文🙂" + canary.text, clipboard: false },
       };
       expect(await viewer.request({ kind: "input", leaseId, ...edit })).toEqual({ kind: "ok" });
       expect(await viewer.request({ kind: "input", leaseId, ...edit })).toEqual({ kind: "ok" });
-      expect(capture.typeUnicode).toHaveBeenCalledExactlyOnceWith("中文🙂", expect.any(Function));
+      expect(capture.typeUnicode).toHaveBeenCalledExactlyOnceWith(
+        "中文🙂" + canary.text,
+        expect.any(Function),
+      );
       const paste = {
         ...edit,
         inputSeq: 4,
-        input: { kind: "text" as const, text: "跨机", clipboard: true, syncId: 8 },
+        input: { kind: "text" as const, text: "跨机" + canary.paste, clipboard: true, syncId: 8 },
       };
       expect(await viewer.request({ kind: "input", leaseId, ...paste })).toEqual({
         kind: "ok",
@@ -635,7 +691,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       );
       const upgradedInput = receiver.createDataChannel(REMOTE_DESKTOP_INPUT_PREFIX + channelId);
       await vi.waitFor(() => expect(upgradedInput.isOpen()).toBe(true));
-      upgradedInput.sendMessage(JSON.stringify({ ...paste, inputSeq: 5 }));
+      upgradedInput.sendMessage(await cipher.sealInput({ ...paste, inputSeq: 5 }));
       await vi.waitFor(() => expect(upgradedInput.isOpen()).toBe(false));
       expect(capture.input.mock.calls.filter(([i]) => i.kind === "text")).toHaveLength(1);
       expect(grant.desktopVersion).toBe(6);
@@ -688,6 +744,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       expect(await viewer.request({ kind: "relay", leaseId, displayGeneration: 2 })).toMatchObject({
         kind: "relay",
       });
+      observed.assertBlind(Object.values(canary));
     } finally {
       life.abort();
       sender.close();
@@ -726,9 +783,10 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       encodeDevicePreviewH264HttpPacket({ ...config, packetSequence: 1 }),
       encodeDevicePreviewH264HttpPacket({ ...key, packetSequence: 2 }),
     ]);
-    let got = Buffer.alloc(0);
-    while (got.length < expected.length) got = Buffer.concat([got, (await reader.read()).value!]);
-    expect(got).toEqual(expected);
+    const got = await readPair(reader, expected.length);
+    expect(await decryptRecords(got, viewer.cipher(leaseId), "relay", access.streamId)).toEqual(
+      expected,
+    );
     expect((await fetch(path, { headers })).status).toBe(404);
     expect(ticket).toBeTruthy();
     await expect(connect("/proxy-desktop", true, { "x-desktop-ticket": ticket })).rejects.toThrow(
@@ -765,3 +823,33 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     await expect(reader.read()).rejects.toThrow();
   });
 });
+
+async function readPair(reader: ReadableStreamDefaultReader<Uint8Array>, plainBytes: number) {
+  let received = Buffer.alloc(0);
+  while (received.length < plainBytes + 32) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("Missing encrypted IDR");
+    received = Buffer.concat([received, value]);
+  }
+  return received;
+}
+async function decryptRecords(
+  bytes: Buffer,
+  cipher: DesktopCipher,
+  path: "relay" | "p2p",
+  streamId: string,
+  generation = 1,
+) {
+  const records: Uint8Array[] = [];
+  let offset = 0;
+  while (offset < bytes.length) {
+    const header = decodeDevicePreviewH264HttpPacketHeader(bytes.subarray(offset), true);
+    if (!header) throw new Error("Not a sealed desktop packet");
+    offset += DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES;
+    const annexB = bytes.subarray(offset, offset + header.annexBLength);
+    offset += header.annexBLength;
+    const packet = await cipher.packet(path, generation, streamId, { ...header, annexB });
+    records.push(encodeDevicePreviewH264HttpPacket(packet));
+  }
+  return Buffer.concat(records);
+}

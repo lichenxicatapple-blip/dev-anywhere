@@ -1,11 +1,16 @@
 // WebSocket 连接管理器，使用原生 WebSocket，支持文本和二进制消息分发，指数退避重连
 
 import {
+  BrowserE2ee,
+  type BrowserDevice,
   decodeBinaryFrame,
+  type PreviewScope,
   RelayCloseCode,
   RelayProtocolRejectReason,
   type RelayProtocolRejectReasonType,
 } from "@dev-anywhere/shared";
+import { readBrowserIdentity } from "@/lib/browser-identity";
+import { base64url } from "@/lib/device-auth";
 import { describeCurrentClientDevice } from "@/lib/client-device";
 import { isRelayProtocolIssue } from "@/lib/relay-protocol-admission";
 
@@ -32,6 +37,7 @@ const CONNECTION_PROBE_TIMEOUT_MS = 2_000;
 const CONNECTION_READY_TIMEOUT_MS = 10_000;
 
 interface WebSocketManagerOptions {
+  device?: () => BrowserDevice | undefined;
   probeConnectionAfterBackground?: boolean;
   // Return true when the owner takes over a retry (e.g. to renew a device session).
   onReconnect?: () => boolean;
@@ -54,6 +60,21 @@ interface ConnectionProbe {
 
 export class WebSocketManager {
   private ws: WebSocket | null = null;
+  private e2ee?: BrowserE2ee;
+  private retireTransport() {
+    this.e2ee?.destroy();
+    this.e2ee = undefined;
+    this.ws = null;
+  }
+  get clipboardTransport() {
+    const tunnel = this.e2ee;
+    if (tunnel?.unpairedDevelopment) return;
+    return (scope: PreviewScope, data: Uint8Array) => tunnel?.sendBinary(scope, data) ?? false;
+  }
+  desktopCipher(scope: PreviewScope, leaseId: string) {
+    if (!this.e2ee) throw new Error("Desktop requires an encrypted binding");
+    return this.e2ee.desktop(scope, leaseId);
+  }
   private url = "";
   private transportOpen = false;
   private protocolReady = false;
@@ -68,6 +89,9 @@ export class WebSocketManager {
     (connected: boolean, details?: WebSocketStatusDetails) => void
   >();
   private pendingQueue: string[] = [];
+  // Retry-period terminal input belongs only to the last authenticated peer.
+  // A fresh Relay registration may precede selecting that peer again.
+  private previousPeer?: string;
   private wakeListenersAttached = false;
   private backgroundedAt: number | null = null;
   private connectionProbe: ConnectionProbe | null = null;
@@ -267,7 +291,7 @@ export class WebSocketManager {
       this.cancelForegroundWatchdog();
       // Retire the timed-out socket before close so its eventual close event is stale and cannot
       // create a second reconnect timer.
-      this.ws = null;
+      this.retireTransport();
       this.transportOpen = false;
       this.protocolReady = false;
       this.admissionSent = false;
@@ -295,7 +319,7 @@ export class WebSocketManager {
     this.cancelReadyTimeout();
     if (this.ws) {
       this.ws.close();
-      this.ws = null;
+      this.retireTransport();
     }
     this.cancelReconnectTimer();
     this.transportOpen = false;
@@ -344,7 +368,7 @@ export class WebSocketManager {
     const previousWs = this.ws;
     const wasTransportOpen = this.transportOpen;
     // 先摘掉 active 引用，previousWs.close() 同步/异步触发的 close 都会被 stale guard 忽略。
-    this.ws = null;
+    this.retireTransport();
     this.transportOpen = false;
     this.protocolReady = false;
     this.admissionSent = false;
@@ -371,9 +395,10 @@ export class WebSocketManager {
     if (!this.options.onReconnect?.()) this.doConnect();
   }
 
-  /** Credentials and viewer tickets may only traverse the live same-origin WSS. */
+  /** Require a live authenticated binding and same-origin WSS for the viewer ticket. */
   get secureDesktopTransport(): boolean {
     if (
+      !this.e2ee?.secure ||
       !this.protocolReady ||
       this.ws?.readyState !== WebSocket.OPEN ||
       location.protocol !== "https:"
@@ -387,11 +412,8 @@ export class WebSocketManager {
     if (!this.protocolReady) {
       if (options.queueWhenDisconnected && !this.closed) {
         if (this.pendingQueue.length >= MAX_PENDING_QUEUE_SIZE) {
-          const dropped = this.pendingQueue.shift();
-          console.warn(
-            "WebSocket queue overflow: dropping oldest pending message",
-            dropped?.slice(0, 200),
-          );
+          this.pendingQueue.shift();
+          console.warn("WebSocket queue overflow: dropping oldest pending message");
         }
         this.pendingQueue.push(data);
       }
@@ -404,8 +426,7 @@ export class WebSocketManager {
       console.warn("WebSocket send dropped: no socket");
       return false;
     }
-    this.doSend(data);
-    return true;
+    return this.doSend(data);
   }
 
   // The registration frame is the only application message allowed between the raw WebSocket
@@ -422,8 +443,7 @@ export class WebSocketManager {
       return false;
     }
     this.admissionSent = true;
-    this.doSend(data);
-    return true;
+    return this.doSend(data);
   }
 
   close(): void {
@@ -433,11 +453,12 @@ export class WebSocketManager {
     this.cancelReadyTimeout();
     this.cancelReconnectTimer();
     this.ws?.close();
-    this.ws = null;
+    this.retireTransport();
     this.transportOpen = false;
     this.protocolReady = false;
     this.admissionSent = false;
     this.pendingQueue.length = 0;
+    this.previousPeer = undefined;
     this.backgroundedAt = null;
     this.detachWakeListeners();
   }
@@ -496,7 +517,7 @@ export class WebSocketManager {
 
     const socket = this.ws;
     const shouldNotify = socket !== null || this.transportOpen;
-    this.ws = null;
+    this.retireTransport();
     this.transportOpen = false;
     this.protocolReady = false;
     this.admissionSent = false;
@@ -540,6 +561,46 @@ export class WebSocketManager {
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.e2ee = new BrowserE2ee({
+      device: this.options.device?.(),
+      previousPeer: this.previousPeer,
+      onBound: (peer) => {
+        if (this.ws !== ws) return;
+        if (this.previousPeer && peer !== this.previousPeer) this.pendingQueue.length = 0;
+        this.previousPeer = peer;
+        if (this.protocolReady) this.flushPendingQueue();
+      },
+      signer: async (selection) => {
+        const identity = await readBrowserIdentity();
+        if (
+          !identity ||
+          identity.networkId !== selection.networkId ||
+          identity.deviceId !== selection.clientDeviceId
+        )
+          throw new Error("Browser device identity changed");
+        return async (text) =>
+          base64url(
+            await crypto.subtle.sign(
+              "Ed25519",
+              identity.ed25519PrivateKey,
+              new TextEncoder().encode(text),
+            ),
+          );
+      },
+      write: (data) => {
+        if (this.ws === ws && ws.readyState === WebSocket.OPEN) ws.send(data);
+      },
+      deliver: (data) => {
+        if (this.ws !== ws) return;
+        if (typeof data === "string") this.messageHandlers.forEach((h) => h(data));
+        else if (this.protocolReady) this.dispatchBinary(data);
+      },
+      fail: () => {
+        if (this.ws !== ws) return;
+        console.error("端到端加密验证失败，已断开连接");
+        this.failPermanently(RelayProtocolRejectReason.E2EE_FAILED);
+      },
+    });
     this.transportOpen = false;
     this.protocolReady = false;
     this.admissionSent = false;
@@ -570,15 +631,15 @@ export class WebSocketManager {
     ws.addEventListener("message", (event) => {
       if (this.ws !== ws) return;
       if (event.data instanceof ArrayBuffer) {
-        if (!this.protocolReady) return;
+        if (!this.protocolReady && !this.admissionSent) return;
         this.noteInbound(ws);
-        this.dispatchBinary(new Uint8Array(event.data));
+        this.e2ee?.receive(new Uint8Array(event.data));
       } else {
         const data = event.data as string;
         const isProbePong = this.consumeConnectionProbePong(ws, data);
         this.noteInbound(ws);
         if (isProbePong) return;
-        this.messageHandlers.forEach((h) => h(data));
+        this.e2ee?.receive(data);
       }
     });
 
@@ -599,7 +660,7 @@ export class WebSocketManager {
       this.transportOpen = false;
       this.protocolReady = false;
       this.admissionSent = false;
-      this.ws = null;
+      this.retireTransport();
       const willReconnect = !this.closed;
       const protocolRejectReason =
         event.code === RelayCloseCode.CLIENT_PROTOCOL_REJECTED
@@ -650,11 +711,12 @@ export class WebSocketManager {
     }
   }
 
-  private doSend(data: string): void {
-    this.ws?.send(data);
+  private doSend(data: string): boolean {
+    return this.e2ee?.send(data) ?? false;
   }
 
   private flushPendingQueue(): void {
+    if (!this.e2ee?.secure && !(this.e2ee?.unpairedDevelopment && !this.previousPeer)) return;
     const queue = this.pendingQueue.splice(0);
     for (const data of queue) {
       this.doSend(data);

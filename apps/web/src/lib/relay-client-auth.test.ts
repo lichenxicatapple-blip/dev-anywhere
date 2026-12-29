@@ -76,7 +76,7 @@ describe("relay client auth preflight", () => {
     async (required) => {
       const fetchMock = mockLogin(required);
       expect(await checkRelayClientPreflight(relayUrl, required ? "admin" : null)).toEqual(
-        browserSession,
+        required ? browserSession : { ...browserSession, openDevelopment: true },
       );
       expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
         [relayUrl + "/health", "GET"],
@@ -122,7 +122,10 @@ describe("relay client auth preflight", () => {
 
   it("does not send a migrated password to an open development Relay", async () => {
     const fetchMock = mockLogin(false);
-    expect(await checkRelayClientPreflight(relayUrl, "migrated-secret")).toEqual(browserSession);
+    expect(await checkRelayClientPreflight(relayUrl, "migrated-secret")).toEqual({
+      ...browserSession,
+      openDevelopment: true,
+    });
     expect(JSON.stringify(fetchMock.mock.calls)).not.toContain("migrated-secret");
   });
 

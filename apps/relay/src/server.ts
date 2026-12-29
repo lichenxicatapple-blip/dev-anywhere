@@ -5,7 +5,11 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
-import { DEVICE_PREVIEW_FRAME_MAX_BYTES, RelayCloseCode } from "@dev-anywhere/shared";
+import {
+  E2EE_MAX_FRAME_BYTES,
+  DEVICE_PREVIEW_FRAME_MAX_BYTES,
+  RelayCloseCode,
+} from "@dev-anywhere/shared";
 import type { Logger } from "@dev-anywhere/shared/logger";
 import { RelayRegistry } from "./registry.js";
 import { healthRouter } from "./health.js";
@@ -28,6 +32,7 @@ import { broadcastProxyRemoved, handleClientConnection } from "./handlers/client
 import { setupHeartbeat } from "./heartbeat.js";
 import { createRelayChaos, type RelayChaosOptions } from "./chaos.js";
 import { createVoiceConfigStore, type VoiceDefaults } from "./voice/config-store.js";
+import { cleanupVoiceDiagnostics } from "./voice/voice-capture.js";
 import { handleVoiceRealtimeConnection } from "./voice/realtime-ws.js";
 import { createDoubaoVoiceProvider } from "./voice/provider.js";
 import type { VoiceSocketFactory } from "./voice/volcengine-socket.js";
@@ -37,6 +42,7 @@ import { mountWebApp } from "./web-app.js";
 import { PtySnapshotRouteRegistry } from "./pty-snapshot-route-registry.js";
 import { SessionHistoryRouteRegistry } from "./session-history-route-registry.js";
 import { WebPreviewRouteRegistry } from "./web-preview-route-registry.js";
+import { E2eeRelay } from "./e2ee.js";
 import { RemoteDesktopBridge } from "./remote-desktop-bridge.js";
 import { DevicePreviewBridge } from "./device-preview-bridge.js";
 
@@ -136,6 +142,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     logger,
     streamIdleTimeoutMs: options.fileStreamIdleTimeoutMs,
   });
+  cleanupVoiceDiagnostics(dataDir);
   const voiceConfigStore = createVoiceConfigStore({
     dataDir,
     defaults: options.voiceDefaults,
@@ -151,6 +158,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   });
   const relayChaos = chaos?.enabled ? createRelayChaos(chaos, logger) : undefined;
   const desktop = new RemoteDesktopBridge(registry);
+  const e2ee = new E2eeRelay(registry, auth, desktop);
   const devicePreviewBridge = new DevicePreviewBridge({
     registry,
     logger,
@@ -304,12 +312,12 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
 
   const proxyWss = new WebSocketServer({
     noServer: true,
-    maxPayload: DATA_CHANNEL_MAX_PAYLOAD_BYTES,
+    maxPayload: E2EE_MAX_FRAME_BYTES,
     perMessageDeflate: DATA_CHANNEL_COMPRESSION,
   });
   const clientWss = new WebSocketServer({
     noServer: true,
-    maxPayload: DATA_CHANNEL_MAX_PAYLOAD_BYTES,
+    maxPayload: E2EE_MAX_FRAME_BYTES,
     perMessageDeflate: DATA_CHANNEL_COMPRESSION,
   });
   // JPEG frames use a dedicated, non-compressed socket so large bursts cannot head-of-line block
@@ -451,6 +459,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       desktop,
       subagents,
       (proxyId) => auth.admitProxy(ws, proxyId),
+      e2ee,
     );
   });
 
@@ -482,6 +491,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
         options.clientAdmissionTimeoutMs,
         desktop,
         auth.required && secure(request),
+        e2ee,
       ),
     );
   });

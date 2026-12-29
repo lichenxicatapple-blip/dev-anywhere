@@ -88,6 +88,16 @@ function fixture(options: Partial<RemoteDesktopAdapter> = {}) {
         return true;
       },
       getProxyId: () => "mac",
+      // Exercise the async media queue without wall-clock crypto operations
+      // under fake timers. The paired integration suite uses real AEAD.
+      desktopCipher: () => ({
+        packet: async (_path, _display, _stream, p) => ({
+          ...p,
+          annexB: Buffer.concat([p.annexB, Buffer.alloc(16)]),
+        }),
+        sealInput: async (value) => JSON.stringify(value),
+        openInput: async (frame) => JSON.parse(frame),
+      }),
     },
     "wss://invalid.example",
     adapter,
@@ -174,7 +184,7 @@ describe("desktop authority and capture lifetime", () => {
     expect(await win.send(auth)).toMatchObject({ code: "rate_limited" });
     expect(win.adapter.open).toHaveBeenCalledTimes(2);
   });
-  const keyframe = (f: ReturnType<typeof fixture>) => {
+  const keyframe = async (f: ReturnType<typeof fixture>) => {
     f.hooks().packet({
       configuration: true,
       keyframe: false,
@@ -187,6 +197,7 @@ describe("desktop authority and capture lifetime", () => {
       durationMs: 16,
       annexB: Buffer.from([0, 0, 1, 101, 1]),
     });
+    await vi.advanceTimersByTimeAsync(0);
   };
 
   async function liveDesktop(layout?: DesktopLayout, adapter?: Partial<RemoteDesktopAdapter>) {
@@ -197,7 +208,7 @@ describe("desktop authority and capture lifetime", () => {
     const { leaseId } = grant;
     const connection = f.attach(leaseId + ".1");
     await vi.advanceTimersByTimeAsync(0);
-    keyframe(f);
+    await keyframe(f);
     const receipt = {
       kind: "display_ack",
       source: "p2p",
@@ -273,7 +284,7 @@ describe("desktop authority and capture lifetime", () => {
     expect(await f.send({ ...input, inputSeq: 2 })).toMatchObject({ code: "forbidden" });
     f.attach(leaseId + ".2");
     await vi.advanceTimersByTimeAsync(0);
-    keyframe(f);
+    await keyframe(f);
     const next = { ...input, displayGeneration: 2, inputSeq: 3 };
     expect(await f.send(next)).toMatchObject({ code: "busy" });
     expect(
@@ -347,7 +358,7 @@ describe("desktop authority and capture lifetime", () => {
     expect(f.sent.at(-1)).toMatchObject({
       event: { kind: "size", displayGeneration: 2, activeDisplayId: "other" },
     });
-    keyframe(f);
+    await keyframe(f);
     expect(await f.send({ ...key, displayGeneration: 2, inputSeq: 2 })).toMatchObject({
       code: "busy",
     });
@@ -608,7 +619,7 @@ describe("desktop authority and capture lifetime", () => {
       syncId: 4,
     } as const;
     expect(await f.send(receipt)).toMatchObject({ code: "forbidden" });
-    keyframe(f);
+    await keyframe(f);
     expect(await f.send(input)).toMatchObject({ code: "busy" });
     expect(await f.send(sync)).toMatchObject({ code: "forbidden" });
     expect(await f.send({ ...input, inputSeq: 1, input: { kind: "release" } })).toEqual({
@@ -647,7 +658,7 @@ describe("desktop authority and capture lifetime", () => {
     expect(f.attach(leaseId + ".1").data.close).toHaveBeenCalledOnce();
     f.attach(leaseId + ".2");
     await vi.advanceTimersByTimeAsync(0);
-    keyframe(f);
+    await keyframe(f);
     expect(await f.send({ ...receipt, displayGeneration: 2 })).toMatchObject({ code: "forbidden" });
     expect(await f.send({ ...receipt, displayGeneration: 2, sequence: 4 })).toEqual({ kind: "ok" });
     expect(await f.send({ ...sync, displayGeneration: 2, syncId: 7 })).toMatchObject({
@@ -674,7 +685,7 @@ describe("desktop authority and capture lifetime", () => {
     const paint = async () => {
       f.attach(leaseId + ".1");
       await vi.advanceTimersByTimeAsync(0);
-      keyframe(f);
+      await keyframe(f);
       expect(
         await f.send({
           kind: "display_ack",
@@ -818,7 +829,7 @@ describe("desktop authority and capture lifetime", () => {
     const { leaseId } = await f.login();
     const path = f.attach(leaseId + ".1");
     await vi.advanceTimersByTimeAsync(0);
-    keyframe(f);
+    await keyframe(f);
     const receipt = {
       kind: "display_ack",
       source: "p2p",
@@ -833,6 +844,7 @@ describe("desktop authority and capture lifetime", () => {
       durationMs: 16,
       annexB: Buffer.from([0, 0, 1, 65, 1]),
     });
+    await vi.advanceTimersByTimeAsync(0);
     const receivedBytes = path.data.sendMessageBinary.mock.calls.reduce(
       (n, [bytes]) => n + bytes.byteLength,
       0,
@@ -874,7 +886,7 @@ describe("desktop authority and capture lifetime", () => {
     const { leaseId, grantEpoch } = await f.login();
     f.attach(leaseId + ".1");
     await vi.advanceTimersByTimeAsync(0);
-    keyframe(f);
+    await keyframe(f);
     expect(
       await f.send({
         kind: "display_ack",
@@ -924,6 +936,7 @@ describe("desktop authority and capture lifetime", () => {
       durationMs: 16,
       annexB: Buffer.concat([Buffer.from([0, 0, 1, 101]), Buffer.alloc(300000)]),
     });
+    await vi.advanceTimersByTimeAsync(0);
     expect(f.capture.tune).toHaveBeenLastCalledWith(expect.objectContaining({ blocked: true }));
     route.events.emit("message", "rx:262144");
     expect(f.capture.tune).toHaveBeenLastCalledWith({
@@ -983,7 +996,7 @@ describe("desktop authority and capture lifetime", () => {
     const path = f.attach(a.leaseId + ".1");
     f.attach(b.leaseId + ".1", "b");
     await vi.advanceTimersByTimeAsync(0);
-    keyframe(f);
+    await keyframe(f);
     await f.send({
       kind: "display_ack",
       source: "p2p",
@@ -1059,7 +1072,7 @@ describe("desktop authority and capture lifetime", () => {
     f.attach(a.leaseId + ".1");
     f.attach(b.leaseId + ".1", "b");
     await vi.advanceTimersByTimeAsync(0);
-    keyframe(f);
+    await keyframe(f);
     for (const [clientId, leaseId] of [
       ["a", a.leaseId],
       ["b", b.leaseId],
@@ -1143,6 +1156,32 @@ describe("desktop authority and capture lifetime", () => {
       expect.objectContaining({ event: { kind: "closed", code: "locked" } }),
     );
   });
+  it("keeps a gap marked when a previously queued IDR finishes encryption after overflow", async () => {
+    const f = fixture();
+    const { leaseId } = await f.login();
+    const { data } = f.attach(leaseId + ".1");
+    await vi.advanceTimersByTimeAsync(0);
+    const delta = {
+      configuration: false,
+      keyframe: false,
+      durationMs: 16,
+      annexB: Buffer.from([0, 0, 1, 65, 1]),
+    };
+    // One synchronous burst, before any encrypted records can be written.
+    const first = keyframe(f);
+    for (let i = 0; i < 7; i++) f.hooks().packet(delta);
+    await first;
+    const calls = data.sendMessageBinary.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    f.hooks().packet(delta);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(data.sendMessageBinary).toHaveBeenCalledTimes(calls);
+    expect(f.capture.resync).toHaveBeenCalled();
+    await keyframe(f);
+    f.hooks().packet(delta);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(data.sendMessageBinary).toHaveBeenCalledTimes(calls + 2);
+  });
   it("limits unsent media, drops a broken GOP and asks for one fresh IDR on credit recovery", async () => {
     const f = fixture(),
       { leaseId } = await f.login();
@@ -1163,6 +1202,7 @@ describe("desktop authority and capture lifetime", () => {
     const p = { ...key, keyframe: false, annexB: Buffer.from([0, 0, 1, 65, 1]) };
     f.hooks().packet(config);
     f.hooks().packet(key);
+    await vi.advanceTimersByTimeAsync(0);
     const sent = () =>
       data.sendMessageBinary.mock.calls.reduce((n, [bytes]) => n + bytes.length, 0);
     expect(sent()).toBe(256 * 1024);
@@ -1190,7 +1230,7 @@ describe("desktop authority and capture lifetime", () => {
       const channel = g.leaseId + ".1";
       f.attach(channel);
       await vi.advanceTimersByTimeAsync(0);
-      keyframe(f);
+      await keyframe(f);
       expect(
         await f.send({
           kind: "display_ack",

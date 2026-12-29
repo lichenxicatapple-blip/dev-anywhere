@@ -4,15 +4,24 @@ import { RelayRegistry } from "#src/registry.js";
 import { RemoteDesktopBridge } from "#src/remote-desktop-bridge.js";
 import {
   RelayControlSchema,
+  desktopRoute,
+  type ControlMessage,
+  type DesktopRoute,
+  type PreviewScope,
   type RelayControlMessage,
   type RemoteDesktopAction,
 } from "@dev-anywhere/shared";
 
 function socket() {
-  const messages: RelayControlMessage[] = [];
+  const messages: (RelayControlMessage | (DesktopRoute & { scope: PreviewScope }))[] = [];
   const ws = {
     readyState: WebSocket.OPEN,
-    send: (s: string) => messages.push(RelayControlSchema.parse(JSON.parse(s))),
+    // Stand in for the sealed frame with the routing header alone. The integration
+    // suite exercises real binary ciphertext over WebSocket and HTTP.
+    send: (s: string | Buffer) =>
+      messages.push(
+        typeof s === "string" ? RelayControlSchema.parse(JSON.parse(s)) : JSON.parse(s.toString()),
+      ),
     terminate: vi.fn(),
   } as unknown as WebSocket;
   return { ws, messages };
@@ -31,24 +40,30 @@ function fixture(versions = [6], clientVersions: number[] | null = [6]) {
   const proxy = socket();
   registry.registerProxy("p", proxy.ws, "0.19.5");
   bridge.register("p", proxy.ws, "connection", versions);
+  function fromProxy(msg: ControlMessage<"remote_desktop_result" | "remote_desktop_event">) {
+    const route = desktopRoute(msg);
+    const frame = Buffer.from(JSON.stringify({ ...route, scope: msg.scope }));
+    if (route.type === "event") bridge.fromProxy(proxy.ws, { ...route, scope: msg.scope }, frame);
+    else if (route.type === "result" && msg.type === "remote_desktop_result")
+      bridge.fromProxy(proxy.ws, { ...route, scope: msg.scope, clientId: msg.clientId }, frame);
+    else throw Error("missing desktop reply");
+  }
   const client = (id: string) => {
     const { ws, messages } = socket();
     const bindingId = registry.bindClientById(id, "p", ws);
     if (!bindingId) throw new Error("missing test binding");
     const scope = { proxyId: "p", bindingId };
     function request(action: RemoteDesktopAction, requestId: string) {
-      bridge.fromClient(
-        id,
-        ws,
-        {
-          type: "remote_desktop_request",
-          requestId,
-          scope,
-          action,
-          remoteDesktopVersions: clientVersions ?? undefined,
-        },
-        true,
-      );
+      const route = desktopRoute({
+        type: "remote_desktop_request",
+        requestId,
+        scope,
+        action,
+        remoteDesktopVersions: clientVersions ?? undefined,
+      });
+      if (route.type !== "request") throw new Error("missing request");
+      const metadata = { ...route, scope };
+      bridge.fromClient(id, ws, metadata, true, Buffer.from(JSON.stringify(metadata)));
     }
     const login = (preciseScroll = false) => {
       request(
@@ -62,9 +77,9 @@ function fixture(versions = [6], clientVersions: number[] | null = [6]) {
         "auth",
       );
       const sent = proxy.messages.at(-1);
-      if (sent?.type !== "remote_desktop_command") throw Error("missing command");
+      if (sent?.type !== "request") throw Error("missing command");
       return () =>
-        bridge.fromProxy(proxy.ws, {
+        fromProxy({
           type: "remote_desktop_result",
           requestId: sent.requestId,
           scope,
@@ -85,8 +100,8 @@ function fixture(versions = [6], clientVersions: number[] | null = [6]) {
     };
     const confirm = (index = -1) => {
       const last = proxy.messages.at(index);
-      if (last?.type !== "remote_desktop_command") throw new Error("missing command");
-      bridge.fromProxy(proxy.ws, {
+      if (last?.type !== "request") throw new Error("missing command");
+      fromProxy({
         type: "remote_desktop_result",
         requestId: last.requestId,
         clientId: id,
@@ -96,7 +111,7 @@ function fixture(versions = [6], clientVersions: number[] | null = [6]) {
     };
     return { ws, messages, request, login, confirm, scope };
   };
-  return { registry, bridge, proxy, client };
+  return { registry, bridge, proxy, client, fromProxy };
 }
 describe("desktop binding cancellation", () => {
   beforeEach(() => {
@@ -137,12 +152,16 @@ describe("desktop binding cancellation", () => {
       f.bridge.dispose();
     },
   );
-  it("accepts multi-version registrations but forwards only desktop 6", () => {
+  it("negotiates desktop 6 with no access to credentials or display details", () => {
     const f = fixture([1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6]);
     const a = f.client("a");
     a.login()();
-    expect(f.proxy.messages[0]).toMatchObject({ desktopVersion: 6 });
-    expect(a.messages[0]).toMatchObject({ result: { desktopVersion: 6, display } });
+    expect(f.proxy.messages[0]).toMatchObject({ action: { kind: "auth" } });
+    expect(JSON.stringify(f.proxy.messages[0])).not.toContain("only-here");
+    expect(a.messages[0]).toMatchObject({
+      result: { kind: "authorized", display: { displayGeneration: 1, locked: false } },
+    });
+    expect(JSON.stringify(a.messages[0])).not.toContain("displays");
     f.bridge.dispose();
   });
   it("routes only the current display and rejects stale, hidden and locked selection", () => {
@@ -151,7 +170,7 @@ describe("desktop binding cancellation", () => {
     a.login()();
     const leaseId = "leasea";
     const update = (displayGeneration: number) =>
-      f.bridge.fromProxy(f.proxy.ws, {
+      f.fromProxy({
         type: "remote_desktop_event",
         scope: a.scope,
         leaseId,
@@ -172,7 +191,10 @@ describe("desktop binding cancellation", () => {
     a.request({ ...action, displayGeneration: 2 }, "future");
     expect(f.proxy.messages).toHaveLength(1);
     a.request(action, "select");
-    expect(f.proxy.messages.at(-1)).toMatchObject({ action, desktopVersion: 6 });
+    expect(f.proxy.messages.at(-1)).toMatchObject({
+      action: { kind: "select_display", leaseId, displayGeneration: 1, grantEpoch: 1 },
+    });
+    expect(f.proxy.messages.at(-1)).not.toHaveProperty("action.displayId");
     a.confirm();
     a.request({ kind: "background", leaseId, revision: 1 }, "bg");
     a.confirm();
@@ -180,7 +202,7 @@ describe("desktop binding cancellation", () => {
     expect(a.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
     const b = f.client("b");
     b.login()();
-    f.bridge.fromProxy(f.proxy.ws, {
+    f.fromProxy({
       type: "remote_desktop_event",
       scope: b.scope,
       leaseId: "leaseb",
@@ -199,18 +221,17 @@ describe("desktop binding cancellation", () => {
     const f = fixture();
     const a = f.client("a");
     a.login()();
-    expect(a.messages.at(-1)).toMatchObject({ result: { desktopVersion: 6 } });
+    expect(a.messages.at(-1)).toMatchObject({ result: { kind: "authorized" } });
     const leaseId = "leasea";
     a.request({ kind: "quality", leaseId, quality: "balanced" }, "q");
     expect(f.proxy.messages.at(-1)).toMatchObject({
-      desktopVersion: 6,
-      action: { quality: "balanced" },
+      action: { kind: "quality", leaseId },
     });
     a.confirm();
     a.request({ kind: "background", leaseId, revision: 2 }, "b");
     a.confirm();
     const held = (revision: number) =>
-      f.bridge.fromProxy(f.proxy.ws, {
+      f.fromProxy({
         type: "remote_desktop_event",
         scope: a.scope,
         leaseId,
@@ -245,7 +266,7 @@ describe("desktop binding cancellation", () => {
     a.login()();
     const scope = { bindingId: f.registry.getClientBinding("a")!.bindingId, proxyId: "p" };
     const emit = (syncId: number) =>
-      f.bridge.fromProxy(f.proxy.ws, {
+      f.fromProxy({
         type: "remote_desktop_event",
         scope,
         leaseId: "leasea",
@@ -273,7 +294,7 @@ describe("desktop binding cancellation", () => {
     a.confirm();
     emit(1);
     emit(2);
-    f.bridge.fromProxy(f.proxy.ws, {
+    f.fromProxy({
       type: "remote_desktop_event",
       scope,
       leaseId: "leasea",
@@ -281,9 +302,7 @@ describe("desktop binding cancellation", () => {
     });
     emit(2);
     expect(
-      a.messages.filter(
-        (m) => m.type === "remote_desktop_event" && m.event.kind === "clipboard_text",
-      ),
+      a.messages.filter((m) => m.type === "event" && m.event.kind === "clipboard_text"),
     ).toHaveLength(1);
     expect(b.messages).toHaveLength(0);
     f.bridge.dispose();
@@ -305,7 +324,10 @@ describe("desktop binding cancellation", () => {
     expect(a.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
     a.confirm();
     a.request(paste, "accepted");
-    expect(f.proxy.messages.at(-1)).toMatchObject({ action: paste });
+    expect(f.proxy.messages.at(-1)).toMatchObject({
+      action: { kind: "input", clipboardSyncId: 1, ...ids },
+    });
+    expect(f.proxy.messages.at(-1)).not.toHaveProperty("action.input");
     a.request({ ...sync, syncId: 2 }, "pending");
     a.request({ ...sync, syncId: 3, enabled: false }, "off");
     a.confirm(-2);
@@ -318,7 +340,7 @@ describe("desktop binding cancellation", () => {
       result: { code: "forbidden" },
     });
     a.request({ ...sync, syncId: 5 }, "pending-lock");
-    f.bridge.fromProxy(f.proxy.ws, {
+    f.fromProxy({
       type: "remote_desktop_event",
       leaseId: ids.leaseId,
       scope: a.scope,
@@ -345,7 +367,7 @@ describe("desktop binding cancellation", () => {
     a.request(req, "permission");
     expect(f.proxy.messages).toHaveLength(2);
     const emit = (displayGeneration: number) =>
-      f.bridge.fromProxy(f.proxy.ws, {
+      f.fromProxy({
         type: "remote_desktop_event",
         scope: a.scope,
         leaseId: "leasea",
@@ -387,7 +409,7 @@ describe("desktop binding cancellation", () => {
     a.request(sync, "replayed");
     expect(a.messages.at(-1)).toMatchObject({ result: { code: "forbidden" } });
     const last = a.messages.length;
-    f.bridge.fromProxy(f.proxy.ws, {
+    f.fromProxy({
       type: "remote_desktop_event",
       scope: { bindingId: f.registry.getClientBinding("a")!.bindingId, proxyId: "p" },
       leaseId: "leasea",
@@ -421,9 +443,9 @@ describe("desktop binding cancellation", () => {
         kind,
       );
       const call = f.proxy.messages.at(-1);
-      if (call?.type !== "remote_desktop_command") throw Error("no command");
+      if (call?.type !== "request") throw Error("no command");
       return () =>
-        f.bridge.fromProxy(f.proxy.ws, {
+        f.fromProxy({
           type: "remote_desktop_result",
           requestId: call.requestId,
           scope: call.scope,
@@ -502,7 +524,7 @@ describe("desktop binding cancellation", () => {
       type: "remote_desktop_revoke",
       scope: { bindingId: old },
     });
-    f.bridge.fromProxy(f.proxy.ws, {
+    f.fromProxy({
       type: "remote_desktop_event",
       scope: { proxyId: "p", bindingId: old },
       leaseId: "leasea",
@@ -512,51 +534,50 @@ describe("desktop binding cancellation", () => {
     expect(vi.getTimerCount()).toBe(0);
     f.bridge.dispose();
   });
-  it.each([false, true])("gates exact scrolling on the native capability (%s)", (precise) => {
-    const f = fixture();
-    const c = f.client("a");
-    c.login(precise)();
-    expect(c.messages.at(-1)).toMatchObject({ result: { kind: "authorized" } });
-    const action = {
-      kind: "input",
-      leaseId: "leasea",
-      grantEpoch: 1,
-      inputSeq: 1,
-      displayGeneration: 1,
-      input: { kind: "scroll", x: 0, y: 1, buttons: 2, dx: -1, dy: 480 },
-    } as const;
-    c.request(action, "scroll");
-    if (precise) {
-      expect(f.proxy.messages.at(-1)).toMatchObject({ desktopVersion: 6, action });
+  it.each([false, true])(
+    "checks input generation without seeing scroll type or native capability (%s)",
+    (precise) => {
+      const f = fixture();
+      const c = f.client("a");
+      c.login(precise)();
+      expect(c.messages.at(-1)).toMatchObject({ result: { kind: "authorized" } });
+      const action = {
+        kind: "input",
+        leaseId: "leasea",
+        grantEpoch: 1,
+        inputSeq: 1,
+        displayGeneration: 1,
+        input: { kind: "scroll", x: 0, y: 1, buttons: 2, dx: -1, dy: 480 },
+      } as const;
+      c.request(action, "scroll");
+      const shell = { kind: "input", leaseId: "leasea", grantEpoch: 1, displayGeneration: 1 };
+      expect(f.proxy.messages.at(-1)).toMatchObject({ action: shell });
+      expect(f.proxy.messages.at(-1)).not.toHaveProperty("action.input");
       c.confirm();
       c.request({ ...action, displayGeneration: 2 }, "stale");
       expect(c.messages.at(-1)).toMatchObject({ result: { code: "expired" } });
-    } else {
-      expect(f.proxy.messages).toHaveLength(1);
-      expect(c.messages.at(-1)).toMatchObject({ result: { code: "protocol" } });
-    }
-    const fallback = {
-      ...action,
-      inputSeq: 2,
-      input: { kind: "pointer", x: 0, y: 1, buttons: 0, wheel: -24, wheelX: 2 },
-    } as const;
-    c.request(fallback, "ticks");
-    expect(f.proxy.messages.at(-1)).toMatchObject({
-      desktopVersion: 6,
-      action: fallback,
-    });
-    f.bridge.dispose();
-  });
+      const fallback = {
+        ...action,
+        inputSeq: 2,
+        input: { kind: "pointer", x: 0, y: 1, buttons: 0, wheel: -24, wheelX: 2 },
+      } as const;
+      c.request(fallback, "ticks");
+      expect(f.proxy.messages.at(-1)).toMatchObject({
+        action: shell,
+      });
+      f.bridge.dispose();
+    },
+  );
   it.each([{ preciseScroll: true as const }, { platform: "win32" as const }])(
-    "rejects a capability change during a lease %j",
+    "keeps native capabilities encrypted while renewing a lease %j",
     (change) => {
       const f = fixture();
       const c = f.client("a");
       c.login()();
       c.request({ kind: "claim", leaseId: "leasea" }, "claim");
       const call = f.proxy.messages.at(-1);
-      if (call?.type !== "remote_desktop_command") throw Error("no command");
-      f.bridge.fromProxy(f.proxy.ws, {
+      if (call?.type !== "request") throw Error("no command");
+      f.fromProxy({
         type: "remote_desktop_result",
         requestId: call.requestId,
         clientId: "a",
@@ -574,13 +595,9 @@ describe("desktop binding cancellation", () => {
           ...change,
         },
       });
-      expect(c.messages.at(-1)).toMatchObject({ result: { code: "protocol" } });
-      expect(f.proxy.messages.at(-1)).toMatchObject({
-        type: "remote_desktop_revoke",
-        leaseId: "leasea",
-      });
-      c.request({ kind: "resync", leaseId: "leasea" }, "old-contract");
-      expect(c.messages.at(-1)).toMatchObject({ result: { code: "expired" } });
+      expect(c.messages.at(-1)).toMatchObject({ result: { kind: "authorized", grantEpoch: 2 } });
+      expect(c.messages.at(-1)).not.toHaveProperty("result.platform");
+      expect(c.messages.at(-1)).not.toHaveProperty("result.preciseScroll");
       f.bridge.dispose();
     },
   );

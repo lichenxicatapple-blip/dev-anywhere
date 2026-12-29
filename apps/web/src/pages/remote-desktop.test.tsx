@@ -41,6 +41,10 @@ const { commands, request, handlers, flags, paint, reconnecting, failed, stop, w
 );
 vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: {
+    desktopCipher: () => ({
+      sealInput: async (value: unknown) => JSON.stringify(value),
+      openInput: async (frame: string) => JSON.parse(frame),
+    }),
     requestDesktop: (_scope: unknown, action: RemoteDesktopAction) => {
       commands.push(structuredClone(action));
       return request(action);
@@ -2145,6 +2149,7 @@ describe("remote desktop page", () => {
       compose(keyboard, "字");
       wheel(28);
       fireEvent.keyUp(keyboard, { key: "a", code: "KeyA" });
+      await act(() => vi.advanceTimersByTimeAsync(0));
       expect(channel.send).toHaveBeenCalledOnce();
       expect(inputs()).toHaveLength(0);
       await act(async () => {
@@ -2179,6 +2184,7 @@ describe("remote desktop page", () => {
         const keyboard = slot("keyboard-proxy");
         fireEvent.keyDown(keyboard, { key: "a", code: "KeyA" });
         fireEvent.keyUp(keyboard, { key: "a", code: "KeyA" });
+        await act(() => vi.advanceTimersByTimeAsync(0));
         expect(channel.send).toHaveBeenCalledTimes(6);
         expect(inputs()).toHaveLength(0);
         await act(async () => {
@@ -2320,6 +2326,27 @@ describe("remote desktop page", () => {
     expect(slot("auth-error").textContent).toContain("锁屏");
     expect(stop).toHaveBeenCalledOnce();
   });
+  it.each([{ preciseScroll: true as const }, { platform: "win32" as const }])(
+    "closes the lease if a decrypted claim changes native capabilities %j",
+    async (change) => {
+      await login();
+      act(() =>
+        handlers.forEach((handler) =>
+          handler({
+            type: "remote_desktop_event",
+            scope,
+            leaseId: "one",
+            event: { kind: "control", controller: false, grantEpoch: 2 },
+          }),
+        ),
+      );
+      request.mockResolvedValueOnce({ ...grant, grantEpoch: 3, ...change });
+      fireEvent.click(slot("claim-control"));
+      await waitFor(() => expect(slot("page").dataset.status).toBe("auth"));
+      expect(commands).toContainEqual({ kind: "disconnect", leaseId: "one" });
+      expect(slot("canvas")).toBeNull();
+    },
+  );
   it("hints without reading a mobile paste when sync is off, even after using direct IME input", async () => {
     flags.mobile = true;
     await login();

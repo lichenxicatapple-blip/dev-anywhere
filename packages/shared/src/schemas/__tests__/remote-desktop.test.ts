@@ -77,19 +77,28 @@ describe("v6 desktop controls", () => {
       expect(RelayControlSchema.parse(reply)).toEqual(reply);
     }
   });
-  it("keeps v5 for old registrations and advertises versions independently", () => {
-    expect(RELAY_CONTROL_PROTOCOL_VERSION).toBe(5);
+  it("uses v6 for registration and advertises versions independently", () => {
+    expect(RELAY_CONTROL_PROTOCOL_VERSION).toBe(6);
     for (const old of [
-      { type: "proxy_register", protocolVersion: 5, proxyId: "a", proxyVersion: "0.19.5" },
+      {
+        type: "proxy_register",
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+        proxyId: "a",
+        proxyVersion: "0.19.5",
+      },
       {
         type: "client_register",
-        protocolVersion: 5,
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
         clientId: "web",
         browserName: "test",
         osName: "test",
         deviceKind: "desktop",
       },
-      { type: "client_register_response", protocolVersion: 5, status: "new" },
+      {
+        type: "client_register_response",
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+        status: "new",
+      },
       request,
     ]) {
       expect(RelayControlSchema.safeParse(old).success).toBe(true);

@@ -325,6 +325,14 @@ describe("AppShell PTY Always yes controller", () => {
     expect(document.querySelector('[data-slot="relay-connection-state"] svg')).toBeNull();
   });
 
+  it("reports encryption failures separately from version skew", () => {
+    useAppStore.setState({ connected: false, relayConnectionIssue: "e2ee_failed" });
+    renderAppShell("/sessions");
+    expect(screen.getByText(/端到端加密验证失败，已断开连接/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "刷新页面" })).toBeVisible();
+    expect(screen.queryByText(/版本不一致/)).toBeNull();
+  });
+
   it("asks the user to refresh when the page is behind the Relay", () => {
     useAppStore.setState({ connected: false, relayConnectionIssue: "page_outdated" });
     renderAppShell("/sessions");

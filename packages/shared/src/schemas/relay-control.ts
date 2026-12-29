@@ -18,6 +18,7 @@ import {
   SubagentSnapshotSchema,
   SubagentPermissionSchema,
 } from "./subagent.js";
+import { E2eeDeviceSchema, E2eeInitSchema, E2eeAckSchema, E2eeCloseSchema } from "./e2ee.js";
 import { IdSchema } from "./id.js";
 import {
   DelegationFileSchema,
@@ -81,7 +82,7 @@ import { PreviewScopeSchema } from "./preview-scope.js";
 // 不与任何组件的 npm 版本绑定。
 // 注册、响应和状态推送允许新增非必需的描述字段：接收方校验已知字段并剥离未知字段。
 // 改变必填字段、状态或执行语义仍属于协议变更，不能依赖未知字段被忽略。
-export const RELAY_CONTROL_PROTOCOL_VERSION = 5 as const;
+export const RELAY_CONTROL_PROTOCOL_VERSION = 6 as const;
 
 // 控制消息中复用的子类型
 export const ProxyInfoSchema = z.object({
@@ -358,9 +359,55 @@ function controlSchema<T extends string, S extends z.ZodType>(
   };
 }
 
+// Only active routes belong in authenticated session_sync. The bridge needs
+// the exact parent and instance IDs to validate subagent ownership.
+const SessionRouteSchema = z.object({
+  id: IdSchema,
+  instanceId: IdSchema.optional(),
+  kind: z.enum(["agent", "terminal"]),
+  mode: z.enum(["pty", "json"]),
+  parentSessionId: IdSchema.optional(),
+  parentProxyId: IdSchema.optional(),
+});
+const ActiveSessionRouteSchema = SessionRouteSchema.extend({ state: z.never().optional() })
+  .strict()
+  .refine(
+    (s) =>
+      (s.kind === "agent" || s.mode === "pty") &&
+      (s.mode === "json" || (!s.parentSessionId && !s.parentProxyId)),
+  );
+const syncFields = {
+  connectionId: IdSchema.optional(),
+  syncSeq: z.number().int().positive().optional(),
+};
+export const SessionSyncWireSchema = z.strictObject({
+  type: z.literal("session_sync"),
+  ...syncFields,
+  sessions: z.array(ActiveSessionRouteSchema),
+});
+// The anonymous in-memory fixtures can still submit a full identity. Preserve
+// its old validity checks and discard all display fields before indexing.
+const LegacySessionRouteSchema = createSessionIdentitySchema({
+  id: IdSchema,
+  instanceId: IdSchema.optional(),
+  cwd: z.string(),
+  state: z.enum(sessionStateValues),
+}).transform((s) => ({ ...sessionRoute(s), state: s.state }));
+export function sessionRoute(value: unknown) {
+  return SessionRouteSchema.parse(value);
+}
+
+const E2eeBindingFields = {
+  e2eeRequired: z.boolean().optional(),
+  clientDeviceId: IdSchema.optional(),
+  networkId: IdSchema.optional(),
+  peerDevice: E2eeDeviceSchema.optional(),
+};
+
 const ProxySelectResponseSchema = z.discriminatedUnion("success", [
   z.object({
     type: z.literal("proxy_select_response"),
+    ...E2eeBindingFields,
     ...RequestIdShape,
     success: z.literal(true),
     ...NoRequestErrorShape,
@@ -378,6 +425,7 @@ const ProxySelectResponseSchema = z.discriminatedUnion("success", [
 ]);
 
 const ClientRegisterResponseShape = {
+  ...E2eeBindingFields,
   type: z.literal("client_register_response"),
   protocolVersion: z.literal(RELAY_CONTROL_PROTOCOL_VERSION),
   remoteDesktopVersions: RemoteDesktopVersions.optional(),
@@ -896,6 +944,9 @@ const SessionCreateResponseSchema = z.discriminatedUnion("success", [
 
 // 中转服务器控制消息，独立于 MessageEnvelope 的传输层协议
 const relayControlDefinitions = [
+  controlSchema("e2ee_init", E2eeInitSchema),
+  controlSchema("e2ee_ack", E2eeAckSchema),
+  controlSchema("e2ee_close", E2eeCloseSchema),
   // Desktop requests have no generic forwarding direction. Both Relay
   // handlers rebuild the authenticated route and address only that viewer.
   strictControl("remote_desktop_request", {
@@ -1067,6 +1118,18 @@ const relayControlDefinitions = [
     streamId: IdSchema,
     chunkSeq: z.number().int().nonnegative().safe(),
   }),
+  // Private replies to authenticated binary clipboard records.
+  strictControl(
+    "clipboard_upload_result",
+    {
+      ...RequiredRequestIdShape,
+      success: z.boolean(),
+      offset: UploadBytes,
+      path: z.string().min(1).optional(),
+      error: z.string().optional(),
+    },
+    "proxy_to_client",
+  ),
   control("remote_file_upload_url_request", {
     ...RequiredRequestIdShape,
     sessionId: IdSchema,
@@ -1569,6 +1632,8 @@ const relayControlDefinitions = [
 
   // Proxy 重连后通知 client 恢复
   control("proxy_online", {
+    ...E2eeBindingFields,
+    bindingId: IdSchema.optional(),
     proxyId: IdSchema,
   }),
 
@@ -1988,19 +2053,9 @@ const relayControlDefinitions = [
 
   // proxy 重连后同步活跃 session 列表给 relay。session_sync 由 relay 自消费（更新 proxy-session
   // 关联）不转发给 client，因此**没有** direction 标注——RelayControlDirection 只描述转发流。
-  control("session_sync", {
-    connectionId: IdSchema.optional(),
-    syncSeq: z.number().int().positive().optional(),
-    sessions: z.array(
-      createSessionIdentitySchema({
-        instanceId: IdSchema.optional(),
-        id: z.string(),
-        cwd: z.string(),
-        name: z.string().optional(),
-        nameLocked: z.boolean().optional(),
-        state: z.enum(sessionStateValues),
-      }),
-    ),
+  strictControl("session_sync", {
+    ...syncFields,
+    sessions: z.array(z.union([ActiveSessionRouteSchema, LegacySessionRouteSchema])),
   }),
 
   // Proxy-to-Proxy only. No client direction or historical replay.

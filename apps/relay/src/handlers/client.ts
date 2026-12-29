@@ -16,6 +16,7 @@ import {
   type RelayControlMessage,
 } from "@dev-anywhere/shared";
 import type { Logger } from "@dev-anywhere/shared/logger";
+import type { E2eeRelay } from "../e2ee.js";
 import type { RelayRegistry } from "../registry.js";
 import { parseMessage, routeClientMessage } from "../router.js";
 import type { RelayChaos } from "../chaos.js";
@@ -82,6 +83,7 @@ function handleClientRegister(
   webPreviewRoutes: WebPreviewRouteRegistry,
   devicePreviewBridge: DevicePreviewBridge,
   desktopAvailable: boolean,
+  e2ee?: E2eeRelay,
 ): void {
   const binding = registry.getClientBinding(registration.clientId);
   const liveOwner = binding?.ws;
@@ -112,6 +114,7 @@ function handleClientRegister(
     clientWs.send(
       serializeControl({
         type: "client_register_response",
+        ...(e2ee?.required ? { e2eeRequired: true } : {}),
         devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
         ...(desktopAvailable ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] } : {}),
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
@@ -129,6 +132,15 @@ function handleClientRegister(
     // physical WebSocket sends client_register again.
     webPreviewRoutes.abandonSocket(previousWs);
     devicePreviewBridge.abandonClientSocket(previousWs);
+    if (
+      previousWs !== clientWs &&
+      e2ee?.protectedClient(previousWs) &&
+      previousWs.readyState === WebSocket.OPEN
+    ) {
+      // A distinct copied tab retains its own binding above. A genuine
+      // takeover must also retire the old browser's keys and direct streams.
+      previousWs.close(RelayCloseCode.CLIENT_KICKED, "binding_superseded");
+    }
   }
   const { proxyId } = binding;
   // A copied tab keeps the selected developer machine with its own binding. The live tab
@@ -145,6 +157,7 @@ function handleClientRegister(
     clientWs.send(
       serializeControl({
         type: "client_register_response",
+        ...(e2ee?.required ? { e2eeRequired: true } : {}),
         devicePreviewCapabilities: DEVICE_PREVIEW_CAPABILITIES,
         ...(desktopAvailable ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] } : {}),
         protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
@@ -159,6 +172,8 @@ function handleClientRegister(
   }
 
   // proxy 在线，恢复绑定（relay 无状态，不做增量回放）
+  const security = e2ee?.selection(clientWs, proxyId, bindingId);
+  if (e2ee && !security) return;
   clientWs.send(
     serializeControl({
       type: "client_register_response",
@@ -166,6 +181,7 @@ function handleClientRegister(
       ...(desktopAvailable ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] } : {}),
       protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       status: "restored",
+      ...security,
       ...assignedId,
       proxyId,
       bindingId,
@@ -675,6 +691,7 @@ export function handleClientConnection(
   clientAdmissionTimeoutMs = DEFAULT_CLIENT_ADMISSION_TIMEOUT_MS,
   desktop?: RemoteDesktopBridge,
   secureDesktop = false,
+  e2ee?: E2eeRelay,
 ): () => void {
   const clientWs = ws as ClientSocket;
   clientWs.isAlive = true;
@@ -708,9 +725,10 @@ export function handleClientConnection(
 
   clientWs.on("message", (data: Buffer, isBinary: boolean) => {
     if (clientWs.admissionPhase === "rejected") return;
-    // Clients only send JSON control/envelope messages; binary frames from clients are ignored.
+    // Encrypted controls and PTY data have a separate, bounded binary header.
     if (isBinary) {
       if (!clientWs.clientId) closeRejectedClientProtocol(clientWs);
+      else if (e2ee?.protectedClient(clientWs)) e2ee.frame(clientWs, data, "c2p", secureDesktop);
       return;
     }
 
@@ -753,15 +771,22 @@ export function handleClientConnection(
       }
     }
 
-    const result = parseMessage(raw);
+    const protectedSocket = e2ee?.protectedClient(clientWs);
+    const result = parseMessage(raw, protectedSocket ? "client" : undefined);
+    if (clientWs.clientId && e2ee) {
+      if (result.kind === "control" && result.message.type === "e2ee_init")
+        return e2ee.init(clientWs, result.message);
+      if (protectedSocket && result.kind !== "control") {
+        return e2ee.reject(clientWs);
+      }
+    }
 
     if (result.kind === "control") {
       const msg = result.message;
-      if (!msg.type.startsWith("remote_desktop_"))
-        logger.info(
-          { type: msg.type, clientId: clientWs.clientId, bound: clientWs.boundProxyId },
-          "Client message received",
-        );
+      logger.info(
+        { type: msg.type, clientId: clientWs.clientId, bound: clientWs.boundProxyId },
+        "Client message received",
+      );
 
       if (msg.type === "client_register") {
         handleClientRegister(
@@ -772,6 +797,7 @@ export function handleClientConnection(
           webPreviewRoutes,
           devicePreviewBridge,
           !!desktop,
+          e2ee,
         );
         clientWs.admissionPhase = "ready";
         clearAdmissionTimeout();
@@ -786,20 +812,6 @@ export function handleClientConnection(
         return;
       }
 
-      if (msg.type.startsWith("remote_desktop_")) {
-        if (msg.type === "remote_desktop_request") {
-          try {
-            desktop?.fromClient(clientWs.clientId, clientWs, msg, secureDesktop);
-          } finally {
-            if (msg.action.kind === "auth") {
-              msg.action.password = "";
-              delete msg.action.username;
-              if (Buffer.isBuffer(data)) data.fill(0);
-            }
-          }
-        }
-        return;
-      }
       if (
         msg.type === "remote_file_peer_start" ||
         msg.type === "remote_file_peer_answer" ||
@@ -978,6 +990,8 @@ export function handleClientConnection(
       }
 
       if (msg.type === "remote_file_upload_url_request") {
+        if (msg.kind === "clipboard_image" && e2ee?.protectedClient(clientWs))
+          return e2ee.reject(clientWs);
         if (!remoteFileBridge) {
           sendRemoteFileUploadUrlFailure(clientWs, msg.requestId, msg.sessionId, "上传服务不可用");
           return;
@@ -1417,8 +1431,11 @@ export function handleClientConnection(
         // the same Proxy. Any in-flight Preview work belongs to the previous generation.
         webPreviewRoutes.abandonSocket(clientWs);
         devicePreviewBridge.abandonClientSocket(clientWs);
+        const security = e2ee?.selection(clientWs, msg.proxyId, bindingId);
+        if (e2ee && !security) return;
         const response = serializeControl({
           type: "proxy_select_response",
+          ...security,
           requestId: msg.requestId,
           success: true,
           proxyId: msg.proxyId,

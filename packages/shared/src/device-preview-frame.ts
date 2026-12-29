@@ -113,7 +113,20 @@ function assertPacketDuration(durationMs: number): void {
   }
 }
 
-function assertAnnexB(annexB: Uint8Array): void {
+// Encrypted desktop records use a distinct version. The default preview codec
+// continues to accept only validated Annex-B, including on the dedicated socket.
+const ENCRYPTED_DESKTOP_VERSION = 2;
+function validPayloadLength(size: number, encrypted: boolean) {
+  const overhead = encrypted ? 16 : 0;
+  return size > overhead && size <= DEVICE_PREVIEW_FRAME_MAX_BYTES + overhead;
+}
+function checkPayload(payload: Uint8Array, encrypted: boolean) {
+  if (!encrypted) return assertAnnexB(payload);
+  if (!validPayloadLength(payload.length, true))
+    throw new Error("Invalid encrypted desktop packet");
+}
+
+export function assertAnnexB(annexB: Uint8Array): void {
   if (annexB.length === 0 || annexB.length > DEVICE_PREVIEW_FRAME_MAX_BYTES) {
     throw new RangeError(
       `device preview H.264 payload must be 1-${DEVICE_PREVIEW_FRAME_MAX_BYTES} bytes, got ${annexB.length}`,
@@ -252,6 +265,7 @@ export function decodeDevicePreviewHttpFrameHeader(
 export function encodeDevicePreviewH264ProxyPacket(
   streamId: string,
   packet: DevicePreviewH264Packet,
+  encrypted = false,
 ): Uint8Array {
   const streamIdBytes = new TextEncoder().encode(streamId);
   if (streamIdBytes.length === 0 || streamIdBytes.length > 255) {
@@ -259,14 +273,14 @@ export function encodeDevicePreviewH264ProxyPacket(
   }
   assertPacketSequence(packet.packetSequence);
   assertPacketDuration(packet.durationMs);
-  assertAnnexB(packet.annexB);
+  checkPayload(packet.annexB, encrypted);
 
   const sequenceOffset = H264_PROXY_STREAM_ID_OFFSET + streamIdBytes.length;
   const durationOffset = sequenceOffset + FRAME_SEQUENCE_BYTES;
   const payloadOffset = durationOffset + H264_PACKET_DURATION_BYTES;
   const encoded = new Uint8Array(payloadOffset + packet.annexB.length);
   encoded[0] = DEVICE_PREVIEW_H264_PACKET_SENTINEL;
-  encoded[1] = DEVICE_PREVIEW_H264_PACKET_VERSION;
+  encoded[1] = encrypted ? ENCRYPTED_DESKTOP_VERSION : DEVICE_PREVIEW_H264_PACKET_VERSION;
   encoded[2] = h264PacketFlags(packet);
   encoded[H264_PROXY_STREAM_ID_LENGTH_OFFSET] = streamIdBytes.length;
   encoded.set(streamIdBytes, H264_PROXY_STREAM_ID_OFFSET);
@@ -283,11 +297,12 @@ export function encodeDevicePreviewH264ProxyPacket(
 
 export function decodeDevicePreviewH264ProxyPacket(
   view: Uint8Array,
+  encrypted = false,
 ): DecodedDevicePreviewH264ProxyPacket | null {
   if (view.length < DEVICE_PREVIEW_H264_PROXY_PACKET_FIXED_HEADER_BYTES + 1) return null;
   if (
     view[0] !== DEVICE_PREVIEW_H264_PACKET_SENTINEL ||
-    view[1] !== DEVICE_PREVIEW_H264_PACKET_VERSION
+    view[1] !== (encrypted ? ENCRYPTED_DESKTOP_VERSION : DEVICE_PREVIEW_H264_PACKET_VERSION)
   ) {
     return null;
   }
@@ -298,10 +313,7 @@ export function decodeDevicePreviewH264ProxyPacket(
   const sequenceOffset = H264_PROXY_STREAM_ID_OFFSET + streamIdLength;
   const durationOffset = sequenceOffset + FRAME_SEQUENCE_BYTES;
   const payloadOffset = durationOffset + H264_PACKET_DURATION_BYTES;
-  if (
-    view.length <= payloadOffset ||
-    view.length - payloadOffset > DEVICE_PREVIEW_FRAME_MAX_BYTES
-  ) {
+  if (!validPayloadLength(view.length - payloadOffset, encrypted)) {
     return null;
   }
 
@@ -315,7 +327,7 @@ export function decodeDevicePreviewH264ProxyPacket(
   }
   if (!streamId) return null;
   const annexB = view.subarray(payloadOffset);
-  if (!isAnnexB(annexB)) return null;
+  if (!encrypted && !isAnnexB(annexB)) return null;
   const header = new DataView(
     view.buffer,
     view.byteOffset + sequenceOffset,
@@ -333,16 +345,19 @@ export function decodeDevicePreviewH264ProxyPacket(
 // Relay HTTP H.264 record:
 //   [1B zero sentinel][1B version][1B flags][4B payload length uint32LE]
 //   [4B packet sequence uint32LE][2B durationMs uint16LE][H.264 Annex-B bytes]
-export function encodeDevicePreviewH264HttpPacket(packet: DevicePreviewH264Packet): Uint8Array {
+export function encodeDevicePreviewH264HttpPacket(
+  packet: DevicePreviewH264Packet,
+  encrypted = false,
+): Uint8Array {
   assertPacketSequence(packet.packetSequence);
   assertPacketDuration(packet.durationMs);
-  assertAnnexB(packet.annexB);
+  checkPayload(packet.annexB, encrypted);
 
   const encoded = new Uint8Array(
     DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES + packet.annexB.length,
   );
   encoded[0] = DEVICE_PREVIEW_H264_PACKET_SENTINEL;
-  encoded[1] = DEVICE_PREVIEW_H264_PACKET_VERSION;
+  encoded[1] = encrypted ? ENCRYPTED_DESKTOP_VERSION : DEVICE_PREVIEW_H264_PACKET_VERSION;
   encoded[2] = h264PacketFlags(packet);
   const header = new DataView(
     encoded.buffer,
@@ -362,11 +377,12 @@ export function encodeDevicePreviewH264HttpPacket(packet: DevicePreviewH264Packe
 
 export function decodeDevicePreviewH264HttpPacketHeader(
   view: Uint8Array,
+  encrypted = false,
 ): DecodedDevicePreviewH264HttpPacketHeader | null {
   if (view.length < DEVICE_PREVIEW_H264_HTTP_PACKET_HEADER_BYTES) return null;
   if (
     view[0] !== DEVICE_PREVIEW_H264_PACKET_SENTINEL ||
-    view[1] !== DEVICE_PREVIEW_H264_PACKET_VERSION
+    view[1] !== (encrypted ? ENCRYPTED_DESKTOP_VERSION : DEVICE_PREVIEW_H264_PACKET_VERSION)
   ) {
     return null;
   }
@@ -378,7 +394,7 @@ export function decodeDevicePreviewH264HttpPacketHeader(
     H264_PACKET_PAYLOAD_LENGTH_BYTES + FRAME_SEQUENCE_BYTES + H264_PACKET_DURATION_BYTES,
   );
   const annexBLength = header.getUint32(0, true);
-  if (annexBLength === 0 || annexBLength > DEVICE_PREVIEW_FRAME_MAX_BYTES) return null;
+  if (!validPayloadLength(annexBLength, encrypted)) return null;
   return {
     annexBLength,
     packetSequence: header.getUint32(H264_PACKET_PAYLOAD_LENGTH_BYTES, true),
