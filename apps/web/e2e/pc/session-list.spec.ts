@@ -337,51 +337,27 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(page.getByText("运行 2 分钟")).toBeVisible();
   });
 
-  test("保存 Relay Token 后提示成功并重新刷新开发机列表", async ({ page }) => {
-    const initialProxyListRequests = (await sentFakeRelayMessages(page)).filter(
-      (message) => message.type === "proxy_list_request",
-    ).length;
-
+  test("当前浏览器退出登录后重新提示输入 Relay Token", async ({ page }) => {
     await page.getByRole("button", { name: "设置" }).click();
-    await page.getByRole("button", { name: "Relay Token" }).click();
-    await page.getByRole("textbox", { name: "Token", exact: true }).fill("client-secret");
-    await page.getByRole("button", { name: "保存" }).click();
-
-    await expect(page.getByText("Relay Token 已保存，正在重新连接")).toBeVisible();
-    await expect
-      .poll(async () => {
-        const messages = await sentFakeRelayMessages(page);
-        return messages.filter((message) => message.type === "proxy_list_request").length;
-      })
-      .toBeGreaterThan(initialProxyListRequests);
+    await page.getByRole("button", { name: "已授权设备" }).click();
+    await page.getByRole("button", { name: "退出登录" }).click();
+    await page.getByRole("button", { name: "确认退出" }).click();
+    await expect(page.getByLabel("Relay Token")).toBeVisible();
+    await expect(page.getByRole("button", { name: "登录" })).toBeDisabled();
   });
 
-  test("设置菜单可以查看并断开其他 Relay 客户端", async ({ page }) => {
+  test("设置中按角色分组并移除其他浏览器", async ({ page }) => {
     await page.getByRole("button", { name: "设置" }).click();
-    await expect(page.locator('[data-slot="settings-dialog"]')).toBeVisible();
-
-    const clientEntry = page.getByRole("button", { name: "客户端管理" });
-    await expect(clientEntry).toContainText("已连接的浏览器页面和设备");
-    await clientEntry.click();
-
-    await expect(page.getByRole("heading", { name: "客户端管理" })).toBeVisible();
-    await expect(page.getByText("2 个在线客户端")).toBeVisible();
-    await expect(page.getByText("当前设备")).toBeVisible();
-    await expect(page.locator('[data-client-id="browser-current"]')).toBeVisible();
-    const otherClient = page.locator('[data-client-id="browser-ipad"]');
-    await expect(otherClient).toBeVisible();
-    await expect(
-      page.locator('[data-client-id="browser-current"]').getByText("Safari · iPad"),
-    ).toBeVisible();
-    await expect(otherClient.getByText("连接到", { exact: true })).toBeVisible();
-    await expect(otherClient.getByText("Local Mac", { exact: true })).toBeVisible();
-    await expect(page.getByText("连接到 Local Mac")).toHaveCount(0);
-
-    await page.getByRole("button", { name: "断开" }).click();
-
-    await expect(page.locator('[data-client-id="browser-ipad"]')).toHaveCount(0);
-    await expect(page.getByText("1 个在线客户端")).toBeVisible();
-    await expect(page.locator('[data-client-id="browser-current"]')).toBeVisible();
+    await page.getByRole("button", { name: "已授权设备" }).click();
+    await expect(page.getByRole("heading", { name: "已授权设备" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "开发机" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "浏览器" })).toBeVisible();
+    await expect(page.getByText("当前浏览器")).toBeVisible();
+    await expect(page.getByRole("button", { name: "移除 macOS Safari" })).toHaveCount(0);
+    await page.getByRole("button", { name: "移除 iPad Safari" }).click();
+    await page.getByRole("button", { name: "确认移除" }).click();
+    await expect(page.locator('[data-device-id="browser-ipad"]')).toHaveCount(0);
+    await expect(page.locator('[data-device-id="browser-current"]')).toBeVisible();
   });
 
   test("同路径的 Claude/Codex 历史目录折叠状态互不影响", async ({ page }) => {

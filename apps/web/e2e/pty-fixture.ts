@@ -3,7 +3,7 @@
 import type { Page } from "@playwright/test";
 import { expect } from "@playwright/test";
 import { MESSAGE_ENVELOPE_VERSION, RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
-import { BASE_URL, resetLocalState } from "./helpers";
+import { BASE_URL, installFakeDeviceAuth, resetLocalState } from "./helpers";
 import { installVisualViewportMock } from "./mobile-helpers";
 
 type PtyFakeRelayOptionsBase = {
@@ -31,25 +31,7 @@ export async function installPtyFakeRelay(page: Page, options: PtyFakeRelayOptio
   const { sessionKind, provider, ptyOwner } = options;
   const sessionCwd = "/tmp";
 
-  await page.route("**/health", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        status: "ok",
-        controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
-        auth: { clientTokenRequired: false },
-      }),
-    });
-  });
-
-  await page.route("**/api/auth/client", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ ok: true }),
-    });
-  });
+  await installFakeDeviceAuth(page);
 
   await page
     .evaluate(

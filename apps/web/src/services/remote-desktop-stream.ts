@@ -5,7 +5,6 @@ import type {
   RemoteDesktopErrorCode,
 } from "@dev-anywhere/shared";
 import type { DirectFileRoute } from "@/lib/direct-file-transfer";
-import { getRelayClientToken } from "@/lib/relay-client-token";
 import { DevicePreviewWebCodecsPlayer } from "./device-preview-webcodecs-player";
 import { watchDirectMedia } from "./device-preview-direct";
 import {
@@ -336,12 +335,12 @@ export class RemoteDesktopStream {
       signal,
     );
     signal.throwIfAborted();
-    const token = getRelayClientToken();
-    if (ticket.kind !== "relay" || !token) throw new Error("Desktop channel unavailable");
+    if (ticket.kind !== "relay") throw new Error("Desktop channel unavailable");
     const response = await fetch(
       `/api/remote-desktop-streams/${encodeURIComponent(ticket.streamId)}`,
       {
-        headers: { Authorization: `Bearer ${token}`, "x-desktop-ticket": ticket.ticket },
+        credentials: "same-origin",
+        headers: { "x-desktop-ticket": ticket.ticket },
         cache: "no-store",
         redirect: "error",
         referrerPolicy: "no-referrer",

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router";
 import { Monitor, Settings } from "lucide-react";
 import { Sidebar } from "./sidebar";
+import { BrowserLogin, DeviceAuthCard } from "./device-auth-card";
 import { SettingsDialog } from "./settings-dialog";
 import { MobileBrandHero } from "@/components/brand/mobile-brand-hero";
 import { LatencyMonitor } from "@/components/diagnostics/latency-monitor";
@@ -27,6 +28,7 @@ import { useMediaQuery } from "@/hooks/use-media-query";
 import {
   clearLastChatRoute,
   hasRestoredThisSession,
+  isPairingRoute,
   markRestoredTarget,
   markRestoredThisSession,
   pickRouteToRestore,
@@ -36,6 +38,14 @@ import {
 import { isStandaloneDisplayMode } from "@/lib/browser-support";
 
 export function AppShell() {
+  const auth = useAppStore((s) => s.relayAuth);
+  if (auth?.authMode === "login" || (auth?.authMode === "unsupported" && auth.required)) {
+    return (
+      <DeviceAuthCard>
+        <BrowserLogin auth={auth} />
+      </DeviceAuthCard>
+    );
+  }
   return (
     <VoicePilotController>
       <AppShellContents />
@@ -64,7 +74,6 @@ function AppShellContents() {
   const [standaloneDisplay, setStandaloneDisplay] = useState(() => isStandaloneDisplayMode());
   const proxiesLength = useAppStore((s) => s.proxies.length);
   const proxyListLoaded = useAppStore((s) => s.proxyListLoaded);
-  const relayClientAuthIssue = useAppStore((s) => s.relayClientAuthIssue);
   const relayConnectionIssue = useAppStore((s) => s.relayConnectionIssue);
   const hasProxy = useAppStore((s) => !!s.selectedProxyId);
   const selectedProxyId = useAppStore((s) => s.selectedProxyId);
@@ -76,7 +85,7 @@ function AppShellContents() {
   const pendingToast = useAppStore((s) => s.pendingToast);
   const setPendingToast = useAppStore((s) => s.setPendingToast);
   const topLevelRoute = location.pathname === "/" ? "proxy-select" : "sessions";
-  const showRelayUnavailable = relayConnectionIssue !== null && relayClientAuthIssue === null;
+  const showRelayUnavailable = relayConnectionIssue !== null;
   const previewScope = usePreviewStore((s) => s.authoritative?.scope);
   const online = useAppStore((s) => s.connected && s.proxyOnline);
   const mediaScope =
@@ -90,7 +99,6 @@ function AppShellContents() {
     proxyListLoaded,
     hasProxy,
     sessionCount,
-    relayClientAuthIssue,
   });
   const selectedProxyLabel = selectedProxyName ?? selectedProxyId;
   const showSwitchProxyAction =
@@ -148,7 +156,7 @@ function AppShellContents() {
       lastRoute: readLastChatRoute(),
     });
     markRestoredThisSession();
-    if (target) {
+    if (target && !isPairingRoute()) {
       // 标 chat 页一会儿能识别 "我是被 auto-restore 拽来的", 撞已死会话时 silent 退回 /sessions
       markRestoredTarget(target);
       navigate(target, { replace: true });

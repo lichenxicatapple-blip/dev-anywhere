@@ -20,7 +20,7 @@ import {
   writeThemePreference,
   type ThemePreference,
 } from "@/lib/theme-preference";
-import type { RelayClientAuthIssue } from "@/lib/relay-client-auth";
+import type { BrowserAuth } from "@/lib/device-auth";
 import type { RelayProtocolIssue } from "@/lib/relay-protocol-admission";
 
 type AppPhase =
@@ -75,7 +75,7 @@ interface AppStoreState {
   proxyListLoaded: boolean;
   clientId: string;
   relayUrl: string;
-  relayClientAuthIssue: RelayClientAuthIssue | null;
+  relayAuth: BrowserAuth | null;
   relayConnectionIssue: RelayConnectionIssue | null;
   ptyFontSize: number;
   chatContentFontSize: number;
@@ -97,7 +97,6 @@ interface AppStoreState {
   setProxySwitchTarget: (target: ProxySwitchTarget | null) => void;
   setProxyOnline: (online: boolean) => void;
   setRelayUrl: (url: string) => void;
-  setRelayClientAuthIssue: (issue: RelayClientAuthIssue | null) => void;
   setRelayConnectionIssue: (issue: RelayConnectionIssue | null) => void;
   setPhase: (phase: AppPhase) => void;
   setProxies: (proxies: ProxyInfo[]) => void;
@@ -210,7 +209,7 @@ export const useAppStore = create<AppStoreState>()(
       proxyListLoaded: false,
       clientId: loadClientId(),
       relayUrl: "",
-      relayClientAuthIssue: null,
+      relayAuth: null,
       relayConnectionIssue: null,
       ptyFontSize: loadPtyFontSize(),
       chatContentFontSize: loadChatContentFontSize(),
@@ -251,7 +250,6 @@ export const useAppStore = create<AppStoreState>()(
           ...(!online ? { terminalShells: null, terminalShellsLoaded: false } : {}),
         }),
       setRelayUrl: (url) => set({ relayUrl: url }),
-      setRelayClientAuthIssue: (issue) => set({ relayClientAuthIssue: issue }),
       setRelayConnectionIssue: (issue) => set({ relayConnectionIssue: issue }),
       setPtyFontSize: (fontSize) => {
         const next = clampChatFontSize(fontSize);

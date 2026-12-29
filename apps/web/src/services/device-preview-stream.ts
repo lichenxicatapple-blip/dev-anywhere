@@ -9,7 +9,6 @@ import {
   type DirectDevicePreview,
   type DevicePreviewTransport,
 } from "./device-preview-direct";
-import { getRelayClientToken } from "@/lib/relay-client-token";
 
 interface DevicePreviewHttpFrame {
   onPaint?: () => void;
@@ -168,15 +167,11 @@ async function fetchDevicePreviewStream(
   requestFrameAck = false,
 ): Promise<Response> {
   assertTrustedDevicePreviewStreamUrl(url);
-  const clientToken = getRelayClientToken();
   const response = await fetchImpl(url, {
     method: "GET",
     cache: "no-store",
     credentials: "same-origin",
-    headers: {
-      ...(clientToken ? { Authorization: `Bearer ${clientToken}` } : {}),
-      ...(requestFrameAck ? { "X-Device-Preview-Frame-Ack": "1" } : {}),
-    },
+    headers: requestFrameAck ? { "X-Device-Preview-Frame-Ack": "1" } : {},
     signal,
   });
   if (!response.ok || !response.body) {
@@ -189,8 +184,7 @@ export async function consumeDevicePreviewStream(
   url: string,
   options: ConsumeDevicePreviewStreamOptions,
 ): Promise<void> {
-  // The Relay client token authenticates every machine on a Relay. Never attach it to a URL
-  // supplied by a compromised Proxy unless it is the exact same-origin, Relay-owned endpoint.
+  // Accept only the Relay-owned, same-origin endpoint for authenticated streams.
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const parser = new DevicePreviewHttpFrameParser();
   const direct = options.direct;

@@ -14,11 +14,13 @@ import {
 export function ClearCredentialDialog({
   title,
   description,
+  confirmLabel = "确认清空",
   onConfirm,
   children,
 }: {
   title: string;
   description: string;
+  confirmLabel?: string;
   onConfirm: () => void;
   children: ReactElement;
 }) {
@@ -27,7 +29,7 @@ export function ClearCredentialDialog({
       <DialogTrigger asChild>{children}</DialogTrigger>
       <DialogContent role="alertdialog" className="sm:max-w-sm" showCloseButton={false}>
         <DialogHeader className="text-left">
-          <DialogTitle>{title}</DialogTitle>
+          <DialogTitle className="[overflow-wrap:anywhere]">{title}</DialogTitle>
           <DialogDescription className="leading-relaxed">{description}</DialogDescription>
         </DialogHeader>
         <DialogFooter>
@@ -38,7 +40,7 @@ export function ClearCredentialDialog({
           </DialogClose>
           <DialogClose asChild>
             <Button type="button" variant="destructive" onClick={onConfirm}>
-              确认清空
+              {confirmLabel}
             </Button>
           </DialogClose>
         </DialogFooter>

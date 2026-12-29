@@ -38,6 +38,14 @@ function loadHttpsConfig() {
   };
 }
 
+const https = loadHttpsConfig();
+// Relay compares Origin with the browser-facing scheme and Host, including
+// the dev-server port. WebSocket upgrades use the same HTTP(S) cookie scope.
+const relayOrigin = {
+  changeOrigin: false,
+  headers: { "x-forwarded-proto": https ? "https" : "http" },
+};
+
 function browserStateDumpPlugin(): Plugin {
   return {
     name: "dev-anywhere-browser-state-dump",
@@ -265,18 +273,18 @@ export default defineConfig({
     },
   },
   server: {
-    https: loadHttpsConfig(),
+    https,
     port: 5173,
     proxy: {
       "/client": {
         target: relayTarget.ws,
         ws: true,
-        changeOrigin: true,
+        ...relayOrigin,
       },
       "/voice": {
         target: relayTarget.ws,
         ws: true,
-        changeOrigin: true,
+        ...relayOrigin,
       },
       "/fonts": {
         target: relayTarget.http,
@@ -288,7 +296,7 @@ export default defineConfig({
       },
       "/api": {
         target: relayTarget.http,
-        changeOrigin: true,
+        ...relayOrigin,
       },
       "/auth": {
         target: relayTarget.http,

@@ -1,66 +1,54 @@
-import {
-  readStorageValue,
-  removeStorageValue,
-  STORAGE_KEYS,
-  writeStorageValue,
-} from "./storage-keys";
+import { readStorageValue, removeStorageValue, STORAGE_KEYS } from "./storage-keys";
 
-export const RELAY_CLIENT_TOKEN_KEY = STORAGE_KEYS.relayClientToken;
-
-function readStoredRelayClientToken(): string | null {
-  return (
-    readStorageValue("local", RELAY_CLIENT_TOKEN_KEY) ??
-    readStorageValue("session", RELAY_CLIENT_TOKEN_KEY)
-  );
-}
-
-export function hasStoredRelayClientToken(): boolean {
-  return readStoredRelayClientToken() !== null;
-}
-
-export function persistRelayClientToken(token: string): boolean {
-  writeStorageValue("local", RELAY_CLIENT_TOKEN_KEY, token);
-  writeStorageValue("session", RELAY_CLIENT_TOKEN_KEY, token);
-  return readStoredRelayClientToken() === token;
-}
+let initialToken: string | null = null;
 
 export function clearRelayClientToken(): void {
-  removeStorageValue("local", RELAY_CLIENT_TOKEN_KEY);
-  removeStorageValue("session", RELAY_CLIENT_TOKEN_KEY);
+  initialToken = null;
+  removeStorageValue("local", STORAGE_KEYS.relayClientToken);
+  removeStorageValue("session", STORAGE_KEYS.relayClientToken);
 }
 
-export function consumeRelayClientTokenFromFragment(): string | null {
-  const hash = window.location.hash;
-  const queryIndex = hash.indexOf("?");
-  if (queryIndex < 0) return null;
+// Run before the hash router snapshots location.search. Otherwise a Quick
+// Tunnel secret could be written back into a saved chat route after stripping.
+export function captureInitialRelayClientToken(): void {
+  const stored =
+    readStorageValue("local", STORAGE_KEYS.relayClientToken) ??
+    readStorageValue("session", STORAGE_KEYS.relayClientToken);
+  clearRelayClientToken();
+  initialToken = takeRelayTokenFromHash() ?? stored;
+}
 
-  const route = hash.slice(0, queryIndex);
-  const params = new URLSearchParams(hash.slice(queryIndex + 1));
-  const token = params.get("relayToken")?.trim();
-  if (!token) return null;
-
-  persistRelayClientToken(token);
+export function splitRelayToken(route: string): { route: string; token: string | null } {
+  const queryIndex = route.indexOf("?");
+  if (queryIndex < 0) return { route, token: null };
+  const params = new URLSearchParams(route.slice(queryIndex + 1));
+  if (!params.has("relayToken")) return { route, token: null };
+  const token = params.get("relayToken")?.trim() || null;
   params.delete("relayToken");
   const remaining = params.toString();
-  const nextHash = `${route || "#/"}${remaining ? `?${remaining}` : ""}`;
+  return { route: route.slice(0, queryIndex) + (remaining ? "?" + remaining : ""), token };
+}
+
+export function takeRelayTokenFromHash(): string | null {
+  const hash = window.location.hash;
+  const { route, token } = splitRelayToken(hash);
+  if (route === hash) return null;
   window.history.replaceState(
-    null,
+    window.history.state,
     "",
-    `${window.location.pathname}${window.location.search}${nextHash}`,
+    `${window.location.pathname}${window.location.search}${route}`,
   );
   return token;
 }
 
-export function getRelayClientToken(): string | null {
-  return readStoredRelayClientToken();
+export function consumeInitialRelayClientToken(): string | null {
+  const token = initialToken;
+  initialToken = null;
+  return token;
 }
 
 export function toClientWsUrl(relayUrl: string): string {
-  const withWsScheme = relayUrl.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
-  const trimmed = withWsScheme.replace(/\/$/, "");
-  const token = getRelayClientToken();
-  const base = /\/client$/.test(trimmed) ? trimmed : `${trimmed.replace(/\/proxy$/, "")}/client`;
-  if (!token) return base;
-  const separator = base.includes("?") ? "&" : "?";
-  return `${base}${separator}token=${encodeURIComponent(token)}`;
+  const url = new URL("/client", relayUrl || window.location.origin);
+  url.protocol = url.protocol === "https:" || url.protocol === "wss:" ? "wss:" : "ws:";
+  return url.toString();
 }

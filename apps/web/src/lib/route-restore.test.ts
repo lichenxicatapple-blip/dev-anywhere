@@ -1,7 +1,28 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { consumeRestoredTarget, markRestoredTarget, pickRouteToRestore } from "./route-restore";
+import {
+  clearLastChatRoute,
+  consumeRestoredTarget,
+  markRestoredTarget,
+  pickRouteToRestore,
+  readLastChatRoute,
+  writeLastChatRoute,
+} from "./route-restore";
 
 describe("pickRouteToRestore", () => {
+  it("keeps one-time Relay credentials out of saved and restored routes", () => {
+    const route = "/chat/abc?relayToken=secret&mode=pty";
+    writeLastChatRoute(route);
+    expect(readLastChatRoute()).toBe("/chat/abc?mode=pty");
+    clearLastChatRoute();
+    expect(
+      pickRouteToRestore({
+        pathname: "/",
+        alreadyRestored: false,
+        lastRoute: route,
+      }),
+    ).toBe("/chat/abc?mode=pty");
+  });
+
   it("restores last chat route on cold-start landing at root", () => {
     expect(
       pickRouteToRestore({

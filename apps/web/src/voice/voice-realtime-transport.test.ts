@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectRealtimeVoice } from "./voice-realtime-transport";
 
-vi.mock("@/lib/relay-client-token", () => ({ getRelayClientToken: () => "test + token" }));
 const sockets: Socket[] = [];
 class Socket {
   static OPEN = 1;
@@ -42,7 +41,7 @@ describe("duplex transport", () => {
     const { transport, onAudio, onMessage } = setup();
     const ws = sockets[0];
     expect(new URL(ws.url).pathname).toBe("/voice/realtime");
-    expect(new URL(ws.url).searchParams.get("token")).toBe("test + token");
+    expect(new URL(ws.url).search).toBe("");
     expect(ws.binaryType).toBe("arraybuffer");
     ws.open();
     expect(JSON.parse(ws.send.mock.calls[0][0])).toEqual({
@@ -74,6 +73,7 @@ describe("duplex transport", () => {
     sockets[0].onclose();
     expect(sockets).toHaveLength(2);
     expect(new URL(sockets[1].url).pathname).toBe("/voice/asr");
+    expect(new URL(sockets[1].url).search).toBe("");
     sockets[1].onclose();
     sockets[1].onerror();
     expect(sockets).toHaveLength(2);

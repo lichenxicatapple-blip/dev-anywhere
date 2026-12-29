@@ -5,6 +5,7 @@ import { useFileStore } from "@/stores/file-store";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { toast } from "@/components/toast";
 import { STORAGE_KEYS, writeStorageValue } from "@/lib/storage-keys";
+import { isPairingRoute } from "@/lib/route-restore";
 import { loadSessionHistory } from "@/services/session-history-loader";
 import { previewController } from "@/services/preview-controller";
 import type { NavigateFunction } from "react-router";
@@ -109,7 +110,7 @@ export async function switchProxy(
       }
     });
 
-    onBound();
+    if (!isPairingRoute()) onBound();
   } catch (err) {
     const message = err instanceof Error ? err.message : "未知错误";
     toast.error(`无法连接 ${displayName}：${message}`);

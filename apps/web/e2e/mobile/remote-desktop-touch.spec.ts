@@ -247,7 +247,7 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
       expectedOrigin: origin,
     },
   );
-  await page.goto(origin + "/#/remote-desktop?relayToken=fixture");
+  await page.goto(origin + "/#/remote-desktop");
   const password = page.locator(slot("password-input"));
   await expect(password).toBeVisible({ timeout: 30_000 });
   if (platform === "win32") {
