@@ -110,9 +110,11 @@ async function ensureDesktopE2eeBridge(page: Page): Promise<DesktopE2eeBridgeSta
     const cipher = channel.desktop("touch");
     const encConfig = encodeDevicePreviewH264HttpPacket(
       await cipher.packet("relay", 1, "touch", rawConfigFrame),
+      true,
     );
     const encIdr = encodeDevicePreviewH264HttpPacket(
       await cipher.packet("relay", 1, "touch", rawIdrFrame),
+      true,
     );
     return { ack, config: [...encConfig], idr: [...encIdr] };
   });
@@ -145,6 +147,7 @@ async function ensureDesktopE2eeBridge(page: Page): Promise<DesktopE2eeBridgeSta
         durationMs: 16,
         annexB: rawDeltaAnnexB,
       }),
+      true,
     );
     return [...packet];
   });
@@ -274,6 +277,7 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
       });
       let pushFrame: (() => void) | undefined;
       let initialMediaPackets: { config: number[]; idr: number[] } | null = null;
+      let registeredClientId = "e2e-client";
       let c2pChain = Promise.resolve();
       let p2cChain = Promise.resolve();
 
@@ -314,14 +318,17 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
               emitJson.call(this, msg);
               return;
             }
-            p2cChain = p2cChain.then(async () => {
-              const bytes = await e2eeWindow.__desktopE2eeSeal(JSON.stringify(msg));
-              const event = new MessageEvent("message", {
-                data: Uint8Array.from(bytes).buffer,
-              });
-              this.dispatchEvent(event);
-              this.onmessage?.(event);
-            });
+            p2cChain = p2cChain
+              .then(async () => {
+                if (this.readyState !== WebSocket.OPEN) return;
+                const bytes = await e2eeWindow.__desktopE2eeSeal(JSON.stringify(msg));
+                if (this.readyState !== WebSocket.OPEN) return;
+                const event = new MessageEvent("message", {
+                  data: Uint8Array.from(bytes).buffer,
+                });
+                this.dispatchEvent(event);
+              })
+              .catch(() => {});
           };
           const authMethods: RemoteDesktopAuthMethod[] =
             targetPlatform === "win32"
@@ -405,7 +412,16 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
             const result = results[action.kind] ?? { kind: "ok" };
             const outboundType =
               action.kind === "relay" ? "remote_desktop_response" : "remote_desktop_result";
-            const reply = () => this.emitJson({ type: outboundType, requestId, scope, result });
+            const reply = () =>
+              this.emitJson({
+                type: outboundType,
+                ...(outboundType === "remote_desktop_result"
+                  ? { clientId: registeredClientId }
+                  : {}),
+                requestId,
+                scope,
+                result,
+              });
             // Leave moves in flight at lift-off, as on a high-RTT relay.
             if (action.kind === "input" && action.input.kind === "pointer") setTimeout(reply, 300);
             else reply();
@@ -413,12 +429,19 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
           proto.send = function (raw: unknown) {
             if (typeof raw === "string") {
               try {
-                const parsed = JSON.parse(raw) as { type?: string };
+                const parsed = JSON.parse(raw) as { type?: string; clientId?: unknown };
+                if (parsed.type === "client_register" && typeof parsed.clientId === "string") {
+                  registeredClientId = parsed.clientId;
+                }
                 if (parsed.type === "e2ee_init") {
-                  void e2eeWindow.__desktopE2eeAccept(raw).then(({ ack, config, idr }) => {
-                    initialMediaPackets = { config, idr };
-                    emitJson.call(this, ack);
-                  });
+                  void e2eeWindow
+                    .__desktopE2eeAccept(raw)
+                    .then(({ ack, config, idr }) => {
+                      if (this.readyState !== WebSocket.OPEN) return;
+                      initialMediaPackets = { config, idr };
+                      emitJson.call(this, ack);
+                    })
+                    .catch(() => {});
                   return;
                 }
               } catch {
@@ -435,10 +458,14 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
                   : null;
             if (!view) return;
             const copy = Array.from(view);
-            c2pChain = c2pChain.then(async () => {
-              const plain = await e2eeWindow.__desktopE2eeOpen(copy);
-              handlePlaintextSend.call(this, plain);
-            });
+            c2pChain = c2pChain
+              .then(async () => {
+                if (this.readyState !== WebSocket.OPEN) return;
+                const plain = await e2eeWindow.__desktopE2eeOpen(copy);
+                if (this.readyState !== WebSocket.OPEN) return;
+                handlePlaintextSend.call(this, plain);
+              })
+              .catch(() => {});
           };
         },
         { once: true },
