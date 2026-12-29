@@ -48,14 +48,14 @@ describe("Relay upgrade bootstrap", () => {
     await expect(
       fetchRelayUpgradeBootstrap({
         relayUrl: "wss://relay.example.test",
-        token: "proxy-secret",
+        getTicket: async () => "one-use",
         fetchImpl,
       }),
     ).resolves.toEqual(bootstrapBody);
     expect(fetchImpl).toHaveBeenCalledWith(
       new URL("https://relay.example.test/api/proxy-upgrade-bootstrap"),
       expect.objectContaining({
-        headers: { authorization: "Bearer proxy-secret" },
+        headers: { "x-proxy-ticket": "one-use" },
         redirect: "error",
         cache: "no-store",
       }),
@@ -95,7 +95,7 @@ describe("Relay upgrade bootstrap", () => {
 
     const unauthorizedFetch = vi
       .fn<typeof fetch>()
-      .mockResolvedValue(jsonResponse({ error: "invalid_proxy_token" }, 401));
+      .mockResolvedValue(jsonResponse({ error: "proxy_ticket_required" }, 401));
     await expect(
       fetchRelayUpgradeBootstrap({
         relayUrl: "ws://127.0.0.1:3100",

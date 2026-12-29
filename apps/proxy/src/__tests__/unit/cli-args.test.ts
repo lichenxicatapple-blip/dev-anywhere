@@ -59,6 +59,14 @@ describe("CLI args", () => {
     });
   });
 
+  it("allows a login device to have the name of a provider before --profile", () => {
+    expect(stripProxyProfileArgs(["login", "--name", "codex", "--profile", "work"])).toEqual([
+      "login",
+      "--name",
+      "codex",
+    ]);
+  });
+
   it("does not strip provider-owned profile flags", () => {
     expect(stripProxyProfileArgs(["claude", "--profile", "provider-profile"])).toEqual([
       "claude",

@@ -20,8 +20,6 @@ export type LogLevel = (typeof VALID_LOG_LEVELS)[number];
 interface ProxyRuntimeEnv {
   // RELAY_URL —— 覆盖 config.relays[name].url；用于一次性指向另一个 relay。
   relayUrl: string | undefined;
-  // RELAY_PROXY_TOKEN —— 覆盖 config.relays[name].proxyToken。
-  relayProxyToken: string | undefined;
   // DEV_ANYWHERE_HOOK_PORT —— 覆盖按 profile 推导的 hook server 端口。
   hookPort: number | undefined;
   // DEV_ANYWHERE_AUTO_UPDATE_RETRY_INITIAL_MS —— 自动更新失败后的首次重试间隔。
@@ -93,7 +91,6 @@ function parseRetryInterval(value: string | undefined): number | undefined {
 export function loadProxyRuntimeEnv(env: NodeJS.ProcessEnv = process.env): ProxyRuntimeEnv {
   return {
     relayUrl: nonEmpty(env.RELAY_URL),
-    relayProxyToken: nonEmpty(env.RELAY_PROXY_TOKEN),
     hookPort: parsePort(env.DEV_ANYWHERE_HOOK_PORT, "DEV_ANYWHERE_HOOK_PORT"),
     autoUpdateRetryInitialMs: parseRetryInterval(env.DEV_ANYWHERE_AUTO_UPDATE_RETRY_INITIAL_MS),
     keepAwakeOnAc: parseKeepAwake(env.DEV_ANYWHERE_KEEP_AWAKE_ON_AC),

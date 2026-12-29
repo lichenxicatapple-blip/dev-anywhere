@@ -1,6 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { localApprover } from "./common/local-pairing.js";
+import { identityPath, saveIdentity } from "./common/device-identity.js";
+import { pairDevice } from "./common/pair-device.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -98,12 +101,11 @@ async function waitForProxy(relay: RelayServer): Promise<void> {
   throw new Error("The temporary Proxy did not connect to the local Relay");
 }
 
-async function probePublicWebSocket(publicUrl: string, clientToken: string): Promise<void> {
+async function probePublicWebSocket(publicUrl: string, cookie: string): Promise<void> {
   const wsUrl = new URL("/client", publicUrl);
   wsUrl.protocol = "wss:";
-  wsUrl.searchParams.set("token", clientToken);
   await new Promise<void>((resolve, reject) => {
-    const ws = new WebSocket(wsUrl, { origin: publicUrl });
+    const ws = new WebSocket(wsUrl, { origin: new URL(publicUrl).origin, headers: { cookie } });
     const timer = setTimeout(() => {
       ws.terminate();
       reject(new Error("public WebSocket probe timed out"));
@@ -120,7 +122,7 @@ async function probePublicWebSocket(publicUrl: string, clientToken: string): Pro
   });
 }
 
-async function waitForPublicEndpoint(publicUrl: string, clientToken: string): Promise<void> {
+async function waitForPublicEndpoint(publicUrl: string, cookie: string): Promise<void> {
   const deadline = Date.now() + PUBLIC_READINESS_TIMEOUT_MS;
   let lastError: unknown;
   const hostname = new URL(publicUrl).hostname;
@@ -149,7 +151,7 @@ async function waitForPublicEndpoint(publicUrl: string, clientToken: string): Pr
       if (!html.includes("<!doctype html>")) {
         throw new Error("public root did not return the Web UI");
       }
-      await probePublicWebSocket(publicUrl, clientToken);
+      await probePublicWebSocket(publicUrl, cookie);
       return;
     } catch (error) {
       lastError = error;
@@ -190,7 +192,6 @@ function waitUntilStopped(cloudflared: ChildProcess): Promise<void> {
 }
 
 export async function runQuickTunnel(options: QuickTunnelOptions = {}): Promise<void> {
-  const proxyToken = randomBytes(24).toString("hex");
   const clientToken = randomBytes(24).toString("hex");
   const quickDir = join(homedir(), ".dev-anywhere", "profiles", QUICK_TUNNEL_PROFILE);
   mkdirSync(quickDir, { recursive: true });
@@ -202,10 +203,12 @@ export async function runQuickTunnel(options: QuickTunnelOptions = {}): Promise<
     level: "warn",
     stdout: true,
   });
+  // Never let a browser enrolled in an earlier temporary tunnel join a new one.
+  const dataDir = mkdtempSync(join(quickDir, "relay-"));
+  let temporaryIdentity: string | undefined;
   const relay = createRelayServer({
     logger,
-    dataDir: join(quickDir, "relay-data"),
-    proxyToken,
+    dataDir,
     clientToken,
   });
 
@@ -220,6 +223,8 @@ export async function runQuickTunnel(options: QuickTunnelOptions = {}): Promise<
     }
     await terminateCloudflaredChild(cloudflared);
     await relay.close().catch(() => undefined);
+    if (temporaryIdentity) rmSync(temporaryIdentity, { force: true });
+    rmSync(dataDir, { recursive: true, force: true });
     await flushLogger(logger);
   };
 
@@ -244,9 +249,18 @@ export async function runQuickTunnel(options: QuickTunnelOptions = {}): Promise<
     const proxyEnv = {
       ...process.env,
       RELAY_URL: originUrl.replace(/^http:/, "ws:"),
-      RELAY_PROXY_TOKEN: proxyToken,
     };
     await runProfileCommand("stop", proxyEnv);
+    const approver = await localApprover(originUrl, clientToken, true);
+    const identity = await pairDevice({
+      relayUrl: originUrl,
+      deviceName: "Quick Tunnel",
+      osName: process.platform,
+      timeoutMs: PROXY_READINESS_TIMEOUT_MS,
+      onPending: approver.approve,
+    });
+    saveIdentity(join(quickDir, "proxy-id"), identity);
+    temporaryIdentity = identityPath(quickDir, originUrl);
     const startResult = await runProfileCommand("start", proxyEnv);
     if (startResult.code !== 0) {
       throw new Error(
@@ -259,7 +273,8 @@ export async function runQuickTunnel(options: QuickTunnelOptions = {}): Promise<
 
     await waitForProxy(relay);
     try {
-      await waitForPublicEndpoint(publicUrl, clientToken);
+      await waitForPublicEndpoint(publicUrl, approver.headers.cookie);
+      await approver.revoke();
     } catch (error) {
       const cloudflaredOutput = tunnel.getOutput().trim();
       throw new Error(
@@ -274,7 +289,7 @@ export async function runQuickTunnel(options: QuickTunnelOptions = {}): Promise<
     console.log("");
     console.log("DEV Anywhere Quick Tunnel is ready");
     console.log(`URL:          ${accessUrl}`);
-    console.log(`Client token: ${clientToken}`);
+    console.log("Keep this link private. It can enroll a browser and approve devices.");
     console.log("");
     console.log("Keep this command running. Press Ctrl+C to stop the temporary tunnel.");
     console.log("Quick Tunnels are intended for evaluation, not production deployment.");

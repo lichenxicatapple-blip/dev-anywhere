@@ -1,3 +1,6 @@
+import { localApprover } from "#src/common/local-pairing.js";
+import { saveIdentity } from "#src/common/device-identity.js";
+import { pairDevice } from "#src/common/pair-device.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -99,14 +102,13 @@ describe.skipIf(!ENABLED).sequential("real preview survival across Serve restart
     await mkdir(dirname(paths.profileDir), { recursive: true });
     await mkdir(paths.profileDir); // Exclusive allocation: never reuse an existing user's profile.
     const fixtureRoot = await mkdtemp(join(tmpdir(), "da-preview-restart-"));
-    const proxyToken = randomUUID();
+    let cookie: string;
     const clientToken = randomUUID();
     const relay = createRelayServer({
       logger: createLogger({ name: "real-preview-restart", silent: true }),
       dataDir: join(fixtureRoot, "relay"),
       webAssetDir: false,
       heartbeatInterval: 60_000,
-      proxyToken,
       clientToken,
     });
     const children: ChildProcess[] = [];
@@ -132,7 +134,6 @@ describe.skipIf(!ENABLED).sequential("real preview survival across Serve restart
     Object.assign(env, {
       NODE_ENV: "development",
       LOG_LEVEL: "info",
-      RELAY_PROXY_TOKEN: proxyToken,
     });
     if (cpolarBin) env.PATH = `${dirname(cpolarBin)}:${env.PATH ?? ""}`;
 
@@ -286,7 +287,7 @@ describe.skipIf(!ENABLED).sequential("real preview survival across Serve restart
       if (!access?.success) throw new Error("No device stream lease");
       const abort = new AbortController();
       const response = await fetch(new URL(access.url, relayUrl), {
-        headers: { authorization: `Bearer ${clientToken}` },
+        headers: { cookie },
         signal: AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]),
       });
       expect(response.status).toBe(200);
@@ -325,8 +326,20 @@ describe.skipIf(!ENABLED).sequential("real preview survival across Serve restart
       if (!address || typeof address === "string") throw new Error("Fixture Relay has no port");
       relayUrl = `http://127.0.0.1:${address.port}`;
       env.RELAY_URL = `ws://127.0.0.1:${address.port}`;
+      const browser = await localApprover(relayUrl, clientToken);
+      cookie = browser.headers.cookie;
+      saveIdentity(
+        paths.proxyIdPath,
+        await pairDevice({
+          relayUrl,
+          deviceName: "Preview restart test",
+          osName: "macOS",
+          timeoutMs: 5000,
+          onPending: browser.approve,
+        }),
+      );
       startServe();
-      client = new WebSocket(`${env.RELAY_URL}/client?token=${clientToken}`);
+      client = new WebSocket(`${env.RELAY_URL}/client`, { headers: browser.headers });
       client.on("error", () => undefined);
       await waitUntil(() => client?.readyState === WebSocket.OPEN, "fixture client open");
       await exchange(

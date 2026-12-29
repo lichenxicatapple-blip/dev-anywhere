@@ -1,6 +1,17 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, statSync } from "node:fs";
+import { localApprover } from "#src/common/local-pairing.js";
+import { loadIdentity, saveIdentity } from "#src/common/device-identity.js";
+import { pairDevice } from "#src/common/pair-device.js";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,7 +38,7 @@ import { createJsonObserverFake, createWorkerRegistryFake } from "../unit/test-f
 let root: string;
 let url: string;
 let relay: RelayServer;
-let token: string | undefined;
+let pairedByDefault: boolean;
 const cleanup: (() => void)[] = [];
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "da-sub-")));
@@ -38,12 +49,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
   rmSync(root, { recursive: true, force: true });
 });
-async function start(auth = true, clientAuth = auth) {
-  token = auth ? "proxy-token" : undefined;
+async function start(auth = true) {
+  pairedByDefault = auth;
   relay = createRelayServer({
     dataDir: join(root, "relay"),
-    proxyToken: token,
-    clientToken: clientAuth ? "client-token" : undefined,
+    clientToken: auth ? "client-token" : undefined,
     logger: createLogger({ name: "test", silent: true }),
   });
   relay.httpServer.listen(0, "127.0.0.1");
@@ -55,12 +65,26 @@ async function start(auth = true, clientAuth = auth) {
 
 async function proxy(
   id: string,
-  options: { pty?: boolean; restore?: boolean; start?: Promise<void> } = {},
+  options: { pty?: boolean; restore?: boolean; start?: Promise<void>; paired?: boolean } = {},
 ) {
   const path = join(root, id + ".json");
-  const proxyIdPath = join(root, id);
+  const profile = join(root, "profiles", id);
+  mkdirSync(profile, { recursive: true });
+  const proxyIdPath = join(profile, "proxy-id");
   writeFileSync(proxyIdPath, id);
-  const connection = new RelayConnection(url, { proxyIdPath, token, name: "machine-" + id });
+  if ((options.paired ?? pairedByDefault) && !loadIdentity(profile, url)) {
+    const approver = await localApprover(url, "client-token");
+    const identity = await pairDevice({
+      relayUrl: url,
+      requestedProxyId: id,
+      deviceName: id,
+      osName: "test",
+      timeoutMs: 5000,
+      onPending: approver.approve,
+    });
+    saveIdentity(proxyIdPath, identity);
+  }
+  const connection = new RelayConnection(url, { proxyIdPath, name: "machine-" + id });
   const key = randomBytes(32);
   const sessions = new SessionManager({
     persistPath: path,
@@ -229,17 +253,19 @@ function children(result: SubagentReply) {
 }
 
 describe("subagent routing over the real Relay", () => {
-  it.each([
-    [true, false],
-    [false, true],
-  ])("requires both proxy (%s) and client (%s) authentication", async (proxyAuth, clientAuth) => {
-    await start(proxyAuth, clientAuth);
-    const a = await proxy("A");
-    await proxy("B");
-    expect(await a.execute(create("B"))).toMatchObject({ code: "cross_proxy_untrusted_relay" });
-    expect((await a.execute({ kind: "targets" })).targets?.map((t) => t.proxyId)).toEqual(["A"]);
-    expect(await a.execute(create())).toMatchObject({ status: "ready" });
-  });
+  it.each([true, false])(
+    "isolates anonymous peers from paired peers on an open Relay (source paired=%s)",
+    async (paired) => {
+      await start(false);
+      const a = await proxy("A", { paired });
+      await proxy("B", { paired: !paired });
+      expect(await a.execute(create("B"))).toMatchObject({
+        code: paired ? "proxy_offline" : "cross_proxy_untrusted_relay",
+      });
+      expect((await a.execute({ kind: "targets" })).targets?.map((t) => t.proxyId)).toEqual(["A"]);
+      expect(await a.execute(create())).toMatchObject({ status: "ready" });
+    },
+  );
 
   it("isolates tokenless profiles but confirms local routes before delivery", async () => {
     await start(false);

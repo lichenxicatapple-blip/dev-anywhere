@@ -1,7 +1,15 @@
 import WebSocket from "ws";
 import { readFileSync, existsSync } from "node:fs";
-import { homedir, type networkInterfaces } from "node:os";
-import { join } from "node:path";
+import type { networkInterfaces } from "node:os";
+import { dirname } from "node:path";
+import { PROXY_ID_PATH } from "../common/paths.js";
+import { authBlocked, requestProxyTicket } from "../common/device-auth.js";
+import {
+  InvalidIdentity,
+  loadIdentity,
+  relayTarget,
+  type DeviceIdentity,
+} from "../common/device-identity.js";
 import { nanoid } from "nanoid";
 import { EventEmitter } from "node:events";
 import {
@@ -25,9 +33,6 @@ import { serviceLogger } from "../common/logger.js";
 import { MemoryMessageQueue } from "./message-queue.js";
 import { RelayRecovery } from "./relay-recovery.js";
 import { PROXY_VERSION } from "../version.js";
-
-// 默认 proxyId 存储路径
-const DEFAULT_PROXY_ID_PATH = join(homedir(), ".dev-anywhere", "proxy-id");
 
 export function proxyOsName(platform: NodeJS.Platform = process.platform): string | undefined {
   return (
@@ -118,8 +123,6 @@ interface RelayConnectionOptions {
   proxyIdPath?: string;
   // proxy 显示名称，注册时发送给 relay
   name?: string;
-  // 公网 relay 的 /proxy 端点预共享 token, relay 侧 RELAY_PROXY_TOKEN 对应
-  token?: string;
   // 发布包版本会随注册消息上报；Relay 用它做可观测性，响应自己的精确版本供自动升级。
   version?: string;
   // 测试/特殊部署覆盖；生产默认值见 DEFAULT_HEARTBEAT_*。
@@ -164,7 +167,11 @@ export class RelayConnection extends EventEmitter {
       ),
   });
   private name?: string;
-  private token?: string;
+  private readonly profileDir: string;
+  private identity?: DeviceIdentity;
+  private identityError?: InvalidIdentity;
+  private ticketRequest?: AbortController;
+  private blockedByAuth = false;
   private version: string;
   private heartbeatIntervalMs: number;
   private heartbeatTimeoutMs: number;
@@ -177,12 +184,19 @@ export class RelayConnection extends EventEmitter {
 
   constructor(relayUrl: string, options?: RelayConnectionOptions) {
     super();
-    this.relayUrl = relayUrl;
+    this.relayUrl = relayTarget(relayUrl).ws;
     this.now = options?.now ?? Date.now;
     this.recovery = new RelayRecovery(this.now, options?.networkInterfaces);
-    this.proxyId = this.loadOrCreateProxyId(options?.proxyIdPath ?? DEFAULT_PROXY_ID_PATH);
+    const idPath = options?.proxyIdPath ?? PROXY_ID_PATH;
+    this.profileDir = dirname(idPath);
+    try {
+      this.identity = loadIdentity(this.profileDir, this.relayUrl);
+    } catch (error) {
+      if (!(error instanceof InvalidIdentity)) throw error;
+      this.identityError = error;
+    }
+    this.proxyId = this.identity?.proxyId ?? this.loadOrCreateProxyId(idPath);
     this.name = options?.name;
-    this.token = options?.token;
     this.version = options?.version ?? PROXY_VERSION;
     this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.heartbeatTimeoutMs = options?.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
@@ -211,19 +225,116 @@ export class RelayConnection extends EventEmitter {
 
   // 连接到 relay server
   connect(): void {
-    // Only a compatible bootstrap response can release BLOCKED_REMOTE.
+    // Auth blocks require a local reload. Protocol blocks require a compatible bootstrap.
     if (!this.fsm.is(RelayConnectionState.DISCONNECTED)) return;
     if (!this.fsm.tryTransitionTo(RelayConnectionState.CONNECTING)) return;
     this.doConnect();
   }
 
-  // 实际建立 WebSocket 连接的内部方法
+  get authBlocked(): boolean {
+    return this.blockedByAuth;
+  }
+
+  get usingDevice(): boolean {
+    return !!this.identity;
+  }
+
+  async bootstrapTicket(signal?: AbortSignal): Promise<string | undefined> {
+    const identity = this.identity;
+    try {
+      if (this.identityError) throw this.identityError;
+      return identity && (await requestProxyTicket(identity, signal));
+    } catch (error) {
+      // The stable probe may be the only remaining connection when the Relay
+      // protocol is older. A retired request must not block a new login.
+      if (!signal?.aborted && this.identity === identity && authBlocked(error))
+        this.blockAuth(String(error));
+      throw error;
+    }
+  }
+
+  reloadAuth(input: { relayKey: string; proxyId: string }): boolean {
+    if (
+      input.relayKey !== relayTarget(this.relayUrl).relayKey ||
+      input.proxyId !== this.proxyId ||
+      this.fsm.is(RelayConnectionState.CLOSED)
+    )
+      return false;
+    const identity = loadIdentity(this.profileDir, this.relayUrl);
+    if (!identity || identity.proxyId !== this.proxyId) return false;
+    this.identity = identity;
+    this.identityError = undefined;
+    this.blockedByAuth = false;
+    this.stopTimers();
+    const socket = this.ws;
+    this.ws = null;
+    socket?.terminate();
+    this.reconnectAttempt = 0;
+    if (this.fsm.is(RelayConnectionState.SYNCED) || this.fsm.is(RelayConnectionState.REGISTERING)) {
+      this.fsm.tryTransitionTo(RelayConnectionState.WAITING_RECONNECT);
+      this.emitDisconnectedOnce();
+    }
+    if (
+      !this.fsm.is(RelayConnectionState.CONNECTING) &&
+      !this.fsm.tryTransitionTo(RelayConnectionState.CONNECTING)
+    )
+      return false;
+    this.doConnect();
+    return true;
+  }
+
+  private blockAuth(reason: string): void {
+    if (this.blockedByAuth || this.fsm.is(RelayConnectionState.CLOSED)) return;
+    this.stopTimers();
+    const socket = this.ws;
+    this.ws = null;
+    this.blockedByAuth = true;
+    if (!this.fsm.is(RelayConnectionState.BLOCKED_REMOTE)) {
+      this.fsm.tryTransitionTo(RelayConnectionState.BLOCKED_REMOTE);
+    }
+    // Never replay traffic from a revoked credential after a later approval.
+    for (const raw of this.queue.drain()) this.emit("envelope_dropped", raw);
+    socket?.terminate();
+    serviceLogger.warn(
+      { reason, proxyId: this.proxyId },
+      "Relay device authorization unavailable or revoked. Run dev-anywhere login to pair again. Local sessions remain active.",
+    );
+    this.emit("auth_blocked");
+    this.emitDisconnectedOnce();
+  }
+
   private doConnect(): void {
     this.recovery.onDial((woke) => this.observeConnection(woke));
+    if (this.identityError) return this.blockAuth(this.identityError.message);
+    if (!this.identity) return this.openSocket();
+    const request = new AbortController();
+    this.ticketRequest = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(this.readyTimeoutMs)]);
+    void requestProxyTicket(this.identity, signal).then(
+      (ticket) => {
+        if (this.ticketRequest !== request) return;
+        this.ticketRequest = undefined;
+        this.openSocket(ticket);
+      },
+      (error: unknown) => {
+        if (this.ticketRequest !== request) return;
+        this.ticketRequest = undefined;
+        if (authBlocked(error)) return this.blockAuth(String(error));
+        serviceLogger.warn({ error: String(error) }, "Could not acquire Proxy ticket");
+        this.waitForReconnect(error);
+      },
+    );
+  }
+
+  private openSocket(ticket?: string): void {
     try {
-      const base = this.relayUrl.replace(/\/$/, "") + "/proxy";
-      const url = this.token ? `${base}?token=${encodeURIComponent(this.token)}` : base;
-      this.ws = new WebSocket(url, RELAY_CONNECTION_WEBSOCKET_OPTIONS);
+      const base = this.relayUrl + "/proxy";
+      this.ws = new WebSocket(
+        base,
+        ticket
+          ? { ...RELAY_CONNECTION_WEBSOCKET_OPTIONS, headers: { "x-proxy-ticket": ticket } }
+          : RELAY_CONNECTION_WEBSOCKET_OPTIONS,
+      );
       const socket = this.ws;
       let socketError: Error | undefined;
       this.startReadyTimeout(socket);
@@ -234,7 +345,7 @@ export class RelayConnection extends EventEmitter {
         // open 属异步回调，若同步 close() 已先切 CLOSED，REGISTERING 会被拒，需跳过后续 register
         if (!this.fsm.tryTransitionTo(RelayConnectionState.REGISTERING)) return;
         serviceLogger.info(
-          { proxyId: this.proxyId, url: base, tokenSet: !!this.token },
+          { proxyId: this.proxyId, url: base, deviceAuth: !!ticket },
           "Connected to relay server",
         );
         const osName = proxyOsName();
@@ -242,7 +353,7 @@ export class RelayConnection extends EventEmitter {
           serializeControl({
             type: "proxy_register",
             ...(this.subagentsEnabled ? { subagentVersions: [...SUBAGENT_VERSIONS] } : {}),
-            ...(this.token && this.relayUrl.startsWith("wss://")
+            ...(ticket && this.relayUrl.startsWith("wss://")
               ? { remoteDesktopVersions: [...REMOTE_DESKTOP_VERSIONS] }
               : {}),
             protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
@@ -351,6 +462,17 @@ export class RelayConnection extends EventEmitter {
         this.emit("message", msg);
       });
 
+      socket.on("unexpected-response", (_request, response) => {
+        response.resume();
+        if (this.ws !== socket) return;
+        if (!ticket && (response.statusCode === 401 || response.statusCode === 403)) {
+          this.blockAuth("proxy_ticket_required");
+        } else {
+          // A ticket can expire during a network stall or Relay restart.
+          this.retireSocket(socket);
+        }
+      });
+
       socket.on("close", (code: number, reason: Buffer) => {
         if (this.ws !== socket) {
           serviceLogger.debug({ code }, "Close from inactive Relay socket ignored");
@@ -360,7 +482,9 @@ export class RelayConnection extends EventEmitter {
         this.stopHeartbeat();
         this.ws = null;
         const closeMeta = { code, reason: reason.toString() || undefined };
-        if (code === RelayCloseCode.PROXY_PROTOCOL_REJECTED) {
+        if (code === RelayCloseCode.PROXY_AUTH_REVOKED) {
+          this.blockAuth("device_revoked");
+        } else if (code === RelayCloseCode.PROXY_PROTOCOL_REJECTED) {
           const direction = isProxyProtocolRejectDirection(closeMeta.reason)
             ? closeMeta.reason
             : ProxyProtocolAdmissionDirection.PROTOCOL_MISMATCH;
@@ -538,6 +662,7 @@ export class RelayConnection extends EventEmitter {
 
   /** Apply a result from the stable HTTP bootstrap channel. */
   applyProtocolAdmission(direction: ProxyProtocolAdmissionDirectionType): void {
+    if (this.blockedByAuth) return;
     if (direction === ProxyProtocolAdmissionDirection.COMPATIBLE) {
       if (!this.fsm.is(RelayConnectionState.BLOCKED_REMOTE)) return;
       this.protocolAdmissionDirection = direction;
@@ -653,6 +778,8 @@ export class RelayConnection extends EventEmitter {
   }
 
   private stopTimers(): void {
+    this.ticketRequest?.abort();
+    this.ticketRequest = undefined;
     this.recovery.stop();
     clearTimeout(this.reconnectTimer?.timer);
     this.reconnectTimer = undefined;
@@ -696,6 +823,8 @@ export class RelayConnection extends EventEmitter {
       this.ws?.readyState === WebSocket.OPEN
     ) {
       this.ws.send(raw);
+    } else if (this.blockedByAuth) {
+      this.emit("envelope_dropped", raw);
     } else if (this.fsm.current() === RelayConnectionState.CLOSED) {
       serviceLogger.warn("Message discarded: connection is closed");
     } else {
@@ -747,6 +876,7 @@ export class RelayConnection extends EventEmitter {
     proxyId: string;
     reconnectAttempt: number;
     queueDepth: number;
+    authBlocked: boolean;
     protocolAdmissionDirection: ProxyProtocolAdmissionDirectionType;
   } {
     return {
@@ -755,6 +885,7 @@ export class RelayConnection extends EventEmitter {
       proxyId: this.proxyId,
       reconnectAttempt: this.reconnectAttempt,
       queueDepth: this.queue.size(),
+      authBlocked: this.blockedByAuth,
       protocolAdmissionDirection: this.protocolAdmissionDirection,
     };
   }

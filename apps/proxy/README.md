@@ -17,17 +17,13 @@ Requires Node.js >= 22.22.2 and at least one supported local AI coding CLI insta
 ## Quick start
 
 ```bash
-# 1. Initialize workspace (creates ~/.dev-anywhere/config.json)
-dev-anywhere init
+# 1. Pair this machine. Use your own Relay URL.
+dev-anywhere login https://relay.example.com
 
-# 2. Edit ~/.dev-anywhere/config.json:
-#   set relays.cloud.proxyToken when your cloud relay requires auth
+# 2. Open the link in an enrolled browser. Compare both codes, then approve.
 
-# 3. Start background daemon
+# 3. Start the daemon using the relay shown by login.
 dev-anywhere serve start
-
-# Or switch relay target while restarting the daemon
-dev-anywhere serve restart --relay cloud
 
 # 4. Start or attach a terminal session from any directory
 dev-anywhere claude
@@ -38,9 +34,14 @@ dev-anywhere cursor
 # 5. Open the web SPA served by your relay, pick your computer, create or resume a session
 ```
 
+The Relay administrator provides a password for enrolling a new browser. Keep it off the development machine. If you already have a configured Relay, use `dev-anywhere login` or `dev-anywhere --profile work login --relay cloud --name "Office" --timeout 300 --no-open` to print the link without opening a browser. The approval request expires after five minutes.
+
+A running Proxy on the same profile, Relay and Proxy ID reloads its credentials after login. Revocation disconnects it from the Relay while keeping local terminals and agents alive. Run `login` again and approve a fresh pairing to reconnect.
+
 ## Commands
 
 ```
+dev-anywhere login [relay-url] [--relay name] [--name device-name] [--timeout seconds] [--no-open]
 dev-anywhere serve start      # start background daemon
 dev-anywhere serve stop       # stop daemon
 dev-anywhere serve restart    # restart daemon using the selected profile's relay
@@ -101,15 +102,7 @@ dev-anywhere tunnel
 
 The command starts an isolated local Relay, Web client, and Proxy profile, then prints a random `trycloudflare.com` URL. Keep it running while testing. Quick Tunnels are not intended for production.
 
-For regular use, deploy a Relay reachable from both your local machine and your mobile/web client:
-
-```bash
-# On any VPS with ports 80/443 reachable:
-npm install -g @dev-anywhere/relay
-PORT=3100 dev-anywhere-relay
-```
-
-The Relay package includes the Web client. For a turnkey VPS setup with TLS and nginx, see the `install-relay.sh` script in the [repo](https://github.com/lichenxicatapple-blip/dev-anywhere).
+For regular use, follow the [Relay setup guide](https://www.npmjs.com/package/@dev-anywhere/relay) to deploy the Relay and bundled Web client behind HTTPS. Set a browser enrollment password and persist the Relay data directory. Anyone with a Quick Tunnel link containing a browser enrollment password can authorize devices. Share that link only with people you trust.
 
 ## Configuration
 
@@ -129,8 +122,7 @@ Config file: `~/.dev-anywhere/config.json` (`%USERPROFILE%\.dev-anywhere\config.
   },
   "relays": {
     "cloud": {
-      "url": "wss://dev-anywhere.example.com",
-      "proxyToken": ""
+      "url": "wss://dev-anywhere.example.com"
     },
     "local": {
       "url": "ws://localhost:3100"
@@ -139,10 +131,7 @@ Config file: `~/.dev-anywhere/config.json` (`%USERPROFILE%\.dev-anywhere\config.
 }
 ```
 
-The hosted relay rejects proxy connections without the `RELAY_PROXY_TOKEN`. Fill
-`relays.cloud.proxyToken` from the relay server's `.env` before switching to
-cloud. If the relay also sets `RELAY_CLIENT_TOKEN`, open the web app and paste
-that value in Settings -> Relay Token so the browser client can authenticate.
+Each profile stores a separate identity per Relay under `<profileDir>/identity/`. Keep these private key files on their own machine. Older configuration files can still contain `proxyToken`, which is ignored. Use `dev-anywhere login --relay cloud` to pair the selected profile. Supplying a new URL adds a Relay target without changing an existing profile's selection.
 
 `dev-anywhere serve start --relay cloud` and `dev-anywhere serve restart --relay cloud` use a named relay without editing the file each time.
 
@@ -150,20 +139,15 @@ On macOS, the installed Proxy uses `caffeinate -s` to keep the Mac awake on AC p
 
 `autoUpdate` defaults to `true` and runs after this machine connects to the Relay. Set `autoUpdate` to `false` and restart the service to keep the installed version.
 
-The first upgrade from an earlier release to 0.9.2 requires a one-time manual update. Stop the Proxy with the existing CLI before upgrading the Relay or installing the new release:
+When moving from a static-token installation to a protected Relay, upgrade the CLI manually on every machine. A pre-pairing Proxy cannot reach the automatic updater. After updating the Relay, run the following commands for the configured target.
 
 ```bash
-dev-anywhere serve stop
+npm install -g @dev-anywhere/proxy@latest
+dev-anywhere login --relay cloud
+dev-anywhere serve restart --relay cloud
 ```
 
-After upgrading the Relay:
-
-```bash
-npm install -g @dev-anywhere/proxy@0.9.2
-dev-anywhere serve start --relay cloud
-```
-
-This upgrade ends existing terminal sessions; restart them after updating. See the [upgrade guide](https://github.com/lichenxicatapple-blip/dev-anywhere/blob/main/README.en.md#upgrading) for the full steps.
+A daemon that predates device login needs this one-time restart. Save any work in running sessions before updating an older installation.
 
 If DEV Anywhere cannot detect an agent CLI automatically, set its persistent
 path under the top-level `agentCli` object:
@@ -182,7 +166,6 @@ path under the top-level `agentCli` object:
 Environment variables are reserved for temporary overrides:
 
 - `RELAY_URL` — relay WebSocket URL
-- `RELAY_PROXY_TOKEN` — auth token
 - `CLAUDE_BIN` — Claude Code CLI path; overrides `agentCli.claudeBin`
 - `CODEX_BIN` — Codex CLI path; overrides `agentCli.codexBin`
 - `KIMI_BIN` — Kimi Code CLI path; overrides `agentCli.kimiBin`

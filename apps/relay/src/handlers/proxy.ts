@@ -132,7 +132,7 @@ function broadcastPreviewEvent(
 }
 
 // 通知绑定到指定 proxy 的所有客户端 proxy 已离线
-function notifyClientsProxyOffline(
+export function notifyClientsProxyOffline(
   proxyId: string,
   registry: RelayRegistry,
   logger: Logger,
@@ -165,7 +165,7 @@ function notifyClientsProxyOnline(
 
 // proxy 上线或下线时，将最新的 proxy 列表推送给所有已连接的 client。
 // 复用 proxy_list_response 消息类型，client 端已有对应处理逻辑，无需额外适配。
-function broadcastProxyList(registry: RelayRegistry, chaos?: RelayChaos): void {
+export function broadcastProxyList(registry: RelayRegistry, chaos?: RelayChaos): void {
   const proxies = registry.listProxiesWithName().map((p) => ({
     ...p,
     sessions: registry.getSessionsForProxy(p.proxyId),
@@ -237,6 +237,7 @@ export function handleProxyConnection(
   agentDelegation?: AgentDelegation,
   desktop?: RemoteDesktopBridge,
   subagents?: SubagentBridge,
+  admitProxy?: (proxyId: string) => boolean,
 ): void {
   const proxyWs = ws as ProxySocket;
   proxyWs.isAlive = true;
@@ -268,6 +269,7 @@ export function handleProxyConnection(
   proxyWs.on("message", (data: Buffer, isBinary: boolean) => {
     // Once the version-only bootstrap starts, this socket can never enter the application
     // protocol. In particular, queued traffic flushed by the source build is discarded.
+    if (proxyWs.readyState !== WebSocket.OPEN) return;
     if (proxyWs.admissionPhase === "quarantined" || proxyWs.admissionPhase === "rejected") return;
     const isInitialFrame = !initialFrameReceived;
     initialFrameReceived = true;
@@ -362,6 +364,12 @@ export function handleProxyConnection(
         return;
       }
       const { proxyId, name, osName, proxyVersion } = result.message;
+      if (admitProxy && !admitProxy(proxyId)) {
+        proxyWs.admissionPhase = "rejected";
+        clearAdmissionTimeout();
+        proxyWs.close(RelayCloseCode.PROXY_AUTH_REVOKED, "auth_revoked");
+        return;
+      }
       proxyWs.admissionPhase = "ready";
       clearAdmissionTimeout();
       const status = registry.registerProxy(proxyId, proxyWs, proxyVersion, name, osName);
@@ -386,7 +394,7 @@ export function handleProxyConnection(
           protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
           status,
           ...(subagents && subagentCapable
-            ? { subagentVersion: 1 as const, crossProxySubagents: subagents.trusted }
+            ? { subagentVersion: 1 as const, crossProxySubagents: subagents.trusted(proxyWs) }
             : {}),
           relayVersion: RELAY_VERSION,
           connectionId,
@@ -771,12 +779,12 @@ export function handleProxyConnection(
     // 同 proxyId 重连场景：registerProxy 会 terminate 旧 ws、把 registry 指向新 ws，
     // 旧 ws 的 close 异步触发到达这里时，registry.getProxy(proxyId) 已是新 ws 实例。
     // 此时若仍执行 transitionProxy("online", "offline")，会把新连接的状态翻回离线并广播一次假离线。
-    // 仅当 registry 当前持有的 ws 仍是我们自己（或 entry 已被 proxy_disconnect 清掉）时才走离线流程。
+    // 只有当前连接需要做离线转换。被吊销的连接已同步清理，不能再次操作注册表。
     const current = registry.getProxy(proxyWs.proxyId);
-    if (current && current !== proxyWs) {
+    if (current !== proxyWs) {
       logger.info(
         { proxyId: proxyWs.proxyId, ...closeMeta },
-        "Old proxy ws closed after being superseded by reconnect, skipping offline transition",
+        "Inactive Proxy socket closed, skipping offline transition",
       );
       return;
     }

@@ -1,3 +1,4 @@
+import { relayTarget } from "./device-identity.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { atomicWriteFileSync } from "./atomic-write.js";
 import { dirname, isAbsolute } from "node:path";
@@ -18,8 +19,6 @@ export interface ProxyConfig {
   keepAwakeOnAc?: boolean;
   relayName: string;
   relayUrl?: string;
-  // /proxy 端点的预共享 token, 和 relay 侧 RELAY_PROXY_TOKEN 对应. 公网 relay 必须设置
-  relayToken?: string;
   hookPort?: number;
   claudeBin?: string;
   codexBin?: string;
@@ -31,7 +30,6 @@ export interface ProxyConfig {
   sources: {
     relayName: "cli" | "profile" | "env";
     relayUrl: "env" | "file" | "none";
-    relayToken: "env" | "file" | "none";
     hookPort: "env" | "default";
     claudeBin: "env" | "file" | "none";
     codexBin: "env" | "file" | "none";
@@ -48,6 +46,7 @@ const LogLevelSchema = z.enum(VALID_LOG_LEVELS);
 const RelayTargetSchema = z
   .object({
     url: z.string().optional(),
+    // Parse existing profiles without ever using this value as a credential.
     proxyToken: z.string().optional(),
   })
   .strict();
@@ -234,7 +233,6 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
     keepAwakeOnAc: fromFile.keepAwakeOnAc,
     relayName: resolved.relayName,
     relayUrl: env.relayUrl ?? resolved.relay.url,
-    relayToken: env.relayProxyToken ?? resolved.relay.proxyToken,
     hookPort: env.hookPort ?? defaultHookPortForProfile(PROFILE_NAME),
     claudeBin,
     codexBin,
@@ -277,7 +275,6 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
     sources: {
       relayName: resolved.relayNameSource,
       relayUrl: env.relayUrl ? "env" : resolved.relay.url ? "file" : "none",
-      relayToken: env.relayProxyToken ? "env" : resolved.relay.proxyToken ? "file" : "none",
       hookPort: env.hookPort !== undefined ? "env" : "default",
       claudeBin: env.claudeBin ? "env" : agentCli.claudeBin ? "file" : "none",
       codexBin: env.codexBin ? "env" : agentCli.codexBin ? "file" : "none",
@@ -296,7 +293,6 @@ export function loadConfig(options?: { relayName?: string }): ProxyConfig {
       relayNameSource: config.sources.relayName,
       relayUrl: config.relayUrl ?? "(unset)",
       relayUrlSource: config.sources.relayUrl,
-      relayTokenSource: config.sources.relayToken,
       hookPort: config.hookPort,
       hookPortSource: config.sources.hookPort,
       claudeBinSource: config.sources.claudeBin,
@@ -349,4 +345,39 @@ export function saveAgentCliPath(provider: ProviderId, path: string): void {
   mkdirSync(dirname(CONFIG_PATH), { recursive: true });
   // mode 0o600: config 文件含 relays[].proxyToken 等敏感字段, 不能让其他用户读到
   atomicWriteFileSync(CONFIG_PATH, `${JSON.stringify(fromFile, null, 2)}\n`, { mode: 0o600 });
+}
+
+// Only install a URL when there is no mapping for it. Never redirect an
+// existing profile or copy a token from another target during login.
+export function saveLoginTarget(relayUrl: string, requestedName?: string): string {
+  const file: ProxyConfigFile = existsSync(CONFIG_PATH)
+    ? readConfigFile()
+    : { defaultProfile: PROFILE_NAME, profiles: {}, relays: {} };
+  const profile = file.profiles[PROFILE_NAME];
+  const target = relayTarget(relayUrl);
+  const existing = Object.keys(file.relays).find((name) => {
+    const url = file.relays[name].url;
+    if (!url) return false;
+    try {
+      return relayTarget(url).ws === target.ws;
+    } catch {
+      return false;
+    }
+  });
+  const preferred = requestedName || profile?.relay || "cloud";
+  const name =
+    existing ??
+    (file.relays[preferred]?.url ? "paired-" + target.relayKey.slice(0, 12) : preferred);
+  if (existing && profile?.relay) return name;
+  if (!existing) {
+    if (file.relays[name]?.url) throw new Error("Relay name already in use");
+    file.relays = { ...file.relays, [name]: { ...file.relays[name], url: target.ws } };
+  }
+  if (!profile?.relay) file.profiles = { ...file.profiles, [PROFILE_NAME]: { relay: name } };
+  atomicWriteFileSync(
+    CONFIG_PATH,
+    JSON.stringify(ProxyConfigFileSchema.parse(file), null, 2) + "\n",
+    { ensureDir: true, mode: 0o600 },
+  );
+  return name;
 }

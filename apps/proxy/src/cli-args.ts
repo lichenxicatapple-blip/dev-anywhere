@@ -34,7 +34,7 @@ export function stripProxyProfileArgs(args: string[]): string[] {
   const result: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (isAgentCliInvocationName(arg)) {
+    if (result.length === 0 && isAgentCliInvocationName(arg)) {
       result.push(...args.slice(i));
       break;
     }

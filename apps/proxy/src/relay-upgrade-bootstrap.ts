@@ -33,12 +33,13 @@ export function relayUpgradeBootstrapUrl(relayUrl: string): URL {
 
 export async function fetchRelayUpgradeBootstrap(options: {
   relayUrl: string;
-  token?: string;
+  getTicket?: (signal?: AbortSignal) => Promise<string | undefined>;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<ProxyUpgradeBootstrapResponse | null> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const headers = options.token ? { authorization: `Bearer ${options.token}` } : undefined;
+  const ticket = options.getTicket ? await options.getTicket(options.signal) : undefined;
+  const headers = ticket ? { "x-proxy-ticket": ticket } : undefined;
   const response = await fetchImpl(relayUpgradeBootstrapUrl(options.relayUrl), {
     headers,
     redirect: "error",
@@ -75,7 +76,7 @@ interface RelayUpgradeBootstrapMonitor {
 
 export function createRelayUpgradeBootstrapMonitor(options: {
   relayUrl: string;
-  token?: string;
+  getTicket?: (signal?: AbortSignal) => Promise<string | undefined>;
   logger: Logger;
   onAdmission: (event: RelayUpgradeBootstrapAdmissionEvent) => void;
   fetchImpl?: typeof fetch;
@@ -146,7 +147,7 @@ export function createRelayUpgradeBootstrapMonitor(options: {
 
     void fetchRelayUpgradeBootstrap({
       relayUrl: options.relayUrl,
-      token: options.token,
+      getTicket: options.getTicket,
       signal: controller.signal,
       fetchImpl: options.fetchImpl,
     })

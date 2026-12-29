@@ -14,6 +14,7 @@ import {
 import { createLogger } from "@dev-anywhere/shared/logger";
 import { createRelayServer, type RelayServer } from "#src/server.js";
 import { getPort, waitForMessageType, waitForOpen } from "../helpers.js";
+import { browser } from "../identity-helpers.js";
 import { startVoiceUpstream, syncSocket } from "../voice-upstream.js";
 
 const logger = createLogger({ name: "test", silent: true });
@@ -24,6 +25,7 @@ describe("voice websocket endpoints", () => {
   let relay: RelayServer;
   let upstream: Awaited<ReturnType<typeof startVoiceUpstream>>;
   let ws: WebSocket;
+  let cookie: string;
   const received: (VoiceRealtimeServerMessage | Buffer)[] = [];
 
   async function listen(configured = true, voiceFetchImpl?: typeof fetch, dataDir?: string) {
@@ -40,12 +42,14 @@ describe("voice websocket endpoints", () => {
       voiceSocketFactory: upstream.factory,
     });
     await new Promise<void>((resolve) => relay.httpServer.listen(0, "127.0.0.1", resolve));
+    cookie = (await browser("http://127.0.0.1:" + getPort(relay), "test-client", undefined, true))
+      .cookie;
   }
 
-  function open(path: string, token = "test-client", requestOrigin = origin) {
-    const query = token ? "?token=" + token : "";
-    return new WebSocket("ws://127.0.0.1:" + getPort(relay) + path + query, {
+  function open(path: string, session = cookie, requestOrigin = origin) {
+    return new WebSocket("ws://127.0.0.1:" + getPort(relay) + path, {
       origin: requestOrigin,
+      headers: { host: "app.example.test", "x-forwarded-proto": "https", cookie: session },
     });
   }
 
@@ -83,13 +87,11 @@ describe("voice websocket endpoints", () => {
   });
 
   it.each(["/voice/realtime", "/voice/asr"])(
-    "requires token and Origin for %s and disables deflate",
+    "requires a session and Origin for %s and disables deflate",
     async (path) => {
       await expect(waitForOpen(open(path, ""))).rejects.toThrow(/401/);
       await expect(waitForOpen(open(path, "wrong"))).rejects.toThrow(/401/);
-      await expect(waitForOpen(open(path, "test-client", "https://wrong.example"))).rejects.toThrow(
-        /403/,
-      );
+      await expect(waitForOpen(open(path, cookie, "https://wrong.example"))).rejects.toThrow(/403/);
       await ready(path);
       expect(ws.extensions).toBe("");
       expect(received).toEqual([

@@ -6,7 +6,6 @@ describe("loadProxyRuntimeEnv", () => {
     const env = loadProxyRuntimeEnv({});
     expect(env).toEqual({
       relayUrl: undefined,
-      relayProxyToken: undefined,
       hookPort: undefined,
       autoUpdateRetryInitialMs: undefined,
       keepAwakeOnAc: undefined,

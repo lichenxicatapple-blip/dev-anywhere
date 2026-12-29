@@ -45,8 +45,8 @@ export class PreviewWorkerClient {
     void this.connect().catch((error: unknown) => this.connectionFailed(error));
   }
 
-  register(connectionId: string): void {
-    this.relay = { ...this.relay, connectionId };
+  register(connectionId: string, deviceAuth?: boolean): void {
+    this.relay = { ...this.relay, connectionId, deviceAuth };
     this.configure();
   }
 

@@ -4,15 +4,26 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { WebSocketServer } from "ws";
-import { DEVICE_PREVIEW_FRAME_MAX_BYTES } from "@dev-anywhere/shared";
+import { WebSocket, WebSocketServer } from "ws";
+import { DEVICE_PREVIEW_FRAME_MAX_BYTES, RelayCloseCode } from "@dev-anywhere/shared";
 import type { Logger } from "@dev-anywhere/shared/logger";
 import { RelayRegistry } from "./registry.js";
 import { healthRouter } from "./health.js";
 import { SubagentBridge } from "./subagent-bridge.js";
 import { AgentDelegation } from "./agent-delegation.js";
 import { loadDelegationKey } from "./delegation-key.js";
-import { handleProxyConnection } from "./handlers/proxy.js";
+import {
+  DeviceAdmission,
+  sameOrigin,
+  secure,
+  type AuthenticatedSocket,
+} from "./identity/admission.js";
+import { identityRouter } from "./identity/router.js";
+import {
+  broadcastProxyList,
+  notifyClientsProxyOffline,
+  handleProxyConnection,
+} from "./handlers/proxy.js";
 import { handleClientConnection } from "./handlers/client.js";
 import { setupHeartbeat } from "./heartbeat.js";
 import { createRelayChaos, type RelayChaosOptions } from "./chaos.js";
@@ -42,9 +53,9 @@ export interface RelayServerOptions {
   clientAdmissionTimeoutMs?: number;
   logger: Logger;
   dataDir?: string;
-  // proxy 注册预共享 token; 不传 / 空串则关闭鉴权 (开发默认)
+  // Deprecated: non-empty values require device auth but cannot authenticate a Proxy.
   proxyToken?: string;
-  // client 连接预共享 token; 不传 / 空串则关闭鉴权 (开发默认)
+  // Bootstrap password for first-time browser enrollment only.
   clientToken?: string;
   // ws upgrade 时校验的 Origin 列表 (匹配 request.headers.origin)。空数组 / undefined 不
   // 校验, 向后兼容现有部署 (本地 dev 跨端口 / Capacitor 等)。设置后只放白名单, 阻挡
@@ -97,9 +108,8 @@ function requestRemoteAddress(request: IncomingMessage): string | undefined {
 
 // 创建中转服务器，Express HTTP + ws WebSocket 双端点
 export function createRelayServer(options: RelayServerOptions): RelayServer {
-  const { heartbeatInterval = 30000, logger, dataDir, proxyToken, clientToken, chaos } = options;
-  const proxyTokenRequired = typeof proxyToken === "string" && proxyToken.length > 0;
-  const clientTokenRequired = typeof clientToken === "string" && clientToken.length > 0;
+  const { heartbeatInterval = 30000, logger, dataDir, clientToken, chaos } = options;
+  const auth = new DeviceAdmission(options);
   const allowedOriginsSet =
     options.allowedOrigins && options.allowedOrigins.length > 0
       ? new Set(options.allowedOrigins)
@@ -108,19 +118,14 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     if (!allowedOriginsSet) return true;
     return typeof origin === "string" && allowedOriginsSet.has(origin);
   };
-  if (!proxyTokenRequired) {
-    logger.warn(
-      "proxy auth token not set, /proxy endpoint is open — ok for dev, not for public relay",
-    );
-  }
-  if (!clientTokenRequired) {
-    logger.warn(
-      "client auth token not set, /client endpoint is open — ok for dev, not for public relay",
-    );
+  if (!auth.required) {
+    logger.warn("Device authentication is optional: use this mode only for local development");
+  } else if (!clientToken) {
+    logger.warn("Set RELAY_CLIENT_TOKEN to allow new browsers to enroll");
   }
 
   const registry = new RelayRegistry();
-  const subagents = new SubagentBridge(registry, proxyTokenRequired && clientTokenRequired);
+  const subagents = new SubagentBridge(registry, (ws: AuthenticatedSocket) => !!ws.authDeviceId);
   const agentDelegation = new AgentDelegation(registry, loadDelegationKey(dataDir));
   const ptySnapshotRoutes = new PtySnapshotRouteRegistry();
   const sessionHistoryRoutes = new SessionHistoryRouteRegistry();
@@ -145,13 +150,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     fetchImpl: options.voiceFetchImpl,
   });
   const relayChaos = chaos?.enabled ? createRelayChaos(chaos, logger) : undefined;
-  const desktop = new RemoteDesktopBridge(registry, clientToken);
+  const desktop = new RemoteDesktopBridge(registry);
   const devicePreviewBridge = new DevicePreviewBridge({
     registry,
     logger,
     chaos: relayChaos,
-    clientTokenRequired,
-    validateClientToken: (token) => token === clientToken,
   });
   if (chaos?.enabled) {
     logger.warn(
@@ -191,13 +194,79 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     );
   }
 
+  const detachClient = new WeakMap<WebSocket, () => void>();
+
+  function closeClients(deviceId: string, reason: string) {
+    for (const server of [clientWss, voiceRealtimeWss]) {
+      for (const ws of server.clients) {
+        if ((ws as AuthenticatedSocket).authDeviceId !== deviceId) continue;
+        detachClient.get(ws)?.();
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        ws.send(JSON.stringify({ type: "relay_client_kicked", reason }));
+        ws.close(RelayCloseCode.CLIENT_KICKED, reason);
+      }
+    }
+  }
+
+  function removeProxy(proxyId: string, preserveBindings: boolean) {
+    const ws = registry.getProxy(proxyId);
+    if (ws) {
+      notifyClientsProxyOffline(proxyId, registry, logger, relayChaos);
+      desktop.disconnected(proxyId, ws);
+      agentDelegation.disconnect(ws);
+      subagents.disconnect(ws);
+    }
+    if (ws && preserveBindings) registry.transitionProxy(proxyId, "online", "offline");
+    else registry.cleanupProxy(proxyId);
+    ptySnapshotRoutes.clearProxy(proxyId);
+    sessionHistoryRoutes.clearProxy(proxyId);
+    webPreviewRoutes.clearProxy(proxyId);
+    devicePreviewBridge.revokeProxy(proxyId);
+    remoteFileBridge.revokeProxy(proxyId);
+    remoteFileBridge.disconnectProxy(proxyId);
+    broadcastProxyList(registry, relayChaos);
+  }
+
+  app.use(healthRouter(registry, auth));
   app.use(
-    healthRouter(registry, {
-      proxyTokenRequired,
-      clientTokenRequired,
-      validateClientToken: (token) => token === clientToken,
-      validateProxyToken: (token) => token === proxyToken,
-      getClientToken: () => clientToken ?? null,
+    "/api",
+    identityRouter(auth, {
+      logger,
+      clientToken,
+      presence(device) {
+        if (device.proxyId) {
+          const proxy = registry.getProxy(device.proxyId) as AuthenticatedSocket | undefined;
+          if (proxy?.authDeviceId !== device.deviceId || !registry.isProxyOnline(device.proxyId))
+            return { online: false };
+          return { online: true, version: registry.getProxyVersion(device.proxyId) };
+        }
+        const active = (ws: AuthenticatedSocket) =>
+          ws.authDeviceId === device.deviceId && ws.readyState === WebSocket.OPEN;
+        return { online: [...clientWss.clients, ...voiceRealtimeWss.clients].some(active) };
+      },
+      onApproved(proxyId) {
+        // An open development Proxy can be paired while its PTYs keep running.
+        const ws = registry.getProxy(proxyId) as AuthenticatedSocket | undefined;
+        if (ws && !ws.authDeviceId) {
+          ws.close(RelayCloseCode.PROXY_AUTH_REVOKED, "auth_revoked");
+          removeProxy(proxyId, true);
+        }
+      },
+      onRevoked(device, reason) {
+        if (!device.proxyId) {
+          closeClients(device.deviceId, reason);
+          return;
+        }
+        // Include upgrades which raced revocation but have not registered yet.
+        for (const server of [proxyWss, devicePreviewStreamWss]) {
+          for (const ws of server.clients) {
+            if ((ws as AuthenticatedSocket).authDeviceId === device.deviceId) {
+              ws.close(RelayCloseCode.PROXY_AUTH_REVOKED, "auth_revoked");
+            }
+          }
+        }
+        removeProxy(device.proxyId, false);
+      },
     }),
   );
   app.get("/api/remote-files/:token", (req, res) => remoteFileBridge.handleHttpRequest(req, res));
@@ -206,9 +275,21 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   app.put("/api/remote-uploads/:token", handleUpload);
   app.post("/api/remote-uploads/:token/finish", handleUpload);
   app.delete("/api/remote-uploads/:token", handleUpload);
-  app.get("/api/remote-desktop-streams/:token", (req, res) => desktop.handleHttpRequest(req, res));
+  app.get("/api/remote-desktop-streams/:token", (req, res) => {
+    const client = auth.client(req);
+    if (!client) {
+      res.set("Cache-Control", "no-store").sendStatus(401);
+      return;
+    }
+    desktop.handleHttpRequest(req, res, client.deviceId);
+  });
   app.get("/api/device-preview-streams/:token", (req, res) => {
-    devicePreviewBridge.handleHttpRequest(req, res);
+    const client = auth.client(req);
+    if (auth.required && !client) {
+      res.set("Cache-Control", "no-store").status(401).json({ error: "device_session_required" });
+      return;
+    }
+    devicePreviewBridge.handleHttpRequest(req, res, client?.deviceId);
   });
   const webAssetDir =
     options.webAssetDir === false ? undefined : (options.webAssetDir ?? PACKAGED_WEB_DIR);
@@ -257,7 +338,10 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     const { pathname } = url;
     const origin = request.headers.origin;
 
-    if (!checkOrigin(origin)) {
+    // Browser origins are allowlisted in addition to mandatory same-origin
+    // cookie checks. Native Proxy sockets use their one-use credentials.
+    const proxyPath = pathname === "/proxy" || pathname.startsWith("/proxy-");
+    if ((!proxyPath || origin !== undefined) && !checkOrigin(origin)) {
       logger.warn(
         { ip: request.socket.remoteAddress, origin: origin ?? "(missing)", pathname },
         "rejected upgrade: origin not in allowedOrigins",
@@ -305,41 +389,42 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     }
 
     if (pathname === "/proxy" || pathname === "/proxy-stream") {
-      if (proxyTokenRequired) {
-        const token = url.searchParams.get("token");
-        if (token !== proxyToken) {
-          logger.warn(
-            { ip: request.socket.remoteAddress, pathname },
-            "rejected Proxy-side upgrade: invalid token",
-          );
-          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-          socket.destroy();
-          return;
-        }
+      const ticket = firstHeaderValue(request.headers["x-proxy-ticket"]);
+      const grant = ticket ? auth.takeTicket(ticket, pathname === "/proxy-stream") : undefined;
+      if (!grant && (auth.required || ticket !== undefined)) {
+        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        return;
       }
       const targetWss = pathname === "/proxy" ? proxyWss : devicePreviewStreamWss;
       targetWss.handleUpgrade(request, socket, head, (ws) => {
+        if (grant)
+          Object.assign(ws, {
+            authDeviceId: grant.deviceId,
+            authEpoch: grant.authEpoch,
+            authProxyId: grant.proxyId,
+            authStreamConnectionId: grant.streamConnectionId,
+          });
         targetWss.emit("connection", ws, request);
       });
       return;
     }
 
     if (pathname === "/client" || pathname === "/voice/realtime" || pathname === "/voice/asr") {
-      if (clientTokenRequired) {
-        const token = url.searchParams.get("token");
-        if (token !== clientToken) {
-          logger.warn(
-            { ip: request.socket.remoteAddress, pathname },
-            "rejected client-side upgrade: invalid token",
-          );
-          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-          socket.destroy();
-          return;
-        }
+      const client = auth.client(request);
+      if (auth.required && !client) {
+        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        return;
       }
-      // Existing Nginx installations may only forward the /voice/asr upgrade.
+      if (client && !sameOrigin(request)) {
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+      }
       const targetWss = pathname === "/client" ? clientWss : voiceRealtimeWss;
       targetWss.handleUpgrade(request, socket, head, (ws) => {
+        if (client) {
+          auth.store.touch(client.deviceId);
+          Object.assign(ws, { authDeviceId: client.deviceId, authEpoch: client.authEpoch });
+        }
         targetWss.emit("connection", ws, request);
       });
       return;
@@ -363,42 +448,47 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       agentDelegation,
       desktop,
       subagents,
+      (proxyId) => auth.admitProxy(ws, proxyId),
     );
   });
 
   devicePreviewStreamWss.on("connection", (ws) => {
-    devicePreviewBridge.handleStreamTransportConnection(ws);
+    devicePreviewBridge.handleStreamTransportConnection(ws, (id, connectionId) =>
+      auth.admitProxy(ws, id, connectionId),
+    );
   });
 
   clientWss.on("connection", (ws, request) => {
-    handleClientConnection(
+    detachClient.set(
       ws,
-      registry,
-      logger,
-      ptySnapshotRoutes,
-      sessionHistoryRoutes,
-      webPreviewRoutes,
-      devicePreviewBridge,
-      relayChaos,
-      voiceConfigStore,
-      voiceProvider,
-      remoteFileBridge,
-      {
-        userAgent: firstHeaderValue(request.headers["user-agent"]),
-        remoteAddress: requestRemoteAddress(request),
-      },
-      options.clientAdmissionTimeoutMs,
-      desktop,
-      proxyTokenRequired &&
-        clientTokenRequired &&
-        !!request.headers.origin?.startsWith("https://") &&
-        (allowedOriginsSet?.has(request.headers.origin) ??
-          request.headers.origin === "https://" + request.headers.host),
+      handleClientConnection(
+        ws,
+        registry,
+        logger,
+        ptySnapshotRoutes,
+        sessionHistoryRoutes,
+        webPreviewRoutes,
+        devicePreviewBridge,
+        relayChaos,
+        voiceConfigStore,
+        voiceProvider,
+        remoteFileBridge,
+        {
+          userAgent: firstHeaderValue(request.headers["user-agent"]),
+          remoteAddress: requestRemoteAddress(request),
+        },
+        options.clientAdmissionTimeoutMs,
+        desktop,
+        auth.required && secure(request),
+      ),
     );
   });
 
   voiceRealtimeWss.on("connection", (ws) => {
-    handleVoiceRealtimeConnection(ws, voiceConfigStore, logger, voiceProvider, dataDir);
+    detachClient.set(
+      ws,
+      handleVoiceRealtimeConnection(ws, voiceConfigStore, logger, voiceProvider, dataDir),
+    );
   });
 
   const proxyHeartbeat = setupHeartbeat(proxyWss, heartbeatInterval, {
@@ -505,6 +595,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
         else resolve();
       });
     });
+    auth.close();
   }
 
   return { httpServer, registry, close };

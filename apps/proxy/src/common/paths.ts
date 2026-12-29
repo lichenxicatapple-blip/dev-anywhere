@@ -71,7 +71,9 @@ function readProxyProfileNameFromArgv(argv: readonly string[]): string | undefin
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (isAgentCliInvocationName(arg)) return undefined;
+    // Only a provider command owns its trailing --profile. A login device
+    // name or relay alias can itself be "codex", "agent", etc.
+    if (i === 0 && isAgentCliInvocationName(arg)) return undefined;
     if (arg === "--profile") {
       const next = args[i + 1];
       return next && !next.startsWith("-") ? next : undefined;
@@ -283,8 +285,7 @@ const DEFAULT_CONFIG = `{
   },
   "relays": {
     "cloud": {
-      "url": "wss://dev-anywhere.example.com",
-      "proxyToken": ""
+      "url": "wss://dev-anywhere.example.com"
     },
     "local": {
       "url": "ws://localhost:3100"

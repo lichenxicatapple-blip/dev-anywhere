@@ -55,6 +55,25 @@ describe("proxy config relay selection", () => {
     rmSync(homeDir, { recursive: true, force: true });
   });
 
+  it("creates a missing profile for direct login and never redirects it on later logins", async () => {
+    process.argv = ["node", "dev-anywhere", "login", "--name", "codex", "--profile", "work"];
+    const { saveLoginTarget, loadConfig } = await importConfig();
+    expect(saveLoginTarget("https://relay.example.com:443/", "work-cloud")).toBe("work-cloud");
+    expect(loadConfig()).toMatchObject({
+      profileName: "work",
+      relayName: "work-cloud",
+      relayUrl: "wss://relay.example.com",
+    });
+    expect(saveLoginTarget("wss://relay.example.com")).toBe("work-cloud");
+    const secondary = saveLoginTarget("https://secondary.example.com", "work-cloud");
+    expect(secondary).not.toBe("work-cloud");
+    expect(loadConfig().relayName).toBe("work-cloud");
+    expect(loadConfig({ relayName: secondary }).relayUrl).toBe("wss://secondary.example.com");
+    expect(readFileSync(join(homeDir, ".dev-anywhere", "config.json"), "utf8")).not.toMatch(
+      /proxyToken|PrivateKey|authEpoch|identity/,
+    );
+  });
+
   it("uses defaultProfile and its bound relay when no CLI profile or relay override is provided", async () => {
     writeConfig(currentConfig);
 
@@ -66,7 +85,7 @@ describe("proxy config relay selection", () => {
     expect(config.keepAwakeOnAc).toBeUndefined();
     expect(config.relayName).toBe("cloud");
     expect(config.relayUrl).toBe("wss://cloud.example.com");
-    expect(config.relayToken).toBe("secret");
+    expect(config).not.toHaveProperty("relayToken");
     expect(config.sources.relayName).toBe("profile");
   });
 
@@ -99,7 +118,6 @@ describe("proxy config relay selection", () => {
     expect(config.profileName).toBe("local");
     expect(config.relayName).toBe("local");
     expect(config.relayUrl).toBe("ws://localhost:3100");
-    expect(config.relayToken).toBeUndefined();
     expect(config.sources.relayName).toBe("profile");
   });
 
@@ -140,6 +158,7 @@ describe("proxy config relay selection", () => {
     expect(config.profileName).toBe("local");
     expect(config.relayName).toBe("cloud");
     expect(config.relayUrl).toBe("wss://cloud.example.com");
+    expect(config).not.toHaveProperty("relayToken");
     expect(config.sources.relayName).toBe("cli");
   });
 
@@ -152,9 +171,7 @@ describe("proxy config relay selection", () => {
 
     expect(config.relayName).toBe("cloud");
     expect(config.relayUrl).toBe("ws://override.local:3100");
-    expect(config.relayToken).toBe("secret");
     expect(config.sources.relayUrl).toBe("env");
-    expect(config.sources.relayToken).toBe("file");
   });
 
   it("supports an isolated env-only profile when RELAY_URL is explicit", async () => {
@@ -169,10 +186,8 @@ describe("proxy config relay selection", () => {
     expect(config.profileName).toBe("quick-tunnel");
     expect(config.relayName).toBe("environment");
     expect(config.relayUrl).toBe("ws://127.0.0.1:43100");
-    expect(config.relayToken).toBe("quick-secret");
     expect(config.sources.relayName).toBe("env");
     expect(config.sources.relayUrl).toBe("env");
-    expect(config.sources.relayToken).toBe("env");
   });
 
   it("loads Agent CLI paths from top-level agentCli and lets env vars override them", async () => {

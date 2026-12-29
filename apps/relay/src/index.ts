@@ -18,8 +18,9 @@ Options:
 
 Environment:
   PORT                 HTTP/WebSocket listen port (default: 3100)
-  RELAY_PROXY_TOKEN    Optional token for /proxy connections
-  RELAY_CLIENT_TOKEN   Optional token for /client connections
+  RELAY_CLIENT_TOKEN   Bootstrap password for enrolling browser devices
+  RELAY_REQUIRE_DEVICE_AUTH  Set to 1 to require device authentication and persistent DATA_DIR
+  RELAY_PROXY_TOKEN    Deprecated. Its presence enables device auth but it cannot authenticate
   DATA_DIR             Relay persistence directory; empty disables persistence
   LOG_LEVEL            Log level (default: info)
   HEARTBEAT_INTERVAL   Proxy/client heartbeat interval in ms (default: 30000)

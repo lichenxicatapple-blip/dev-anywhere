@@ -5,13 +5,13 @@ import { getPort } from "../helpers.js";
 
 const logger = createLogger({ name: "test", silent: true });
 
-// /api/status, /api/proxies, /api/clients 暴露拓扑/绑定信息。proxyToken 配置后必须 Bearer 校验，
-// 否则任何外部请求都能枚举 relay 上挂着哪些 proxy 与 client，是公网部署的真实风险面。
+import { browser } from "../identity-helpers.js";
+
 describe("/api/status, /api/proxies, /api/clients auth", () => {
   let relay: RelayServer;
   let port: number;
 
-  async function start(opts: { proxyToken?: string }): Promise<void> {
+  async function start(opts: { clientToken?: string }): Promise<void> {
     relay = createRelayServer({
       port: 0,
       heartbeatInterval: 60000,
@@ -34,7 +34,7 @@ describe("/api/status, /api/proxies, /api/clients auth", () => {
     await relay.close();
   });
 
-  describe("dev mode (proxyToken not configured)", () => {
+  describe("dev mode (no authentication)", () => {
     beforeEach(() => start({}));
 
     it("公开放行 status/proxies/clients", async () => {
@@ -45,28 +45,30 @@ describe("/api/status, /api/proxies, /api/clients auth", () => {
     });
   });
 
-  describe("public-relay mode (proxyToken configured)", () => {
-    beforeEach(() => start({ proxyToken: "proxy-secret" }));
+  describe("public-relay mode (device authentication)", () => {
+    beforeEach(() => start({ clientToken: "client-secret" }));
 
     it("无 token 时拒绝 status/proxies/clients", async () => {
       for (const path of ["/api/status", "/api/proxies", "/api/clients"]) {
         const res = await get(path);
         expect(res.status, path).toBe(401);
         const body = (await res.json()) as { error?: string };
-        expect(body.error, path).toBe("invalid_proxy_token");
+        expect(body.error, path).toBe("device_session_required");
       }
     });
 
-    it("错误 token 时拒绝 status/proxies/clients", async () => {
+    it("旧 Bearer 被拒绝 status/proxies/clients", async () => {
       for (const path of ["/api/status", "/api/proxies", "/api/clients"]) {
-        const res = await get(path, "wrong");
+        const res = await get(path, "client-secret");
         expect(res.status, path).toBe(401);
       }
     });
 
-    it("正确 token 时允许 status/proxies/clients", async () => {
+    it("有效浏览器设备 Cookie 允许 status/proxies/clients", async () => {
+      const origin = "http://127.0.0.1:" + port;
+      const { cookie } = await browser(origin, "client-secret");
       for (const path of ["/api/status", "/api/proxies", "/api/clients"]) {
-        const res = await get(path, "proxy-secret");
+        const res = await fetch(origin + path, { headers: { cookie } });
         expect(res.status, path).toBe(200);
       }
     });

@@ -1,4 +1,6 @@
 import WebSocket from "ws";
+import { authBlocked } from "../../common/device-auth.js";
+import { RelayCloseCode } from "@dev-anywhere/shared";
 import {
   DevicePreviewStreamServerMessageSchema,
   encodeDevicePreviewFrame,
@@ -25,9 +27,12 @@ interface DevicePreviewStreamConnectionOptions {
   relayUrl: string;
   supportsDirectPreview?: boolean;
   proxyId: string;
-  token?: string;
+  getTicket?: (signal: AbortSignal, connectionId: string) => Promise<string>;
   onFlow: (streamId: string, paused: boolean, resyncRequired: boolean) => void;
-  createWebSocket?: (url: string, options: typeof STREAM_WEBSOCKET_OPTIONS) => WebSocket;
+  createWebSocket?: (
+    url: string,
+    options: typeof STREAM_WEBSOCKET_OPTIONS & { headers?: Record<string, string> },
+  ) => WebSocket;
   random?: () => number;
 }
 
@@ -41,7 +46,8 @@ export class DevicePreviewStreamConnection {
   private readonly relayUrl: string;
   private readonly supportsDirectPreview: boolean;
   private readonly proxyId: string;
-  private readonly token?: string;
+  private readonly getTicket?: DevicePreviewStreamConnectionOptions["getTicket"];
+  private ticketRequest?: AbortController;
   private readonly onFlow: (streamId: string, paused: boolean, resyncRequired: boolean) => void;
   private readonly createWebSocket: NonNullable<
     DevicePreviewStreamConnectionOptions["createWebSocket"]
@@ -60,7 +66,7 @@ export class DevicePreviewStreamConnection {
     this.relayUrl = options.relayUrl;
     this.supportsDirectPreview = options.supportsDirectPreview === true;
     this.proxyId = options.proxyId;
-    this.token = options.token;
+    this.getTicket = options.getTicket;
     this.onFlow = options.onFlow;
     this.createWebSocket =
       options.createWebSocket ?? ((url, wsOptions) => new WebSocket(url, wsOptions));
@@ -77,6 +83,7 @@ export class DevicePreviewStreamConnection {
   }
 
   disconnectMain(): void {
+    this.cancelTicket();
     this.connectionId = null;
     this.registrationRejected = false;
     this.ready = false;
@@ -88,7 +95,7 @@ export class DevicePreviewStreamConnection {
   }
 
   sendFrame(streamId: string, frameSequence: number, jpeg: Buffer): Promise<void> {
-    if (this.closed || !this.connectionId) {
+    if (this.closed || !this.connectionId || this.registrationRejected) {
       return Promise.reject(streamError("设备画面连接不可用"));
     }
     if (this.pendingFrames.has(streamId)) {
@@ -113,7 +120,7 @@ export class DevicePreviewStreamConnection {
     packetSequence: number,
     packet: Pick<DevicePreviewH264Packet, "kind" | "keyframe" | "durationMs" | "data">,
   ): Promise<void> {
-    if (this.closed || !this.connectionId) {
+    if (this.closed || !this.connectionId || this.registrationRejected) {
       return Promise.reject(streamError("设备画面连接不可用"));
     }
     if (this.pendingFrames.has(streamId)) {
@@ -144,6 +151,7 @@ export class DevicePreviewStreamConnection {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.cancelTicket();
     this.connectionId = null;
     this.ready = false;
     this.clearReconnectTimer();
@@ -153,7 +161,13 @@ export class DevicePreviewStreamConnection {
     this.rejectPending(streamError("设备画面连接已关闭"));
   }
 
+  private cancelTicket(): void {
+    this.ticketRequest?.abort();
+    this.ticketRequest = undefined;
+  }
+
   private replaceSocket(): void {
+    this.cancelTicket();
     const old = this.ws;
     this.ws = null;
     this.ready = false;
@@ -164,11 +178,40 @@ export class DevicePreviewStreamConnection {
   private connect(): void {
     const connectionId = this.connectionId;
     if (this.closed || !connectionId || this.registrationRejected || this.ws) return;
-    const base = `${this.relayUrl.replace(/\/$/u, "")}/proxy-stream`;
-    const url = this.token ? `${base}?token=${encodeURIComponent(this.token)}` : base;
+    if (!this.getTicket) return this.openSocket(connectionId);
+    const request = new AbortController();
+    this.ticketRequest = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10_000)]);
+    void this.getTicket(signal, connectionId).then(
+      (ticket) => {
+        if (this.ticketRequest !== request) return;
+        this.ticketRequest = undefined;
+        this.openSocket(connectionId, ticket);
+      },
+      (error: unknown) => {
+        if (this.ticketRequest !== request) return;
+        this.ticketRequest = undefined;
+        if (authBlocked(error)) {
+          this.registrationRejected = true;
+          this.rejectPending(streamError("设备身份已失效，请重新登录"));
+          return;
+        }
+        serviceLogger.warn({ error: String(error) }, "Could not acquire preview ticket");
+        this.scheduleReconnect();
+      },
+    );
+  }
+
+  private openSocket(connectionId: string, ticket?: string): void {
+    const url = `${this.relayUrl.replace(/\/$/u, "")}/proxy-stream`;
     let ws: WebSocket;
     try {
-      ws = this.createWebSocket(url, STREAM_WEBSOCKET_OPTIONS);
+      ws = this.createWebSocket(
+        url,
+        ticket
+          ? { ...STREAM_WEBSOCKET_OPTIONS, headers: { "x-proxy-ticket": ticket } }
+          : STREAM_WEBSOCKET_OPTIONS,
+      );
     } catch (error) {
       serviceLogger.warn({ error: String(error) }, "Could not create device preview stream socket");
       this.scheduleReconnect();
@@ -229,8 +272,12 @@ export class DevicePreviewStreamConnection {
     ws.once("error", (error) => {
       serviceLogger.warn({ error: String(error) }, "Device preview stream socket error");
     });
-    ws.once("close", () => {
+    ws.once("close", (code) => {
       if (this.ws !== ws) return;
+      if (code === RelayCloseCode.PROXY_AUTH_REVOKED) {
+        this.registrationRejected = true;
+        this.rejectPending(streamError("设备身份已失效，请重新登录"));
+      }
       this.ws = null;
       this.ready = false;
       this.scheduleReconnect();
