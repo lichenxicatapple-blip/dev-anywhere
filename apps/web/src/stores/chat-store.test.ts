@@ -548,6 +548,98 @@ describe("chat-store per-session", () => {
     ]);
   });
 
+  it("preserves a new turn reply with identical text when a new live user prompt arrived during refresh, and allows post-tool completed snapshots", () => {
+    const now = Date.now();
+    useChatStore.setState({
+      bySessionId: {
+        s1: {
+          ...EMPTY_SLICE,
+          historyInitialized: true,
+          messages: [
+            {
+              id: "history-s1-b:1",
+              historyId: "history-s1-b:1",
+              role: "user",
+              text: "检查 A",
+              isPartial: false,
+              timestamp: now - 20_000,
+              toolCalls: [],
+            },
+            {
+              id: "history-s1-b:2",
+              historyId: "history-s1-b:2",
+              role: "assistant",
+              text: "OK",
+              isPartial: false,
+              timestamp: now - 19_000,
+              toolCalls: [],
+            },
+            {
+              id: "live-user-b",
+              role: "user",
+              text: "检查 B",
+              isPartial: false,
+              timestamp: now - 50,
+              toolCalls: [],
+            },
+            {
+              id: "s1-assistant-turn-b",
+              role: "assistant",
+              text: "OK",
+              isPartial: false,
+              timestamp: now - 20,
+              toolCalls: [],
+              revision: 1,
+            },
+          ],
+        },
+      },
+    });
+
+    useChatStore.getState().loadHistoryPage("s1", {
+      mode: "refresh",
+      preserveLiveSince: now - 100,
+      messages: [
+        { role: "user", text: "检查 A", timestamp: now - 20_000, cursor: "b:1" },
+        { role: "assistant", text: "OK", timestamp: now - 19_000, cursor: "b:2" },
+      ],
+    });
+    expect(useChatStore.getState().bySessionId.s1.messages.map((m) => m.text)).toEqual([
+      "检查 A",
+      "OK",
+      "检查 B",
+      "OK",
+    ]);
+
+    useChatStore.getState().loadHistoryPage("s1", {
+      mode: "replace",
+      messages: [
+        { role: "user", text: "检查 A", timestamp: now - 20_000, cursor: "b:1" },
+        { role: "assistant", text: "OK", timestamp: now - 19_000, cursor: "b:2" },
+        {
+          role: "activity",
+          toolId: "persisted-tool-1",
+          toolName: "Bash",
+          text: "运行命令: pwd",
+          status: "done",
+          cursor: "b:3",
+        },
+      ],
+    });
+    useChatStore.getState().upsertAssistantSnapshot("s1", {
+      turnId: "fresh-post-tool-turn",
+      revision: 1,
+      text: "OK",
+      status: "completed",
+    });
+    expect(useChatStore.getState().bySessionId.s1.messages.map((m) => m.text)).toEqual([
+      "检查 A",
+      "OK",
+      "运行命令: pwd",
+      "OK",
+    ]);
+  });
+
   it("restores historical tool calls as durable activity messages", () => {
     useChatStore.getState().loadHistoryPage("s1", {
       mode: "replace",

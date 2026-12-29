@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -190,12 +190,15 @@ describe("blind Browser / Proxy Relay", () => {
         1,
       ),
     );
+    const offlineSeen = restored.next("proxy_offline");
     const reconnected = once(proxy, "connected", { signal: AbortSignal.timeout(5000) });
     relay.registry.getProxy(identity.proxyId)!.terminate();
-    await vi.waitFor(() => expect(restored.secure.secure).toBe(false));
+    await offlineSeen;
     await reconnected;
-    await vi.waitFor(() => expect(restored.secure.secure).toBe(true));
-    expect(restored.scope.bindingId).not.toBe(before.bindingId);
+    await vi.waitFor(() => {
+      expect(restored.secure.secure).toBe(true);
+      expect(restored.scope.bindingId).not.toBe(before.bindingId);
+    });
     const ephemeral = [...first.sent, ...restored.sent].flatMap((f) => {
       if (typeof f !== "string") return [];
       const msg = JSON.parse(f);
@@ -645,4 +648,99 @@ describe("blind Browser / Proxy Relay", () => {
     },
     15000,
   );
+
+  it("replays queued turn_result across Proxy reconnect and restores open-dev unpaired Proxy online bindings for enrolled browsers", async () => {
+    const { connect, identity } = await start(false);
+    const alice = await connect("alice-reconnect");
+    await alice.select(identity.proxyId);
+
+    // 1. Proxy disconnects, queues turn_result while 0 bindings exist, then reconnects:
+    (proxy as unknown as { ws: WebSocket | null }).ws?.terminate();
+    await once(proxy, "disconnected", { signal: AbortSignal.timeout(5000) });
+    proxy.sendRaw(
+      serializeControl({
+        type: "turn_result",
+        sessionId: "s-offline-turn",
+        success: true,
+        isError: false,
+      }),
+    );
+    await once(proxy, "connected", { signal: AbortSignal.timeout(5000) });
+    await vi.waitFor(() => {
+      expect(
+        alice.received.some(
+          (m) => m.type === "turn_result" && m.sessionId === "s-offline-turn",
+        ),
+      ).toBe(true);
+    });
+
+    // 2. Open-dev enrolled browser reconnects while an unpaired local Proxy is offline, then Proxy comes online:
+    const relayUrl = `ws://127.0.0.1:${(relay.httpServer.address() as { port: number }).port}`;
+    const unpairedDir = join(root, "unpaired-profile");
+    mkdirSync(unpairedDir, { recursive: true });
+    const unpairedIdPath = join(unpairedDir, "proxy-id");
+    const unpaired = new RelayConnection(relayUrl, { proxyIdPath: unpairedIdPath });
+    const unpairedReady = once(unpaired, "connected", { signal: AbortSignal.timeout(5000) });
+    unpaired.connect();
+    await unpairedReady;
+    const unpairedId = unpaired.getProxyId();
+
+    const browser = await enrollBrowser(relayUrl, undefined);
+    const devTab1 = await connect("dev-unpaired-client", Promise.resolve(browser));
+    const selectedUnpaired = devTab1.next("proxy_select_response");
+    devTab1.send(serializeControl({ type: "proxy_select", proxyId: unpairedId }));
+    expect(await selectedUnpaired).toMatchObject({
+      type: "proxy_select_response",
+      success: true,
+      proxyId: unpairedId,
+      e2eeRequired: false,
+    });
+    const assignedClientId = String(devTab1.received[0]?.clientId ?? "dev-unpaired-client");
+    devTab1.socket.terminate();
+    (unpaired as unknown as { ws: WebSocket | null }).ws?.terminate();
+    await vi.waitFor(() => expect(relay.registry.isProxyOnline(unpairedId)).toBe(false));
+
+    const socket2 = new WebSocket(relayUrl + "/client", { headers: browser.headers });
+    const devTab2 = new TestBrowser(socket2, browser);
+    clients.push(devTab2);
+    await once(socket2, "open");
+    const reg2 = devTab2.next("client_register_response");
+    devTab2.send(
+      serializeControl({
+        type: "client_register",
+        protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+        clientId: assignedClientId,
+        browserName: "Test",
+        osName: "macOS",
+        deviceKind: "desktop",
+      }),
+    );
+    expect(await reg2).toMatchObject({
+      type: "client_register_response",
+      status: "proxy_offline",
+      proxyId: unpairedId,
+    });
+
+    unpaired.close();
+    const unpaired2 = new RelayConnection(relayUrl, { proxyIdPath: unpairedIdPath });
+    try {
+      const ready2 = once(unpaired2, "connected", { signal: AbortSignal.timeout(5000) });
+      unpaired2.connect();
+      await ready2;
+      await vi.waitFor(() => {
+        expect(
+          devTab2.received.some(
+            (m) =>
+              m.type === "proxy_online" &&
+              m.proxyId === unpairedId &&
+              typeof m.bindingId === "string" &&
+              m.e2eeRequired === false,
+          ),
+        ).toBe(true);
+      });
+      expect(() => devTab2.send(serializeControl({ type: "session_list_request" }))).not.toThrow();
+    } finally {
+      unpaired2.close();
+    }
+  });
 });

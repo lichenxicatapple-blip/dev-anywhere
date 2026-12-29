@@ -1119,4 +1119,36 @@ describe("chat-dispatcher permission flow", () => {
       timestamp: 1234,
     });
   });
+
+  it("flushes locally queued follow-up prompts when authoritative session_list or session_status reports idle after reconnect", () => {
+    const sendEnvelope = vi.fn();
+    const handle = createChatMessageHandler({ sendControl: vi.fn(), sendEnvelope });
+    useChatStore.getState().addUserMessage("s1", {
+      id: "queued-1",
+      role: "user",
+      text: "重连后继续执行",
+      isPartial: false,
+      timestamp: 100,
+      toolCalls: [],
+      deliveryStatus: "queued",
+    });
+
+    handle(
+      envelope({
+        type: "session_status",
+        sessionId: "s1",
+        payload: { sessionId: "s1", state: "idle", lastActive: 200 },
+      }),
+    );
+
+    expect(sendEnvelope).toHaveBeenCalledTimes(1);
+    expect(sendEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "user_input",
+        sessionId: "s1",
+        payload: { text: "重连后继续执行", messageId: "queued-1" },
+      }),
+    );
+    expect(useChatStore.getState().bySessionId.s1.messages[0].deliveryStatus).toBeUndefined();
+  });
 });

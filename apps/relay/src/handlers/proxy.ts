@@ -47,6 +47,7 @@ type BoundClientSocket = WebSocket & {
   clientId?: string;
   boundProxyId?: string;
   bindingId?: string;
+  authDeviceId?: string;
 };
 
 const PREVIEW_EVENT_TYPES = new Set([
@@ -160,7 +161,7 @@ function notifyClientsProxyOnline(
   for (const raw of clients) {
     const clientWs = raw as BoundClientSocket;
     // Even a hot replacement without an offline edge must rotate keys.
-    if (e2ee?.protectedClient(clientWs) && clientWs.clientId) {
+    if (e2ee && (e2ee.protectedClient(clientWs) || Boolean(clientWs.authDeviceId)) && clientWs.clientId) {
       const scope = registry.restoreClientBinding(clientWs.clientId, clientWs);
       if (!scope) continue;
       const security = e2ee.selection(clientWs, proxyId, scope.bindingId);

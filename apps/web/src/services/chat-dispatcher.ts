@@ -343,6 +343,18 @@ export function createChatMessageHandler(relay: ChatRelay | null): (msg: Inbound
       case "turn_result":
         handleTurnResult(msg, relay);
         break;
+      case "session_list":
+        if ("payload" in msg) {
+          for (const session of msg.payload.sessions) {
+            if (session.state === "idle") flushQueuedUserInputBatch(session.sessionId, relay);
+          }
+        }
+        break;
+      case "session_status":
+        if ("payload" in msg && msg.payload.state === "idle") {
+          flushQueuedUserInputBatch(msg.payload.sessionId, relay);
+        }
+        break;
       case "cursor_session_ui":
         if (msg.payload.kind === "todos") {
           useChatStore

@@ -310,6 +310,12 @@ function isTrailingTurnHistoryDuplicate(
   for (let i = 0; i < messageIndex; i += 1) {
     const prior = allMessages[i];
     if (!prior || isHistoryRecord(sessionId, prior)) continue;
+    if (prior.role === "user" && !isExactHistoryDuplicate(prior, history)) {
+      const tail = history.at(-1);
+      if (!(tail?.role === "user" && tail.text.trim() === prior.text.trim())) {
+        return false;
+      }
+    }
     if (
       prior.activity &&
       !prior.activity.receiptOnly &&
@@ -365,7 +371,7 @@ function hasPersistedCurrentTurnAssistant(
     const item = messages[i];
     if (!item || item.role === "user") return false;
     if (item.activity) {
-      if (!item.activity.receiptOnly && !isHistoryRecord(sessionId, item)) return false;
+      if (!item.activity.receiptOnly) return false;
       continue;
     }
     if (item.role === "assistant") {

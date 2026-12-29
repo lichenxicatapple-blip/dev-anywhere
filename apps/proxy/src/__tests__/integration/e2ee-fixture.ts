@@ -94,7 +94,7 @@ export class TestBrowser extends EventEmitter {
     );
     socket.on("close", () => this.secure.destroy());
   }
-  private async next(type: string) {
+  async next(type: string) {
     const signal = AbortSignal.timeout(5000);
     while (true) {
       const [data] = await once(this, "message", { signal });

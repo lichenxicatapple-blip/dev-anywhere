@@ -427,7 +427,7 @@ export class RelayClient {
       if (parsed.type === "proxy_offline" && parsed.proxyId === this.boundProxyId) {
         this.resetFileRoutes();
       }
-      if (parsed.type === "proxy_online" && parsed.bindingId && parsed.e2eeRequired) {
+      if (parsed.type === "proxy_online" && parsed.bindingId) {
         this.resetFileRoutes();
         this.boundProxyId = parsed.proxyId;
         this.previewScope = Object.freeze({ proxyId: parsed.proxyId, bindingId: parsed.bindingId });

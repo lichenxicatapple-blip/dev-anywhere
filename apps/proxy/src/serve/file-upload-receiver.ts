@@ -258,6 +258,14 @@ export class FileUploadReceiver {
     await session.discarding;
   }
 
+  discardBinding(bindingId: string): void {
+    for (const session of this.sessions.values()) {
+      if ("bindingId" in session.upload && session.upload.bindingId === bindingId) {
+        void this.discard(session.upload).catch(() => {});
+      }
+    }
+  }
+
   // Called only for a delivery proven not to have reached its recipient.
   // Derive the exact destination from the local scope. Never accept a path
   // from a control frame or recursively remove a directory.
