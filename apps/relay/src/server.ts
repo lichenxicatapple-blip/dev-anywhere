@@ -132,7 +132,11 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
 
   const registry = new RelayRegistry();
   const subagents = new SubagentBridge(registry, (ws: AuthenticatedSocket) => !!ws.authDeviceId);
-  const agentDelegation = new AgentDelegation(registry, loadDelegationKey(dataDir));
+  const agentDelegation = new AgentDelegation(registry, loadDelegationKey(dataDir), {
+    required: auth.required,
+    networkId: auth.store.networkId,
+    device: (id) => auth.store.device(id),
+  });
   const ptySnapshotRoutes = new PtySnapshotRouteRegistry();
   const sessionHistoryRoutes = new SessionHistoryRouteRegistry();
   const webPreviewRoutes = new WebPreviewRouteRegistry();

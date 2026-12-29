@@ -1,7 +1,6 @@
 import type { Request, Response } from "express";
 import { nanoid } from "nanoid";
 import { WebSocket, type RawData } from "ws";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   ControlErrorCode,
   canPreviewImageAsWebp,
@@ -86,6 +85,7 @@ interface PendingUrlMetadata extends RemoteFileAccess {
 }
 
 interface PendingHttpStream {
+  controller: AbortController;
   streamId: string;
   token: RemoteFileToken;
   res: Response;
@@ -122,6 +122,7 @@ interface RemoteFileUploadToken {
 type UploadAction = ControlMessage<"remote_file_upload_stream_request">["action"];
 
 interface PendingHttpUpload {
+  controller: AbortController;
   requestId: string;
   token: RemoteFileUploadToken;
   action: UploadAction;
@@ -216,12 +217,18 @@ export class RemoteFileBridge {
     { proxyId: string; socket: WebSocket; expiresAt: number; generation: number }
   >();
   private nextRelayFileSlot = 0;
+  private readonly paced = new Set<() => void>();
+  private nextGrant?: NodeJS.Timeout;
   private readonly bitsPerSecond = (() => {
     const value = Number(process.env.DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND);
     return Number.isSafeInteger(value) && value > 0 ? value : undefined;
   })();
 
   constructor(private readonly deps: RemoteFileBridgeDeps) {
+    deps.delegationFiles?.shareBudget({
+      available: () => this.hasCapacity(),
+      pace: (bytes, signal) => this.paceRelayFile(bytes, signal),
+    });
     deps.registry.onBindingCleared((bindingId) => this.revokeImages(bindingId));
   }
 
@@ -403,7 +410,7 @@ export class RemoteFileBridge {
         retire("handler", fileSocketErrorCode(error));
       }
     });
-    this.deps.delegationFiles?.connected(control, file);
+    this.deps.delegationFiles?.connected(control, file, connection.transport);
     this.deps.logger.info({ proxyId, generation }, "Relay file connection opened");
     for (const wake of [...channel.waiters]) wake();
   }
@@ -482,12 +489,65 @@ export class RemoteFileBridge {
     res.status(503).json({ error: "文件中转连接尚未恢复，请稍后重试" });
   }
 
-  private async paceRelayFile(bytes: number): Promise<void> {
-    if (this.bitsPerSecond === undefined) return;
-    const now = performance.now();
-    const start = Math.max(this.nextRelayFileSlot, now);
-    this.nextRelayFileSlot = start + (bytes * 8000) / this.bitsPerSecond;
-    if (start > now) await delay(start - now);
+  private hasCapacity() {
+    return (
+      this.pendingStreams.size +
+        this.pendingUploads.size +
+        (this.deps.delegationFiles?.active ?? 0) <
+      MAX_RELAY_TRANSFERS
+    );
+  }
+
+  // All three producers queue at most one chunk per stream. Reserve bandwidth
+  // only on a grant, so a cancelled writer cannot leave debt behind for others.
+  private paceRelayFile(bytes: number, signal: AbortSignal): Promise<void> | undefined {
+    const rate = this.bitsPerSecond;
+    if (!rate || signal.aborted) return;
+    const charge = () => {
+      this.nextRelayFileSlot = performance.now() + (bytes * 8000) / rate;
+    };
+    if (!this.paced.size && this.nextRelayFileSlot <= performance.now()) {
+      charge();
+      return;
+    }
+    return new Promise<void>((resolve) => {
+      const cancel = () => {
+        this.paced.delete(grant);
+        if (!this.paced.size) {
+          clearTimeout(this.nextGrant);
+          this.nextGrant = undefined;
+        }
+        resolve();
+      };
+      const grant = () => {
+        signal.removeEventListener("abort", cancel);
+        this.paced.delete(grant);
+        charge();
+        resolve();
+      };
+      signal.addEventListener("abort", cancel, { once: true });
+      this.paced.add(grant);
+      this.scheduleGrant();
+    });
+  }
+
+  private scheduleGrant() {
+    if (this.nextGrant || !this.paced.size) return;
+    const remaining = Math.ceil(this.nextRelayFileSlot - performance.now());
+    this.nextGrant = setTimeout(
+      () => {
+        this.nextGrant = undefined;
+        if (this.nextRelayFileSlot <= performance.now()) this.paced.values().next().value?.();
+        this.scheduleGrant();
+      },
+      Math.min(remaining, 0x7fffffff),
+    ).unref();
+  }
+
+  private uploadTimeout(requestId: string) {
+    return setTimeout(() => {
+      this.failUpload(requestId, 504, "等待开发机确认上传进度超时");
+    }, REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS).unref();
   }
 
   private acknowledgeUpload(connection: FileSocket, requestId: string, offset: number): void {
@@ -511,7 +571,12 @@ export class RemoteFileBridge {
     const { requestId, connection } = pending;
     for (let offset = 0; offset < data.length && !pending.finished; offset += UPLOAD_CHUNK_BYTES) {
       const chunk = data.subarray(offset, offset + UPLOAD_CHUNK_BYTES);
-      await this.paceRelayFile(chunk.length);
+      const wait = this.paceRelayFile(chunk.length, pending.controller.signal);
+      if (wait) {
+        clearTimeout(pending.timer);
+        await wait;
+        if (!pending.finished) pending.timer = this.uploadTimeout(requestId);
+      }
       if (pending.finished) return;
       const frame = encodeFileStreamFrame(requestId, pending.chunkSeq++, chunk);
       pending.sentOffset += chunk.length;
@@ -765,7 +830,7 @@ export class RemoteFileBridge {
       res.status(503).json({ error: "文件中转连接尚未恢复，请稍后重试" });
       return;
     }
-    if (this.pendingStreams.size + this.pendingUploads.size >= MAX_RELAY_TRANSFERS) {
+    if (!this.hasCapacity()) {
       res.status(503).json({ error: "当前中转文件过多，请稍后重试" });
       return;
     }
@@ -773,6 +838,7 @@ export class RemoteFileBridge {
     // The HTTP request owns the slot and deadline. A socket attempt only owns
     // its stream ID and cannot extend the deadline or install a second close handler.
     const pending: PendingHttpStream = {
+      controller: new AbortController(),
       streamId: nanoid(21),
       token,
       res,
@@ -933,10 +999,7 @@ export class RemoteFileBridge {
       res.status(409).json({ error: "上传正在写入" });
       return;
     }
-    if (
-      this.pendingStreams.size + this.pendingUploads.size >= MAX_RELAY_TRANSFERS &&
-      action.type !== "discard"
-    ) {
+    if (!this.hasCapacity() && action.type !== "discard") {
       res.status(503).json({ error: "当前中转文件过多，请稍后重试" });
       return;
     }
@@ -947,6 +1010,7 @@ export class RemoteFileBridge {
     if (action.type === "append") token.writer = requestId;
     const offset = action.type === "append" ? action.offset : 0;
     const pending: PendingHttpUpload = {
+      controller: new AbortController(),
       requestId,
       token,
       action,
@@ -957,9 +1021,7 @@ export class RemoteFileBridge {
       finished: false,
       sentOffset: offset,
       acknowledgedOffset: offset,
-      timer: setTimeout(() => {
-        this.failUpload(requestId, 504, "等待开发机确认上传进度超时");
-      }, REMOTE_FILE_UPLOAD_RESPONSE_TIMEOUT_MS).unref(),
+      timer: this.uploadTimeout(requestId),
     };
     this.pendingUploads.set(requestId, pending);
     res.once("close", () => {
@@ -1182,7 +1244,7 @@ export class RemoteFileBridge {
     pending.writes = pending.writes
       .then(async () => {
         if (pending.finished || pending.res.destroyed) return;
-        await this.paceRelayFile(decoded.data.byteLength);
+        await this.paceRelayFile(decoded.data.byteLength, pending.controller.signal);
         if (pending.finished || pending.res.destroyed) return;
         const { res } = pending;
         await new Promise<void>((resolve) => {
@@ -1363,6 +1425,7 @@ export class RemoteFileBridge {
 
   private releaseUpload(pending: PendingHttpUpload): void {
     pending.finished = true;
+    pending.controller.abort();
     pending.connection.stopWaiting(pending.requestId);
     this.pendingUploads.delete(pending.requestId);
     if (pending.token.writer === pending.requestId) pending.token.writer = undefined;
@@ -1408,6 +1471,7 @@ export class RemoteFileBridge {
 
   private releaseStream(pending: PendingHttpStream): void {
     pending.finished = true;
+    pending.controller.abort();
     pending.cancelWait?.();
     this.pendingStreams.delete(pending.streamId);
     pending.connection.stopWaiting(pending.streamId);

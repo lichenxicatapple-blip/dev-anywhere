@@ -2,7 +2,13 @@ import { EventEmitter } from "node:events";
 import type { Request, Response } from "express";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { encodeFileStreamFrame, type RelayControlMessage } from "@dev-anywhere/shared";
+import {
+  DELEGATION_CHUNK_BYTES,
+  DELEGATION_STREAM_PREFIX,
+  decodeFileStreamFrame,
+  encodeFileStreamFrame,
+  type RelayControlMessage,
+} from "@dev-anywhere/shared";
 import { createLogger } from "@dev-anywhere/shared/logger";
 import { DelegationFileRoutes } from "#src/delegation-file-routes.js";
 import { RelayRegistry } from "#src/registry.js";
@@ -165,7 +171,63 @@ function setup() {
     return { req, res };
   }
 
-  return { bridge, file, control, disconnected, tickets, ask, open, registry, url, read, upload };
+  return {
+    bridge,
+    file,
+    control,
+    disconnected,
+    tickets,
+    ask,
+    open,
+    registry,
+    url,
+    read,
+    upload,
+    routes,
+  };
+}
+
+function pairedChannels() {
+  const lane = setup();
+  const { bridge, file, control, registry, routes } = lane;
+  const target = new Socket();
+  const destination = new Socket();
+  registry.registerProxy("target", target.ws, "test");
+  bridge.registerFileChannel("target", target.ws);
+  bridge.requestFileChannel("target", target.ws);
+  const { ticket } = target.frames("remote_file_channel_response")[0];
+  const grant = bridge.takeFileChannelTicket(ticket)!;
+  bridge.openFileChannel("target", target.ws, destination.ws, grant.generation);
+
+  function start() {
+    const deliveryId = crypto.randomUUID();
+    const streamId = DELEGATION_STREAM_PREFIX + crypto.randomUUID();
+    const progress = vi.fn();
+    const size = 8 * DELEGATION_CHUNK_BYTES;
+    routes.authorize(deliveryId, {
+      source: control.ws,
+      destination: target.ws,
+      current: () => true,
+      progress,
+      files: [{ size }],
+    });
+    file.receive({ type: "agent_delegate_file_open", deliveryId, streamId, index: 0 });
+    const ack = (offset: number) =>
+      destination.receive({ type: "agent_delegate_file_ack", streamId, offset });
+    ack(0);
+    const write = (seq: number) =>
+      file.emit(
+        "message",
+        Buffer.from(encodeFileStreamFrame(streamId, seq, Buffer.alloc(DELEGATION_CHUNK_BYTES))),
+        true,
+      );
+    return { deliveryId, streamId, ack, write, progress };
+  }
+  const binary = (socket: Socket) =>
+    socket.send.mock.calls.flatMap(([raw]) =>
+      typeof raw === "string" ? [] : [decodeFileStreamFrame(raw)!],
+    );
+  return { ...lane, target, destination, start, binary };
 }
 
 describe("file lane admission, liveness and HTTP recovery", () => {
@@ -396,6 +458,138 @@ describe("file lane admission, liveness and HTTP recovery", () => {
       expect(res.status).toHaveBeenCalledWith(502);
     },
   );
+
+  it("shares sixteen slots with delegated streams in both directions and releases a revoked reservation", async () => {
+    const { routes, destination, start, url, read, upload, file } = pairedChannels();
+    const { url: path } = await url();
+    const web = await Promise.all(Array.from({ length: 15 }, () => read(path)));
+    const first = start();
+    expect(routes.active).toBe(1);
+    expect((await read(path)).status).toHaveBeenCalledWith(503);
+    expect((await upload("PUT")).res.status).toHaveBeenCalledWith(503);
+    const refused = start();
+    expect(file.frames("agent_delegate_file_reset").at(-1)).toMatchObject({
+      streamId: refused.streamId,
+      retryable: true,
+    });
+    expect(destination.frames("agent_delegate_file_open")).toHaveLength(1);
+    routes.revoke(first.deliveryId);
+    const last = await read(path);
+    expect(last.status).not.toHaveBeenCalled();
+    start();
+    expect(routes.active).toBe(0);
+    web[0].destroy();
+    start();
+    expect(routes.active).toBe(1);
+    destination.terminate();
+    expect(routes.active).toBe(0);
+  });
+
+  it("limits delegated writers on one shared Proxy socket and recovers the slot immediately", () => {
+    const { routes, destination, start, file } = pairedChannels();
+    const first = start();
+    for (let i = 1; i < 4; i++) start();
+    const denied = start();
+    expect(routes.active).toBe(4);
+    expect(file.frames("agent_delegate_file_reset")).toEqual([
+      { type: "agent_delegate_file_reset", streamId: denied.streamId, retryable: true },
+    ]);
+    routes.revoke(first.deliveryId);
+    start();
+    expect(routes.active).toBe(4);
+    expect(destination.frames("agent_delegate_file_open")).toHaveLength(5);
+    file.terminate();
+    expect(routes.active).toBe(0);
+  });
+
+  it("debits each chunk once across delegate, upload and download while ACKs bypass the queue", async () => {
+    vi.stubEnv("DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND", String(8 * DELEGATION_CHUNK_BYTES));
+    const { start, destination, file, upload, url, read, binary } = pairedChannels();
+    const first = start();
+    first.write(0);
+    expect(binary(destination)).toHaveLength(1);
+    const web = await upload("PUT", DELEGATION_CHUNK_BYTES);
+    web.req.emit("data", Buffer.alloc(DELEGATION_CHUNK_BYTES));
+    const download = await read((await url()).url);
+    const { streamId } = file.frames("remote_file_stream_request")[0];
+    file.headers(streamId);
+    file.emit(
+      "message",
+      Buffer.from(encodeFileStreamFrame(streamId, 0, Buffer.alloc(DELEGATION_CHUNK_BYTES))),
+      true,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    first.write(1);
+    first.ack(DELEGATION_CHUNK_BYTES);
+    expect(file.frames("agent_delegate_file_ack").at(-1)?.offset).toBe(DELEGATION_CHUNK_BYTES);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(binary(file)).toHaveLength(0);
+    expect(binary(destination)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(binary(file)).toHaveLength(1);
+    expect(download.write).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(download.write).toHaveBeenCalledOnce();
+    expect(file.frames("remote_file_stream_ack")).toHaveLength(1);
+    expect(binary(destination)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(binary(destination).map((frame) => frame.chunkSeq)).toEqual([0, 1]);
+  });
+
+  it("rejects credit for queued bytes and cancels a stale grant without charging the next writer", async () => {
+    vi.stubEnv("DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND", String(8 * DELEGATION_CHUNK_BYTES));
+    const { start, destination, binary, file } = pairedChannels();
+    const first = start();
+    first.write(0);
+    first.write(1);
+    await vi.advanceTimersByTimeAsync(1);
+    first.ack(2 * DELEGATION_CHUNK_BYTES);
+    expect(file.frames("agent_delegate_file_reset").at(-1)).toMatchObject({
+      streamId: first.streamId,
+      retryable: false,
+    });
+    const second = start();
+    second.write(0);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(binary(destination).map((frame) => frame.streamId)).toEqual([
+      first.streamId,
+      second.streamId,
+    ]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(binary(destination)).toHaveLength(2);
+  });
+
+  it("renews only during real rate waits and never probes a Proxy for a queued frame", async () => {
+    vi.stubEnv("DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND", "8192");
+    const { file, control, destination, target, start, binary } = pairedChannels();
+    const first = start();
+    first.write(0);
+    first.write(1);
+    await vi.advanceTimersByTimeAsync(63_999);
+    expect(binary(destination)).toHaveLength(1);
+    const waits = control.frames("agent_delegate_pacing");
+    expect(waits.map((msg) => msg.waitedMs)).toEqual([10000, 20000, 30000, 40000, 50000, 60000]);
+    expect(target.frames("agent_delegate_pacing")).toEqual(waits);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(binary(destination)).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(first.progress).toHaveBeenCalledTimes(6);
+    expect(file.ping).not.toHaveBeenCalled();
+    expect(destination.ping).not.toHaveBeenCalled();
+  });
+
+  it("does not mistake a stalled destination write for a bandwidth wait", async () => {
+    vi.stubEnv("DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND", "8192");
+    const { destination, start, binary, control } = pairedChannels();
+    const first = start();
+    destination.send.mockImplementationOnce(() => {});
+    first.write(0);
+    first.write(1);
+    await vi.advanceTimersByTimeAsync(64_000);
+    expect(binary(destination)).toHaveLength(1);
+    expect(control.frames("agent_delegate_pacing")).toHaveLength(0);
+    expect(first.progress).not.toHaveBeenCalled();
+  });
 
   it("reserves all sixteen original slots until those reads complete or cancel", async () => {
     const { file, url, read, open } = setup();
