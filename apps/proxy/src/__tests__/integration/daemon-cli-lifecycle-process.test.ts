@@ -23,6 +23,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createRelayServer } from "@dev-anywhere/relay/server";
 import { createLogger } from "@dev-anywhere/shared/logger";
 import {
+  BrowserE2ee,
   pairRequestText,
   sasCode,
   type PairRequest,
@@ -39,6 +40,7 @@ import {
 } from "#src/common/managed-session-process.js";
 import { identityPath, loadIdentity } from "#src/common/device-identity.js";
 import { localApprover } from "#src/common/local-pairing.js";
+import { enrollBrowser } from "./e2ee-fixture.js";
 import { buildProxyProfilePaths } from "#src/common/paths.js";
 import { requestServiceControl, type ServiceStatus } from "#src/common/service-control.js";
 import { requestServiceHost } from "#src/common/service-host-control.js";
@@ -839,7 +841,7 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
       expect(repeated.deviceId).toBe(device.deviceId);
       expect(repeated.ed25519PublicKey).toBe(device.ed25519PublicKey);
       expect((await readyService(fixture)).instanceId).toBe(original.instanceId);
-      expect(readFileSync(fixture.paths.configPath, "utf8")).toBe(JSON.stringify(config));
+      expect(JSON.parse(readFileSync(fixture.paths.configPath, "utf8"))).toEqual(config);
       await admin.revoke(device.deviceId);
       await expect
         .poll(async () => (await readyService(fixture)).info?.relay?.connected)
@@ -894,6 +896,7 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
       heartbeatInterval: 60_000,
     });
     let client: WebSocket | undefined;
+    let clientE2ee: BrowserE2ee | undefined;
     const messages: RelayControlMessage[] = [];
     const output: Array<{ sessionId: string; outputSeq: number; text: string }> = [];
     let phase = "start";
@@ -910,8 +913,10 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
         ? JSON.parse(readFileSync(fixture.paths.sessionsPath, "utf8"))
         : []) as Array<{ id: string; pid: number; ptyOwner: string }>;
     const send = (message: RelayControlMessage) => {
-      if (client?.readyState !== WebSocket.OPEN) throw new Error("Fixture Web client is closed");
-      client.send(JSON.stringify(message));
+      if (client?.readyState !== WebSocket.OPEN || !clientE2ee)
+        throw new Error("Fixture Web client is closed");
+      if (!clientE2ee.send(JSON.stringify(message)))
+        throw new Error(`Fixture Web E2EE rejected ${message.type}`);
     };
     const waitForMessage = async <T extends RelayControlType>(type: T, requestId?: string) => {
       const find = () =>
@@ -1001,28 +1006,39 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
       const original = await readyService(fixture);
       proxyId = readFileSync(fixture.paths.proxyIdPath, "utf8").trim();
 
-      client = new WebSocket(`ws://127.0.0.1:${address.port}/client`);
+      const browser = await enrollBrowser(fixture.env.RELAY_URL, undefined);
+      client = new WebSocket(`ws://127.0.0.1:${address.port}/client`, { headers: browser.headers });
+      clientE2ee = new BrowserE2ee({
+        device: browser,
+        signer: async () => browser.sign,
+        write: (wire) => client?.send(wire),
+        fail: () => client?.close(4402, "e2ee_failed"),
+        deliver: (wire) => {
+          if (typeof wire !== "string") {
+            const frame = decodeBinaryFrame(wire);
+            if (frame)
+              output.push({
+                sessionId: frame.sessionId,
+                outputSeq: frame.outputSeq,
+                text: Buffer.from(frame.data).toString("utf8"),
+              });
+            if (output.length > 1_024) output.shift();
+          } else {
+            messages.push(JSON.parse(wire) as RelayControlMessage);
+            if (messages.length > 256) messages.shift();
+          }
+        },
+      });
       client.on("error", (error) => (socketError = String(error)));
       client.on("message", (data, isBinary) => {
-        if (isBinary) {
-          const buffer = Buffer.isBuffer(data)
-            ? data
-            : Array.isArray(data)
-              ? Buffer.concat(data)
-              : Buffer.from(data);
-          const frame = decodeBinaryFrame(buffer);
-          if (frame)
-            output.push({
-              sessionId: frame.sessionId,
-              outputSeq: frame.outputSeq,
-              text: Buffer.from(frame.data).toString("utf8"),
-            });
-          if (output.length > 1_024) output.shift();
-        } else {
-          messages.push(JSON.parse(data.toString()) as RelayControlMessage);
-          if (messages.length > 256) messages.shift();
-        }
+        const buffer = Buffer.isBuffer(data)
+          ? data
+          : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data);
+        clientE2ee?.receive(isBinary ? buffer : buffer.toString());
       });
+      client.on("close", () => clientE2ee?.destroy());
       await expect.poll(() => client?.readyState, { timeout: 5_000 }).toBe(WebSocket.OPEN);
       send({
         type: "client_register",

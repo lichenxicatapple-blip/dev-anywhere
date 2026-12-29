@@ -371,6 +371,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   });
 
   httpServer.on("upgrade", (request, socket, head) => {
+    socket.on("error", () => socket.destroy());
     const url = new URL(request.url ?? "/", "http://localhost");
     const { pathname } = url;
     const origin = request.headers.origin;
