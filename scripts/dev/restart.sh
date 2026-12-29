@@ -224,9 +224,11 @@ fi
 echo ""
 echo "=== Building shared protocol package ==="
 pnpm --filter @dev-anywhere/shared run build
-# The worker imports the Relay's wire codec. Build just this entry on a fresh checkout,
-# without cleaning the Relay's other bundles or copying production Web assets.
-pnpm --filter @dev-anywhere/relay exec tsup src/preview-transport.ts --no-config --format esm --target node20
+# The worker imports the Relay's wire codec. Build just this entry on a fresh checkout
+# or when its source changed, without overwriting an existing production bundle.
+if [ ! -f "$ROOT/apps/relay/dist/preview-transport.js" ] || [ "$ROOT/apps/relay/src/preview-transport.ts" -nt "$ROOT/apps/relay/dist/preview-transport.js" ]; then
+  pnpm --filter @dev-anywhere/relay exec tsup src/preview-transport.ts --no-config --format esm --target node20
+fi
 
 echo ""
 echo "=== Restarting relay ==="
