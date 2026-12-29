@@ -173,7 +173,12 @@ export const useRemoteDesktopStore = create<RemoteDesktopStoreState>((set) => ({
       if (!current) return state;
       // Preserve only presentation preferences and the sign-in identity.
       const next = createSession(id, current);
-      next.status = "auth";
+      if (current.status === "setup_required" && current.setupReason && !error) {
+        next.status = "setup_required";
+        next.setupReason = current.setupReason;
+      } else {
+        next.status = "auth";
+      }
       next.username = current.username;
       next.platform = current.platform;
       next.authMethods = current.authMethods;

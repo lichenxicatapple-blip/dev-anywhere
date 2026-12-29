@@ -28,10 +28,24 @@ import { RemoteDesktopMobileStage } from "@/components/remote-desktop/remote-des
 
 export function RemoteDesktopPage() {
   const navigate = useNavigate();
-  const client = useRemoteDesktopClient();
+  const boundClient = useRemoteDesktopClient();
   const selectedProxyId = useAppStore((s) => s.selectedProxyId);
   const selectedProxyName = useAppStore((s) => s.selectedProxyName);
-  const session = useRemoteDesktopStore((s) => selectRemoteDesktopSession(s, selectedProxyId));
+  const ownerProxyIdRef = useRef<string | null>(selectedProxyId);
+  if (ownerProxyIdRef.current === null && selectedProxyId !== null) {
+    ownerProxyIdRef.current = selectedProxyId;
+  }
+  const isForeignProxy =
+    ownerProxyIdRef.current !== null &&
+    selectedProxyId !== null &&
+    selectedProxyId !== ownerProxyIdRef.current;
+  const client =
+    !isForeignProxy && boundClient && boundClient.scope.proxyId === ownerProxyIdRef.current
+      ? boundClient
+      : null;
+  const session = useRemoteDesktopStore((s) =>
+    selectRemoteDesktopSession(s, isForeignProxy ? ownerProxyIdRef.current : selectedProxyId),
+  );
   const update = useRemoteDesktopStore((s) => s.update);
   const isDesktop = useMediaQuery("(min-width: 768px)");
   // Require min-width: 600px so Android Chrome opening the soft keyboard on a portrait phone
@@ -47,6 +61,12 @@ export function RemoteDesktopPage() {
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
 
   const proxyName = selectedProxyName ?? selectedProxyId ?? "开发机";
+
+  useEffect(() => {
+    if (isForeignProxy) {
+      navigate("/sessions", { replace: true });
+    }
+  }, [isForeignProxy, navigate]);
 
   useEffect(() => {
     if (!client) return;
@@ -130,6 +150,10 @@ export function RemoteDesktopPage() {
       });
     }
   }, [exitFullscreen, fullscreen]);
+
+  if (isForeignProxy) {
+    return null;
+  }
 
   if (!selectedProxyId || !client) {
     return (

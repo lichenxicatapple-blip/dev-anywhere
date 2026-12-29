@@ -4,6 +4,7 @@ import { useChatStore } from "@/stores/chat-store";
 import { useCommandStore } from "@/stores/command-store";
 import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useFileStore } from "@/stores/file-store";
+import { useRemoteDesktopStore } from "@/stores/remote-desktop-store";
 import { useSessionStore } from "@/stores/session-store";
 import { forgetSidebarSections } from "@/stores/sidebar-sections";
 import { forgetSessionListViewState } from "@/stores/session-list-view-state";
@@ -72,6 +73,7 @@ export function applyExplicitProxyRemovalState(proxyId: string, relay: RelayClie
   forgetSidebarSections(proxyId);
   forgetSessionListViewState(proxyId);
   useSessionStore.getState().revokeProxyAuthorizations(proxyId);
+  useRemoteDesktopStore.getState().disconnect(proxyId);
   clearPendingProxyRemoval(proxyId);
 
   if (savedProxyId === proxyId) {

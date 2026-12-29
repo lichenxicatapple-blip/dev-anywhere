@@ -146,4 +146,29 @@ describe("remote desktop display state", () => {
     state().disconnect("b");
     expect(session("b")).toBeNull();
   });
+  it("preserves probe-reported setup_required across background resets while returning manual setup guide visits to auth", () => {
+    state().open("a");
+    state().update("a", {
+      status: "setup_required",
+      setupReason: "setup_required",
+      platform: "darwin",
+      username: "chenxi",
+    });
+    state().returnToAuth("a");
+    expect(session("a")).toMatchObject({
+      status: "setup_required",
+      setupReason: "setup_required",
+      platform: "darwin",
+      username: "chenxi",
+    });
+
+    state().update("a", { status: "setup_required", setupReason: null });
+    state().returnToAuth("a");
+    expect(session("a")).toMatchObject({
+      status: "auth",
+      setupReason: null,
+      platform: "darwin",
+      username: "chenxi",
+    });
+  });
 });

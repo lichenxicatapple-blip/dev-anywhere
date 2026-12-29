@@ -52,7 +52,8 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
       if (
         layout === "page" ||
         location.pathname.startsWith("/chat/") ||
-        location.pathname.startsWith("/preview/device/")
+        location.pathname.startsWith("/preview/device/") ||
+        location.pathname === "/remote-desktop"
       )
         navigate("/sessions");
     });

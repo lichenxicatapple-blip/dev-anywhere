@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import type { TerminalShellOption } from "@dev-anywhere/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -15,6 +15,8 @@ const {
   requestSessionHistory,
   requestWebPreviewList,
   requestDevicePreviewList,
+  requestDesktop,
+  onMessage,
   relayState,
   navigateMock,
   toastError,
@@ -37,6 +39,8 @@ const {
     requestSessionHistory: vi.fn(),
     requestWebPreviewList: vi.fn(),
     requestDevicePreviewList: vi.fn(),
+    requestDesktop: vi.fn(),
+    onMessage: vi.fn(() => () => {}),
     relayState,
     navigateMock: vi.fn(),
     toastError: vi.fn(),
@@ -50,7 +54,13 @@ vi.mock("react-router", async () => {
   const actual = await vi.importActual<typeof import("react-router")>("react-router");
   return {
     ...actual,
-    useNavigate: () => navigateMock,
+    useNavigate: () => {
+      const realNavigate = actual.useNavigate();
+      return (...args: unknown[]) => {
+        navigateMock(...args);
+        return (realNavigate as (...a: unknown[]) => unknown)(...args);
+      };
+    },
   };
 });
 
@@ -67,6 +77,8 @@ vi.mock("@/hooks/use-relay-setup", () => ({
     requestSessionHistory,
     requestWebPreviewList,
     requestDevicePreviewList,
+    requestDesktop,
+    onMessage,
   },
 }));
 
@@ -85,6 +97,9 @@ import { previewController } from "@/services/preview-controller";
 import { useFileStore } from "@/stores/file-store";
 import { useDevicePreviewStore } from "@/stores/device-preview-store";
 import { usePreviewStore } from "@/stores/preview-store";
+import { useRemoteDesktopStore } from "@/stores/remote-desktop-store";
+import { RemoteDesktopBinding } from "@/components/remote-desktop/remote-desktop-binding";
+import { RemoteDesktopPage } from "@/pages/remote-desktop";
 import { ProxySwitcher } from "./proxy-switcher";
 
 const proxies = [
@@ -182,6 +197,9 @@ describe("ProxySwitcher offline removal", () => {
     });
     relayState.previewScope = null;
     previewController.dispose();
+    useRemoteDesktopStore.setState({ byProxyId: {} });
+    requestDesktop.mockReset();
+    onMessage.mockClear();
     navigateMock.mockReset();
     toastError.mockReset();
     toastInfo.mockReset();
@@ -438,5 +456,103 @@ describe("ProxySwitcher offline removal", () => {
     );
     await waitFor(() => expect(errorSpy).toHaveBeenCalled());
     errorSpy.mockRestore();
+  });
+
+  it("leaves /remote-desktop on machine switch without creating a phantom desktop session on the target machine", async () => {
+    const twoOnline = [
+      { proxyId: "proxy-office", name: "办公室 Mac", version: "0.9.0", online: true, sessions: [] },
+      { proxyId: "proxy-mini", name: "Mac mini", version: "0.9.0", online: true, sessions: [] },
+    ];
+    relayState.previewScope = { proxyId: "proxy-office", bindingId: "binding-office" };
+    previewController.activate(
+      {
+        getPreviewScope,
+        inspectStaticWebPreview: vi.fn(),
+        requestWebPreviewCapability: vi.fn(),
+        createWebPreview: vi.fn(),
+        requestWebPreviewList,
+        renameWebPreview: vi.fn(),
+        reconnectWebPreview: vi.fn(),
+        closeWebPreview: vi.fn(),
+        requestDevicePreviewCapability: vi.fn(),
+        requestDevicePreviewTargets: vi.fn(),
+        requestDevicePreviewStream: vi.fn(),
+        sendDevicePreviewInput: vi.fn(),
+        claimDevicePreviewControl: vi.fn(),
+        createDevicePreview: vi.fn(),
+        requestDevicePreviewList,
+        renameDevicePreview: vi.fn(),
+        reconnectDevicePreview: vi.fn(),
+        closeDevicePreview: vi.fn(),
+        shutdownDevicePreview: vi.fn(),
+      },
+      relayState.previewScope,
+    );
+    useAppStore.setState({
+      proxies: twoOnline,
+      selectedProxyId: "proxy-office",
+      selectedProxyName: "办公室 Mac",
+      connected: true,
+      proxyOnline: true,
+    });
+    requestDesktop.mockImplementation(async (scope: { proxyId: string }) => ({
+      kind: "probe" as const,
+      platform: "darwin" as const,
+      username: "chenxi",
+      state: scope.proxyId === "proxy-office" ? ("setup_required" as const) : ("ready" as const),
+      authMethods: ["system_password" as const],
+    }));
+
+    function BoundShell() {
+      const selectedProxyId = useAppStore((s) => s.selectedProxyId);
+      const previewScope = usePreviewStore((s) => s.authoritative?.scope);
+      const scope = previewScope?.proxyId === selectedProxyId ? (previewScope ?? null) : null;
+      return (
+        <RemoteDesktopBinding scope={scope}>
+          <ProxySwitcher layout="dropdown" />
+          <Routes>
+            <Route path="/remote-desktop" element={<RemoteDesktopPage />} />
+            <Route path="/sessions" element={<div data-testid="sessions-route">会话列表</div>} />
+          </Routes>
+        </RemoteDesktopBinding>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={["/remote-desktop"]}>
+        <BoundShell />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() =>
+      expect(useRemoteDesktopStore.getState().byProxyId["proxy-office"]?.status).toBe(
+        "setup_required",
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "当前连接：办公室 Mac" }));
+    fireEvent.click(
+      document.querySelector<HTMLElement>('[data-slot="proxy-item"][data-proxy-id="proxy-mini"]')!,
+    );
+
+    await waitFor(() => expect(screen.getByTestId("sessions-route")).toBeVisible());
+    expect(navigateMock).toHaveBeenCalledWith("/sessions");
+    expect(useRemoteDesktopStore.getState().byProxyId["proxy-mini"]).toBeUndefined();
+    expect(useRemoteDesktopStore.getState().byProxyId["proxy-office"]?.status).toBe(
+      "setup_required",
+    );
+    expect(requestDesktop.mock.calls.some(([scope]) => scope.proxyId === "proxy-mini")).toBe(false);
+  });
+
+  it("cleans up any stored remote desktop entry when an offline proxy is explicitly removed", async () => {
+    useRemoteDesktopStore.getState().open("proxy-offline");
+    useRemoteDesktopStore.getState().update("proxy-offline", { status: "auth" });
+    renderSwitcher("page");
+    revealOfflineMobileRow();
+    fireEvent.click(screen.getByRole("button", { name: "移除 旧 Mac" }));
+    fireEvent.click(screen.getByRole("button", { name: "移除" }));
+
+    await waitFor(() => expect(removeOfflineProxy).toHaveBeenCalledWith("proxy-offline"));
+    expect(useRemoteDesktopStore.getState().byProxyId["proxy-offline"]).toBeUndefined();
   });
 });
