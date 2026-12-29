@@ -167,6 +167,7 @@ export async function installPtyFakeRelay(page: Page, options: PtyFakeRelayOptio
               success: true,
               proxyId: "proxy-1",
               bindingId: `pty-binding-${String(msg.requestId)}`,
+              e2eeRequired: false,
             });
             return;
           }

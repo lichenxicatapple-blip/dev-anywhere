@@ -37,6 +37,8 @@ export async function localApprover(relayUrl: string, password: string, secure =
   return {
     headers,
     deviceId,
+    networkId: challenge.networkId,
+    sign: (text: string) => signText(keys, text),
     async approve({ request, requestHash }: PendingPair) {
       if (request.networkId !== challenge.networkId)
         throw new Error("Unexpected Quick Tunnel network");

@@ -1,5 +1,14 @@
+import { generateKeyPairSync, sign } from "node:crypto";
 import {
+  acceptE2ee,
+  desktopRoute,
   encodeDevicePreviewH264HttpPacket,
+  RELAY_CONTROL_PROTOCOL_VERSION,
+  relayVisible,
+  type ControlMessage,
+  type E2eeChannel,
+  type E2eeDevice,
+  type E2eeInit,
   type RemoteDesktopAuthMethod,
   type RemoteDesktopInput,
   type RemoteDesktopPlatform,
@@ -10,6 +19,138 @@ import { test, expect, mobileBaseUrl } from "../fixtures/cdp";
 import { installFakeRelay, type FakeRelayMessage } from "../helpers";
 
 const slot = (name: string) => '[data-slot="remote-desktop-' + name + '"]';
+
+interface DesktopE2eeBridgeState {
+  enrolled: boolean;
+  clientKeys: { ed25519PublicKey: string; x25519PublicKey: string } | null;
+  proxyDevice: E2eeDevice;
+  proxySign: (text: string) => string;
+  channel: E2eeChannel | null;
+}
+
+const desktopE2eeBridges = new WeakMap<Page, DesktopE2eeBridgeState>();
+
+function createProxyIdentity(): {
+  proxyDevice: E2eeDevice;
+  proxySign: (text: string) => string;
+} {
+  const signing = generateKeyPairSync("ed25519");
+  const agreement = generateKeyPairSync("x25519");
+  return {
+    proxyDevice: {
+      deviceId: "machine-mac",
+      authEpoch: 1,
+      ed25519PublicKey: signing.publicKey
+        .export({ type: "spki", format: "der" })
+        .toString("base64url"),
+      x25519PublicKey: agreement.publicKey
+        .export({ type: "spki", format: "der" })
+        .toString("base64url"),
+    },
+    proxySign: (text: string) =>
+      sign(null, Buffer.from(text), signing.privateKey).toString("base64url"),
+  };
+}
+
+const rawConfigFrame = {
+  packetSequence: 1,
+  configuration: true,
+  keyframe: false,
+  durationMs: 0,
+  annexB: Uint8Array.of(0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0x80),
+};
+const rawIdrFrame = {
+  packetSequence: 2,
+  configuration: false,
+  keyframe: true,
+  durationMs: 16,
+  annexB: Uint8Array.of(0, 0, 0, 1, 0x65, 0x80),
+};
+const rawDeltaAnnexB = Uint8Array.of(0, 0, 0, 1, 0x41, 0x9a);
+
+async function ensureDesktopE2eeBridge(page: Page): Promise<DesktopE2eeBridgeState> {
+  const fresh = createProxyIdentity();
+  const existing = desktopE2eeBridges.get(page);
+  if (existing) {
+    existing.channel?.destroy();
+    existing.enrolled = false;
+    existing.clientKeys = null;
+    existing.channel = null;
+    existing.proxyDevice = fresh.proxyDevice;
+    existing.proxySign = fresh.proxySign;
+    return existing;
+  }
+  const state: DesktopE2eeBridgeState = {
+    enrolled: false,
+    clientKeys: null,
+    channel: null,
+    ...fresh,
+  };
+  desktopE2eeBridges.set(page, state);
+
+  await page.exposeFunction("__desktopE2eeAccept", async (initJson: string) => {
+    if (!state.clientKeys) throw new Error("Missing enrolled browser keys for desktop E2EE");
+    const init = JSON.parse(initJson) as E2eeInit;
+    state.channel?.destroy();
+    const { ack, channel } = await acceptE2ee(
+      {
+        ...init,
+        clientId: "e2e-client",
+        e2eeRequired: true,
+        peerDevice: {
+          deviceId: "browser-current",
+          authEpoch: 1,
+          ...state.clientKeys,
+        },
+      },
+      { networkId: "fake-relay", proxyId: "proxy-1", deviceId: state.proxyDevice.deviceId },
+      state.proxySign,
+    );
+    state.channel = channel;
+    const cipher = channel.desktop("touch");
+    const encConfig = encodeDevicePreviewH264HttpPacket(
+      await cipher.packet("relay", 1, "touch", rawConfigFrame),
+    );
+    const encIdr = encodeDevicePreviewH264HttpPacket(
+      await cipher.packet("relay", 1, "touch", rawIdrFrame),
+    );
+    return { ack, config: [...encConfig], idr: [...encIdr] };
+  });
+
+  await page.exposeFunction("__desktopE2eeOpen", async (bytes: number[]) => {
+    if (!state.channel) throw new Error("Desktop E2EE channel not established");
+    const { payload } = await state.channel.open(Uint8Array.from(bytes));
+    if (typeof payload !== "string") throw new Error("Unexpected binary c2p frame");
+    return payload;
+  });
+
+  await page.exposeFunction("__desktopE2eeSeal", async (msgJson: string) => {
+    if (!state.channel) throw new Error("Desktop E2EE channel not established");
+    const parsed = JSON.parse(msgJson) as { type: string };
+    const route =
+      parsed.type === "remote_desktop_result" || parsed.type === "remote_desktop_event"
+        ? desktopRoute(parsed as ControlMessage<"remote_desktop_result" | "remote_desktop_event">)
+        : undefined;
+    const frame = await state.channel.seal(msgJson, route);
+    return [...frame];
+  });
+
+  await page.exposeFunction("__desktopE2eeDelta", async (packetSequence: number) => {
+    if (!state.channel) throw new Error("Desktop E2EE channel not established");
+    const packet = encodeDevicePreviewH264HttpPacket(
+      await state.channel.desktop("touch").packet("relay", 1, "touch", {
+        packetSequence,
+        configuration: false,
+        keyframe: false,
+        durationMs: 16,
+        annexB: rawDeltaAnnexB,
+      }),
+    );
+    return [...packet];
+  });
+
+  return state;
+}
 
 async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin") {
   // The real desktop transport requires HTTPS and same-origin WSS. Use a
@@ -31,31 +172,86 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
     }
   });
   await installFakeRelay(page);
-  const config = encodeDevicePreviewH264HttpPacket({
-    packetSequence: 1,
-    configuration: true,
-    keyframe: false,
-    durationMs: 0,
-    annexB: Uint8Array.of(0, 0, 0, 1, 0x67, 0x42, 0, 0x1e, 0, 0, 0, 1, 0x68, 0x80),
-  });
-  const idr = encodeDevicePreviewH264HttpPacket({
-    packetSequence: 2,
-    configuration: false,
-    keyframe: true,
-    durationMs: 16,
-    annexB: Uint8Array.of(0, 0, 0, 1, 0x65, 0x80),
-  });
-  const delta = encodeDevicePreviewH264HttpPacket({
-    packetSequence: 3,
-    configuration: false,
-    keyframe: false,
-    durationMs: 16,
-    annexB: Uint8Array.of(0, 0, 0, 1, 0x41, 0x9a),
+  const bridgeState = await ensureDesktopE2eeBridge(page);
+  await page.unroute("**/health");
+  await page.unroute("**/api/auth/client");
+  await page.unroute("**/api/auth/client/challenge");
+  await page.unroute("**/api/auth/client/session");
+  await page.route("**/health", (route) =>
+    route.fulfill({
+      json: {
+        status: "ok",
+        networkId: "fake-relay",
+        controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+        auth: { deviceAuthEnabled: true, deviceAuthRequired: true, clientTokenRequired: false },
+      },
+    }),
+  );
+  await page.route("**/api/auth/client", (route) =>
+    route.fulfill(
+      bridgeState.enrolled && bridgeState.clientKeys
+        ? {
+            status: 200,
+            json: {
+              authenticated: true,
+              authMode: "device",
+              deviceId: "browser-current",
+              canApprovePairing: true,
+            },
+          }
+        : { status: 401, json: { error: "invalid_client_token" } },
+    ),
+  );
+  await page.route("**/api/auth/client/challenge", (route) =>
+    route.fulfill({
+      json: {
+        challengeId: "desktop-challenge",
+        networkId: "fake-relay",
+        nonce: "desktop-nonce",
+        expiresAt: Date.now() + 60_000,
+      },
+    }),
+  );
+  await page.route("**/api/auth/client/session", (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}") as {
+      ed25519PublicKey: string;
+      x25519PublicKey: string;
+    };
+    bridgeState.clientKeys = {
+      ed25519PublicKey: body.ed25519PublicKey,
+      x25519PublicKey: body.x25519PublicKey,
+    };
+    bridgeState.enrolled = true;
+    return route.fulfill({
+      json: {
+        authenticated: true,
+        authMode: "device",
+        deviceId: "browser-current",
+        networkId: "fake-relay",
+        canApprovePairing: true,
+      },
+    });
   });
 
   await page.addInitScript(
-    ({ configPacket, idrPacket, deltaPacket, targetPlatform, expectedOrigin }) => {
+    ({ targetPlatform, expectedOrigin, proxyPeerDevice, relayVisibleTypes }) => {
       if (window.location.origin !== expectedOrigin) return;
+      const e2eeWindow = window as unknown as {
+        __desktopE2eeAccept(
+          initJson: string,
+        ): Promise<{ ack: FakeRelayMessage; config: number[]; idr: number[] }>;
+        __desktopE2eeOpen(bytes: number[]): Promise<string>;
+        __desktopE2eeSeal(msgJson: string): Promise<number[]>;
+        __desktopE2eeDelta(packetSequence: number): Promise<number[]>;
+      };
+      const isRelayVisible = (type: string) =>
+        relayVisibleTypes.includes(type) ||
+        type.startsWith("relay_client_") ||
+        type.startsWith("voice_") ||
+        type.startsWith("device_preview_") ||
+        type.startsWith("remote_file_") ||
+        type.startsWith("agent_delegate_") ||
+        type.startsWith("agent_subagent_");
       const remoteState = {
         sliderX: 0.2,
         grabbed: false,
@@ -77,6 +273,9 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
         },
       });
       let pushFrame: (() => void) | undefined;
+      let initialMediaPackets: { config: number[]; idr: number[] } | null = null;
+      let c2pChain = Promise.resolve();
+      let p2cChain = Promise.resolve();
 
       // Run after the document's init scripts, before the app's module script.
       document.addEventListener(
@@ -89,8 +288,40 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
           };
           const { send, emitJson } = proto;
           proto.emitJson = function (msg) {
-            if (msg.type === "client_register_response") msg.remoteDesktopVersions = [6];
-            emitJson.call(this, msg);
+            const type = String(msg.type ?? "");
+            if (type === "client_register_response") {
+              msg.remoteDesktopVersions = [6];
+              msg.e2eeRequired = true;
+              emitJson.call(this, msg);
+              return;
+            }
+            if (type === "proxy_select_response") {
+              Object.assign(msg, {
+                e2eeRequired: true,
+                networkId: "fake-relay",
+                clientDeviceId: "browser-current",
+                peerDevice: proxyPeerDevice,
+              });
+              emitJson.call(this, msg);
+              return;
+            }
+            if (
+              type === "e2ee_ack" ||
+              isRelayVisible(type) ||
+              (type === "remote_desktop_response" &&
+                (msg.result as { kind?: string } | undefined)?.kind === "relay")
+            ) {
+              emitJson.call(this, msg);
+              return;
+            }
+            p2cChain = p2cChain.then(async () => {
+              const bytes = await e2eeWindow.__desktopE2eeSeal(JSON.stringify(msg));
+              const event = new MessageEvent("message", {
+                data: Uint8Array.from(bytes).buffer,
+              });
+              this.dispatchEvent(event);
+              this.onmessage?.(event);
+            });
           };
           const authMethods: RemoteDesktopAuthMethod[] =
             targetPlatform === "win32"
@@ -135,10 +366,13 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
             },
             relay: { kind: "relay", streamId: "touch", ticket: "fixture" },
           };
-          proto.send = function (raw) {
-            send.call(this, raw);
-            if (typeof raw !== "string" || !raw.includes("remote_desktop_request")) return;
-            const { type, scope, requestId, action } = JSON.parse(raw);
+          function handlePlaintextSend(
+            this: WebSocket & { emitJson(m: FakeRelayMessage): void },
+            plain: string,
+          ) {
+            send.call(this, plain);
+            if (!plain.includes("remote_desktop_request")) return;
+            const { type, scope, requestId, action } = JSON.parse(plain);
             if (type !== "remote_desktop_request") return;
             if (action.kind === "input") {
               const input = action.input as RemoteDesktopInput;
@@ -147,10 +381,6 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
                 remoteState.scrollY += input.dy;
                 pushFrame?.();
               } else if (input.kind === "pointer") {
-                // Emulate a real web puzzle-slider widget:
-                // 1) mousedown must hit the 48x48 handle;
-                // 2) slider position updates ONLY on held drag moves (buttons=1), NEVER on mouseup;
-                // 3) mouseup verifies target >= 0.76 or snaps back to 0.2.
                 const prev = remoteState.buttons;
                 remoteState.buttons = input.buttons;
                 if (!(prev & 1) && input.buttons & 1) {
@@ -173,11 +403,42 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
               }
             }
             const result = results[action.kind] ?? { kind: "ok" };
-            const reply = () =>
-              this.emitJson({ type: "remote_desktop_response", requestId, scope, result });
+            const outboundType =
+              action.kind === "relay" ? "remote_desktop_response" : "remote_desktop_result";
+            const reply = () => this.emitJson({ type: outboundType, requestId, scope, result });
             // Leave moves in flight at lift-off, as on a high-RTT relay.
             if (action.kind === "input" && action.input.kind === "pointer") setTimeout(reply, 300);
             else reply();
+          }
+          proto.send = function (raw: unknown) {
+            if (typeof raw === "string") {
+              try {
+                const parsed = JSON.parse(raw) as { type?: string };
+                if (parsed.type === "e2ee_init") {
+                  void e2eeWindow.__desktopE2eeAccept(raw).then(({ ack, config, idr }) => {
+                    initialMediaPackets = { config, idr };
+                    emitJson.call(this, ack);
+                  });
+                  return;
+                }
+              } catch {
+                // Fall through to base FakeRelayWebSocket.send
+              }
+              handlePlaintextSend.call(this, raw);
+              return;
+            }
+            const view =
+              raw instanceof ArrayBuffer
+                ? new Uint8Array(raw)
+                : ArrayBuffer.isView(raw)
+                  ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+                  : null;
+            if (!view) return;
+            const copy = Array.from(view);
+            c2pChain = c2pChain.then(async () => {
+              const plain = await e2eeWindow.__desktopE2eeOpen(copy);
+              handlePlaintextSend.call(this, plain);
+            });
           };
         },
         { once: true },
@@ -190,15 +451,21 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
         const body = new ReadableStream({
           start(controller) {
             let nextSeq = 3;
-            controller.enqueue(Uint8Array.from([...configPacket, ...idrPacket]));
+            let streamChain = Promise.resolve();
+            if (!initialMediaPackets) throw new Error("Missing initial encrypted media packets");
+            controller.enqueue(
+              Uint8Array.from([...initialMediaPackets.config, ...initialMediaPackets.idr]),
+            );
             pushFrame = () => {
-              try {
-                const pkt = Uint8Array.from(deltaPacket);
-                new DataView(pkt.buffer).setUint32(7, nextSeq++, true);
-                controller.enqueue(pkt);
-              } catch {
-                // Stream already closed.
-              }
+              const seq = nextSeq++;
+              streamChain = streamChain.then(async () => {
+                try {
+                  const bytes = await e2eeWindow.__desktopE2eeDelta(seq);
+                  controller.enqueue(Uint8Array.from(bytes));
+                } catch {
+                  // Stream already closed.
+                }
+              });
             };
             opts?.signal?.addEventListener(
               "abort",
@@ -240,11 +507,35 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
       Object.defineProperty(window, "VideoDecoder", { configurable: true, value: DesktopDecoder });
     },
     {
-      configPacket: [...config],
-      idrPacket: [...idr],
-      deltaPacket: [...delta],
       targetPlatform: platform,
       expectedOrigin: origin,
+      proxyPeerDevice: bridgeState.proxyDevice,
+      relayVisibleTypes: [
+        "client_register",
+        "client_register_response",
+        "proxy_register",
+        "proxy_register_response",
+        "proxy_list_request",
+        "proxy_list_response",
+        "proxy_select",
+        "proxy_select_response",
+        "proxy_remove",
+        "proxy_remove_response",
+        "proxy_removed",
+        "proxy_online",
+        "proxy_offline",
+        "proxy_disconnect",
+        "relay_error",
+        "latency_web_relay_ping",
+        "latency_web_relay_pong",
+        "latency_relay_proxy_request",
+        "latency_relay_proxy_response",
+        "latency_relay_proxy_ping",
+        "latency_relay_proxy_pong",
+        "session_sync",
+        "remote_desktop_revoke",
+        "remote_desktop_stream_start",
+      ].filter((type) => relayVisible(type)),
     },
   );
   await page.goto(origin + "/#/remote-desktop");

@@ -126,7 +126,11 @@ export async function installFakeDeviceAuth(page: Page): Promise<void> {
         status: "ok",
         networkId,
         controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
-        auth: { deviceAuthEnabled: true, deviceAuthRequired: true, clientTokenRequired: true },
+        auth: {
+          deviceAuthEnabled: true,
+          deviceAuthRequired: !authenticated,
+          clientTokenRequired: !authenticated,
+        },
       },
     }),
   );
@@ -631,6 +635,7 @@ export async function installFakeRelay(
                 success: true,
                 proxyId: String(msg.proxyId),
                 bindingId: `e2e-binding-${String(msg.requestId)}`,
+                e2eeRequired: false,
               });
             }, proxySelectDelayMs);
             break;

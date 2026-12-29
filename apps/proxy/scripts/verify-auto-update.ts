@@ -9,7 +9,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
-import { decodeBinaryFrame, RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
+import {
+  BrowserE2ee,
+  decodeBinaryFrame,
+  RELAY_CONTROL_PROTOCOL_VERSION,
+} from "@dev-anywhere/shared";
 import { spawnCommand } from "../src/common/command-launch.js";
 import { saveIdentity } from "../src/common/device-identity.js";
 import { localApprover } from "../src/common/local-pairing.js";
@@ -243,6 +247,8 @@ async function pack(kind: "proxy" | "relay", version: string) {
   });
 }
 async function stopRelay() {
+  secure?.destroy();
+  secure = undefined;
   client?.terminate();
   client = undefined;
   if (!relay || relay.exitCode !== null) return;
@@ -254,6 +260,8 @@ async function stopRelay() {
 let relayRoot: string;
 let relayPort: number;
 let browserHeaders: Record<string, string>;
+let browserApprover: Awaited<ReturnType<typeof localApprover>>;
+let secure: BrowserE2ee | undefined;
 async function startRelay(version: string) {
   await stopRelay();
   const relayPrefix = join(root, "relay-runtime");
@@ -298,8 +306,8 @@ server.httpServer.listen(${relayPort},'127.0.0.1',()=>console.log('RELAY_READY')
   log("relay_started", { version, pid: relay.pid });
 }
 function send(message: Record<string, unknown>) {
-  assert(client?.readyState === WebSocket.OPEN);
-  client.send(JSON.stringify(message));
+  assert(client?.readyState === WebSocket.OPEN && secure);
+  assert(secure.send(JSON.stringify(message)), `E2EE rejected ${String(message.type)}`);
 }
 async function response(type: string, requestId?: string) {
   return waitFor(type, () =>
@@ -310,17 +318,34 @@ async function response(type: string, requestId?: string) {
 }
 async function connectBrowser() {
   const protocolVersion = RELAY_CONTROL_PROTOCOL_VERSION;
+  secure?.destroy();
   messages.length = 0;
-  client = new WebSocket(`ws://127.0.0.1:${relayPort}/client`, { headers: browserHeaders });
-  client.on("error", (error) => log("client_socket_error", { error: String(error) }));
-  client.on("message", (data, binary) => {
-    if (binary) {
-      const frame = decodeBinaryFrame(Buffer.from(data as Buffer));
-      if (frame && frame.sessionId === sessionId)
-        shellOutput += Buffer.from(frame.data).toString("utf8");
-    } else messages.push(JSON.parse(data.toString()));
+  const socket = new WebSocket(`ws://127.0.0.1:${relayPort}/client`, { headers: browserHeaders });
+  client = socket;
+  const tunnel = new BrowserE2ee({
+    device: {
+      deviceId: browserApprover.deviceId,
+      networkId: browserApprover.networkId,
+      required: true,
+    },
+    signer: async () => async (text) => browserApprover.sign(text),
+    write: (data) => socket.send(data),
+    fail: () => socket.close(4402, "e2ee_failed"),
+    deliver: (data) => {
+      if (typeof data !== "string") {
+        const frame = decodeBinaryFrame(Buffer.from(data));
+        if (frame && frame.sessionId === sessionId)
+          shellOutput += Buffer.from(frame.data).toString("utf8");
+      } else messages.push(JSON.parse(data));
+    },
   });
-  await waitFor("browser connection", () => client?.readyState === WebSocket.OPEN);
+  secure = tunnel;
+  socket.on("error", (error) => log("client_socket_error", { error: String(error) }));
+  socket.on("message", (data, binary) => {
+    tunnel.receive(binary ? new Uint8Array(data as Buffer) : data.toString());
+  });
+  socket.on("close", () => tunnel.destroy());
+  await waitFor("browser connection", () => socket.readyState === WebSocket.OPEN);
   send({
     type: "client_register",
     protocolVersion,
@@ -329,10 +354,13 @@ async function connectBrowser() {
     osName: process.platform,
     deviceKind: "desktop",
   });
-  assert.equal((await response("client_register_response")).protocolVersion, protocolVersion);
-  const requestId = `select-${++requestNumber}`;
-  send({ type: "proxy_select", requestId, proxyId });
-  assert.equal((await response("proxy_select_response", requestId)).success, true);
+  const registered = await response("client_register_response");
+  assert.equal(registered.protocolVersion, protocolVersion);
+  if (registered.status !== "restored") {
+    const requestId = `select-${++requestNumber}`;
+    send({ type: "proxy_select", requestId, proxyId });
+    assert.equal((await response("proxy_select_response", requestId)).success, true);
+  }
 }
 async function checkShell(label: string) {
   const requestId = `snapshot-${++requestNumber}`;
@@ -402,6 +430,7 @@ try {
   const approver = await localApprover(relayUrl, token);
   // Use the same browser session and the same on-disk device throughout both
   // Relay replacements. Losing the identity database must fail this acceptance.
+  browserApprover = approver;
   browserHeaders = approver.headers;
   const identity = await pairDevice({
     relayUrl,
