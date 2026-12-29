@@ -133,8 +133,9 @@ export async function acceptE2ee(
   return { ack, channel: await derive(context, proxy.key, "p2c") };
 }
 
+type WebCryptoKey = Awaited<ReturnType<typeof crypto.subtle.importKey>>;
 type Direction = "c2p" | "p2c";
-async function derive(m: AckFields, privateKey: CryptoKey, tx: Direction) {
+async function derive(m: AckFields, privateKey: WebCryptoKey, tx: Direction) {
   const peer = tx === "c2p" ? m.proxyEphemeralX25519 : m.clientEphemeralX25519;
   const publicKey = await crypto.subtle.importKey("spki", decodeKey(peer), "X25519", false, []);
   const bits = await crypto.subtle.deriveBits(
@@ -233,9 +234,9 @@ export function readE2eeFrame(bytes: Uint8Array) {
 }
 
 interface Keys {
-  c2p: [CryptoKey, CryptoKey];
-  p2c: [CryptoKey, CryptoKey];
-  desktopMediaBase: CryptoKey;
+  c2p: [WebCryptoKey, WebCryptoKey];
+  p2c: [WebCryptoKey, WebCryptoKey];
+  desktopMediaBase: WebCryptoKey;
 }
 
 // WebCrypto operations may finish out of order. Serialize both directions

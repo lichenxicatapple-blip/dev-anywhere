@@ -11,13 +11,14 @@ function positive32(n: number) {
 // The two paths can carry the same IDR at the same time. The authenticated
 // stream identity changes on HTTP replacement. The nonce never resets when a
 // decoder or socket is recreated for the same lease and display.
+type WebCryptoKey = Awaited<ReturnType<typeof crypto.subtle.importKey>>;
 export class DesktopCipher {
   private last = { relay: 0n, p2p: 0n };
   private sent = 0n;
   private received = 0n;
-  private keys = new Map<string, Promise<CryptoKey>>();
+  private keys = new Map<string, Promise<WebCryptoKey>>();
   constructor(
-    private base: CryptoKey | undefined,
+    private base: WebCryptoKey | undefined,
     private readonly bindingId: string,
     readonly leaseId: string,
     private readonly tx: Direction,
