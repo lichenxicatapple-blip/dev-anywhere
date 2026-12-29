@@ -578,6 +578,22 @@ async function openDesktop(page: Page, platform: RemoteDesktopPlatform = "darwin
   await expect(page.locator(slot("mobile-cursor"))).toBeVisible();
   await expect(page.locator(slot("canvas"))).toBeVisible();
   await expect(page.locator(slot("canvas"))).toHaveAttribute("width", "640");
+  const tipOffset = await page.evaluate(() => {
+    const canvas = document.querySelector<HTMLCanvasElement>(
+      '[data-slot="remote-desktop-canvas"]',
+    )!;
+    const svg = document.querySelector<SVGSVGElement>(
+      '[data-slot="remote-desktop-mobile-cursor"]',
+    )!;
+    const rect = canvas.getBoundingClientRect();
+    const tip = new DOMPoint(0, 0).matrixTransform(svg.getScreenCTM()!);
+    return {
+      dx: Math.abs(tip.x - (rect.left + rect.width * 0.5)),
+      dy: Math.abs(tip.y - (rect.top + rect.height * 0.5)),
+    };
+  });
+  expect(tipOffset.dx).toBeLessThan(0.25);
+  expect(tipOffset.dy).toBeLessThan(0.25);
 }
 
 function inputs(page: Page) {

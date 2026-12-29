@@ -963,6 +963,44 @@ describe("remote desktop page", () => {
       { kind: "shortcut", keys: [0xff1b] },
     ]);
   });
+  it("exposes Shift on macOS phones and dispatches Ctrl+Cmd+Shift chords even under Chinese IME or iOS double-space", async () => {
+    flags.mobile = true;
+    await login();
+    fireEvent.click(slot("keyboard-trigger"));
+    const proxy = slot("keyboard-proxy");
+
+    // 1) Ctrl + Cmd + Shift + 4 -> shifted macOS keysym '$' (36)
+    fireEvent.click(slot("mod-ctrl"));
+    fireEvent.click(slot("mod-cmd"));
+    fireEvent.click(slot("mod-shift"));
+    expect(slot("mod-shift")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.input(proxy, { target: { value: " 4" } });
+    expect(slot("mod-shift")).toHaveAttribute("aria-pressed", "false");
+
+    // 2) Ctrl + Cmd + Shift + p while Chinese Pinyin IME starts composition -> immediate 'P' (80), keyboard stays open
+    fireEvent.click(slot("mod-ctrl"));
+    fireEvent.click(slot("mod-cmd"));
+    fireEvent.click(slot("mod-shift"));
+    fireEvent.compositionStart(proxy);
+    fireEvent.input(proxy, { isComposing: true, data: "p", target: { value: " p" } });
+    fireEvent.compositionEnd(proxy, { data: "p" });
+    expect(slot("mobile-keyboard")).toBeTruthy();
+
+    // 3) Cmd + Chinese fullwidth comma '，' -> Cmd + ',' (44), and Ctrl + Cmd + Shift + iOS ". " -> Space (32)
+    fireEvent.click(slot("mod-cmd"));
+    fireEvent.input(proxy, { target: { value: " ，" } });
+    fireEvent.click(slot("mod-ctrl"));
+    fireEvent.click(slot("mod-cmd"));
+    fireEvent.click(slot("mod-shift"));
+    fireEvent.input(proxy, { target: { value: ". " } });
+
+    expect(inputs()).toEqual([
+      { kind: "shortcut", keys: [0xffe3, 0xffe1, 0xffeb, 36] },
+      { kind: "shortcut", keys: [0xffe3, 0xffe1, 0xffeb, 80] },
+      { kind: "shortcut", keys: [0xffeb, 44] },
+      { kind: "shortcut", keys: [0xffe3, 0xffe1, 0xffeb, 32] },
+    ]);
+  });
   it("keeps the clipboard switch accessible in both desktop toolbars", async () => {
     await login();
     const toggle = screen.getByRole("switch", { name: "剪贴板同步" });
@@ -1849,7 +1887,7 @@ describe("remote desktop page", () => {
       });
       vi.stubGlobal("navigator", { vibrate });
       start(at(40, 80));
-      await advance(299);
+      await advance(519);
       expect(inputs()).toEqual([]);
       await advance(1);
       expect(vibrate).toHaveBeenCalledWith(10);
@@ -1864,20 +1902,83 @@ describe("remote desktop page", () => {
     it("clicks once on a stationary hold, then moves without pressing on a normal swipe", async () => {
       await mobile();
       start(at(60, 100));
-      await advance(300);
+      await advance(520);
       end();
       expect(inputs()).toEqual([point(1), point(0)]);
       start(at(60, 100));
       move(at(80, 100));
-      await advance(400);
+      await advance(600);
       end();
       expect(inputs().slice(2)).toEqual([point(0, 0.5 + (20 * 2.35) / 320)]);
+    });
+    it("does not turn a brief pause-then-slide, slow aiming slide, or distant post-tap swipe into a drag", async () => {
+      await mobile();
+      // 1) Touch, pause 360ms (< 520ms) while locating cursor, then slide -> pure cursor move
+      start(at(60, 100));
+      await advance(360);
+      expect(slot("mobile-cursor")).toHaveAttribute("data-pressed", "false");
+      move(at(80, 100));
+      await advance(300);
+      end();
+      const x1 = 0.5 + (20 * 2.35) / 320;
+      expect(inputs()).toEqual([point(0, x1)]);
+
+      // 2) Slow aiming slide crossing 6px before 520ms cancels hold-to-drag immediately
+      start(at(80, 100));
+      await advance(220);
+      move(at(86, 100));
+      await advance(400);
+      expect(slot("mobile-cursor")).toHaveAttribute("data-pressed", "false");
+      end();
+      const x2 = x1 + (6 * 1.65) / 320;
+      expect(inputs()).toEqual([point(0, x1), point(0, x2)]);
+
+      // 3) Tap to click, then 120ms later touch 36px away and slide -> pure cursor move, not tapDrag
+      start(at(80, 100));
+      end();
+      await advance(120);
+      start(at(116, 100));
+      move(at(136, 100));
+      end();
+      const x3 = x2 + (20 * 2.35) / 320;
+      expect(inputs()).toEqual([
+        point(0, x1),
+        point(0, x2),
+        point(1, x2),
+        point(0, x2),
+        point(0, x3),
+      ]);
+    });
+    it("does not drift the cursor on thumb roll during a tap and keeps the SVG arrow tip anchored at (0, 0)", async () => {
+      await mobile();
+      const cursor = slot("mobile-cursor");
+      expect(cursor.getAttribute("viewBox")).toBe("-2 -2 20 24");
+      expect(cursor.style.left).toBe("50%");
+      expect(cursor.style.top).toBe("50%");
+      expect(cursor.style.transformOrigin).toBe("2px 2px");
+      expect(cursor.style.transform).toBe("translate(-2px, -2px) scale(1)");
+
+      // Capacitive thumb roll (< 6px) across touchmove and touchend must click dead-on at 0.5, 0.5
+      start(at(150, 120));
+      move(at(153, 122));
+      end(at(154, 123));
+      expect(inputs()).toEqual([point(1, 0.5, 0.5), point(0, 0.5, 0.5)]);
+      expect(cursor.style.left).toBe("50%");
+      expect(cursor.style.top).toBe("50%");
+
+      // Pinch-zooming 2x counter-scales the cursor around its (2px, 2px) tip hotspot so tip stays exact
+      start(...two(180, 150, 60));
+      move(...two(180, 150, 120));
+      end();
+      expect(slot("zoom-badge")).toHaveTextContent("2.0×");
+      expect(cursor.style.transformOrigin).toBe("2px 2px");
+      expect(cursor.style.transform).toBe("translate(-2px, -2px) scale(0.5)");
     });
     it("keeps the second tap still until it presses, then drags by the full distance", async () => {
       await mobile();
       start(at(80, 100));
       end();
-      await advance(295);
+      await advance(215);
       start(at(81, 101));
       move(at(85, 101));
       expect(inputs()).toEqual([point(1), point(0)]);
@@ -1936,7 +2037,7 @@ describe("remote desktop page", () => {
       start(at(100, 100));
       end();
       start(at(100, 100));
-      await advance(300);
+      await advance(520);
       fireEvent.click(slot("mode-toggle"));
       end();
       await advance(500);
@@ -1960,7 +2061,7 @@ describe("remote desktop page", () => {
       expect(slot("canvas").parentElement!.style.transform).toContain("translate3d(40px, 10px");
       bounds.mockReturnValue(new DOMRect(-100, -40, 640, 400));
       start(at(60, 60));
-      await advance(300);
+      await advance(520);
       expect(slot("mobile-cursor")).toHaveAttribute("data-pressed", "true");
       move(at(220, 160));
       end();
@@ -1970,7 +2071,7 @@ describe("remote desktop page", () => {
     it("cancels a held drag on the second finger and cannot click again on lift", async () => {
       await mobile();
       start(at(160, 150));
-      await advance(300);
+      await advance(520);
       start(...two(180, 150, 40));
       end();
       expect(inputs()).toEqual([point(1), point(0)]);

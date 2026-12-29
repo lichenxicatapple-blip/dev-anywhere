@@ -55,16 +55,73 @@ import type { RemoteDesktopStageHandle } from "./remote-desktop-stage";
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 3.5;
-const TAP_MAX_DURATION_MS = 300;
+const TAP_MAX_DURATION_MS = 280;
 const TAP_MAX_DISTANCE_PX = 12;
-const DOUBLE_TAP_DRAG_WINDOW_MS = 300;
-const HOLD_TO_DRAG_MS = 300;
+const TRACKPAD_MOVE_START_PX = 6;
+const DOUBLE_TAP_DRAG_WINDOW_MS = 220;
+const DOUBLE_TAP_MAX_SEPARATION_PX = 20;
+const HOLD_TO_DRAG_MS = 520;
 const DOUBLE_TAP_DRAG_DISTANCE_PX = 6;
 const DIRECT_DRAG_DISTANCE_PX = 8;
 const LONG_PRESS_RIGHT_CLICK_MS = 460;
+const CURSOR_TIP_INSET_PX = 2;
 // Leading space sentinel allows reliable Backspace detection on Android/iOS soft keyboards
 // (where keydown frequently reports key="Unidentified" / keyCode=229).
 const KEYBOARD_PROXY_SENTINEL = " ";
+
+const FULLWIDTH_SHORTCUT_KEYS: Readonly<Record<string, string>> = {
+  "，": ",",
+  "。": ".",
+  "、": "/",
+  "；": ";",
+  "：": ":",
+  "【": "[",
+  "】": "]",
+  "「": "[",
+  "」": "]",
+  "『": "[",
+  "』": "]",
+  "（": "(",
+  "）": ")",
+  "—": "-",
+  "·": "`",
+  "《": "<",
+  "》": ">",
+  "？": "?",
+  "！": "!",
+  "\u201c": '"',
+  "\u201d": '"',
+  "\u2018": "'",
+  "\u2019": "'",
+  "￥": "$",
+};
+
+const SHIFTED_PUNCTUATION: Readonly<Record<string, string>> = {
+  "`": "~",
+  "-": "_",
+  "=": "+",
+  "[": "{",
+  "]": "}",
+  "\\": "|",
+  ";": ":",
+  "'": '"',
+  ",": "<",
+  ".": ">",
+  "/": "?",
+};
+
+function resolveMobileChordKey(rawKey: string, shifted: boolean, windows: boolean): string {
+  const key = FULLWIDTH_SHORTCUT_KEYS[rawKey] ?? rawKey;
+  if (key.length !== 1) return key;
+  if ((key >= "a" && key <= "z") || (key >= "A" && key <= "Z")) {
+    return shifted ? key.toUpperCase() : key.toLowerCase();
+  }
+  if (!shifted) return key;
+  if (!windows && key >= "0" && key <= "9") {
+    return ")!@#$%^&*("[Number(key)] ?? key;
+  }
+  return SHIFTED_PUNCTUATION[key] ?? key;
+}
 
 const TRACKPAD_GESTURE_GUIDE: ReadonlyArray<{ gesture: string; action: string }> = [
   { gesture: "单指滑动", action: "移动光标" },
@@ -167,6 +224,8 @@ export const RemoteDesktopMobileStage = forwardRef<
   const frameRef = useRef<HTMLDivElement>(null);
   const keyboardProxyRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
+  const abortedModifierCompositionRef = useRef(false);
+  const suppressBlurCloseRef = useRef(false);
   const lastHandledKeyTsRef = useRef(0);
 
   const { layoutBottomInset } = useVisualViewportInsets();
@@ -206,27 +265,40 @@ export const RemoteDesktopMobileStage = forwardRef<
       el.style.left = `${pos.x * 100}%`;
       el.style.top = `${pos.y * 100}%`;
       el.dataset.pressed = String(pos.pressed);
+      if (isTrackpad) {
+        const zoom = Math.max(MIN_ZOOM, transformRef.current.scale);
+        const cursorScale = (pos.pressed ? 1.18 : 1) / zoom;
+        el.style.transformOrigin = `${CURSOR_TIP_INSET_PX}px ${CURSOR_TIP_INSET_PX}px`;
+        el.style.transform = `translate(-${CURSOR_TIP_INSET_PX}px, -${CURSOR_TIP_INSET_PX}px) scale(${cursorScale})`;
+      } else {
+        el.style.transformOrigin = "";
+        el.style.transform = "";
+      }
     }
-  }, []);
+  }, [isTrackpad]);
   // Direct DOM transform write — 0 React re-renders during 1:1 pinch/pan/cursor-follow
-  const applyTransform = useCallback((next: ViewTransform, syncLabel = false) => {
-    const viewport = viewportRef.current;
-    const frame = frameRef.current;
-    if (!viewport || !frame) return;
-    const scale = clamp(next.scale, MIN_ZOOM, MAX_ZOOM);
-    const vpRect = viewport.getBoundingClientRect();
-    const baseW = frame.offsetWidth || vpRect.width;
-    const baseH = frame.offsetHeight || vpRect.height;
-    const maxTx = Math.max(0, (baseW * scale - vpRect.width) / 2);
-    const maxTy = Math.max(0, (baseH * scale - vpRect.height) / 2);
-    const tx = scale <= 1.01 ? 0 : clamp(next.tx, -maxTx, maxTx);
-    const ty = scale <= 1.01 ? 0 : clamp(next.ty, -maxTy, maxTy);
-    transformRef.current = { scale, tx, ty };
-    frame.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
-    if (syncLabel) {
-      setZoomLabel(Math.round(scale * 10) / 10);
-    }
-  }, []);
+  const applyTransform = useCallback(
+    (next: ViewTransform, syncLabel = false) => {
+      const viewport = viewportRef.current;
+      const frame = frameRef.current;
+      if (!viewport || !frame) return;
+      const scale = clamp(next.scale, MIN_ZOOM, MAX_ZOOM);
+      const vpRect = viewport.getBoundingClientRect();
+      const baseW = frame.offsetWidth || vpRect.width;
+      const baseH = frame.offsetHeight || vpRect.height;
+      const maxTx = Math.max(0, (baseW * scale - vpRect.width) / 2);
+      const maxTy = Math.max(0, (baseH * scale - vpRect.height) / 2);
+      const tx = scale <= 1.01 ? 0 : clamp(next.tx, -maxTx, maxTx);
+      const ty = scale <= 1.01 ? 0 : clamp(next.ty, -maxTy, maxTy);
+      transformRef.current = { scale, tx, ty };
+      frame.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
+      showCursor();
+      if (syncLabel) {
+        setZoomLabel(Math.round(scale * 10) / 10);
+      }
+    },
+    [showCursor],
+  );
 
   const resetZoom = useCallback(() => {
     const frame = frameRef.current;
@@ -285,13 +357,13 @@ export const RemoteDesktopMobileStage = forwardRef<
     pointer(cursor.x, cursor.y, pressed ? 1 : 0);
   }
 
-  // Relative cursor motion with natural pointer acceleration (dampened slightly when zoomed in)
+  // Relative cursor motion with natural pointer acceleration (dampened 1:1 with zoom scale)
   const moveVirtualCursorBy = useCallback(
     (dx: number, dy: number, surfaceWidth: number) => {
       const speed = Math.hypot(dx, dy);
-      const gain = speed < 4 ? 1.15 : speed < 14 ? 1.65 : 2.35;
+      const gain = speed < 2 ? 0.85 : speed < 4 ? 1.15 : speed < 14 ? 1.65 : 2.35;
       const scaleFactor = gain / Math.max(surfaceWidth, 240);
-      const zoomDamping = 1 / Math.max(1, transformRef.current.scale * 0.75);
+      const zoomDamping = 1 / Math.max(1, transformRef.current.scale);
       const cursor = cursorRef.current;
       const nextX = clamp(cursor.x + dx * scaleFactor * zoomDamping, 0, 1);
       const nextY = clamp(
@@ -310,7 +382,7 @@ export const RemoteDesktopMobileStage = forwardRef<
   );
 
   const gesture = useRef<SingleGesture | TwoFingerGesture | null>(null);
-  const lastTapAt = useRef(-Infinity);
+  const lastTapRef = useRef<{ at: number; point: Position } | null>(null);
   const holdTimer = useRef<number | undefined>(undefined);
 
   function clearHold() {
@@ -333,7 +405,7 @@ export const RemoteDesktopMobileStage = forwardRef<
     function resetGesture() {
       clearHold();
       gesture.current = null;
-      lastTapAt.current = -Infinity;
+      lastTapRef.current = null;
       cursor.pressed = false;
       showCursor();
     }
@@ -361,7 +433,7 @@ export const RemoteDesktopMobileStage = forwardRef<
 
   function cancelGesture() {
     clearHold();
-    lastTapAt.current = -Infinity;
+    lastTapRef.current = null;
     gesture.current = null;
     if (cursorRef.current.pressed) setDrag(false);
   }
@@ -388,9 +460,15 @@ export const RemoteDesktopMobileStage = forwardRef<
     clearHold();
     const touches = event.touches;
     const startedAt = Date.now();
-    const tapDrag = isTrackpad && startedAt - lastTapAt.current <= DOUBLE_TAP_DRAG_WINDOW_MS;
-    lastTapAt.current = -Infinity;
     const a = touches[0]!;
+    const prevTap = lastTapRef.current;
+    const tapDrag =
+      isTrackpad &&
+      prevTap !== null &&
+      startedAt - prevTap.at <= DOUBLE_TAP_DRAG_WINDOW_MS &&
+      Math.hypot(a.clientX - prevTap.point.x, a.clientY - prevTap.point.y) <=
+        DOUBLE_TAP_MAX_SEPARATION_PX;
+    lastTapRef.current = null;
     const prev = gesture.current;
     if (touches.length === 2) {
       // Do not turn an interrupted drag or long-press click into a second click.
@@ -508,15 +586,15 @@ export const RemoteDesktopMobileStage = forwardRef<
         ? DIRECT_DRAG_DISTANCE_PX
         : g.tapDrag
           ? DOUBLE_TAP_DRAG_DISTANCE_PX
-          : TAP_MAX_DISTANCE_PX;
-      if (distance >= threshold) {
-        clearHold();
-        if (g.tapDrag || (!isTrackpad && !g.zoomed && g.startLogical)) startDrag(g);
-        else g.phase = "moving";
-      } else if (g.tapDrag || !isTrackpad) {
-        // Keep the entire initial displacement for the first pressed move.
+          : TRACKPAD_MOVE_START_PX;
+      if (distance < threshold) {
+        // Ignore sub-threshold thumb roll so a tap never nudges the cursor off a tiny target
+        // right before clicking, while keeping the full initial displacement once a move begins.
         return;
       }
+      clearHold();
+      if (g.tapDrag || (!isTrackpad && !g.zoomed && g.startLogical)) startDrag(g);
+      else g.phase = "moving";
     }
     g.last = { x, y };
     if (isTrackpad) {
@@ -557,7 +635,8 @@ export const RemoteDesktopMobileStage = forwardRef<
       return;
     }
 
-    // A fast swipe can end beyond the last touchmove delivered by the browser.
+    // A fast swipe can end beyond the last touchmove delivered by the browser; sub-threshold
+    // thumb roll during a pending tap is ignored inside moveSingleFinger so clicks never drift.
     const final = event.changedTouches?.[0];
     if (final) moveSingleFinger(g, final);
     if (g.phase === "dragging") setDrag(false);
@@ -565,7 +644,7 @@ export const RemoteDesktopMobileStage = forwardRef<
       const point = isTrackpad ? cursorRef.current : g.startLogical;
       if (point) {
         performLeftClickAt(point.x, point.y);
-        if (isTrackpad) lastTapAt.current = Date.now();
+        if (isTrackpad) lastTapRef.current = { at: Date.now(), point: g.start };
       }
     }
   }
@@ -648,6 +727,7 @@ export const RemoteDesktopMobileStage = forwardRef<
   const compositionEcho = useRef<string | null>(null);
   useEffect(() => {
     composingRef.current = false;
+    abortedModifierCompositionRef.current = false;
     compositionEcho.current = null;
     setStickyCtrl(false);
     setStickyAlt(false);
@@ -655,8 +735,13 @@ export const RemoteDesktopMobileStage = forwardRef<
     setStickyShift(false);
     resetKeyboardProxy();
   }, [canControl, session.locked, resetKeyboardProxy]);
+  const hasStickyModifier = stickyCtrl || stickyAlt || stickyCmd || stickyShift;
   function sendSpecialMobileKey(key: string) {
-    const symbol = desktopKeysym(key);
+    const resolved =
+      key.length === 1 && hasStickyModifier
+        ? resolveMobileChordKey(key, stickyShift, windows)
+        : key;
+    const symbol = desktopKeysym(resolved);
     if (symbol === undefined) return;
     const keys: number[] = [];
     if (stickyCtrl) keys.push(desktopModifiers.Control);
@@ -671,28 +756,61 @@ export const RemoteDesktopMobileStage = forwardRef<
     void client.send({ kind: "shortcut", keys });
   }
   function sendDirectTextToDesktop(text: string) {
-    if (
-      text.length === 1 &&
-      (stickyCtrl || stickyAlt || stickyCmd || stickyShift) &&
-      desktopKeysym(text) !== undefined
-    )
-      sendSpecialMobileKey(text);
-    else client.commitText(text);
+    if (text.length === 1 && hasStickyModifier) {
+      const resolved = resolveMobileChordKey(text, stickyShift, windows);
+      if (desktopKeysym(resolved) !== undefined) {
+        sendSpecialMobileKey(resolved);
+        return;
+      }
+    }
+    client.commitText(text);
+  }
+  function abortActiveImeForChord() {
+    const el = keyboardProxyRef.current;
+    composingRef.current = false;
+    abortedModifierCompositionRef.current = true;
+    compositionEcho.current = null;
+    if (!el) return;
+    suppressBlurCloseRef.current = true;
+    try {
+      el.blur();
+      el.focus({ preventScroll: true });
+    } finally {
+      suppressBlurCloseRef.current = false;
+    }
+    resetKeyboardProxy();
   }
   function handleProxyInput(event: ReactFormEvent<HTMLTextAreaElement>) {
     const native = event.nativeEvent as InputEvent;
-    if (composingRef.current || native.isComposing) return;
     if (native.inputType === "insertFromPaste") {
       resetKeyboardProxy();
       return;
     }
     const raw = event.currentTarget.value;
-    const inserted = raw.startsWith(KEYBOARD_PROXY_SENTINEL)
-      ? raw.slice(KEYBOARD_PROXY_SENTINEL.length)
-      : raw;
+    // iOS double-space "." shortcut replaces the leading space sentinel + user space with ". ".
+    const inserted =
+      raw === ". "
+        ? " "
+        : raw.startsWith(KEYBOARD_PROXY_SENTINEL)
+          ? raw.slice(KEYBOARD_PROXY_SENTINEL.length)
+          : raw;
+    if (composingRef.current || native.isComposing) {
+      if (hasStickyModifier && inserted.length === 1) {
+        const resolved = resolveMobileChordKey(inserted, stickyShift, windows);
+        if (desktopKeysym(resolved) !== undefined) {
+          sendSpecialMobileKey(resolved);
+          abortActiveImeForChord();
+        }
+      }
+      return;
+    }
     const echo = compositionEcho.current;
     compositionEcho.current = null;
     resetKeyboardProxy();
+    if (abortedModifierCompositionRef.current) {
+      abortedModifierCompositionRef.current = false;
+      return;
+    }
     // Safari and Gboard can emit a final input after compositionend. Consume
     // only that one event. New composition/key/paste starts a new edit.
     if (echo && (echo === inserted || echo === native.data)) return;
@@ -702,6 +820,18 @@ export const RemoteDesktopMobileStage = forwardRef<
     } else if (inserted) sendDirectTextToDesktop(inserted);
   }
   function handleProxyCompositionEnd(data: string) {
+    if (abortedModifierCompositionRef.current) {
+      abortedModifierCompositionRef.current = false;
+      composingRef.current = false;
+      if (data) {
+        compositionEcho.current = data;
+        queueMicrotask(() => {
+          if (compositionEcho.current === data) compositionEcho.current = null;
+        });
+      }
+      resetKeyboardProxy();
+      return;
+    }
     if (!composingRef.current) return;
     composingRef.current = false;
     if (data) {
@@ -760,6 +890,7 @@ export const RemoteDesktopMobileStage = forwardRef<
 
   function closeMobileKeyboard() {
     composingRef.current = false;
+    abortedModifierCompositionRef.current = false;
     compositionEcho.current = null;
     resetKeyboardProxy();
     client.release();
@@ -796,11 +927,13 @@ export const RemoteDesktopMobileStage = forwardRef<
         onKeyDown={handleProxyKeyDown}
         onPaste={handleProxyPaste}
         onCompositionStart={() => {
+          abortedModifierCompositionRef.current = false;
           compositionEcho.current = null;
           composingRef.current = true;
         }}
         onCompositionEnd={(event) => handleProxyCompositionEnd(event.data)}
         onBlur={() => {
+          if (suppressBlurCloseRef.current) return;
           if (keyboardOpen) {
             closeMobileKeyboard();
           }
@@ -829,7 +962,7 @@ export const RemoteDesktopMobileStage = forwardRef<
         >
           <div
             ref={frameRef}
-            className="relative shrink-0 overflow-hidden bg-black will-change-transform"
+            className="relative shrink-0 bg-black will-change-transform"
             style={{
               width: `min(100cqw, calc(100cqh * ${DESKTOP_LOGICAL_WIDTH} / ${DESKTOP_LOGICAL_HEIGHT}))`,
               height: `min(100cqh, calc(100cqw * ${DESKTOP_LOGICAL_HEIGHT} / ${DESKTOP_LOGICAL_WIDTH}))`,
@@ -840,22 +973,28 @@ export const RemoteDesktopMobileStage = forwardRef<
                 ref={cursorElement}
                 data-slot="remote-desktop-mobile-cursor"
                 className={cn(
-                  "pointer-events-none absolute text-black drop-shadow-md data-[pressed=true]:text-sky-500",
+                  "pointer-events-none absolute left-0 top-0 overflow-visible text-black drop-shadow-md data-[pressed=true]:text-sky-500",
                   isTrackpad
-                    ? "size-4 origin-top-left data-[pressed=true]:scale-125"
+                    ? "h-6 w-5"
                     : "hidden size-6 -translate-x-1/2 -translate-y-1/2 data-[pressed=true]:block",
                 )}
-                viewBox={isTrackpad ? "0 0 18 22" : "0 0 24 24"}
+                viewBox={isTrackpad ? "-2 -2 20 24" : "0 0 24 24"}
                 aria-hidden="true"
               >
                 {isTrackpad ? (
-                  <path
-                    d="M1 1L1 17L5.5 13L9.2 21L12.7 19L9 12L16.5 12Z"
-                    fill="currentColor"
-                    stroke="white"
-                    strokeWidth="1.5"
-                    strokeLinejoin="round"
-                  />
+                  <g>
+                    <path
+                      d="M0 0L0 16L4.4 12.1L8 19.8L10.9 18.4L7.3 10.8L14.5 10.8Z"
+                      fill="none"
+                      stroke="white"
+                      strokeWidth="2.4"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d="M0 0L0 16L4.4 12.1L8 19.8L10.9 18.4L7.3 10.8L14.5 10.8Z"
+                      fill="currentColor"
+                    />
+                  </g>
                 ) : (
                   <circle
                     cx="12"
@@ -1025,9 +1164,7 @@ export const RemoteDesktopMobileStage = forwardRef<
           className="flex shrink-0 items-center gap-1 border-t border-border bg-card px-1.5 pt-2 pb-[calc(var(--dev-mobile-keyboard-overlap-guard)+var(--dev-mobile-keyboard-gap))]"
           data-slot="remote-desktop-mobile-keyboard"
         >
-          <div
-            className={cn("grid min-w-0 flex-1 gap-1", windows ? "grid-cols-10" : "grid-cols-9")}
-          >
+          <div className="grid min-w-0 flex-1 grid-cols-10 gap-1">
             <KeyPill label="Esc" onClick={() => sendSpecialMobileKey("Escape")} />
             <KeyPill label="Tab" onClick={() => sendSpecialMobileKey("Tab")} />
             {windows ? (
@@ -1065,6 +1202,7 @@ export const RemoteDesktopMobileStage = forwardRef<
                   slot="remote-desktop-mod-cmd"
                   label="⌘"
                   symbol
+                  ariaLabel="Command"
                   active={stickyCmd}
                   onClick={() => setStickyCmd((v) => !v)}
                 />
@@ -1072,6 +1210,7 @@ export const RemoteDesktopMobileStage = forwardRef<
                   slot="remote-desktop-mod-ctrl"
                   label="⌃"
                   symbol
+                  ariaLabel="Control"
                   active={stickyCtrl}
                   onClick={() => setStickyCtrl((v) => !v)}
                 />
@@ -1079,8 +1218,17 @@ export const RemoteDesktopMobileStage = forwardRef<
                   slot="remote-desktop-mod-alt"
                   label="⌥"
                   symbol
+                  ariaLabel="Option"
                   active={stickyAlt}
                   onClick={() => setStickyAlt((v) => !v)}
+                />
+                <KeyPill
+                  slot="remote-desktop-mod-shift"
+                  label="⇧"
+                  symbol
+                  ariaLabel="Shift"
+                  active={stickyShift}
+                  onClick={() => setStickyShift((v) => !v)}
                 />
               </>
             )}
