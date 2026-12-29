@@ -114,9 +114,8 @@ export async function logoutRelayClient(): Promise<void> {
   const { relayUrl } = useAppStore.getState();
   await deviceRequest(relayUrl, "/api/auth/client/logout", { body: {} });
   stopDeviceSession(false);
-  // A retained signing key would silently log the browser back in on reconnect.
+  // Stay signed out even on an open dev stack until the user explicitly reconnects/logs in.
   await forgetBrowserIdentity();
-  await reconnectRelayClient();
 }
 
 export async function reconnectRelayClient(

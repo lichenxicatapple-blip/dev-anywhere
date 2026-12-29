@@ -49,6 +49,7 @@ function isHtml(path: string, mimeType?: string) {
 }
 
 interface RemoteFileAccess {
+  authDeviceId?: string;
   imageBindingId?: string;
   clientId: string;
   proxyId: string;
@@ -102,6 +103,7 @@ interface PendingHttpStream {
 }
 
 interface RemoteFileUploadToken {
+  authDeviceId?: string;
   token: string;
   uploadId: string;
   bindingId: string;
@@ -596,6 +598,35 @@ export class RemoteFileBridge {
     );
   }
 
+  revokeClientDevice(deviceId: string): void {
+    for (const [token, metadata] of this.tokens) {
+      if (metadata.authDeviceId === deviceId) this.tokens.delete(token);
+    }
+    for (const [token, metadata] of this.uploadTokens) {
+      if (metadata.authDeviceId === deviceId) this.uploadTokens.delete(token);
+    }
+    for (const [requestId, pending] of this.pendingUrlMetadata) {
+      if (pending.authDeviceId !== deviceId) continue;
+      this.pendingUrlMetadata.delete(requestId);
+      clearTimeout(pending.timer);
+      pending.resolve({
+        success: false,
+        path: pending.path,
+        error: "此浏览器授权已失效",
+      });
+    }
+    for (const [streamId, pending] of this.pendingStreams) {
+      if (pending.token.authDeviceId === deviceId) {
+        this.failStream(streamId, 401, "此浏览器授权已失效");
+      }
+    }
+    for (const [requestId, pending] of this.pendingUploads) {
+      if (pending.token.authDeviceId === deviceId) {
+        this.failUpload(requestId, 401, "此浏览器授权已失效");
+      }
+    }
+  }
+
   createUrl(input: RemoteFileAccess): Promise<RemoteFileUrlResult> {
     this.cleanupExpiredTokens();
     const proxyWs = this.deps.registry.getProxy(input.proxyId);
@@ -665,6 +696,7 @@ export class RemoteFileBridge {
   }
 
   createUploadUrl(input: {
+    authDeviceId?: string;
     bindingId: string;
     uploadId: string;
     clientId: string;
@@ -679,6 +711,7 @@ export class RemoteFileBridge {
     const token = nanoid(32);
     const expiresAt = Date.now() + REMOTE_FILE_TOKEN_TTL_MS;
     this.uploadTokens.set(token, {
+      authDeviceId: input.authDeviceId,
       token,
       uploadId: input.uploadId,
       bindingId: input.bindingId,

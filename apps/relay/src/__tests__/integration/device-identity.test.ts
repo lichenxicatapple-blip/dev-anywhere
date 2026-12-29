@@ -331,5 +331,28 @@ describe("signed pairing and persistence", () => {
     const file = join(root, "file");
     writeFileSync(file, "not a directory");
     expect(() => createRelayServer({ logger, dataDir: file })).toThrow();
+
+    const corruptDir = mkdtempSync(join(tmpdir(), "relay-identity-corrupt-"));
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      "node:sqlite",
+    ) as typeof import("node:sqlite");
+    const badDb = new DatabaseSync(join(corruptDir, "identity.sqlite"));
+    badDb.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY); INSERT INTO unrelated VALUES (1);");
+    badDb.close();
+    expect(() => createRelayServer({ logger, dataDir: corruptDir })).toThrow(/missing network identity/);
+  });
+
+  it("does not lock requestedProxyId when an approved pairing expires unclaimed", async () => {
+    await start();
+    const approver = await browser(origin, password);
+    const headers = { cookie: approver.cookie };
+    const abandoned = await beginPair(origin, "abandoned-proxy");
+    expect((await post(origin, abandoned.path + "/commit", abandoned.commit, abandoned.headers)).status).toBe(200);
+    expect((await post(origin, abandoned.path + "/approve", abandoned.grant(approver), headers)).status).toBe(200);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 301_000);
+    const replacement = await pairProxy(origin, approver, "abandoned-proxy");
+    expect(replacement.proxyId).toBe("abandoned-proxy");
   });
 });

@@ -324,7 +324,7 @@ describe("SettingsDialog", () => {
     expect(clientGroup.parentElement).toHaveTextContent("iPad Safari");
     expect(clientGroup.parentElement).toHaveTextContent("当前浏览器");
     expect(clientGroup.parentElement).toHaveTextContent("Android");
-    expect(clientGroup.parentElement).toHaveTextContent("3 分钟前离线");
+    expect(clientGroup.parentElement).toHaveTextContent("上次连接 3 分钟前");
     expect(screen.getAllByRole("img", { name: "在线" })).toHaveLength(2);
     expect(screen.queryByRole("button", { name: "移除 iPad Safari" })).toBeNull();
     expect(screen.getByRole("button", { name: "退出登录" })).toBeEnabled();

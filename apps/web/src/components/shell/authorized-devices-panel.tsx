@@ -52,7 +52,7 @@ function DeviceRow({
         {(showPlatform || !device.online) && (
           <div className="mt-0.5 flex flex-wrap gap-x-2 text-xs text-muted-foreground">
             {showPlatform && <span className="truncate">{platform}</span>}
-            {!device.online && <span>{lastSeen(device.lastSeenAt)}离线</span>}
+            {!device.online && <span>上次连接 {lastSeen(device.lastSeenAt)}</span>}
           </div>
         )}
       </div>

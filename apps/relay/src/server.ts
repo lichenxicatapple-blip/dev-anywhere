@@ -24,7 +24,7 @@ import {
   notifyClientsProxyOffline,
   handleProxyConnection,
 } from "./handlers/proxy.js";
-import { handleClientConnection } from "./handlers/client.js";
+import { broadcastProxyRemoved, handleClientConnection } from "./handlers/client.js";
 import { setupHeartbeat } from "./heartbeat.js";
 import { createRelayChaos, type RelayChaosOptions } from "./chaos.js";
 import { createVoiceConfigStore, type VoiceDefaults } from "./voice/config-store.js";
@@ -211,7 +211,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
   function removeProxy(proxyId: string, preserveBindings: boolean) {
     const ws = registry.getProxy(proxyId);
     if (ws) {
-      notifyClientsProxyOffline(proxyId, registry, logger, relayChaos);
+      if (preserveBindings) notifyClientsProxyOffline(proxyId, registry, logger, relayChaos);
       desktop.disconnected(proxyId, ws);
       agentDelegation.disconnect(ws);
       subagents.disconnect(ws);
@@ -224,6 +224,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
     devicePreviewBridge.revokeProxy(proxyId);
     remoteFileBridge.revokeProxy(proxyId);
     remoteFileBridge.disconnectProxy(proxyId);
+    if (!preserveBindings) broadcastProxyRemoved(proxyId, registry, relayChaos);
     broadcastProxyList(registry, relayChaos);
   }
 
@@ -254,6 +255,7 @@ export function createRelayServer(options: RelayServerOptions): RelayServer {
       },
       onRevoked(device, reason) {
         if (!device.proxyId) {
+          remoteFileBridge.revokeClientDevice(device.deviceId);
           closeClients(device.deviceId, reason);
           return;
         }

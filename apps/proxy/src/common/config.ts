@@ -347,8 +347,10 @@ export function saveAgentCliPath(provider: ProviderId, path: string): void {
   atomicWriteFileSync(CONFIG_PATH, `${JSON.stringify(fromFile, null, 2)}\n`, { mode: 0o600 });
 }
 
-// Only install a URL when there is no mapping for it. Never redirect an
-// existing profile or copy a token from another target during login.
+const TEMPLATE_CLOUD_URL = "wss://dev-anywhere.example.com";
+
+// Save the paired Relay URL and bind the current profile to it unless an explicit
+// --relay name was given to configure a secondary named Relay entry.
 export function saveLoginTarget(relayUrl: string, requestedName?: string): string {
   const file: ProxyConfigFile = existsSync(CONFIG_PATH)
     ? readConfigFile()
@@ -365,15 +367,21 @@ export function saveLoginTarget(relayUrl: string, requestedName?: string): strin
     }
   });
   const preferred = requestedName || profile?.relay || "cloud";
+  const preferredUrl = file.relays[preferred]?.url;
+  const canOverwritePreferred = !preferredUrl || preferredUrl === TEMPLATE_CLOUD_URL;
   const name =
-    existing ??
-    (file.relays[preferred]?.url ? "paired-" + target.relayKey.slice(0, 12) : preferred);
-  if (existing && profile?.relay) return name;
+    existing ?? (canOverwritePreferred ? preferred : "paired-" + target.relayKey.slice(0, 12));
   if (!existing) {
-    if (file.relays[name]?.url) throw new Error("Relay name already in use");
+    if (file.relays[name]?.url && file.relays[name]?.url !== TEMPLATE_CLOUD_URL) {
+      throw new Error("Relay name already in use");
+    }
     file.relays = { ...file.relays, [name]: { ...file.relays[name], url: target.ws } };
   }
-  if (!profile?.relay) file.profiles = { ...file.profiles, [PROFILE_NAME]: { relay: name } };
+  const shouldSelectForProfile =
+    !requestedName && (!profile?.relay || file.relays[profile.relay]?.url === TEMPLATE_CLOUD_URL || profile.relay === name);
+  if (shouldSelectForProfile || !profile?.relay) {
+    file.profiles = { ...file.profiles, [PROFILE_NAME]: { ...profile, relay: name } };
+  }
   atomicWriteFileSync(
     CONFIG_PATH,
     JSON.stringify(ProxyConfigFileSchema.parse(file), null, 2) + "\n",

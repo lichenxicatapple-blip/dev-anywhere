@@ -331,6 +331,15 @@ cd "$INSTALL_DIR"
 render_dev_anywhere_compose "$RELAY_IMAGE" "$DEV_ANYWHERE_RELAY_PORT" > docker-compose.yml
 
 # Step 5: reuse or generate the Relay bootstrap client token.
+# Also keep a non-empty RELAY_PROXY_TOKEN guard in .env so an accidental rollback to a pre-0.22
+# image never opens /proxy without authentication before Step 7 rejects the incompatible image.
+if [ -z "$PROXY_TOKEN" ]; then
+  if [ -f .env ] && grep -q '^RELAY_PROXY_TOKEN=' .env; then
+    PROXY_TOKEN=$(grep '^RELAY_PROXY_TOKEN=' .env | cut -d= -f2-)
+  else
+    PROXY_TOKEN=$(openssl rand -hex 24)
+  fi
+fi
 if [ -z "$CLIENT_TOKEN" ]; then
   if [ -f .env ] && grep -q '^RELAY_CLIENT_TOKEN=' .env; then
     CLIENT_TOKEN=$(grep '^RELAY_CLIENT_TOKEN=' .env | cut -d= -f2-)
@@ -348,6 +357,7 @@ umask 077
 {
   cat <<EOF
 RELAY_REQUIRE_DEVICE_AUTH=1
+RELAY_PROXY_TOKEN=$PROXY_TOKEN
 RELAY_CLIENT_TOKEN=$CLIENT_TOKEN
 PORT=3100
 LOG_LEVEL=info
@@ -371,9 +381,12 @@ docker compose pull
 echo "==> starting containers"
 docker compose up -d
 
-# Step 7: verify.
+# Step 7: verify health and device-auth capability.
 sleep 3
-if curl -fsS "https://$PUBLIC_HOST/health" >/dev/null 2>&1; then
+HEALTH_JSON="$(curl -fsS "https://$PUBLIC_HOST/health" 2>/dev/null || true)"
+if [ -n "$HEALTH_JSON" ] &&
+  grep -q '"deviceAuthEnabled":true' <<<"$HEALTH_JSON" &&
+  grep -q '"deviceAuthRequired":true' <<<"$HEALTH_JSON"; then
   cleanup_dev_anywhere_relay_images "${RELAY_IMAGE%:*}"
   echo
   echo "=== dev-anywhere deployed ==="
@@ -384,13 +397,14 @@ if curl -fsS "https://$PUBLIC_HOST/health" >/dev/null 2>&1; then
   echo "Next, on your development machine:"
   echo "  npm install -g @dev-anywhere/proxy"
   echo "  dev-anywhere login https://$PUBLIC_HOST"
-  echo "  dev-anywhere serve start --relay cloud"
+  echo "  dev-anywhere serve start"
   echo
   echo "Approve the pairing link in your browser (enter the Relay token above on first browser login)."
   echo
   echo "To upgrade later, run on the VPS as root:"
   printf '  curl -fsSL https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/install.sh | env IMAGE_TAG=%q bash -s -- %q\n' "$IMAGE_TAG" "$PUBLIC_HOST"
 else
-  echo "error: health check failed; run 'docker compose logs' in $INSTALL_DIR to investigate" >&2
+  docker compose down 2>/dev/null || true
+  echo "error: health or deviceAuthEnabled check failed (image '$RELAY_IMAGE' may be outdated or unhealthy); run 'docker compose logs' in $INSTALL_DIR to investigate" >&2
   exit 1
 fi

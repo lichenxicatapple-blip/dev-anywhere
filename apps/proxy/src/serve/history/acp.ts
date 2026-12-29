@@ -32,7 +32,8 @@ const idleSnapshots = new Map<AcpHistoryProvider, HistorySnapshot>();
 class AcpHistoryClient {
   private session?: AcpSession;
   private onUpdate?: AcpSessionOptions["onUpdate"];
-  private queue = Promise.resolve();
+  private loadQueue = Promise.resolve();
+  private activeOps = 0;
   private idleTimer?: NodeJS.Timeout;
   private refresh?: Promise<NativeHistorySession[]>;
   private snapshot: NativeHistorySession[] = [];
@@ -66,14 +67,44 @@ class AcpHistoryClient {
     return session;
   }
 
+  private scheduleIdleIfDone(): void {
+    if (this.activeOps === 0 && clients.get(this.key) === this) {
+      this.idleTimer = setTimeout(() => {
+        if (this.snapshot.length) {
+          idleSnapshots.set(this.provider, { key: this.key, records: this.snapshot });
+        }
+        this.close();
+      }, IDLE_TIMEOUT_MS).unref();
+    }
+  }
+
+  private async runList(): Promise<unknown[]> {
+    clearTimeout(this.idleTimer);
+    this.activeOps += 1;
+    await Promise.resolve();
+    try {
+      if (clients.get(this.key) !== this) throw new Error("ACP history client closed");
+      const session = (this.session ??= this.createSession());
+      return await session.listSessions();
+    } catch (error) {
+      if (error instanceof AcpRpcError && error.code === -32000) this.snapshot = [];
+      this.stopSession();
+      throw error;
+    } finally {
+      this.activeOps -= 1;
+      this.scheduleIdleIfDone();
+    }
+  }
+
   // session/load replays updates without an RPC id. Keep one collector active
-  // at a time, even for overlapping reads of the same native session.
+  // at a time, while allowing foreground loads to run alongside a slow session/list.
   query<T>(options: {
     request: (session: AcpSession) => Promise<T>;
     onUpdate?: AcpSessionOptions["onUpdate"];
   }): Promise<T> {
     clearTimeout(this.idleTimer);
-    const result = this.queue.then(async () => {
+    this.activeOps += 1;
+    const result = this.loadQueue.then(async () => {
       if (clients.get(this.key) !== this) throw new Error("ACP history client closed");
       const session = (this.session ??= this.createSession());
       this.onUpdate = options.onUpdate;
@@ -89,23 +120,17 @@ class AcpHistoryClient {
       }
     });
     const finished = () => {
-      if (this.queue === tail && clients.get(this.key) === this) {
-        this.idleTimer = setTimeout(() => {
-          if (this.snapshot.length) {
-            idleSnapshots.set(this.provider, { key: this.key, records: this.snapshot });
-          }
-          this.close();
-        }, IDLE_TIMEOUT_MS).unref();
-      }
+      this.activeOps -= 1;
+      if (this.loadQueue === tail) this.scheduleIdleIfDone();
     };
     const tail = result.then(finished, finished);
-    this.queue = tail;
+    this.loadQueue = tail;
     return result;
   }
 
   async scan(): Promise<NativeHistorySession[]> {
     const provider = this.provider;
-    this.refresh ??= this.query({ request: (session) => session.listSessions() })
+    this.refresh ??= this.runList()
       .then((sessions) => {
         this.snapshot = historyRecords(provider, sessions);
         return this.snapshot;
@@ -216,77 +241,79 @@ export async function readAntigravityMessages(
   const unfinished = new Set<number>();
   const toolMessageIndexes = new Map<string, number>();
   let chunkRole: "user" | "assistant" | undefined;
+  const onUpdate: AcpSessionOptions["onUpdate"] = (params) => {
+    if (params.sessionId !== sessionId) return;
+    const update = asRecord(params.update);
+    const type = update?.sessionUpdate;
+    if (
+      type === "turn_completed" ||
+      type === "turn_cancelled" ||
+      type === "turn_failed" ||
+      (type === "user_message_chunk" && unfinished.size)
+    ) {
+      for (const index of unfinished) {
+        const message = messages[index];
+        if (message?.role === "activity") {
+          message.status =
+            type === "turn_failed" ||
+            type === "turn_cancelled" ||
+            update?.status === "failed" ||
+            update?.error
+              ? "error"
+              : "done";
+        }
+      }
+      unfinished.clear();
+      chunkRole = undefined;
+      if (type !== "user_message_chunk") return;
+    }
+    if (update && (type === "tool_call" || type === "tool_call_update")) {
+      chunkRole = undefined;
+      const tool = mergeToolState(
+        typeof update.toolCallId === "string" ? toolStates.get(update.toolCallId) : undefined,
+        update,
+      );
+      if (!tool) return;
+      const index = toolMessageIndexes.get(tool.toolCallId) ?? messages.length;
+      const prior = messages[index];
+      const name = toolName(tool, "Antigravity Tool");
+      const parameters = toolParameters(tool);
+      const outcome = isTerminalToolStatus(tool.status)
+        ? historyOutcome("acp", tool.status !== "completed", tool.rawOutput, tool.content)
+        : { status: prior?.role === "activity" ? prior.status : ("running" as const) };
+      messages[index] = {
+        role: "activity",
+        text: summarizeToolActivity(name, parameters),
+        toolId: tool.toolCallId,
+        toolName: name,
+        parameters,
+        ...outcome,
+        ...(prior?.role === "activity" && prior.denied
+          ? { status: "error", denied: true, output: undefined }
+          : {}),
+      };
+      if (outcome.status === "running") unfinished.add(index);
+      else unfinished.delete(index);
+      toolMessageIndexes.set(tool.toolCallId, index);
+      toolStates.set(tool.toolCallId, tool);
+      return;
+    }
+    if (type !== "user_message_chunk" && type !== "agent_message_chunk") return;
+    const content = asRecord(update?.content);
+    if (content?.type !== "text" || typeof content.text !== "string" || !content.text) return;
+    const role = type === "user_message_chunk" ? "user" : "assistant";
+    const previous = messages.at(-1);
+    if (previous?.role === role && chunkRole === role) {
+      previous.text += content.text;
+    } else {
+      messages.push({ role, text: content.text });
+    }
+    chunkRole = role;
+  };
+
   await historyClient("antigravity", env).query({
     request: (session) => session.loadHistory(sessionId, cwd),
-    onUpdate: (params) => {
-      if (params.sessionId !== sessionId) return;
-      const update = asRecord(params.update);
-      const type = update?.sessionUpdate;
-      if (
-        type === "turn_completed" ||
-        type === "turn_cancelled" ||
-        type === "turn_failed" ||
-        (type === "user_message_chunk" && unfinished.size)
-      ) {
-        for (const index of unfinished) {
-          const message = messages[index];
-          if (message?.role === "activity") {
-            message.status =
-              type === "turn_failed" ||
-              type === "turn_cancelled" ||
-              update?.status === "failed" ||
-              update?.error
-                ? "error"
-                : "done";
-          }
-        }
-        unfinished.clear();
-        chunkRole = undefined;
-        if (type !== "user_message_chunk") return;
-      }
-      if (update && (type === "tool_call" || type === "tool_call_update")) {
-        chunkRole = undefined;
-        const tool = mergeToolState(
-          typeof update.toolCallId === "string" ? toolStates.get(update.toolCallId) : undefined,
-          update,
-        );
-        if (!tool) return;
-        const index = toolMessageIndexes.get(tool.toolCallId) ?? messages.length;
-        const prior = messages[index];
-        const name = toolName(tool, "Antigravity Tool");
-        const parameters = toolParameters(tool);
-        const outcome = isTerminalToolStatus(tool.status)
-          ? historyOutcome("acp", tool.status !== "completed", tool.rawOutput, tool.content)
-          : { status: prior?.role === "activity" ? prior.status : ("running" as const) };
-        messages[index] = {
-          role: "activity",
-          text: summarizeToolActivity(name, parameters),
-          toolId: tool.toolCallId,
-          toolName: name,
-          parameters,
-          ...outcome,
-          ...(prior?.role === "activity" && prior.denied
-            ? { status: "error", denied: true, output: undefined }
-            : {}),
-        };
-        if (outcome.status === "running") unfinished.add(index);
-        else unfinished.delete(index);
-        toolMessageIndexes.set(tool.toolCallId, index);
-        toolStates.set(tool.toolCallId, tool);
-        return;
-      }
-      if (type !== "user_message_chunk" && type !== "agent_message_chunk") return;
-      const content = asRecord(update?.content);
-      if (content?.type !== "text" || typeof content.text !== "string" || !content.text) return;
-      const role = type === "user_message_chunk" ? "user" : "assistant";
-      const previous = messages.at(-1);
-      if (previous?.role === role && chunkRole === role) {
-        previous.text += content.text;
-      } else {
-        messages.push({ role, text: content.text });
-      }
-      chunkRole = role;
-    },
+    onUpdate,
   });
   return messages.map(acpHistoryMessage);
 }

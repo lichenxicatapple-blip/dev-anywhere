@@ -119,7 +119,7 @@ dev-anywhere login https://203.0.113.10
 让 Proxy 在后台连接 Relay：
 
 ```bash
-dev-anywhere serve start --relay cloud
+dev-anywhere serve start
 dev-anywhere serve status
 ```
 
@@ -233,7 +233,7 @@ Windows PowerShell 仍使用同一个入口，并填写原来的 SSH 目标与�
 irm https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/install.ps1 | iex
 ```
 
-脚本默认拉取 `latest` 镜像，并复用 `/opt/dev-anywhere/.env` 中已有的 Token。通过 npm 全局安装的 Proxy 默认开启自动更新，会跟随 Relay 的新版本完成升级并重新连接。完成后刷新浏览器，并运行 `dev-anywhere serve status` 确认版本及连接状态。
+脚本默认拉取 `latest` 镜像，并复用 `/opt/dev-anywhere/.env` 中已有的管理员口令。已完成 `dev-anywhere login` 配对且开启自动更新的全局 npm Proxy 会跟随 Relay 的新版本自动完成升级并重连；从 `0.21.x` 及更早静态 Token 版本首次升级时，需在各开发机一次性执行 `npm install -g @dev-anywhere/proxy@latest`、`dev-anywhere login https://你的域名` 与 `dev-anywhere serve restart` 完成设备密钥登记。完成后刷新浏览器，并运行 `dev-anywhere serve status` 确认版本及连接状态。
 
 Proxy 和 Relay 要求 Node.js 22.22.2 或更高版本。开发机的 Node.js 低于该版本时，自动更新会失败并保留当前可用的版本，需要先自行升级 Node.js，再升级 Proxy；低于要求的 Node.js 启动 `dev-anywhere` 或 Relay 时会提示最低版本并退出。
 

@@ -211,7 +211,11 @@ function broadcastProxyList(registry: RelayRegistry, chaos?: RelayChaos): void {
   }
 }
 
-function broadcastProxyRemoved(proxyId: string, registry: RelayRegistry, chaos?: RelayChaos): void {
+export function broadcastProxyRemoved(
+  proxyId: string,
+  registry: RelayRegistry,
+  chaos?: RelayChaos,
+): void {
   const notification = serializeControl({ type: "proxy_removed", proxyId });
   for (const target of registry.getAllClientWs()) {
     if (chaos) {
@@ -920,6 +924,7 @@ export function handleClientConnection(
         }
         void remoteFileBridge
           .createUrl({
+            authDeviceId: (clientWs as { authDeviceId?: string }).authDeviceId,
             imageBindingId,
             clientId: clientWs.clientId,
             proxyId: targetProxyId,
@@ -1014,6 +1019,7 @@ export function handleClientConnection(
           return;
         }
         const { uploadUrl, expiresAt } = remoteFileBridge.createUploadUrl({
+          authDeviceId: (clientWs as { authDeviceId?: string }).authDeviceId,
           bindingId: clientWs.bindingId,
           uploadId: msg.uploadId,
           clientId: clientWs.clientId,

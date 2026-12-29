@@ -113,41 +113,15 @@ On Windows, run this in PowerShell, then enter the VPS's SSH login address and d
 irm https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/install.ps1 | iex
 ```
 
-After deploying the Relay, initialize DEV Anywhere on the development machine:
+After deploying the Relay, pair the development machine and start the background service (replace the URL with your domain or public IPv4 address):
 
 ```bash
-dev-anywhere init
-```
-
-Edit `~/.dev-anywhere/config.json` (`%USERPROFILE%\.dev-anywhere\config.json` on Windows) with the Relay URL and the `RELAY_PROXY_TOKEN` printed by the deployment script:
-
-```json
-{
-  "defaultProfile": "default",
-  "profiles": {
-    "default": {
-      "relay": "cloud"
-    }
-  },
-  "relays": {
-    "cloud": {
-      "url": "wss://203.0.113.10",
-      "proxyToken": "RELAY_PROXY_TOKEN from deployment output"
-    }
-  }
-}
-```
-
-Replace `url` with `wss://YOUR_VPS_PUBLIC_IP` or `wss://your-domain`; do not use the example IP as-is. The deployment script also prints a configuration example using the domain or IP you supplied.
-
-Save the configuration, then connect the development machine to the Relay:
-
-```bash
-dev-anywhere serve start --relay cloud
+dev-anywhere login https://dev-anywhere.example.com
+dev-anywhere serve start
 dev-anywhere serve status
 ```
 
-Once the status shows that the Relay is connected, open the Web URL printed by the deployment script and enter `RELAY_CLIENT_TOKEN` under Settings → Relay Token to complete the initial connection.
+`dev-anywhere login` prints an approval link and a 6-character verification code (opening it in your browser automatically on desktop platforms). Enter `RELAY_CLIENT_TOKEN` on first browser sign-in, verify the 6-character code, and click **Approve** to enroll the machine's dedicated device keypair.
 
 See the [VPS deployment guide](./docs/DEPLOYMENT.md) for deployment, upgrades, and troubleshooting. The guide is currently maintained in Chinese only.
 
@@ -231,7 +205,7 @@ On Windows PowerShell:
 irm https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/install.ps1 | iex
 ```
 
-Use the same SSH login address and domain or public IPv4 address as the initial deployment. The installer preserves existing tokens. Globally npm-installed Proxies with automatic updates enabled follow new Relay releases and reconnect after updating. Refresh the page once the update finishes.
+Use the same SSH login address and domain or public IPv4 address as the initial deployment. The installer preserves the existing administrator token. Already-paired globally npm-installed Proxies with automatic updates enabled follow new Relay releases and reconnect after updating. When upgrading for the first time from `0.21.x` or earlier static-token releases, run `npm install -g @dev-anywhere/proxy@latest`, `dev-anywhere login https://your-domain`, and `dev-anywhere serve restart` once on each machine to enroll its device identity.
 
 Verify the version and connection on the development machine:
 
@@ -412,8 +386,8 @@ The table below covers devices used to access the Web interface. Development mac
 
 - Coding agents and Shells use the permissions of the account running the Proxy and can access its files and processes. DEV Anywhere does not add a sandbox.
 - Public access must use HTTPS/WSS. The application does not provide end-to-end encryption. The Relay can read the data it forwards, including sessions, files, voice, web preview settings and status, and video and input for simulators and remote desktops. Remote desktop sign-in credentials pass through the Relay even when video uses P2P. Deploy the Relay on a server you manage and trust.
-- `RELAY_PROXY_TOKEN` and `RELAY_CLIENT_TOKEN` authenticate development machines and browsers respectively. Keep both private: do not share token-bearing links or commit `~/.dev-anywhere/config.json` to a project repository. Replace credentials if they leak.
-- Removing an offline machine from the list does not revoke its access. If a machine is lost, sold, or transferred, replace the Relay's Proxy Token and update the other development machines.
+- `RELAY_CLIENT_TOKEN` authorizes enrolling new browser device keys; keep it private and do not share token-bearing links. Every development machine and browser connects with its own asymmetric device keypair.
+- Remove a lost, retired, or transferred development machine or browser under **Settings → Authorized Devices** to revoke its access immediately without affecting your other devices. If `RELAY_CLIENT_TOKEN` leaks, rotate it in `/opt/dev-anywhere/.env` and remove unrecognized devices.
 - Tool approvals ask for confirmation before an operation that needs authorization. Enabling `Always Yes` or bypassing approvals reduces those confirmations and may increase the impact of mistakes.
 - Web preview links are not protected by the Relay Token. Anyone with a link can access it. When you select an HTML file, other non-hidden files in its folder may also be available through the preview link; when you select a directory, every file that the preview server can serve from that directory may be accessible. Preview only content you are willing to expose, and stop the preview when you are done.
 

@@ -117,7 +117,7 @@ irm https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/in
 
 ```bash
 dev-anywhere login https://dev-anywhere.example.com
-dev-anywhere serve start --relay cloud
+dev-anywhere serve start
 dev-anywhere serve status
 ```
 
@@ -205,7 +205,7 @@ Windows PowerShell：
 irm https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/install.ps1 | iex
 ```
 
-使用首次部署时的 SSH 登录地址和域名或公网 IPv4，脚本会保留已有的 Token。通过 npm 全局安装、且开启自动更新的 Proxy 会跟随 Relay 的新版本自动升级并重新连接。完成后刷新网页即可。
+使用首次部署时的 SSH 登录地址和域名或公网 IPv4，脚本会保留已有的管理员口令。已完成 `dev-anywhere login` 配对、通过 npm 全局安装且开启自动更新的 Proxy 会跟随 Relay 的新版本自动升级并重新连接；若从 `0.21.x` 或更早的静态 Token 版本首次升级，需在各开发机一次性手动执行 `npm install -g @dev-anywhere/proxy@latest`、`dev-anywhere login https://你的域名` 与 `dev-anywhere serve restart` 完成配对迁移。
 
 在开发机确认版本和连接状态：
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -29,6 +29,8 @@ export interface Pair extends PairRequest {
   requestHash?: string;
   deviceSignature?: string;
   deviceId?: string;
+  approvedProxyId?: string;
+  approvedName?: string;
   grant?: {
     approverDeviceId: string;
     approverEd25519PublicKey: string;
@@ -51,11 +53,13 @@ export class IdentityStore {
       "node:sqlite",
     ) as typeof import("node:sqlite");
     let path = ":memory:";
+    let hadExistingDb = false;
     if (dataDir) {
       // A missing mount must not silently create a fresh identity at the mount point.
       if (!required) mkdirSync(dataDir, { recursive: true });
       path = join(dataDir, "identity.sqlite");
       closeSync(openSync(path, "a", 0o600));
+      hadExistingDb = statSync(path).size > 0;
     }
     this.db = new DatabaseSync(path);
     try {
@@ -97,6 +101,12 @@ export class IdentityStore {
           data TEXT NOT NULL
         );
       `);
+      if (required && hadExistingDb) {
+        const existingNetwork = this.db.prepare("SELECT networkId FROM network WHERE id = 1").get();
+        if (!existingNetwork) {
+          throw new Error("Existing identity database is missing network identity");
+        }
+      }
       this.db
         .prepare("INSERT OR IGNORE INTO network(id, networkId) VALUES(1, ?)")
         .run(randomUUID());
@@ -293,8 +303,37 @@ export class IdentityStore {
       .run(JSON.stringify(pair), expiresAt, pair.pairId);
   }
 
-  // Called from the approval transaction, which also persists the signed grant.
-  bindProxy(pair: Pair, name: string): { deviceId: string; proxyId: string } {
+  prepareProxyBinding(pair: Pair): { deviceId: string; proxyId: string } {
+    const existing = this.byKey(pair.ed25519PublicKey);
+    if (existing) {
+      if (existing.status !== "active") throw new AuthError(403, "device_revoked");
+      if (
+        existing.role !== "proxy" ||
+        existing.x25519PublicKey !== pair.x25519PublicKey ||
+        !existing.proxyId
+      ) {
+        throw new AuthError(409, "device_key_mismatch");
+      }
+      if (pair.requestedProxyId && existing.proxyId !== pair.requestedProxyId) {
+        throw new AuthError(409, "proxy_id_conflict");
+      }
+      return { deviceId: existing.deviceId, proxyId: existing.proxyId };
+    }
+    const proxyId = pair.approvedProxyId ?? pair.requestedProxyId ?? randomUUID();
+    if (
+      this.db.prepare("SELECT 1 FROM devices WHERE proxyId = ? AND status = 'active'").get(proxyId)
+    ) {
+      throw new AuthError(409, "proxy_id_conflict");
+    }
+    return { deviceId: pair.deviceId ?? randomUUID(), proxyId };
+  }
+
+  // Materializes the approved proxy device when claimed by the holder of its private key.
+  bindProxy(
+    pair: Pair,
+    name: string,
+    assigned?: { deviceId: string; proxyId: string },
+  ): { deviceId: string; proxyId: string } {
     const existing = this.byKey(pair.ed25519PublicKey);
     if (existing) {
       if (existing.status !== "active") throw new AuthError(403, "device_revoked");
@@ -313,13 +352,13 @@ export class IdentityStore {
         .run(name, pair.osName, existing.deviceId);
       return { deviceId: existing.deviceId, proxyId: existing.proxyId };
     }
-    const proxyId = pair.requestedProxyId ?? randomUUID();
+    const proxyId = assigned?.proxyId ?? pair.requestedProxyId ?? randomUUID();
     if (
       this.db.prepare("SELECT 1 FROM devices WHERE proxyId = ? AND status = 'active'").get(proxyId)
     ) {
       throw new AuthError(409, "proxy_id_conflict");
     }
-    const deviceId = randomUUID();
+    const deviceId = assigned?.deviceId ?? randomUUID();
     const now = Date.now();
     this.db
       .prepare(

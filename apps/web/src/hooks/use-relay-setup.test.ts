@@ -80,19 +80,15 @@ describe("reconnectRelayClient", () => {
     clearRelayClientToken();
   });
 
-  it("logs out the server and removes local keys before retrying without credentials", async () => {
+  it("logs out the server, removes local keys and stays signed out without auto-reconnecting", async () => {
     installIdentityStorage();
     const identity = await getOrCreateBrowserIdentity();
     await registerBrowserIdentity(identity, browserSession.deviceId, browserSession.networkId);
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
     vi.stubGlobal("fetch", fetchMock);
     useAppStore.setState({ relayAuth: browserSession, connected: true });
-    relaySetupMocks.checkRelayClientPreflight.mockImplementationOnce(async (_url, token) => {
-      expect(token).toBeNull();
-      expect(await readBrowserIdentity()).toBeNull();
-      return { authMode: "login", issue: "missing_client_token" };
-    });
     await logoutRelayClient();
+    expect(await readBrowserIdentity()).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith(
       "https://relay.example.com/api/auth/client/logout",
       expect.objectContaining({ credentials: "include", method: "POST" }),
@@ -101,6 +97,7 @@ describe("reconnectRelayClient", () => {
       connected: false,
       relayAuth: { authMode: "login", issue: "missing_client_token" },
     });
+    expect(relaySetupMocks.checkRelayClientPreflight).not.toHaveBeenCalled();
     expect(relaySetupMocks.wsManager.connect).not.toHaveBeenCalled();
   });
 

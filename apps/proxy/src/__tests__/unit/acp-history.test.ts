@@ -281,3 +281,27 @@ it("awaits an idle stop already in progress when the service shuts down", async 
   expect(AcpSession.prototype.stop).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("does not block foreground message loading behind a slow background catalog refresh", async () => {
+  const agy = agent();
+  const scan = scanAcpHistory("antigravity", env);
+  await vi.advanceTimersByTimeAsync(7_500);
+  await expect(scan).resolves.toEqual([]);
+  const listReq = agy.requests.find((r) => r.method === "session/list")!;
+  expect(listReq).toBeDefined();
+
+  const history = readAntigravityMessages("first", first.cwd, env);
+  await vi.advanceTimersByTimeAsync(0);
+  const loadReq = agy.requests.find((r) => r.method === "session/load")!;
+  expect(loadReq).toBeDefined();
+  agy.chunk("first", "hello while list is still running");
+  agy.child.mockStdout.write(JSON.stringify({ id: loadReq.id, result: {} }) + "\n");
+  await expect(history).resolves.toEqual([{ role: "user", text: "hello while list is still running" }]);
+
+  agy.child.mockStdout.write(JSON.stringify({ id: listReq.id, result: { sessions: [first] } }) + "\n");
+  await vi.advanceTimersByTimeAsync(0);
+  const cachedCheck = scanAcpHistory("antigravity", env);
+  await vi.advanceTimersByTimeAsync(0);
+  agy.respond({ sessions: [first] });
+  await expect(cachedCheck).resolves.toMatchObject([{ id: "first" }]);
+});

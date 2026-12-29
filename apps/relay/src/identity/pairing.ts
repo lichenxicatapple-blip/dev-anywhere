@@ -131,11 +131,17 @@ export function addPairingRoutes(
       ) {
         throw new AuthError(403, "invalid_grant_signature");
       }
-      const binding = store.bindProxy(pair, name ?? pair.deviceName);
-      store.updatePair({ ...pair, deviceId: binding.deviceId, grant, status: "approved" });
+      const binding = store.prepareProxyBinding(pair);
+      store.updatePair({
+        ...pair,
+        deviceId: binding.deviceId,
+        approvedProxyId: binding.proxyId,
+        approvedName: name ?? pair.deviceName,
+        grant,
+        status: "approved",
+      });
       return { status: "approved", ...binding };
     });
-    options.onApproved(result.proxyId);
     res.json(result);
   });
 
@@ -165,24 +171,44 @@ export function addPairingRoutes(
       ) {
         throw new AuthError(403, "invalid_claim_signature");
       }
-      if (pair.status === "pending_approval") return { status: "pending_approval" };
-      const device = pair.deviceId && store.device(pair.deviceId);
-      if (!device || device.status !== "active") throw new AuthError(403, "device_revoked");
+      if (pair.status === "pending_approval") {
+        return { body: { status: "pending_approval" as const }, newlyClaimedProxyId: undefined };
+      }
+      let newlyClaimedProxyId: string | undefined;
       if (pair.status === "approved") {
+        const binding = store.bindProxy(
+          pair,
+          pair.approvedName ?? pair.deviceName,
+          pair.deviceId && pair.approvedProxyId
+            ? { deviceId: pair.deviceId, proxyId: pair.approvedProxyId }
+            : undefined,
+        );
         store.updatePair(
-          { ...pair, status: "claimed" },
+          {
+            ...pair,
+            deviceId: binding.deviceId,
+            approvedProxyId: binding.proxyId,
+            status: "claimed",
+          },
           Math.min(pair.expiresAt, Date.now() + CLAIM_RETRY_MS),
         );
+        newlyClaimedProxyId = binding.proxyId;
       }
+      const device = pair.deviceId && store.device(pair.deviceId);
+      if (!device || device.status !== "active") throw new AuthError(403, "device_revoked");
       return {
-        status: "approved",
-        deviceId: device.deviceId,
-        proxyId: device.proxyId,
-        networkId: store.networkId,
-        authEpoch: device.authEpoch,
-        grant: pair.grant,
+        body: {
+          status: "approved" as const,
+          deviceId: device.deviceId,
+          proxyId: device.proxyId,
+          networkId: store.networkId,
+          authEpoch: device.authEpoch,
+          grant: pair.grant,
+        },
+        newlyClaimedProxyId,
       };
     });
-    res.status(result.status === "pending_approval" ? 202 : 200).json(result);
+    if (result.newlyClaimedProxyId) options.onApproved(result.newlyClaimedProxyId);
+    res.status(result.body.status === "pending_approval" ? 202 : 200).json(result.body);
   });
 }
