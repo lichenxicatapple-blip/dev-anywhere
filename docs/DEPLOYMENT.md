@@ -100,41 +100,21 @@ irm https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/in
 部署成功后，终端会打印：
 
 - Web 地址；
-- `RELAY_PROXY_TOKEN`，供开发机连接 Relay；
-- `RELAY_CLIENT_TOKEN`，供浏览器访问 Web；
-- 开发机配置示例。
+- `RELAY_CLIENT_TOKEN`（新浏览器首次登录登记的管理员口令）；
+- 开发机 `dev-anywhere login` 配对命令示例。
 
-两个 Token 也会保存在 VPS 的 `/opt/dev-anywhere/.env` 中。它们都是访问凭据，不要公开传播。
+管理员口令保存在 VPS 的 `/opt/dev-anywhere/.env` 中，属于高权限访问凭据，不要公开传播。
 
 ## 连接开发机
 
-开发机支持 macOS、Linux 和原生 Windows 11，Windows 无需安装 WSL。先确认开发机已安装 Node.js 22.22.2 或更高版本，再安装 Proxy：
+开发机支持 macOS、Linux 和原生 Windows 11，Windows 无需安装 WSL。先确认开发机已安装 Node.js 22.22.2 或更高版本，再安装 Proxy 并执行设备配对：
 
 ```bash
 npm install -g @dev-anywhere/proxy
-dev-anywhere init
+dev-anywhere login https://203.0.113.10
 ```
 
-编辑 `~/.dev-anywhere/config.json`（Windows 为 `%USERPROFILE%\.dev-anywhere\config.json`）：
-
-```json
-{
-  "defaultProfile": "default",
-  "profiles": {
-    "default": {
-      "relay": "cloud"
-    }
-  },
-  "relays": {
-    "cloud": {
-      "url": "wss://203.0.113.10",
-      "proxyToken": "部署输出中的 RELAY_PROXY_TOKEN"
-    }
-  }
-}
-```
-
-使用域名时，将 `url` 改为 `wss://dev-anywhere.example.com`。部署脚本会在结束时打印与当前入口匹配的完整配置示例。
+使用域名时，将地址改为 `https://dev-anywhere.example.com`。终端会输出配对审批链接与 6 位核对码（桌面环境默认自动在浏览器打开）。在已登录的浏览器（或首次输入 `RELAY_CLIENT_TOKEN` 登录后）核对 6 位短码点击“批准”，开发机将自动在当前 profile 私有目录保存独立设备密钥并写入 Relay 地址。
 
 让 Proxy 在后台连接 Relay：
 
@@ -208,13 +188,9 @@ https://203.0.113.10/
 
 使用域名时打开 `https://dev-anywhere.example.com/`。
 
-首次访问时，在“设置 → Relay Token”中填写 `RELAY_CLIENT_TOKEN`。页面会将 Token 保存在当前浏览器中，以后无需重复填写。
+首次访问时输入部署输出的 `RELAY_CLIENT_TOKEN` 登录。当前浏览器会在本地生成不可导出的设备密钥对并建立安全会话 Cookie，口令明文不会长期保存在浏览器本地存储中。
 
-如果手头只有开发机配置中的 Proxy Token，可以读取 Relay 当前的 Client Token：
-
-```bash
-dev-anywhere relay token --relay cloud
-```
+在“设置 → 已授权设备”中可查看所有已配对的开发机与浏览器，并可单独移除任意不再使用的设备（被移除的开发机将立即断开并停止重连，需重新执行 `dev-anywhere login` 经批准后才可再次接入）。
 
 ## 验证部署
 
@@ -358,7 +334,7 @@ ssh root@your-vps \
 ## 安全边界
 
 - Relay 可以读取经过自己的终端、消息、文件和语音流量，应部署在受信任的服务器上。
-- `RELAY_PROXY_TOKEN` 和 `RELAY_CLIENT_TOKEN` 都是持有者凭据；泄露后需要重新生成，并更新 VPS、开发机和浏览器。
+- `RELAY_CLIENT_TOKEN` 用于批准新浏览器登记设备密钥；若口令泄露，请更新 VPS `/opt/dev-anywhere/.env` 并在“设置 → 已授权设备”中移除未知设备。单台开发机或浏览器遗失时，直接在“已授权设备”中单独移除即可即时吊销其接入权限。
 - Proxy 以开发机当前用户的权限运行，远程操作具备该用户原有的文件和进程权限。
 - `Always Yes` 与跳过审批模式会扩大误操作的影响范围。
 - 不要把 Relay 的 `3100` 端口直接暴露到公网，公网入口应始终经过 HTTPS Nginx。

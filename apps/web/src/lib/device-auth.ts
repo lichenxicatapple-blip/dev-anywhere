@@ -1,4 +1,13 @@
-// Browser-side copies of the Relay wire types and transcripts until shared exports them.
+import {
+  clientSessionText,
+  pairGrantText,
+  pairRequestText,
+  sasCode,
+  type DevicePublicKeys,
+} from "@dev-anywhere/shared";
+
+export { sasCode, type DevicePublicKeys };
+
 export interface RelayHealthResponse {
   status?: string;
   controlProtocolVersion?: unknown;
@@ -51,11 +60,6 @@ export type BrowserAuth =
       canApprovePairing: boolean;
     };
 
-export interface DevicePublicKeys {
-  ed25519PublicKey: string;
-  x25519PublicKey: string;
-}
-
 export interface PairRequest extends DevicePublicKeys {
   pairId: string;
   networkId: string;
@@ -100,7 +104,6 @@ export interface RevokedDevice {
   deviceId: string;
 }
 
-const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const utf8 = new TextEncoder();
 
 export function base64url(bytes: ArrayBuffer): string {
@@ -118,31 +121,19 @@ function base64urlToBytes(encoded: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-export async function sasCode(requestHash: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", utf8.encode("da-sas-v1\n" + requestHash));
-  const chars = Array.from(new Uint8Array(digest, 0, 6), (b) => ALPHABET[b & 31]);
-  return chars.slice(0, 3).join("") + "-" + chars.slice(3).join("");
-}
-
-function transcript(...fields: string[]) {
-  if (fields.some((value) => typeof value !== "string" || /[\r\n]/.test(value))) {
-    throw new Error("Invalid device transcript");
-  }
-  return utf8.encode(fields.join("\n"));
-}
-
 export async function signClientChallenge(
   challenge: ClientChallenge,
   keys: DevicePublicKeys,
   privateKey: CryptoKey,
 ): Promise<string> {
-  const data = transcript(
-    "da-client-session-v1",
-    challenge.networkId,
-    challenge.challengeId,
-    challenge.nonce,
-    keys.ed25519PublicKey,
-    keys.x25519PublicKey ?? "",
+  const data = utf8.encode(
+    clientSessionText({
+      networkId: challenge.networkId,
+      challengeId: challenge.challengeId,
+      nonce: challenge.nonce,
+      ed25519PublicKey: keys.ed25519PublicKey,
+      x25519PublicKey: keys.x25519PublicKey,
+    }),
   );
   return base64url(await crypto.subtle.sign("Ed25519", privateKey, data));
 }
@@ -163,18 +154,7 @@ export async function verifyPairRequest(
     return false;
 
   try {
-    const data = transcript(
-      "da-pair-v1",
-      request.networkId,
-      request.pairId,
-      request.serverNonce,
-      request.ed25519PublicKey,
-      request.x25519PublicKey,
-      request.requestedProxyId ?? "",
-      request.deviceName,
-      request.osName,
-      String(request.expiresAt),
-    );
+    const data = utf8.encode(pairRequestText(request));
     if (base64url(await crypto.subtle.digest("SHA-256", data)) !== expectedHash) return false;
     const publicKey = await crypto.subtle.importKey(
       "spki",
@@ -200,15 +180,16 @@ export async function signPairGrant(
   privateKey: CryptoKey,
 ): Promise<PairGrant> {
   const approvedAt = Date.now();
-  const data = transcript(
-    "da-grant-v1",
-    request.networkId,
-    request.pairId,
-    request.requestHash,
-    request.ed25519PublicKey,
-    request.x25519PublicKey,
-    deviceId,
-    String(approvedAt),
+  const data = utf8.encode(
+    pairGrantText({
+      networkId: request.networkId,
+      pairId: request.pairId,
+      requestHash: request.requestHash,
+      ed25519PublicKey: request.ed25519PublicKey,
+      x25519PublicKey: request.x25519PublicKey,
+      approverDeviceId: deviceId,
+      approvedAt,
+    }),
   );
   const grantSignature = base64url(await crypto.subtle.sign("Ed25519", privateKey, data));
   return { approvedAt, grantSignature };

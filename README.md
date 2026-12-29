@@ -113,41 +113,15 @@ Windows 用户在 PowerShell 中执行以下命令，再按提示填写 VPS 的 
 irm https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/install.ps1 | iex
 ```
 
-部署 Relay 后，在开发机上初始化 DEV Anywhere：
+部署 Relay 后，在开发机上配对登录并启动后台服务（将地址换成你的域名或 VPS 公网 IPv4）：
 
 ```bash
-dev-anywhere init
-```
-
-编辑 `~/.dev-anywhere/config.json`（Windows 为 `%USERPROFILE%\.dev-anywhere\config.json`），填入 Relay 地址和部署脚本输出的 `RELAY_PROXY_TOKEN`：
-
-```json
-{
-  "defaultProfile": "default",
-  "profiles": {
-    "default": {
-      "relay": "cloud"
-    }
-  },
-  "relays": {
-    "cloud": {
-      "url": "wss://203.0.113.10",
-      "proxyToken": "部署输出中的 RELAY_PROXY_TOKEN"
-    }
-  }
-}
-```
-
-将 `url` 换成 `wss://你的 VPS 公网 IP` 或 `wss://你的域名`，不要直接使用示例 IP。部署脚本也会根据你填写的域名或 IP 输出配置示例。
-
-保存配置后，让开发机连接 Relay：
-
-```bash
+dev-anywhere login https://dev-anywhere.example.com
 dev-anywhere serve start --relay cloud
 dev-anywhere serve status
 ```
 
-确认状态显示 Relay 已连接后，打开部署脚本输出的 Web 地址，在“设置 → Relay Token”中填写 `RELAY_CLIENT_TOKEN`，完成首次连接。
+运行 `dev-anywhere login` 会打印专属配对链接与 6 位核对码（桌面环境默认自动用浏览器打开）。首次在浏览器登录时输入部署脚本输出的管理员口令（`RELAY_CLIENT_TOKEN`），核对 6 位短码后点击“批准”，开发机即自动绑定独立设备密钥并接入 Relay。
 
 部署、升级和排障步骤见 [VPS 部署指南](./docs/DEPLOYMENT.md)。
 
@@ -412,8 +386,8 @@ Coding agent 和 Shell 都运行在开发机上，使用本机的环境和文件
 
 - Coding agent 和 Shell 使用运行 Proxy 的账户权限，可以访问该账户有权使用的文件和进程；DEV Anywhere 不提供额外的沙箱隔离。
 - 公网访问必须使用 HTTPS/WSS。当前不提供端到端加密，Relay 能读取经它转发的会话、文件、语音、网页预览的设置和状态，以及模拟器和远程桌面的画面与操作。即使画面走 P2P 直连，远程桌面的登录凭据仍经 Relay 转发。请将 Relay 部署在你信任的自管服务器上。
-- `RELAY_PROXY_TOKEN` 和 `RELAY_CLIENT_TOKEN` 分别用于开发机和浏览器连接，都是访问凭据。不要分享含 Token 的链接，也不要将 `~/.dev-anywhere/config.json` 放进项目仓库；凭据泄露后请及时更换。
-- 从列表移除离线开发机不会撤销它的连接权限。如果设备丢失、出售或转让，请更换 Relay 的 Proxy Token，并更新其他开发机的配置。
+- `RELAY_CLIENT_TOKEN` 用于新浏览器首次登录登记独立设备密钥，请妥善保管、不要公开分享。每台开发机和每个浏览器都使用独立的非对称设备密钥连接 Relay。
+- 若开发机或浏览器设备丢失、淘汰或转让，可在 Web“设置 → 已授权设备”中单独移除该设备，立即吊销其连接权限而不影响其他设备；若 `RELAY_CLIENT_TOKEN` 泄露，请在 VPS 更新 `/opt/dev-anywhere/.env` 并移除未知设备。
 - 工具审批会在需要授权的操作执行前让你确认。启用 `Always Yes` 或跳过审批后，确认会减少，误操作的影响也可能更大。
 - 网页预览链接不受 Relay Token 保护，任何拿到链接的人都能访问。选择 HTML 文件时，其所在文件夹中的其他非隐藏文件也可能通过预览链接访问；选择目录时，目录中可提供的文件都可能被访问。请只预览可以公开的内容，并在使用后及时停止预览。
 

@@ -15,7 +15,7 @@
 #
 # Arguments:
 #   public_host  — public DNS name pointing at the VPS, or its public IPv4 address.
-#   proxy_token  — optional; a fresh RELAY_PROXY_TOKEN is generated when omitted.
+#   proxy_token  — deprecated unused positional slot kept for CLI compatibility.
 #   client_token — optional; a fresh RELAY_CLIENT_TOKEN is generated when omitted.
 #
 # Environment overrides:
@@ -30,7 +30,7 @@
 # Layout created on the VPS:
 #   /opt/dev-anywhere/
 #     ├─ docker-compose.yml
-#     └─ .env                # RELAY_PROXY_TOKEN + RELAY_CLIENT_TOKEN, chmod 600
+#     └─ .env                # RELAY_REQUIRE_DEVICE_AUTH=1 + RELAY_CLIENT_TOKEN, chmod 600
 #
 # Docker starts one loopback-only Relay service that serves the Web UI, HTTP API,
 # files, voice endpoints, and WebSockets. Host nginx owns public 80/443 and
@@ -330,16 +330,7 @@ cd "$INSTALL_DIR"
 
 render_dev_anywhere_compose "$RELAY_IMAGE" "$DEV_ANYWHERE_RELAY_PORT" > docker-compose.yml
 
-# Step 5: reuse or generate relay tokens.
-if [ -z "$PROXY_TOKEN" ]; then
-  if [ -f .env ] && grep -q '^RELAY_PROXY_TOKEN=' .env; then
-    PROXY_TOKEN=$(grep '^RELAY_PROXY_TOKEN=' .env | cut -d= -f2-)
-    echo "==> reusing existing RELAY_PROXY_TOKEN from $INSTALL_DIR/.env"
-  else
-    PROXY_TOKEN=$(openssl rand -hex 24)
-    echo "==> generated a new RELAY_PROXY_TOKEN"
-  fi
-fi
+# Step 5: reuse or generate the Relay bootstrap client token.
 if [ -z "$CLIENT_TOKEN" ]; then
   if [ -f .env ] && grep -q '^RELAY_CLIENT_TOKEN=' .env; then
     CLIENT_TOKEN=$(grep '^RELAY_CLIENT_TOKEN=' .env | cut -d= -f2-)
@@ -349,15 +340,24 @@ if [ -z "$CLIENT_TOKEN" ]; then
     echo "==> generated a new RELAY_CLIENT_TOKEN"
   fi
 fi
+EXTRA_ENV=""
+if [ -f .env ]; then
+  EXTRA_ENV=$(grep -Ev '^(RELAY_PROXY_TOKEN|RELAY_CLIENT_TOKEN|RELAY_REQUIRE_DEVICE_AUTH|PORT|LOG_LEVEL|DATA_DIR|HEARTBEAT_INTERVAL)=' .env || true)
+fi
 umask 077
-cat > .env <<EOF
-RELAY_PROXY_TOKEN=$PROXY_TOKEN
+{
+  cat <<EOF
+RELAY_REQUIRE_DEVICE_AUTH=1
 RELAY_CLIENT_TOKEN=$CLIENT_TOKEN
 PORT=3100
 LOG_LEVEL=info
 DATA_DIR=/data
 HEARTBEAT_INTERVAL=30000
 EOF
+  if [ -n "$EXTRA_ENV" ]; then
+    printf '%s\n' "$EXTRA_ENV"
+  fi
+} > .env
 chmod 600 .env
 
 # Step 6: pull images and start the stack.
@@ -377,20 +377,16 @@ if curl -fsS "https://$PUBLIC_HOST/health" >/dev/null 2>&1; then
   cleanup_dev_anywhere_relay_images "${RELAY_IMAGE%:*}"
   echo
   echo "=== dev-anywhere deployed ==="
-  echo "  Web UI:  https://$PUBLIC_HOST/"
-  echo "  Health:  https://$PUBLIC_HOST/health"
-  echo "  Proxy:   wss://$PUBLIC_HOST/proxy?token=$PROXY_TOKEN"
-  echo "  Client:  wss://$PUBLIC_HOST/client?token=$CLIENT_TOKEN"
-  echo "  Client token for Settings -> Relay Token: $CLIENT_TOKEN"
+  echo "  Web UI:       https://$PUBLIC_HOST/"
+  echo "  Health:       https://$PUBLIC_HOST/health"
+  echo "  Relay token:  $CLIENT_TOKEN"
   echo
-  echo "Next, on your local machine:"
+  echo "Next, on your development machine:"
   echo "  npm install -g @dev-anywhere/proxy"
-  echo "  dev-anywhere init"
-  echo "  # edit ~/.dev-anywhere/config.json:"
-  echo "  #   { \"defaultProfile\": \"default\", \"autoUpdate\": true, \"profiles\": { \"default\": { \"relay\": \"cloud\" } }, \"relays\": { \"cloud\": { \"url\": \"wss://$PUBLIC_HOST\", \"proxyToken\": \"$PROXY_TOKEN\" } } }"
+  echo "  dev-anywhere login https://$PUBLIC_HOST"
   echo "  dev-anywhere serve start --relay cloud"
   echo
-  echo "Open the Web UI URL above once. The client token is stored in local browser storage for future launches."
+  echo "Approve the pairing link in your browser (enter the Relay token above on first browser login)."
   echo
   echo "To upgrade later, run on the VPS as root:"
   printf '  curl -fsSL https://raw.githubusercontent.com/lichenxicatapple-blip/dev-anywhere/main/install.sh | env IMAGE_TAG=%q bash -s -- %q\n' "$IMAGE_TAG" "$PUBLIC_HOST"
