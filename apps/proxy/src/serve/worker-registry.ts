@@ -38,6 +38,7 @@ import { mapClaudeStreamEvent } from "./claude-stream-event-mapper.js";
 import { mapCodexAppServerEvent } from "./codex-app-server-event-mapper.js";
 import { CursorAcpEventMapper } from "./cursor-acp-event-mapper.js";
 import { AcpEventMapper } from "./acp-event-mapper.js";
+import type { SubagentReplies } from "./delegation-replies.js";
 import type { SessionManager } from "./session-manager.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { HookEventRouter } from "./hook-event-router.js";
@@ -56,6 +57,7 @@ interface WorkerRegistryDeps {
   relayConnection: RelayConnection;
   // JSON 观察通道状态机；forwardEvent / forwardApprovalRequest 据此推状态变迁
   jsonObserver: JsonObserver;
+  subagentReplies?: SubagentReplies;
   hookEventRouter?: Pick<HookEventRouter, "onPermissionResolved">;
   touchSessionActivity?: (sessionId: string) => boolean;
   getProviderEnv: () => NodeJS.ProcessEnv;
@@ -170,6 +172,7 @@ export class WorkerRegistry {
     { request: SessionControl; timer: NodeJS.Timeout }
   >();
   private readonly completedCompactions = new Map<string, string | undefined>();
+  private readonly codexReplyTurns = new WeakMap<Socket, { id: string; finished: boolean }>();
   private children = new Map<string, ChildProcess>();
   private providers = new Map<string, ProviderId>();
   private readySessions = new Set<string>();
@@ -191,6 +194,10 @@ export class WorkerRegistry {
     // relay queue 溢出时，被 drop 的 envelope 不会到达 client；若是 tool_use_request，
     // 主动清 pending 审批并回 worker env-failure deny，避免 worker 永挂、permission broker 泄漏。
     deps.relayConnection.on("envelope_dropped", (raw: string) => this.onEnvelopeDropped(raw));
+  }
+
+  get subagentReplies() {
+    return this.deps.subagentReplies;
   }
 
   private onEnvelopeDropped(raw: string): void {
@@ -700,6 +707,7 @@ export class WorkerRegistry {
     this.pendingControls.set(sessionId, { request, timer });
     if (request.type === "session_compact_request") {
       this.completedCompactions.delete(sessionId);
+      this.subagentReplies?.submitted(session);
       this.deps.jsonObserver.onTurnStart(sessionId, { compacting: true });
     }
   }
@@ -891,15 +899,17 @@ export class WorkerRegistry {
             approvals: [],
           }),
         );
-        this.deps.relayConnection.sendRaw(
+        this.forwardWorkerControl(
+          sessionId,
           serializeControl({
             type: "turn_result",
             sessionId,
             success: false,
             isError: true,
           }),
+          true,
+          "worker_interrupted",
         );
-        this.deps.jsonObserver.onTurnResult(sessionId);
         serviceLogger.info({ sessionId }, "JSON turn interrupted");
         break;
       }
@@ -1242,6 +1252,38 @@ export class WorkerRegistry {
     }
   }
 
+  private forwardWorkerControl(
+    sessionId: string,
+    raw: string,
+    notifyTurnResult: boolean,
+    codexTurn?: Record<string, unknown> | "worker_interrupted",
+  ) {
+    this.deps.relayConnection.sendRaw(raw);
+    if (!notifyTurnResult) return;
+    this.deps.jsonObserver.onTurnResult(sessionId);
+    if (!this.subagentReplies) return;
+    const session = this.deps.sessionManager.getSession(sessionId);
+    // All provider mappers have already normalized the outcome to turn_result.
+    if (!session?.parentSessionId) return;
+    const outcome: ControlMessage<"turn_result"> = JSON.parse(raw);
+    if (session.provider === "codex" && codexTurn) {
+      // An interrupt RPC and turn/completed can finish the same turn in either
+      // order. Only advance the delegation queue once for that worker turn.
+      const socket = this.sockets.get(sessionId);
+      const turn = socket && this.codexReplyTurns.get(socket);
+      if (turn && (codexTurn === "worker_interrupted" || codexTurn.id === turn.id)) {
+        if (turn.finished) return;
+        turn.finished = true;
+      }
+      if (codexTurn !== "worker_interrupted") {
+        // The Codex mapper stringifies structured errors as "[object Object]".
+        const { message } = asRecord(codexTurn.error);
+        if (typeof message === "string") outcome.result = message;
+      }
+    }
+    this.subagentReplies.turnResult(session, outcome);
+  }
+
   // 对齐 Claude CLI stream-json 输出，按 type 分发：
   //   stream_event.content_block_delta → 增量 text/thinking envelope（仅 streamDelta 会话产生）
   //   assistant.content[].text      → assistant_message envelope（streamDelta 下跳过，避免重复）
@@ -1319,9 +1361,8 @@ export class WorkerRegistry {
         forwardedActivity ||= isConversationActivityEnvelope(mapped.envelope);
       } else if (mapped.kind === "control") {
         this.completeAssistantSnapshot(sessionId, seq);
-        relay.sendRaw(mapped.raw);
+        this.forwardWorkerControl(sessionId, mapped.raw, mapped.notifyTurnResult);
         forwardedActivity ||= mapped.notifyTurnResult;
-        if (mapped.notifyTurnResult) this.deps.jsonObserver.onTurnResult(sessionId);
       } else {
         serviceLogger.warn(
           { sessionId, seq, blockType: mapped.blockType },
@@ -1354,6 +1395,17 @@ export class WorkerRegistry {
       return;
     }
     const params = asRecord(event.params);
+    if (event.method === "turn/started") {
+      const { id } = asRecord(params.turn);
+      const socket = this.sockets.get(sessionId);
+      if (
+        socket &&
+        typeof id === "string" &&
+        this.deps.sessionManager.getSession(sessionId)?.parentSessionId
+      )
+        this.codexReplyTurns.set(socket, { id, finished: false });
+      return;
+    }
     if (event.method === "turn/completed" && this.completedCompactions.has(sessionId)) {
       const finishedId = this.completedCompactions.get(sessionId);
       const turnId = asRecord(params.turn).id;
@@ -1388,9 +1440,13 @@ export class WorkerRegistry {
         forwardedActivity ||= isConversationActivityEnvelope(mapped.envelope);
       } else {
         this.completeAssistantSnapshot(sessionId, seq);
-        relay.sendRaw(mapped.raw);
+        this.forwardWorkerControl(
+          sessionId,
+          mapped.raw,
+          mapped.notifyTurnResult,
+          asRecord(params.turn),
+        );
         forwardedActivity ||= mapped.notifyTurnResult;
-        if (mapped.notifyTurnResult) this.deps.jsonObserver.onTurnResult(sessionId);
       }
     }
     if (forwardedActivity) this.deps.touchSessionActivity?.(sessionId);
@@ -1422,9 +1478,8 @@ export class WorkerRegistry {
           this.deps.setProviderCommands?.(sessionId, mapped.providerCommands);
         }
         if (mapped.completeAssistant !== false) this.completeAssistantSnapshot(sessionId, seq);
-        relay.sendRaw(mapped.raw);
+        this.forwardWorkerControl(sessionId, mapped.raw, mapped.notifyTurnResult);
         forwardedActivity ||= mapped.notifyTurnResult;
-        if (mapped.notifyTurnResult) this.deps.jsonObserver.onTurnResult(sessionId);
       } else {
         serviceLogger.warn(
           { sessionId, seq, providerEvent: event.type, updateType: mapped.updateType },
@@ -1462,9 +1517,8 @@ export class WorkerRegistry {
           this.deps.setProviderCommands?.(sessionId, mapped.providerCommands);
         }
         if (mapped.completeAssistant !== false) this.completeAssistantSnapshot(sessionId, seq);
-        relay.sendRaw(mapped.raw);
+        this.forwardWorkerControl(sessionId, mapped.raw, mapped.notifyTurnResult);
         forwardedActivity ||= mapped.notifyTurnResult;
-        if (mapped.notifyTurnResult) this.deps.jsonObserver.onTurnResult(sessionId);
       } else {
         serviceLogger.warn(
           { sessionId, seq, updateType: mapped.updateType },
@@ -1594,7 +1648,8 @@ export class WorkerRegistry {
     sessionId: string,
     { success, message, compactStartFailed }: CompactCommandOutcome & { compactStartFailed?: true },
   ): void {
-    this.deps.relayConnection.sendRaw(
+    this.forwardWorkerControl(
+      sessionId,
       serializeControl({
         type: "turn_result",
         sessionId,
@@ -1603,8 +1658,8 @@ export class WorkerRegistry {
         result: message,
         compactStartFailed,
       }),
+      true,
     );
-    this.deps.jsonObserver.onTurnResult(sessionId);
   }
 
   private isCompactingSession(sessionId: string): boolean {

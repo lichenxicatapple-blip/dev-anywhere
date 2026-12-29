@@ -34,7 +34,11 @@ export class RelayInputHandlers {
     this.ptyDelegations = deps.ptyDelegations ?? new PtyDelegationQueue(deps);
   }
 
-  onUserInput(msg: Envelope<"user_input">, displayText = msg.payload.text): boolean {
+  onUserInput(
+    msg: Envelope<"user_input">,
+    displayText = msg.payload.text,
+    reference?: string,
+  ): boolean {
     const { sessionId } = msg;
     if (!sessionId) return false;
 
@@ -47,6 +51,10 @@ export class RelayInputHandlers {
     const text = msg.payload.text;
 
     if (session.mode === "json") {
+      const replies = session.parentSessionId
+        ? this.deps.workerRegistry.subagentReplies
+        : undefined;
+      if (reference && replies && !replies.hasRoom(session)) return false;
       // 必须先 send 成功再 onTurnStart：onTurnStart 把 session 推到 WORKING，但 send 失败时
       // 没有 onTurnResult / onChannelBroken 回到 IDLE，session 会卡 WORKING 直到 60s reaper。
       const sent = this.deps.workerRegistry.send(sessionId, {
@@ -57,11 +65,12 @@ export class RelayInputHandlers {
         serviceLogger.warn({ sessionId }, "Remote input dropped: JSON worker socket not available");
         return false;
       }
-      this.deps.jsonObserver.onTurnStart(sessionId);
       const messageId =
         msg.payload.messageId && msg.payload.messageId.length > 0
           ? msg.payload.messageId
           : `${sessionId}-user-${msg.timestamp}`;
+      replies?.submitted(session, reference ? { messageId, reference } : undefined);
+      this.deps.jsonObserver.onTurnStart(sessionId);
       this.deps.relayConnection.sendEnvelope(
         MessageEnvelopeSchema.parse({
           type: "user_input",
@@ -108,6 +117,7 @@ export class RelayInputHandlers {
     displayText: string,
     messageId: string,
     deliveryId = messageId,
+    reference?: string,
   ): DelegationResult["status"] {
     const session = this.deps.sessionManager.getSession(sessionId);
     if (!session) return "session_missing";
@@ -120,7 +130,9 @@ export class RelayInputHandlers {
         { text, messageId },
         "proxy",
       );
-      return this.onUserInput(envelope, displayText) ? "delivered" : "target_unavailable";
+      return this.onUserInput(envelope, displayText, reference)
+        ? "delivered"
+        : "target_unavailable";
     }
     return this.ptyDelegations.deliver(session, { messageId, deliveryId, prompt: text });
   }

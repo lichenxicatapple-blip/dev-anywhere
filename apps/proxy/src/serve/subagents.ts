@@ -14,6 +14,7 @@ import { hasDelegationProof } from "../common/delegation-identity.js";
 import { effectivePermission } from "../common/subagent-permissions.js";
 import type { SubagentInput, SubagentReply } from "../common/service-control.js";
 import { serviceLogger } from "../common/logger.js";
+import type { SubagentReplies } from "./delegation-replies.js";
 import type { RelayConnection } from "./relay-connection.js";
 import type { SessionInfo } from "./session-manager.js";
 import { digest, type SubagentEntry, SubagentJournal } from "./subagent-journal.js";
@@ -25,6 +26,7 @@ interface Deps extends TargetDeps {
   relay: RelayConnection;
   name: string;
   key: Buffer;
+  subagentReplies?: Pick<SubagentReplies, "closed">;
   ptyConnected(id: string): boolean;
 }
 type Create = Extract<SubagentAction, { kind: "create" }>;
@@ -456,6 +458,11 @@ export class Subagents {
   private removing(id: string, user: boolean) {
     const session = this.deps.sessions.getRuntimeSession(id);
     if (!session?.instanceId) return;
+    const reason = user ? "user_terminated" : "exited";
+    // Parent-initiated stops use the same process termination path as a web
+    // close. The target records the intent before it asks the worker to stop.
+    const closing = this.journal.entries.get(session.instanceId)?.closing;
+    this.deps.subagentReplies?.closed(id, session.instanceId, closing ?? reason);
     for (const entry of this.journal.entries.values()) {
       const r = entry.child.relation;
       if (
@@ -463,7 +470,7 @@ export class Subagents {
         r.sessionId === id &&
         session.instanceId === r.relationId
       )
-        this.target.closed(entry, user ? "user_terminated" : "exited");
+        this.target.closed(entry, reason);
       if (
         entry.parentProxyId === this.deps.proxyId &&
         r.parentSessionId === id &&

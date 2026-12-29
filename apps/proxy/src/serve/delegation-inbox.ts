@@ -233,6 +233,8 @@ export class DelegationInbox {
         display,
         messageId,
         deliveryId,
+        // A reply (including a system receipt) must never request another receipt.
+        message.replyTo ? undefined : reference,
       );
       if (status === "target_unavailable") this.replies.discardUnused(reference);
     } catch {

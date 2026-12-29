@@ -1,5 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { createServer, type Socket } from "node:net";
+import { localIpcEndpointPath } from "#src/common/paths.js";
 import { localApprover } from "#src/common/local-pairing.js";
 import { loadIdentity, saveIdentity } from "#src/common/device-identity.js";
 import { pairDevice } from "#src/common/pair-device.js";
@@ -23,7 +25,11 @@ import {
   type SubagentAction,
   type SubagentOperation,
 } from "@dev-anywhere/shared";
-import type { SubagentReply } from "#src/common/service-control.js";
+import {
+  requestDelegation,
+  startServiceControl,
+  type SubagentReply,
+} from "#src/common/service-control.js";
 import { SessionManager } from "#src/serve/session-manager.js";
 import { Subagents } from "#src/serve/subagents.js";
 import { SubagentJournal, subagentPath } from "#src/serve/subagent-journal.js";
@@ -33,7 +39,11 @@ import { AgentDelegation } from "#src/serve/agent-delegation.js";
 import { DelegationReplies } from "#src/serve/delegation-replies.js";
 import { RelayInputHandlers } from "#src/serve/relay-input-handlers.js";
 import { FileUploadReceiver } from "#src/serve/file-upload-receiver.js";
-import { createJsonObserverFake, createWorkerRegistryFake } from "../unit/test-fakes.js";
+import { PermissionBroker } from "#src/serve/permission-broker.js";
+import { JsonObserver } from "#src/serve/json-observer.js";
+import { WorkerRegistry } from "#src/serve/worker-registry.js";
+import { serializeWorkerMsg } from "#src/ipc/ipc-protocol.js";
+import { serializeWorkerHandshake } from "../unit/test-fakes.js";
 
 let root: string;
 let url: string;
@@ -154,12 +164,20 @@ async function proxy(
   );
   const pending = new Map<string, number>();
   const journal = subagentPath(path, id, url);
+  const delegate = new AgentDelegation(
+    key,
+    sessions,
+    connection,
+    new DelegationReplies(key, join(root, "receipt-" + id)),
+    new FileUploadReceiver(join(root, "upload-" + id)),
+  );
   const subagents = new Subagents({
     proxyId: id,
     name: "machine-" + id,
     relay: connection,
     path: journal,
     key,
+    subagentReplies: delegate.subagentReplies,
     sessions,
     creator: { createFreshJsonAgent: spawn, cancelFreshJsonAgent: vi.fn() },
     ptyConnected: () => true,
@@ -171,32 +189,34 @@ async function proxy(
     broadcast: () => broadcastSessionList(connection, sessions),
     getProviderEnv: () => ({ PATH: "", CLAUDE_BIN: process.execPath }),
   });
-  const delegate = new AgentDelegation(
-    key,
-    sessions,
-    connection,
-    new DelegationReplies(key, join(root, "receipt-" + id)),
-    new FileUploadReceiver(join(root, "upload-" + id)),
-  );
-  const worker = vi.fn(() => true);
+  const jsonObserver = new JsonObserver({
+    changeSessionState: (id, state) => sessions.updateState(id, state),
+  });
+  const workerRegistry = new WorkerRegistry({
+    sessionManager: sessions,
+    relayConnection: connection,
+    jsonObserver,
+    subagentReplies: delegate.subagentReplies,
+    permissionBroker: new PermissionBroker(),
+    getProviderEnv: () => ({}),
+  });
+  const worker = vi.spyOn(workerRegistry, "send").mockReturnValue(true);
+  const canSend = vi.spyOn(workerRegistry, "canSend").mockImplementation((id) => ready.has(id));
   const handlers = new RelayInputHandlers({
     sessionManager: sessions,
-    workerRegistry: createWorkerRegistryFake({
-      send: worker,
-      canSend: (sessionId) => ready.has(sessionId),
-    }),
+    workerRegistry,
     relayConnection: connection,
-    jsonObserver: createJsonObserverFake(),
+    jsonObserver,
     terminalSockets: new Map(),
   });
   const proof = (sessionId: string) =>
     createHmac("sha256", key).update("session\0").update(sessionId).digest("base64url");
   const execute = (action: SubagentAction, requestId = "req", sessionId = parentId) =>
     subagents.execute({ sessionId, proof: proof(sessionId), action, requestId });
-  const send = (target: string) =>
+  const send = (target: string, source = parentId) =>
     delegate.send({
-      sessionId: parentId,
-      proof: proof(parentId),
+      sessionId: source,
+      proof: proof(source),
       files: [],
       text: "Work",
       mode: "directive",
@@ -204,6 +224,7 @@ async function proxy(
     });
   const summaries = () => sessions.subagents!.summaries().remoteSubagents;
   const close = () => {
+    workerRegistry.destroyAll();
     connection.close();
     delegate.disconnect();
     subagents.disconnect();
@@ -234,6 +255,29 @@ async function proxy(
     spawn,
     ready,
     worker,
+    delegate,
+    async connectWorker(sessionId: string): Promise<Socket> {
+      worker.mockRestore();
+      canSend.mockRestore();
+      const session = sessions.getSession(sessionId)!;
+      const path = localIpcEndpointPath(join(root, "worker.sock"));
+      const server = createServer();
+      server.listen(path);
+      await once(server, "listening");
+      cleanup.push(() => server.close());
+      const connected = once(server, "connection");
+      expect(await workerRegistry.connect(sessionId, path)).not.toBeNull();
+      const [socket] = await connected;
+      cleanup.push(() => socket.destroy());
+      socket.write(
+        serializeWorkerHandshake(sessionId, session.pid, session.provider, {
+          type: "worker_ready",
+          pid: session.pid,
+        }),
+      );
+      await workerRegistry.waitForReady(sessionId, 1000);
+      return socket;
+    },
     execute,
     subagents,
     send,
@@ -245,14 +289,293 @@ async function proxy(
   };
 }
 
-function create(proxyId?: string): SubagentAction {
+function create(proxyId?: string): Extract<SubagentAction, { kind: "create" }> {
   return { kind: "create", provider: "codex", proxyId, cwd: root, plan: false, name: "Review" };
 }
 function children(result: SubagentReply) {
   return result.children as SubagentReply[];
 }
 
+function firstReference(target: Awaited<ReturnType<typeof proxy>>) {
+  const input = target.worker.mock.calls[0][1];
+  if (input.type !== "worker_input") throw new Error("Missing delegation");
+  const reference = /回复编号 ([A-Z0-9]{6})/.exec(input.content)?.[1];
+  if (!reference) throw new Error("Missing reference");
+  return reference;
+}
+
 describe("subagent routing over the real Relay", () => {
+  it("resumes a full local queue after a reply without losing earlier assignments", async () => {
+    await start();
+    const a = await proxy("A");
+    const { sessionId } = await a.execute(create());
+    for (let i = 0; i < 32; i++)
+      expect(await a.send(sessionId!)).toMatchObject([{ status: "delivered" }]);
+    expect(await a.send(sessionId!)).toMatchObject([{ status: "target_unavailable" }]);
+    expect(a.worker).toHaveBeenCalledTimes(32);
+    expect(
+      await a.delegate.send({
+        destination: { kind: "reply", reference: firstReference(a) },
+        text: "Done",
+        mode: "collaborative",
+        files: [],
+      }),
+    ).toMatchObject([{ status: "delivered" }]);
+    expect(a.worker).toHaveBeenLastCalledWith(
+      a.parentId,
+      expect.objectContaining({
+        content: expect.stringContaining("Done"),
+      }),
+    );
+    expect(await a.send(sessionId!)).toMatchObject([{ status: "delivered" }]);
+    const send = vi.spyOn(a.delegate, "send");
+    await a.execute({ kind: "close", sessionId: sessionId!, force: true });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("never requests another receipt for a receipt, even between children", async () => {
+    await start();
+    const a = await proxy("A");
+    const first = (await a.execute(create(), "one")).sessionId!;
+    const second = (await a.execute(create(), "two")).sessionId!;
+    expect(await a.send(second, first)).toMatchObject([{ status: "delivered" }]);
+    const send = vi.spyOn(a.delegate, "send");
+    a.sessions.terminateSession(second);
+    await vi.waitFor(() =>
+      expect(a.worker).toHaveBeenLastCalledWith(
+        first,
+        expect.objectContaining({
+          content: expect.stringContaining("[系统回执]"),
+        }),
+      ),
+    );
+    a.sessions.terminateSession(first);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("ignores ordinary targets and unsuccessful submissions", async () => {
+    await start();
+    const a = await proxy("A");
+    const b = await proxy("B");
+    const { sessionId } = await a.execute(create("B"));
+    const send = vi.spyOn(b.delegate, "send");
+    b.worker.mockReturnValueOnce(false);
+    expect(await a.send(sessionId!)).toMatchObject([{ status: "target_unavailable" }]);
+    expect(await a.send(b.parentId)).toMatchObject([{ status: "delivered" }]);
+    b.sessions.terminateSession(sessionId!);
+    b.sessions.terminateSession(b.parentId);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(["worker", "provider"])(
+    "keeps the next assignment pending after a duplicate Codex interrupt (%s first)",
+    async (first) => {
+      await start();
+      const a = await proxy("A");
+      const b = await proxy("B");
+      const { sessionId } = await a.execute(create("B"));
+      const socket = await b.connectWorker(sessionId!);
+      const [one] = await a.send(sessionId!);
+      const [two] = await a.send(sessionId!);
+      let seq = 0;
+      const event = (id: string, status?: string) =>
+        serializeWorkerMsg({
+          type: "worker_event",
+          seq: ++seq,
+          event: {
+            type: "codex_app_server",
+            method: status ? "turn/completed" : "turn/started",
+            params: { turn: { id, status } },
+          },
+        });
+      const startFirst = event("one");
+      const worker = serializeWorkerMsg({ type: "worker_interrupted" });
+      const provider = event("one", "interrupted");
+      socket.write(
+        startFirst +
+          (first === "worker" ? worker + provider : provider + worker) +
+          event("two") +
+          event("two", "completed"),
+      );
+      await vi.waitFor(() => expect(a.worker).toHaveBeenCalledTimes(2));
+      for (const [task, text] of [
+        [one, "异常中断"],
+        [two, "回到空闲"],
+      ] as const) {
+        expect(a.worker).toHaveBeenCalledWith(a.parentId, {
+          type: "worker_input",
+          content: expect.stringMatching(
+            new RegExp(task.messageId!.slice(0, 8) + ".*" + text, "s"),
+          ),
+        });
+      }
+    },
+  );
+
+  it("waits for an IPC reply already delivered across proxies but awaiting its ACK", async () => {
+    await start();
+    const a = await proxy("A");
+    const b = await proxy("B");
+    const { sessionId } = await a.execute(create("B"));
+    expect(await a.send(sessionId!)).toMatchObject([{ status: "delivered" }]);
+    const reference = firstReference(b);
+    const worker = await b.connectWorker(sessionId!);
+    const socketPath = localIpcEndpointPath(join(root, "ipc.sock"));
+    const ipc = await startServiceControl({
+      socketPath,
+      getStatus: () => {
+        throw new Error("Unexpected status request");
+      },
+      onStop: vi.fn(),
+      delegate: (command, context) => b.delegate.send(command, context),
+    });
+    cleanup.push(() => ipc.close());
+    let acknowledge: (() => void) | undefined;
+    const handle = b.delegate.handle.bind(b.delegate);
+    vi.spyOn(b.delegate, "handle").mockImplementation((msg, handlers) => {
+      if (msg.type === "agent_delegate_result") acknowledge = () => handle(msg, handlers);
+      else handle(msg, handlers);
+    });
+    const send = vi.spyOn(b.delegate, "send");
+    const result = requestDelegation(socketPath, {
+      destination: { kind: "reply", reference },
+      text: "Done",
+      mode: "collaborative",
+      files: [],
+    });
+    await vi.waitFor(() => expect(acknowledge).toBeDefined());
+    expect(b.sessions.getSession(sessionId!)?.state).toBe("working");
+    worker.write(serializeWorkerMsg({ type: "worker_interrupted" }));
+    await vi.waitFor(() => expect(b.sessions.getSession(sessionId!)?.state).toBe("idle"));
+    expect(send).toHaveBeenCalledOnce();
+    acknowledge!();
+    await expect(result).resolves.toMatchObject([{ status: "delivered" }]);
+    b.sessions.terminateSession(sessionId!);
+    expect(send).toHaveBeenCalledOnce();
+    expect(a.worker).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    {
+      provider: "claude",
+      event: { type: "result", subtype: "error", is_error: false, result: "quota\ntoken=private" },
+      expected: "本轮执行异常中断（quota token=[redacted]）",
+    },
+    {
+      provider: "codex",
+      event: {
+        type: "codex_app_server",
+        method: "turn/completed",
+        params: { turn: { status: "failed", error: { message: "timeout token=private" } } },
+      },
+      expected: "本轮执行异常中断（timeout token=[redacted]）",
+    },
+    {
+      provider: "codex",
+      event: {
+        type: "codex_app_server",
+        method: "turn/completed",
+        params: { turn: { status: "completed" } },
+      },
+      expected: "已完成当前轮次并回到空闲",
+    },
+    {
+      provider: "kimi",
+      event: { type: "kimi_acp", method: "session/prompt/error", params: { message: "busy" } },
+      expected: "本轮执行异常中断（busy）",
+    },
+    {
+      provider: "cursor",
+      event: {
+        type: "cursor_acp",
+        method: "session/prompt/result",
+        params: { response: { stopReason: "end_turn" } },
+      },
+      expected: "已完成当前轮次并回到空闲",
+    },
+  ] as const)(
+    "returns one encrypted receipt after a $provider turn ($expected)",
+    async ({ provider, event, expected }) => {
+      await start();
+      const a = await proxy("A");
+      const b = await proxy("B");
+      const { sessionId } = await a.execute({ ...create("B"), provider });
+      const socket = await b.connectWorker(sessionId!);
+      const outgoing = vi.spyOn(b.connection, "sendRawNow");
+      const reply = vi.spyOn(b.delegate, "send");
+      const [assignment] = await a.send(sessionId!);
+      expect(assignment.status).toBe("delivered");
+      socket.write(serializeWorkerMsg({ type: "worker_event", seq: 1, event }));
+      await vi.waitFor(() => expect(a.worker).toHaveBeenCalledOnce());
+      expect(b.sessions.getSession(sessionId!)?.state).toBe("idle");
+      const input = a.worker.mock.calls[0][1];
+      if (input.type !== "worker_input") throw new Error("Missing receipt");
+      expect(input.content).toContain(
+        `来自会话 ${sessionId} · 原消息 ${assignment.messageId!.slice(0, 8)} · 协作模式`,
+      );
+      expect(input.content).toContain("[系统回执] 子会话" + expected);
+      expect(input.content).not.toContain("private");
+      expect(JSON.stringify(outgoing.mock.calls)).not.toContain("[系统回执]");
+      socket.write(serializeWorkerMsg({ type: "worker_exit", code: 1 }));
+      await vi.waitFor(() => expect(b.sessions.getSession(sessionId!)).toBeUndefined());
+      expect(reply).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["exited", "user_terminated"] as const)(
+    "uses the original reply route for every unanswered assignment on %s",
+    async (reason) => {
+      await start();
+      const a = await proxy("A");
+      const b = await proxy("B");
+      const { sessionId } = await a.execute(create("B"));
+      const socket = await b.connectWorker(sessionId!);
+      const tasks = [await a.send(sessionId!), await a.send(sessionId!)];
+      if (reason === "exited") socket.write(serializeWorkerMsg({ type: "worker_exit", code: 1 }));
+      else
+        a.subagents.handle({
+          type: "subagent_close",
+          bindingId: "web",
+          parentSessionId: a.parentId,
+          relationId: a.summaries()[0].relationId,
+        });
+      await vi.waitFor(() => expect(a.worker).toHaveBeenCalledTimes(2));
+      expect(b.sessions.getSession(sessionId!)).toBeUndefined();
+      for (const [task] of tasks) {
+        expect(a.worker).toHaveBeenCalledWith(a.parentId, {
+          type: "worker_input",
+          content: expect.stringContaining("原消息 " + task.messageId!.slice(0, 8)),
+        });
+      }
+      for (const [, input] of a.worker.mock.calls)
+        expect(input).toMatchObject({
+          content: expect.stringContaining(`[系统回执] 子会话已终止（原因：${reason}）`),
+        });
+    },
+  );
+
+  it.each(["closed", "parent_terminated"] as const)(
+    "silently clears a delegated child when the parent requests %s",
+    async (reason) => {
+      await start();
+      const a = await proxy("A");
+      const b = await proxy("B");
+      const { sessionId } = await a.execute(create("B"));
+      const reply = vi.spyOn(b.delegate, "send");
+      expect(await a.send(sessionId!)).toMatchObject([{ status: "delivered" }]);
+      if (reason === "closed")
+        expect(
+          await a.execute({ kind: "close", sessionId: sessionId!, force: true }),
+        ).toMatchObject({
+          status: "closed",
+          closeReason: reason,
+        });
+      else a.sessions.terminateSession(a.parentId);
+      await vi.waitFor(() => expect(b.sessions.getSession(sessionId!)).toBeUndefined());
+      expect(reply).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([true, false])(
     "isolates anonymous peers from paired peers on an open Relay (source paired=%s)",
     async (paired) => {
@@ -267,7 +590,7 @@ describe("subagent routing over the real Relay", () => {
     },
   );
 
-  it("isolates tokenless profiles but confirms local routes before delivery", async () => {
+  it("isolates tokenless profiles and refuses unpaired delegation even on a local route", async () => {
     await start(false);
     const a = await proxy("A");
     await proxy("B");
@@ -278,7 +601,8 @@ describe("subagent routing over the real Relay", () => {
       expect(await a.execute(create(id))).toMatchObject({ code: "cross_proxy_untrusted_relay" });
     const child = await a.execute(create());
     expect(child).toMatchObject({ status: "ready", effectivePermission: "default" });
-    expect(await a.send(String(child.sessionId))).toMatchObject([{ status: "delivered" }]);
+    expect(await a.send(String(child.sessionId))).toMatchObject([{ status: "transfer_failed" }]);
+    expect(a.worker).not.toHaveBeenCalled();
     expect(a.spawn).toHaveBeenCalledTimes(1);
     expect(a.summaries()).toEqual([]);
     expect(JSON.stringify(a.sessions.sessionLayout.snapshot().layout)).not.toContain(

@@ -355,6 +355,13 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
   unregisterHookSession = (sessionId) => hookRuntime.hookRegistry.unregisterSession(sessionId);
 
+  const agentDelegation = new AgentDelegation(
+    delegationKey,
+    sessionManager,
+    relayConnection,
+    delegationReplies,
+    uploads,
+  );
   // WorkerRegistry 建在 relay 之后、listener 之前；构造期订阅 envelope_dropped 事件
   const workerRegistry = new WorkerRegistry({
     hookEventRouter: hookRuntime.hookEventRouter,
@@ -362,6 +369,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     permissionBroker,
     relayConnection,
     jsonObserver,
+    subagentReplies: agentDelegation.subagentReplies,
     touchSessionActivity: eventBridge.touchSessionActivity,
     getProviderEnv,
     setSessionControls: (sessionId, controls) =>
@@ -371,13 +379,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
   const terminalWorkerSpawner = new TerminalWorkerSpawner();
   const terminalSubscriptionBacklog = new TerminalSubscriptionBacklog();
-  const agentDelegation = new AgentDelegation(
-    delegationKey,
-    sessionManager,
-    relayConnection,
-    delegationReplies,
-    uploads,
-  );
   const desktop = relayUrl.startsWith("wss://")
     ? new RemoteDesktopManager(relayConnection, relayUrl, createDesktopAdapter())
     : undefined;
@@ -435,6 +436,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
       proxyId,
       name: proxyName || proxyId,
       key: delegationKey,
+      subagentReplies: agentDelegation.subagentReplies,
       sessions: sessionManager,
       relay: relayConnection,
       path: subagentPath(SESSIONS_PATH, proxyId, relayUrl),

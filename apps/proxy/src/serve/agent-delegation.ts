@@ -25,7 +25,7 @@ import {
 import { DelegationSource } from "./delegation-sources.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
 import type { SessionManager } from "./session-manager.js";
-import type { DelegationReplies } from "./delegation-replies.js";
+import { SubagentReplies, type DelegationReplies } from "./delegation-replies.js";
 
 type Status = DelegationResult["status"];
 type Send = ControlMessage<"agent_delegate_send">;
@@ -51,6 +51,14 @@ interface Pending {
 export class AgentDelegation {
   readonly sender = new DelegationFileSender();
   readonly peers: DelegationPeers;
+  readonly subagentReplies = new SubagentReplies((reference, text) =>
+    this.send({
+      destination: { kind: "reply", reference },
+      mode: "collaborative",
+      files: [],
+      text,
+    }),
+  );
   private readonly pending = new Map<string, Pending>();
   private readonly inbox: DelegationInbox;
 
@@ -100,6 +108,12 @@ export class AgentDelegation {
 
   async send(input: DelegationInput, context?: DelegationContext): Promise<DelegationResult[]> {
     const { source, targets } = this.resolve(input);
+    // Register before opening or hashing attachments. Reply codes and signed
+    // references for the same task resolve to the same original message ID.
+    const settle = source.replyTo
+      ? this.subagentReplies.beginReply(source.sourceSessionId, source.replyTo)
+      : undefined;
+    let results: DelegationResult[] = [];
     const files: DelegationSource[] = [];
     let security: Security | undefined;
     try {
@@ -118,7 +132,7 @@ export class AgentDelegation {
         return targets.map((targetSessionId) => ({ targetSessionId, status: "transfer_failed" }));
       }
       const manifest = files.map((file) => file.manifest);
-      return await Promise.all(
+      results = await Promise.all(
         targets.map((targetSessionId) =>
           this.sendTo(
             {
@@ -136,7 +150,11 @@ export class AgentDelegation {
           ),
         ),
       );
+      return results;
     } finally {
+      settle?.(
+        results.some(({ status }) => status === "delivered" || status === "delivery_unknown"),
+      );
       await Promise.allSettled(files.map((file) => file.close()));
     }
   }
