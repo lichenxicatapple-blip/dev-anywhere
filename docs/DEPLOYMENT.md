@@ -272,6 +272,13 @@ Relay 上传首块为 256 KiB，后续分块按已确认的速度调整，单块
 
 上传按开发机的可用磁盘空间接收。自行维护 Nginx 配置时，请允许 `/proxy-files` 的 WebSocket 升级。为 `/api/remote-uploads/` 设置 `client_max_body_size 0` 和 `proxy_request_buffering off`，为 `/api/remote-files/` 设置 `proxy_buffering off` 和 `proxy_cache off`。两个位置的 `proxy_read_timeout` 和 `proxy_send_timeout` 均设为 `86400s`。
 
+## 原生私密网页预览
+
+部署脚本会自动为 Relay 配置原生私密网页预览通道（无需在开发机安装 `cloudflared` 或 `cpolar`，仅已登录授权的设备可打开预览）：
+
+- **标准 `443` 子域模式（推荐，零 DNS API Key）**：若使用域名（如 `dev-anywhere.example.com`），可在域名后台添加一条普通 `A` 记录 `*.preview`（即 `*.preview.dev-anywhere.example.com`）指向 VPS 的公网 IPv4。执行部署或升级脚本时会自动探测该解析，并通过既有 `80` 端口 HTTP-01 验证将 `p1.preview` 至 `p8.preview` 一并签入同一张证书，全程走标准 `443` 端口（最多同时开启 8 个隔离源私密预览，兼容企业防火墙）。
+- **独立 `8443` 端口回退与外部隧道兜底**：未添加 `*.preview` 解析或使用裸公网 IPv4 时，Nginx 会复用现有证书监听 `:8443`（需云安全组放行 TCP `8443`）；若当前网络连不通原生预览入口，网页新建预览时会自动回退到可用的 Cloudflare Tunnel 或 Cpolar。
+
 ## 排障
 
 查看 Relay 日志：
@@ -334,7 +341,7 @@ ssh root@your-vps \
 ## 安全边界
 
 - **端到端盲中继保护**：已配对浏览器与开发机之间的聊天、工具调用与审批、历史记录、会话目录、PTY 终端输入输出、终端粘贴剪贴板、远程桌面登录凭据/控制输入/H.264 视频帧，以及开发机之间的 `delegate` 消息与附件均采用设备密钥端到端加密，Relay 数据面内存与日志不持有上述明文。
-- **Relay 信任与分级边界**：Relay 仍负责分发 Web 前端静态资源、维护设备公钥目录与最小路由/子会话拓扑元数据，并桥接实时语音、常规大文件流与设备预览入口，因此仍应部署在你自己控制的服务器上。实时语音默认不落盘诊断文件（仅显式设置 `RELAY_VOICE_DIAGNOSTICS=1` 时启用）。
+- **Relay 信任与分级边界**：Relay 仍负责分发 Web 前端静态资源、维护设备公钥目录与最小路由/子会话拓扑元数据，并终结或桥接原生网页预览 HTTP/HMR 请求、实时语音、常规大文件流与设备预览入口，因此仍应部署在你自己控制的服务器上。实时语音默认不落盘诊断文件（仅显式设置 `RELAY_VOICE_DIAGNOSTICS=1` 时启用）。
 - `RELAY_CLIENT_TOKEN` 用于批准新浏览器登记设备密钥；若口令泄露，请更新 VPS `/opt/dev-anywhere/.env` 并在“设置 → 已授权设备”中移除未知设备。单台开发机或浏览器遗失时，直接在“已授权设备”中单独移除即可即时吊销其接入权限。
 - Proxy 以开发机当前用户的权限运行，远程操作具备该用户原有的文件和进程权限。
 - `Always Yes` 与跳过审批模式会扩大误操作的影响范围。
