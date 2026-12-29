@@ -73,6 +73,15 @@ const bothProvidersAvailable = {
   },
 } satisfies WebPreviewCapability;
 
+const privateCapability = {
+  ...bothProvidersAvailable,
+  relay: {
+    available: true,
+    mode: "port",
+    probeUrl: "https://preview.example:8443/probe",
+  },
+} satisfies WebPreviewCapability;
+
 type TestViewport = "desktop" | "mobile";
 let testViewport: TestViewport = "desktop";
 
@@ -207,6 +216,8 @@ describe("CreateWebPreviewDialog", () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -393,19 +404,19 @@ describe("CreateWebPreviewDialog", () => {
     expect(selectWebPreviews(usePreviewStore.getState())).toEqual([]);
   });
 
-  it("preserves the saved provider on open when only another provider is available", async () => {
+  it("falls back without overwriting a saved but unavailable provider", async () => {
     localStorage.setItem(STORAGE_KEYS.webPreviewTunnelProvider, "cpolar");
     const { baseElement } = render(<CreateWebPreviewDialog open onOpenChange={vi.fn()} />);
 
-    await waitForCapability(baseElement, "missing");
+    await waitForCapability(baseElement, "ready");
     expect(getSlot(baseElement, "web-preview-tunnel-provider-field")).toHaveAttribute(
       "data-provider",
-      "cpolar",
+      "cloudflare",
     );
     expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("cpolar");
   });
 
-  it("automatically selects the available provider when the preferred one is missing", async () => {
+  it("does not persist an automatic fallback to Cpolar as a manual preference", async () => {
     requestWebPreviewCapability.mockImplementation(
       resolveCapability({
         cloudflared: { available: false, error: "Cloudflare Tunnel not found" },
@@ -419,7 +430,294 @@ describe("CreateWebPreviewDialog", () => {
       "data-provider",
       "cpolar",
     );
-    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("cpolar");
+    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBeNull();
+  });
+
+  it("probes the preview origin without credentials and creates a private preview by default", async () => {
+    const probe = deferred<Response>();
+    const request = vi.fn().mockReturnValue(probe.promise);
+    vi.stubGlobal("fetch", request);
+    requestWebPreviewCapability.mockImplementation(
+      resolveCapability({
+        relay: privateCapability.relay,
+        cloudflared: { available: false, error: "cloudflared missing" },
+        cpolar: { available: false, error: "cpolar missing" },
+      }),
+    );
+    createWebPreview.mockResolvedValue({ accepted: true, previewId: "private-site" });
+    const { baseElement } = render(<CreateWebPreviewDialog open onOpenChange={vi.fn()} />);
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith(privateCapability.relay.probeUrl, {
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-store",
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    fireEvent.change(getSlot(baseElement, "web-preview-local-url"), {
+      target: { value: "http://localhost:3000" },
+    });
+    const submit = getSlot(baseElement, "create-web-preview-submit");
+    expect(submit).toBeDisabled();
+    expect(getSlot(baseElement, "web-preview-capability-status")).toHaveAttribute(
+      "data-status",
+      "loading",
+    );
+
+    await act(async () => probe.resolve(new Response(null, { status: 204 })));
+    await waitForCapability(baseElement, "ready");
+    expect(getSlot(baseElement, "web-preview-tunnel-provider-select")).toHaveTextContent(
+      "私密直连",
+    );
+    expect(getSlot(baseElement, "web-preview-capability-status")).not.toHaveTextContent("安装");
+    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBeNull();
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+    await waitFor(() =>
+      expect(createWebPreview).toHaveBeenCalledWith(
+        scopeState.current,
+        { kind: "local", url: "http://localhost:3000" },
+        {
+          tunnelProvider: "relay",
+          operationId: expect.stringMatching(/^preview-operation-relay-/),
+        },
+      ),
+    );
+  });
+
+  it.each(["cloudflare", "cpolar"] as const)(
+    "quietly falls back to %s after a 2500ms timeout",
+    async (provider) => {
+      vi.useFakeTimers();
+      const probe = deferred<Response>();
+      const request = vi.fn().mockReturnValue(probe.promise);
+      vi.stubGlobal("fetch", request);
+      localStorage.setItem(STORAGE_KEYS.webPreviewTunnelProvider, "relay");
+      requestWebPreviewCapability.mockImplementation(
+        resolveCapability({
+          ...privateCapability,
+          cloudflared:
+            provider === "cloudflare"
+              ? privateCapability.cloudflared
+              : { available: false, error: "not installed" },
+        }),
+      );
+      const { baseElement, queryByRole } = render(
+        <CreateWebPreviewDialog open onOpenChange={vi.fn()} />,
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(2_499));
+      const signal = request.mock.calls[0][1].signal as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      expect(getSlot(baseElement, "web-preview-capability-status")).toHaveAttribute(
+        "data-status",
+        "loading",
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(signal.aborted).toBe(true);
+      const status = getSlot(baseElement, "web-preview-capability-status");
+      expect(status).toHaveAttribute("data-provider", provider);
+      expect(status).toHaveAttribute("data-status", "ready");
+      expect(status).toHaveTextContent("公开链接");
+      expect(queryByRole("alert")).toBeNull();
+      expect(toastError).not.toHaveBeenCalled();
+      expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("relay");
+      await act(async () => probe.resolve(new Response()));
+      expect(getSlot(baseElement, "web-preview-tunnel-provider-field")).toHaveAttribute(
+        "data-provider",
+        provider,
+      );
+    },
+  );
+
+  it.each(["cloudflare", "cpolar"] as const)(
+    "keeps an available saved %s preference even when Relay works",
+    async (provider) => {
+      localStorage.setItem(STORAGE_KEYS.webPreviewTunnelProvider, provider);
+      const request = vi.fn().mockResolvedValue(new Response());
+      vi.stubGlobal("fetch", request);
+      requestWebPreviewCapability.mockImplementation(resolveCapability(privateCapability));
+      const { baseElement } = render(<CreateWebPreviewDialog open onOpenChange={vi.fn()} />);
+      await waitFor(() => expect(request).toHaveBeenCalledOnce());
+      await waitForCapability(baseElement, "ready");
+      expect(getSlot(baseElement, "web-preview-tunnel-provider-select")).toHaveAttribute(
+        "data-provider",
+        provider,
+      );
+    },
+  );
+
+  it.each([null, "cpolar"])(
+    "prefers reachable Relay over public links with no usable preference (%s)",
+    async (preference) => {
+      if (preference) localStorage.setItem(STORAGE_KEYS.webPreviewTunnelProvider, preference);
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response()));
+      requestWebPreviewCapability.mockImplementation(
+        resolveCapability({
+          ...(preference ? availableCapability : bothProvidersAvailable),
+          relay: {
+            ...privateCapability.relay,
+            mode: "subdomain",
+            probeUrl: "https://p1.preview.example/probe",
+          },
+        }),
+      );
+      const { baseElement } = render(<CreateWebPreviewDialog open onOpenChange={vi.fn()} />);
+      await waitForCapability(baseElement, "ready");
+      expect(getSlot(baseElement, "web-preview-tunnel-provider-select")).toHaveAttribute(
+        "data-provider",
+        "relay",
+      );
+      expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe(preference);
+    },
+  );
+
+  it("keeps the user's selection made during the probe", async () => {
+    const probe = deferred<Response>();
+    const request = vi.fn().mockReturnValue(probe.promise);
+    vi.stubGlobal("fetch", request);
+    requestWebPreviewCapability.mockImplementation(resolveCapability(privateCapability));
+    const { baseElement, getByRole } = render(
+      <CreateWebPreviewDialog open onOpenChange={vi.fn()} />,
+    );
+    await waitFor(() => expect(request).toHaveBeenCalledOnce());
+    const select = getSlot(baseElement, "web-preview-tunnel-provider-select");
+    fireEvent.click(select);
+    fireEvent.click(getByRole("option", { name: "Cloudflare Tunnel" }));
+    await act(async () => probe.resolve(new Response()));
+    expect(select).toHaveAttribute("data-provider", "cloudflare");
+    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("cloudflare");
+  });
+
+  it("keeps a manual private selection through failures, then re-evaluates it on next open", async () => {
+    const request = vi.fn().mockRejectedValue(new TypeError("offline"));
+    vi.stubGlobal("fetch", request);
+    const dialog = (open: boolean) => <CreateWebPreviewDialog open={open} onOpenChange={vi.fn()} />;
+    const { baseElement, getByRole, queryByRole, rerender } = render(dialog(true));
+    await waitForCapability(baseElement, "ready");
+    fireEvent.click(getSlot(baseElement, "web-preview-tunnel-provider-select"));
+    fireEvent.click(getByRole("option", { name: "私密直连" }));
+    expect(getByRole("alert")).toHaveTextContent("此 Relay 未启用私密直连");
+    expect(request).not.toHaveBeenCalled();
+    requestWebPreviewCapability.mockImplementation(resolveCapability(privateCapability));
+    fireEvent.click(getSlot(baseElement, "web-preview-capability-retry"));
+    await waitFor(() => expect(getByRole("alert")).toHaveTextContent("当前网络无法连接预览入口"));
+    expect(getSlot(baseElement, "web-preview-tunnel-provider-field")).toHaveAttribute(
+      "data-provider",
+      "relay",
+    );
+
+    rerender(dialog(false));
+    rerender(dialog(true));
+    await waitForCapability(baseElement, "ready");
+    expect(queryByRole("alert")).toBeNull();
+    expect(getSlot(baseElement, "web-preview-tunnel-provider-field")).toHaveAttribute(
+      "data-provider",
+      "cloudflare",
+    );
+    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("relay");
+
+    request.mockResolvedValueOnce(new Response());
+    rerender(dialog(false));
+    rerender(dialog(true));
+    await waitForCapability(baseElement, "ready");
+    expect(getSlot(baseElement, "web-preview-tunnel-provider-field")).toHaveAttribute(
+      "data-provider",
+      "relay",
+    );
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("only explains a disabled Relay when explicitly selected, then retries with a fresh probe", async () => {
+    testViewport = "mobile";
+    const request = vi.fn().mockResolvedValue(new Response());
+    vi.stubGlobal("fetch", request);
+    requestWebPreviewCapability
+      .mockImplementationOnce(
+        resolveCapability({
+          ...availableCapability,
+          relay: { available: false, error: "未配置预览入口" },
+        }),
+      )
+      .mockImplementationOnce(resolveCapability(privateCapability));
+    const { baseElement, getByRole, queryByRole } = render(
+      <CreateWebPreviewDialog open onOpenChange={vi.fn()} />,
+    );
+    await waitForCapability(baseElement, "ready");
+    expect(request).not.toHaveBeenCalled();
+    expect(queryByRole("alert")).toBeNull();
+    fireEvent.click(getSlot(baseElement, "web-preview-tunnel-provider-select"));
+    fireEvent.click(getByRole("option", { name: "私密直连" }));
+    expect(getByRole("alert")).toHaveTextContent("未配置预览入口");
+    expect(getByRole("alert")).not.toHaveTextContent("安装");
+    expect(localStorage.getItem(STORAGE_KEYS.webPreviewTunnelProvider)).toBe("relay");
+    fireEvent.click(getSlot(baseElement, "web-preview-capability-retry"));
+    await waitForCapability(baseElement, "ready");
+    expect(request).toHaveBeenCalledOnce();
+    expect(getSlot(baseElement, "web-preview-tunnel-provider-select")).toHaveAttribute(
+      "data-provider",
+      "relay",
+    );
+  });
+
+  it.each(["network", "http"])(
+    "reports a %s failure only after explicitly switching to Relay",
+    async (failure) => {
+      const request = vi.fn().mockResolvedValue(new Response());
+      if (failure === "network") request.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      else request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      vi.stubGlobal("fetch", request);
+      requestWebPreviewCapability.mockImplementation(resolveCapability(privateCapability));
+      const { baseElement, getByRole, queryByRole } = render(
+        <CreateWebPreviewDialog open onOpenChange={vi.fn()} />,
+      );
+      await waitForCapability(baseElement, "ready");
+      const select = getSlot(baseElement, "web-preview-tunnel-provider-select");
+      expect(select).toHaveAttribute("data-provider", "cloudflare");
+      expect(queryByRole("alert")).toBeNull();
+      expect(toastError).not.toHaveBeenCalled();
+      fireEvent.change(getSlot(baseElement, "web-preview-local-url"), {
+        target: { value: "http://localhost:3000" },
+      });
+      fireEvent.click(select);
+      fireEvent.click(getByRole("option", { name: "私密直连" }));
+      expect(getByRole("alert")).toHaveTextContent("当前网络无法连接预览入口");
+      expect(getSlot(baseElement, "create-web-preview-submit")).toBeDisabled();
+      fireEvent.click(getSlot(baseElement, "web-preview-capability-retry"));
+      await waitForCapability(baseElement, "ready");
+      expect(select).toHaveAttribute("data-provider", "relay");
+      expect(getSlot(baseElement, "create-web-preview-submit")).toBeEnabled();
+      expect(request).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("aborts old probes on a rebind or close and never applies late results to a new opening", async () => {
+    const old = deferred<Response>();
+    const request = vi
+      .fn()
+      .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(old.promise)
+      .mockRejectedValueOnce(new TypeError("offline"));
+    vi.stubGlobal("fetch", request);
+    requestWebPreviewCapability.mockImplementation(resolveCapability(privateCapability));
+    const dialog = (open: boolean) => <CreateWebPreviewDialog open={open} onOpenChange={vi.fn()} />;
+    const { baseElement, rerender } = render(dialog(true));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    act(() => {
+      activateScope("proxy-a", "binding-a-2");
+    });
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+    rerender(dialog(false));
+    expect(request.mock.calls[1][1].signal.aborted).toBe(true);
+    rerender(dialog(true));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    await waitForCapability(baseElement, "ready");
+    await act(async () => old.resolve(new Response()));
+    expect(getSlot(baseElement, "web-preview-tunnel-provider-field")).toHaveAttribute(
+      "data-provider",
+      "cloudflare",
+    );
   });
 
   it("disables creation when the selected provider executable is missing", async () => {

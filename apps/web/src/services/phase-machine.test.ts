@@ -1135,12 +1135,14 @@ describe("phase-machine explicit proxy removal", () => {
   });
 });
 
-describe("pairing route protection", () => {
+const standaloneLinks = ["/#/pair/scan-1?h=secret", "/#/preview/web/proxy-1/view-1"];
+
+describe.each(standaloneLinks)("route protection for %s", (link) => {
   beforeEach(() => {
     vi.useFakeTimers();
     resetAppStore();
     vi.mocked(router.navigate).mockClear();
-    window.history.replaceState(null, "", "/#/pair/scan-1");
+    window.history.replaceState(null, "", link);
   });
 
   afterEach(() => {
@@ -1150,7 +1152,7 @@ describe("pairing route protection", () => {
     vi.useRealTimers();
   });
 
-  it("honors the reconnect timeout without leaving the approval page", () => {
+  it("honors the reconnect timeout without leaving the page", () => {
     const timers = reconnectTimers();
     handleWsStatusChange(false, timers, {} as RelayClient);
     vi.advanceTimersByTime(30_000);
@@ -1158,7 +1160,7 @@ describe("pairing route protection", () => {
     expect(router.navigate).not.toHaveBeenCalled();
   });
 
-  it("restores a late online proxy without replacing the pairing link with /sessions", async () => {
+  it("restores a late online proxy without replacing the link with /sessions", async () => {
     const relay = {
       ...emptyPreviewSnapshotMethods(),
       getBoundProxyId: vi.fn(() => null),
@@ -1175,12 +1177,15 @@ describe("pairing route protection", () => {
       reconnectTimers(),
       relay,
     );
-    expect(useAppStore.getState()).toMatchObject({ phase: "session_browsing", proxyOnline: true });
+    expect(useAppStore.getState()).toMatchObject({
+      phase: "session_browsing",
+      proxyOnline: true,
+    });
     expect(router.navigate).not.toHaveBeenCalled();
   });
 
   it.each(["broadcast", "reconciliation"])(
-    "clears removed proxies via %s without leaving pairing",
+    "clears removed proxies via %s without leaving the page",
     async (event) => {
       if (event === "reconciliation") markPendingProxyRemoval("proxy-1");
       await handleRelayMessage(
@@ -1203,7 +1208,7 @@ describe("pairing route protection", () => {
       createPhaseMachineTimers(),
       { requestProxyList: vi.fn().mockResolvedValue([]) } as unknown as RelayClient,
     );
-    window.history.replaceState(null, "", "/#/pair/scan-1?h=secret");
+    window.history.replaceState(null, "", link);
     await pending;
     expect(router.navigate).not.toHaveBeenCalled();
   });

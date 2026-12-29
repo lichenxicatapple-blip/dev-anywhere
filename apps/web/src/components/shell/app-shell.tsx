@@ -28,7 +28,7 @@ import { useMediaQuery } from "@/hooks/use-media-query";
 import {
   clearLastChatRoute,
   hasRestoredThisSession,
-  isPairingRoute,
+  isStandaloneLinkRoute,
   markRestoredTarget,
   markRestoredThisSession,
   pickRouteToRestore,
@@ -156,7 +156,7 @@ function AppShellContents() {
       lastRoute: readLastChatRoute(),
     });
     markRestoredThisSession();
-    if (target && !isPairingRoute()) {
+    if (target && !isStandaloneLinkRoute()) {
       // 标 chat 页一会儿能识别 "我是被 auto-restore 拽来的", 撞已死会话时 silent 退回 /sessions
       markRestoredTarget(target);
       navigate(target, { replace: true });

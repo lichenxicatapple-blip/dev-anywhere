@@ -1,5 +1,6 @@
 import { toast } from "@/components/toast";
 import { copyText } from "@/lib/copy-text";
+import { webPreviewLaunchHref } from "@/lib/web-preview-url";
 import { previewController } from "@/services/preview-controller";
 import { selectWebPreviews, usePreviewStore } from "@/stores/preview-store";
 import { registerDispatcher } from "./dispatcher-registry";
@@ -36,12 +37,21 @@ export function dispatchPreviewMessage(relay: RelayClient, msg: InboundMessage):
   ) {
     return;
   }
-  const publicUrl = msg.preview.publicUrl;
+  if (applied.tunnelProvider === "relay") {
+    const href = webPreviewLaunchHref(msg.scope.proxyId, applied.previewId);
+    toast.success("预览已就绪", {
+      action: {
+        label: "打开",
+        onClick: () => window.open(href, "_blank", "noopener,noreferrer"),
+      },
+    });
+    return;
+  }
 
   toast.success("预览已就绪", {
     action: {
       label: "复制链接",
-      onClick: () => void copyPreviewUrl(publicUrl),
+      onClick: () => void copyPreviewUrl(applied.publicUrl),
     },
   });
 }

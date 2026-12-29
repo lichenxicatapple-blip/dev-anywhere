@@ -270,29 +270,27 @@ export function PreviewList() {
       />
       <CollapsibleSection open={expanded}>
         <ul role="list" className="flex w-full min-w-0 flex-col">
-          {previews.map((preview) => (
-            <PreviewRow
-              key={preview.previewId}
-              preview={preview}
-              pendingOperation={
-                webScope ? pendingOperation(webScope, "web", preview.previewId) : undefined
-              }
-              onRename={() =>
-                webScope && setPendingRename(createDialogTarget("web", preview.previewId, webScope))
-              }
-              onReconnect={() =>
-                webScope &&
-                void reconnectPreview(createDialogTarget("web", preview.previewId, webScope))
-              }
-              onClose={() =>
-                webScope &&
-                setPendingClose({
-                  ...createDialogTarget("web", preview.previewId, webScope),
-                  action: "close",
-                })
-              }
-            />
-          ))}
+          {webScope &&
+            previews.map((preview) => (
+              <PreviewRow
+                key={preview.previewId}
+                proxyId={webScope.proxyId}
+                preview={preview}
+                pendingOperation={pendingOperation(webScope, "web", preview.previewId)}
+                onRename={() =>
+                  setPendingRename(createDialogTarget("web", preview.previewId, webScope))
+                }
+                onReconnect={() =>
+                  void reconnectPreview(createDialogTarget("web", preview.previewId, webScope))
+                }
+                onClose={() =>
+                  setPendingClose({
+                    ...createDialogTarget("web", preview.previewId, webScope),
+                    action: "close",
+                  })
+                }
+              />
+            ))}
           {devicePreviews.map((preview) => (
             <DevicePreviewRow
               key={preview.previewId}

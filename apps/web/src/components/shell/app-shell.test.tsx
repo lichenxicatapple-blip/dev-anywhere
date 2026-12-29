@@ -122,14 +122,17 @@ describe("AppShell device admission", () => {
     useAppStore.setState({ relayAuth: null });
   });
 
-  it("keeps a late last-chat restore from replacing an incoming pairing link", () => {
-    sessionStorage.clear();
-    writeLastChatRoute("/chat/last");
-    window.history.replaceState(null, "", "/#/pair/first?h=hash");
-    const router = renderAppShell("/");
-    expect(router.state.location.pathname).toBe("/");
-    expect(screen.queryByTestId("chat-route")).toBeNull();
-  });
+  it.each(["/#/pair/first?h=hash", "/#/preview/web/proxy-1/site"])(
+    "keeps a late last-chat restore from replacing %s",
+    (link) => {
+      sessionStorage.clear();
+      writeLastChatRoute("/chat/last");
+      window.history.replaceState(null, "", link);
+      const router = renderAppShell("/");
+      expect(router.state.location.pathname).toBe("/");
+      expect(screen.queryByTestId("chat-route")).toBeNull();
+    },
+  );
 
   it("hides the active chat on revocation and restores the route after login", () => {
     useAppStore.setState({ relayAuth: browserSession });

@@ -10,10 +10,12 @@ const LAST_CHAT_ROUTE_KEY = "dev-anywhere:last-chat-route";
 const RESTORED_FLAG_KEY = "dev-anywhere:route-restored";
 const RESTORED_TARGET_KEY = "dev-anywhere:restored-target";
 
-// A binding started on another route can finish after the user opens a pairing
-// link. Read the live hash at commit time, even before RouterProvider renders it.
-export function isPairingRoute(): boolean {
-  return /^#\/pair\/[^/?#]+\/?(?:[?#]|$)/i.test(window.location.hash);
+// A binding can finish after a pairing or preview link opens. Read the live
+// hash at commit time, even before RouterProvider renders the new route.
+export function isStandaloneLinkRoute(): boolean {
+  return /^#\/(?:pair\/[^/?#]+|preview\/web\/[^/?#]+\/[^/?#]+)\/?(?:[?#]|$)/i.test(
+    window.location.hash,
+  );
 }
 
 // 决定是否要从 lastRoute 恢复。纯函数, 方便单测覆盖所有路径组合。
