@@ -216,6 +216,10 @@ export class RelayRegistry {
     }));
   }
 
+  getProxyVersion(proxyId: string): string | undefined {
+    return this.proxyStates.get(proxyId)?.version;
+  }
+
   getProxyName(proxyId: string): string | undefined {
     return this.proxyStates.get(proxyId)?.name;
   }

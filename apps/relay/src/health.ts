@@ -6,25 +6,10 @@ import {
 import type { RelayRegistry } from "./registry.js";
 import { RELAY_VERSION } from "./version.js";
 
-interface HealthRouterOptions {
-  proxyTokenRequired?: boolean;
-  clientTokenRequired?: boolean;
-  validateClientToken?: (token: string | null) => boolean;
-  validateProxyToken?: (token: string | null) => boolean;
-  // proxyToken 验证通过且 client token 已配置时返回当前值；否则返回 null。
-  getClientToken?: () => string | null;
-}
+import type { DeviceAdmission } from "./identity/admission.js";
 
-function bearerToken(authHeader: string | undefined): string | null {
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader ?? "");
-  return match?.[1] ?? null;
-}
-
-// 健康检查和状态查询路由
-export function healthRouter(registry: RelayRegistry, options: HealthRouterOptions = {}): Router {
+export function healthRouter(registry: RelayRegistry, auth: DeviceAdmission): Router {
   const router = Router();
-  const proxyTokenRequired = options.proxyTokenRequired ?? false;
-  const clientTokenRequired = options.clientTokenRequired ?? false;
 
   router.get("/health", (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -33,63 +18,23 @@ export function healthRouter(registry: RelayRegistry, options: HealthRouterOptio
       version: RELAY_VERSION,
       controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
       uptime: process.uptime(),
+      networkId: auth.store.networkId,
       auth: {
-        proxyTokenRequired,
-        clientTokenRequired,
+        deviceAuthEnabled: true,
+        deviceAuthRequired: auth.required,
+        clientTokenRequired: auth.required,
+        hasEnrolledDevices: auth.store.hasEnrolledDevices,
       },
     });
   });
 
-  router.get("/api/auth/client", (req, res) => {
-    if (!clientTokenRequired) {
-      res.status(204).end();
-      return;
-    }
-    const token = bearerToken(req.get("authorization"));
-    if (options.validateClientToken?.(token)) {
-      res.status(204).end();
-      return;
-    }
-    res.status(401).json({ error: "invalid_client_token" });
-  });
-
-  // 已认证 proxy（凭 proxyToken）查询当前生效的 client token，避免运维者必须 ssh 上来读 .env。
-  // 行为：proxy token 关闭时直接 401（防止开放 relay 公开 token）；proxy token 不匹配 401；
-  // 校验通过且 client token 已配置返回 { clientToken }；client token 未配置返回 204。
-  router.get("/api/admin/client-token", (req, res) => {
-    if (!proxyTokenRequired) {
-      res.status(401).json({ error: "proxy_token_required" });
-      return;
-    }
-    const token = bearerToken(req.get("authorization"));
-    if (!options.validateProxyToken?.(token)) {
-      res.status(401).json({ error: "invalid_proxy_token" });
-      return;
-    }
-    const clientToken = options.getClientToken?.() ?? null;
-    if (!clientToken) {
-      res.status(204).end();
-      return;
-    }
-    res.json({ clientToken });
-  });
-
-  // proxyToken 配置时需要 Bearer 校验，否则放行（dev 模式）。
-  // /api/status、/api/proxies、/api/clients 暴露拓扑/绑定信息，公网 relay 必须鉴权防遍历探测。
-  function requireProxyTokenIfConfigured(
-    req: import("express").Request,
-    res: import("express").Response,
-  ): boolean {
-    if (!proxyTokenRequired) return true;
-    const token = bearerToken(req.get("authorization"));
-    if (options.validateProxyToken?.(token)) return true;
-    res.status(401).json({ error: "invalid_proxy_token" });
-    return false;
-  }
-
   router.get("/api/proxy-upgrade-bootstrap", (req, res) => {
-    if (!requireProxyTokenIfConfigured(req, res)) return;
     res.setHeader("Cache-Control", "no-store");
+    const ticket = req.get("x-proxy-ticket");
+    if (ticket ? !auth.takeTicket(ticket) : auth.required) {
+      res.status(401).json({ error: "proxy_ticket_required" });
+      return;
+    }
     res.json({
       bootstrapVersion: PROXY_UPGRADE_BOOTSTRAP_VERSION,
       relayVersion: RELAY_VERSION,
@@ -107,8 +52,16 @@ export function healthRouter(registry: RelayRegistry, options: HealthRouterOptio
   });
 
   // 连接总览：proxy/client 计数、绑定关系
+  router.use(["/api/status", "/api/proxies", "/api/clients"], (req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (auth.required && !auth.client(req)) {
+      res.status(401).json({ error: "device_session_required" });
+      return;
+    }
+    next();
+  });
+
   router.get("/api/status", (req, res) => {
-    if (!requireProxyTokenIfConfigured(req, res)) return;
     res.json({
       version: RELAY_VERSION,
       proxyCount: registry.listProxies().length,
@@ -120,7 +73,6 @@ export function healthRouter(registry: RelayRegistry, options: HealthRouterOptio
 
   // 逐 proxy 详情：id、名称、在线状态、会话列表、离线时间
   router.get("/api/proxies", (req, res) => {
-    if (!requireProxyTokenIfConfigured(req, res)) return;
     const proxyIds = registry.listProxies();
     const details = proxyIds
       .map((id) => registry.getProxyDetail(id))
@@ -130,7 +82,6 @@ export function healthRouter(registry: RelayRegistry, options: HealthRouterOptio
 
   // 逐客户端详情：clientId、绑定的 proxyId、在线状态
   router.get("/api/clients", (req, res) => {
-    if (!requireProxyTokenIfConfigured(req, res)) return;
     res.json(registry.getClientDetails());
   });
 

@@ -45,7 +45,7 @@ const request: ControlMessage<"agent_subagent_request"> = {
 type Sessions = ControlMessage<"session_sync">["sessions"];
 function setup(trusted = true) {
   const registry = new RelayRegistry();
-  const bridge = new SubagentBridge(registry, trusted);
+  const bridge = new SubagentBridge(registry, () => trusted);
   function attach(id: string, connectionId: string, initial: Sessions, supported = true) {
     const send = vi.fn<(data: string) => void>();
     const ws = {

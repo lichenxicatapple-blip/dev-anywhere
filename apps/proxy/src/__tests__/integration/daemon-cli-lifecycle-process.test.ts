@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   copyFileSync,
@@ -22,6 +23,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createRelayServer } from "@dev-anywhere/relay/server";
 import { createLogger } from "@dev-anywhere/shared/logger";
 import {
+  pairRequestText,
+  sasCode,
+  type PairRequest,
   decodeBinaryFrame,
   RELAY_CONTROL_PROTOCOL_VERSION,
   type ControlMessage,
@@ -33,6 +37,8 @@ import {
   processArgvMatchesManagedSession,
   readProcessArgv,
 } from "#src/common/managed-session-process.js";
+import { identityPath, loadIdentity } from "#src/common/device-identity.js";
+import { localApprover } from "#src/common/local-pairing.js";
 import { buildProxyProfilePaths } from "#src/common/paths.js";
 import { requestServiceControl, type ServiceStatus } from "#src/common/service-control.js";
 import { requestServiceHost } from "#src/common/service-host-control.js";
@@ -195,6 +201,72 @@ async function runCli(
   await observeService(fixture);
   return result;
 }
+async function login(
+  fixture: Fixture,
+  url: string,
+  approver: Awaited<ReturnType<typeof localApprover>>,
+  args: string[] = [],
+) {
+  const cli = startNode(
+    [
+      CLI_PATH,
+      "--profile",
+      fixture.profile,
+      "login",
+      ...args,
+      "--no-open",
+      "--timeout",
+      "12",
+      "--name",
+      "Office Mac",
+    ],
+    fixture.env,
+  );
+  let stdout = "";
+  cli.stdout!.on("data", (data) => {
+    stdout += String(data);
+  });
+  const done = collectProcess(cli);
+  await expect
+    .poll(
+      () =>
+        (stdout.includes("/#/pair/") && /[A-Z2-9]{3}-[A-Z2-9]{3}/u.test(stdout)) ||
+        cli.exitCode !== null,
+      { timeout: 10_000 },
+    )
+    .toBe(true);
+  if (cli.exitCode !== null) expectSuccess(await done);
+  const approvalUrl = stdout.split(/\s+/u).find((line) => line.includes("/#/pair/"))!;
+  const link = new URL(approvalUrl);
+  expect(link.origin).toBe(url);
+  expect(link.search).toBe("");
+  const [path, query] = link.hash.slice(1).split("?");
+  const requestHash = new URLSearchParams(query).get("h")!;
+  const response = await fetch(url + "/api" + path.replace("/pair/", "/pair/requests/"), {
+    headers: approver.headers,
+  });
+  const request = (await response.json()) as PairRequest & { requestHash: string };
+  expect(request.deviceName).toBe("Office Mac");
+  expect(request.requestHash).toBe(requestHash);
+  expect(createHash("sha256").update(pairRequestText(request)).digest("base64url")).toBe(
+    requestHash,
+  );
+  const code = await sasCode(requestHash);
+  expect(stdout).toContain(code);
+  await approver.approve({ request, requestHash, code, approvalUrl });
+  const result = await done;
+  expectSuccess(result);
+  expect(result.stdout).not.toMatch(/pollToken|PrivateKey|legacy-secret/u);
+  const identity = loadIdentity(fixture.paths.profileDir, url)!;
+  expect(identity.ed25519PublicKey).toBe(request.ed25519PublicKey);
+  expect(readFileSync(fixture.paths.proxyIdPath, "utf8").trim()).toBe(identity.proxyId);
+  if (process.platform !== "win32") {
+    expect(statSync(join(fixture.paths.profileDir, "identity")).mode & 0o777).toBe(0o700);
+    expect(statSync(identityPath(fixture.paths.profileDir, url)).mode & 0o777).toBe(0o600);
+  }
+  return identity;
+}
+
 async function runAutoStart(
   fixture: Fixture,
   intent: "initial" | "reconnect" = "initial",
@@ -728,6 +800,70 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
     }
   }, 30_000);
 
+  it("pairs a protected profile in a running service and never uses a stale config token", async () => {
+    const fixture = await createFixture("pairing");
+    const relay = createRelayServer({
+      logger: createLogger({ name: "login", silent: true }),
+      dataDir: join(fixture.root, "relay"),
+      proxyToken: "legacy-secret",
+      clientToken: "browser-setup",
+      webAssetDir: false,
+    });
+    try {
+      await new Promise<void>((resolve) => relay.httpServer.listen(0, "127.0.0.1", resolve));
+      const address = relay.httpServer.address();
+      if (!address || typeof address === "string") throw new Error("Missing port");
+      const url = "http://127.0.0.1:" + address.port;
+      const config = JSON.parse(readFileSync(fixture.paths.configPath, "utf8"));
+      config.relays.fixture = { url: url.replace("http:", "ws:"), proxyToken: "legacy-secret" };
+      writeFileSync(fixture.paths.configPath, JSON.stringify(config));
+      const admin = await localApprover(url, "browser-setup");
+      const previewTickets = new Set<string>();
+      relay.httpServer.on("upgrade", (request) => {
+        const ticket = request.headers["x-proxy-ticket"];
+        if (request.url === "/proxy-stream" && typeof ticket === "string") {
+          previewTickets.add(createHash("sha256").update(ticket).digest("hex"));
+        }
+      });
+      expectSuccess(await runCli(fixture, ["serve", "start", "--json"]));
+      const original = await readyService(fixture);
+      expect(original.info?.relay?.connected).toBe(false);
+      await expect
+        .poll(async () => (await readyService(fixture)).info?.relay?.authBlocked)
+        .toBe(true);
+      const device = await login(fixture, url, admin, ["--relay", "fixture"]);
+      expect(device.proxyId).toBe(original.info!.relay!.proxyId);
+      await expect.poll(() => relay.registry.isProxyOnline(device.proxyId)).toBe(true);
+      await expect.poll(() => previewTickets.size, { timeout: 10_000 }).toBeGreaterThan(0);
+      const repeated = await login(fixture, url, admin, [url]);
+      expect(repeated.deviceId).toBe(device.deviceId);
+      expect(repeated.ed25519PublicKey).toBe(device.ed25519PublicKey);
+      expect((await readyService(fixture)).instanceId).toBe(original.instanceId);
+      expect(readFileSync(fixture.paths.configPath, "utf8")).toBe(JSON.stringify(config));
+      await admin.revoke(device.deviceId);
+      await expect
+        .poll(async () => (await readyService(fixture)).info?.relay?.connected)
+        .toBe(false);
+      expect(relay.registry.hasProxy(device.proxyId)).toBe(false);
+      expect((await readyService(fixture)).info?.relay).toMatchObject({
+        authBlocked: true,
+        queueDepth: 0,
+      });
+      const streamsBeforeReplacement = previewTickets.size;
+      const replaced = await login(fixture, url, admin);
+      expect(replaced.proxyId).toBe(device.proxyId);
+      expect(replaced.ed25519PublicKey).not.toBe(device.ed25519PublicKey);
+      expect((await readyService(fixture)).instanceId).toBe(original.instanceId);
+      await expect.poll(() => relay.registry.isProxyOnline(replaced.proxyId)).toBe(true);
+      await expect
+        .poll(() => previewTickets.size, { timeout: 10_000 })
+        .toBeGreaterThan(streamsBeforeReplacement);
+      expectSuccess(await runCli(fixture, ["serve", "stop"]));
+    } finally {
+      await relay.close();
+    }
+  }, 45_000);
+
   it("preserves a hosted Agent's worker, PTY and offline output until explicit termination", async () => {
     const fixture = await createFixture("hosted");
     delete fixture.env.VITEST;
@@ -926,6 +1062,27 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
       expect(workerPid).not.toBe(agentPid);
       expect(workerPid).not.toBe(original.pid);
       const initialSnapshot = await snapshot();
+
+      phase = "pair with live PTY";
+      const origin = fixture.env.RELAY_URL.replace("ws:", "http:");
+      const admin = await localApprover(origin, "");
+      const identity = await login(fixture, origin, admin);
+      expect(identity.proxyId).toBe(proxyId);
+      expect((await readyService(fixture)).instanceId).toBe(original.instanceId);
+      await expectSameSession();
+      expect((await snapshot()).data).toContain(`FAKE_AGENT_READY:${agentPid}`);
+
+      phase = "revoke and re-pair without terminating Agent";
+      await admin.revoke(identity.deviceId);
+      await expect
+        .poll(async () => (await readyService(fixture)).info?.relay?.connected)
+        .toBe(false);
+      expect(processIsAlive(workerPid!)).toBe(true);
+      expect(processIsAlive(agentPid)).toBe(true);
+      expect((await login(fixture, origin, admin)).deviceId).not.toBe(identity.deviceId);
+      expect((await readyService(fixture)).instanceId).toBe(original.instanceId);
+      await expectSameSession();
+      expect((await snapshot()).data).toContain(`FAKE_AGENT_READY:${agentPid}`);
 
       phase = "restart";
       const restarted = await runCli(fixture, ["serve", "restart", "--json"]);

@@ -161,8 +161,6 @@ interface DevicePreviewBridgeOptions {
   registry: RelayRegistry;
   logger: Logger;
   chaos?: RelayChaos;
-  clientTokenRequired?: boolean;
-  validateClientToken?: (token: string | null) => boolean;
   tokenTtlMs?: number;
   startTimeoutMs?: number;
   firstFrameTimeoutMs?: number;
@@ -177,10 +175,6 @@ interface DevicePreviewBridgeOptions {
   now?: () => number;
   tokenFactory?: () => string;
   idFactory?: () => string;
-}
-
-function bearerToken(header: string | undefined): string | null {
-  return /^Bearer\s+(.+)$/i.exec(header ?? "")?.[1] ?? null;
 }
 
 function previewKey(proxyId: string, previewId: string): string {
@@ -272,7 +266,10 @@ export class DevicePreviewBridge {
     return connectionId;
   }
 
-  handleStreamTransportConnection(ws: WebSocket): void {
+  handleStreamTransportConnection(
+    ws: WebSocket,
+    admit?: (proxyId: string, connectionId: string) => boolean,
+  ): void {
     const transportWs = ws as StreamTransportSocket;
     transportWs.isAlive = true;
     let registered: StreamTransport | null = null;
@@ -290,6 +287,7 @@ export class DevicePreviewBridge {
       transportWs.isAlive = true;
     });
     transportWs.on("message", (data: Buffer, isBinary: boolean) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
       if (!registered) {
         if (isBinary || data.length > 8 * 1024) {
           this.rejectTransport(transportWs, "device stream must register before sending frames");
@@ -305,6 +303,10 @@ export class DevicePreviewBridge {
         const parsed = DevicePreviewStreamRegisterSchema.safeParse(raw);
         if (!parsed.success) {
           this.rejectTransport(transportWs, "invalid device stream registration");
+          return;
+        }
+        if (admit && !admit(parsed.data.proxyId, parsed.data.connectionId)) {
+          transportWs.close(RelayCloseCode.PROXY_AUTH_REVOKED, "auth_revoked");
           return;
         }
         const current = this.proxyConnections.get(parsed.data.proxyId);
@@ -491,19 +493,11 @@ export class DevicePreviewBridge {
     this.stopPreviewStreams(proxyId, previewId, "preview_closed");
   }
 
-  handleHttpRequest(req: Request, res: Response): void {
+  handleHttpRequest(req: Request, res: Response, authDeviceId?: string): void {
     // Tokens and their validity are private, short-lived state; never let an intermediary cache
     // either successful streams or authentication/expiry responses.
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
-    if (
-      this.options.clientTokenRequired &&
-      !this.options.validateClientToken?.(bearerToken(req.get("authorization")))
-    ) {
-      res.status(401).json({ error: "invalid_client_token" });
-      return;
-    }
-
     const tokenValue = req.params.token;
     const token = typeof tokenValue === "string" ? this.tokens.get(tokenValue) : undefined;
     if (!token || token.expiresAt <= this.now()) {
@@ -512,10 +506,14 @@ export class DevicePreviewBridge {
       return;
     }
 
+    const lease = this.leases.get(token.leaseId);
+    if (lease && (lease.clientWs as { authDeviceId?: string }).authDeviceId !== authDeviceId) {
+      res.status(403).json({ error: "device_mismatch" });
+      return;
+    }
     // Single-use is atomic: remove the bearer before any Proxy lookup or asynchronous operation.
     this.tokens.delete(token.token);
     clearTimeout(token.timer);
-    const lease = this.leases.get(token.leaseId);
     if (!lease || lease.token !== token.token || !this.clientLeaseStillValid(lease)) {
       if (lease) this.releaseLease(lease, "lease_expired", true);
       res.status(410).json({ error: "device_preview_stream_lease_expired" });
@@ -1954,7 +1952,7 @@ export class DevicePreviewBridge {
     const transport = this.transports.get(proxyId);
     if (transport) {
       this.transports.delete(proxyId);
-      transport.ws.terminate();
+      if (transport.ws.readyState === WebSocket.OPEN) transport.ws.terminate();
     }
     for (const stream of [...this.streams.values()]) {
       if (stream.lease.proxyId !== proxyId) continue;

@@ -36,7 +36,6 @@ const serviceInfoSchema = z.object({
     relayNameSource: z.enum(["cli", "profile", "env"]),
     relayUrl: z.string().optional(),
     relayUrlSource: z.enum(["env", "file", "none"]),
-    relayTokenSource: z.enum(["env", "file", "none"]),
     hookPort: z.number(),
     hookPortSource: z.enum(["env", "file", "default"]),
   }),
@@ -46,6 +45,7 @@ const serviceInfoSchema = z.object({
       proxyId: z.string(),
       reconnectAttempt: z.number(),
       queueDepth: z.number(),
+      authBlocked: z.boolean().optional(),
     })
     .nullable(),
   sessions: z.array(
@@ -199,7 +199,22 @@ const subagentReply = childSummary.partial().extend({
 });
 export type SubagentReply = z.infer<typeof subagentReply>;
 
+const reloadInput = z
+  .object({
+    relayKey: z.string().regex(/^[a-f0-9]{64}$/u),
+    proxyId: IdSchema,
+  })
+  .strict();
+type RelayAuthReload = z.infer<typeof reloadInput>;
+
 const requestSchema = z.union([
+  z
+    .object({
+      version: z.literal(CONTROL_VERSION),
+      action: z.literal("reload_relay_auth"),
+      input: reloadInput,
+    })
+    .strict(),
   z
     .object({
       version: z.literal(CONTROL_VERSION),
@@ -239,6 +254,30 @@ export function requestServiceControl(
     const parsed = responseSchema.parse(value);
     return "error" in parsed ? parsed : { value: parsed.service };
   });
+}
+
+export function requestRelayAuthReload(
+  socketPath: string,
+  input: RelayAuthReload,
+): Promise<boolean | null> {
+  return requestControl(
+    socketPath,
+    {
+      version: CONTROL_VERSION,
+      action: "reload_relay_auth",
+      input: reloadInput.parse(input),
+    },
+    REQUEST_TIMEOUT_MS,
+    (data) => {
+      const response = z
+        .union([
+          z.object({ version: z.literal(CONTROL_VERSION), reloaded: z.boolean() }),
+          errorSchema,
+        ])
+        .parse(data);
+      return "error" in response ? response : { value: response.reloaded };
+    },
+  );
 }
 
 export function requestSubagent(socketPath: string, input: SubagentInput) {
@@ -340,6 +379,7 @@ interface ServiceControlServerOptions {
   socketPath: string;
   getStatus(): ServiceStatus;
   onStop(): void;
+  onReloadRelayAuth?(input: RelayAuthReload): boolean;
   subagent?(input: SubagentInput): Promise<SubagentReply>;
   delegate?(input: DelegationInput, context: DelegationContext): Promise<DelegationResult[]>;
 }
@@ -398,6 +438,11 @@ export async function startServiceControl(
         const request = requestSchema.parse(
           JSON.parse(received.subarray(0, newline).toString("utf8")),
         );
+        if (request.action === "reload_relay_auth") {
+          const reloaded = !stopping && !!options.onReloadRelayAuth?.(request.input);
+          respond({ version: CONTROL_VERSION, reloaded });
+          return;
+        }
         if (request.action === "subagent") {
           const failed = () =>
             respond({

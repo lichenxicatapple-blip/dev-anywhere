@@ -11,6 +11,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { decodeBinaryFrame, RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
 import { spawnCommand } from "../src/common/command-launch.js";
+import { saveIdentity } from "../src/common/device-identity.js";
+import { localApprover } from "../src/common/local-pairing.js";
+import { pairDevice } from "../src/common/pair-device.js";
 import { buildProxyProfilePaths } from "../src/common/paths.js";
 import { requestServiceControl } from "../src/common/service-control.js";
 import { requestServiceHost } from "../src/common/service-host-control.js";
@@ -20,17 +23,15 @@ import { installAcceptanceService } from "./auto-update-service.js";
 // Full native acceptance: packaged entrypoints, the real Relay, real npm installs, an OS
 // service (or detached daemon), and an interactive shell. Only the retry interval is shortened;
 // the packaged updater, npm, OS services and clock all run normally.
-// Start from the published 0.9.8 package. The two higher candidate versions belong only to
-// this loopback registry and are never published. The second upgrade exercises the new updater.
+// A pre-pairing CLI cannot join a protected Relay. Pack the current source as the
+// paired baseline and exercise two higher versions on the loopback registry only.
 if (process.env.CI !== "true") throw new Error("Run on a disposable native CI host");
 const mode = process.argv.includes("--daemon") ? "daemon" : "system";
 const retryInitialMs = loadProxyRuntimeEnv().autoUpdateRetryInitialMs ?? 10_000;
 const source = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const baselineVersion = "0.9.8";
-// The pre-upgrade browser belongs to the published baseline, just like its Relay and Proxy.
-const baselineControlProtocolVersion = 1;
 const sourceVersion = JSON.parse(await readFile(join(source, "package.json"), "utf8"))
   .version as string;
+const baselineVersion = sourceVersion;
 const [major, minor, patch] = sourceVersion.split(".").map(Number);
 const firstTargetVersion = `${major}.${minor}.${patch! + 1}`;
 const retryTargetVersion = `${major}.${minor}.${patch! + 2}`;
@@ -38,7 +39,7 @@ const root = await mkdtemp(
   join(process.platform === "win32" ? (process.env.PUBLIC ?? tmpdir()) : "/tmp", "da-update-"),
 );
 // Both macOS modes share a runner. Give each its own short socket paths and
-// config, including the published CLI, its postinstall and the system service.
+// config, including the baseline CLI, its postinstall and the system service.
 const isolatedMac = process.platform === "darwin";
 const runtimeHome = isolatedMac
   ? root
@@ -252,6 +253,7 @@ async function stopRelay() {
 }
 let relayRoot: string;
 let relayPort: number;
+let browserHeaders: Record<string, string>;
 async function startRelay(version: string) {
   await stopRelay();
   const relayPrefix = join(root, "relay-runtime");
@@ -263,7 +265,6 @@ async function startRelay(version: string) {
     `@dev-anywhere/relay@${version}`,
     "--no-audit",
     "--no-fund",
-    ...(version === baselineVersion ? ["--registry=https://registry.npmjs.org"] : []),
   ]);
   relayRoot = join(relayPrefix, "node_modules", "@dev-anywhere", "relay");
   const script = join(root, "relay.mjs");
@@ -273,7 +274,7 @@ async function startRelay(version: string) {
 import { createRelayServer } from ${JSON.stringify(pathToFileURL(join(relayRoot, "dist/server.js")).href)};
 import { createRequire } from 'node:module';
 const require = createRequire(${JSON.stringify(join(relayRoot, "package.json"))});
-const server = createRelayServer({ logger: require('pino')({level:'error'}), proxyToken:${JSON.stringify(token)},clientToken:${JSON.stringify(token)},dataDir:${JSON.stringify(join(root, "relay-data"))},webAssetDir:false });
+const server = createRelayServer({ logger: require('pino')({level:'error'}), clientToken:${JSON.stringify(token)},dataDir:${JSON.stringify(join(root, "relay-data"))},webAssetDir:false });
 server.httpServer.listen(${relayPort},'127.0.0.1',()=>console.log('RELAY_READY'));
 `,
   );
@@ -307,9 +308,10 @@ async function response(type: string, requestId?: string) {
     ),
   );
 }
-async function connectBrowser(protocolVersion: number = RELAY_CONTROL_PROTOCOL_VERSION) {
+async function connectBrowser() {
+  const protocolVersion = RELAY_CONTROL_PROTOCOL_VERSION;
   messages.length = 0;
-  client = new WebSocket(`ws://127.0.0.1:${relayPort}/client?token=${encodeURIComponent(token)}`);
+  client = new WebSocket(`ws://127.0.0.1:${relayPort}/client`, { headers: browserHeaders });
   client.on("error", (error) => log("client_socket_error", { error: String(error) }));
   client.on("message", (data, binary) => {
     if (binary) {
@@ -364,7 +366,7 @@ async function checkShell(label: string) {
 }
 try {
   log("acceptance_started", { node: process.version, root, retryInitialMs });
-  for (const version of [firstTargetVersion, retryTargetVersion]) {
+  for (const version of [baselineVersion, firstTargetVersion, retryTargetVersion]) {
     await pack("relay", version);
     await pack("proxy", version);
   }
@@ -374,7 +376,6 @@ try {
       "install",
       "--global",
       `@dev-anywhere/proxy@${baselineVersion}`,
-      "--registry=https://registry.npmjs.org",
       "--no-audit",
       "--no-fund",
     ]),
@@ -392,10 +393,25 @@ try {
     : { profiles: {}, relays: {} };
   config.autoUpdate = true;
   config.profiles[profile] = { relay: profile };
-  config.relays[profile] = { url: `ws://127.0.0.1:${relayPort}`, proxyToken: token };
+  const relayUrl = `ws://127.0.0.1:${relayPort}`;
+  config.relays[profile] = { url: relayUrl };
   await mkdir(dirname(paths.configPath), { recursive: true });
   await writeFile(paths.configPath, JSON.stringify(config), { mode: 0o600 });
+  await mkdir(join(root, "relay-data"), { recursive: true });
   await startRelay(baselineVersion);
+  const approver = await localApprover(relayUrl, token);
+  // Use the same browser session and the same on-disk device throughout both
+  // Relay replacements. Losing the identity database must fail this acceptance.
+  browserHeaders = approver.headers;
+  const identity = await pairDevice({
+    relayUrl,
+    deviceName: profile,
+    osName: process.platform,
+    timeoutMs: 30_000,
+    onPending: approver.approve,
+  });
+  saveIdentity(paths.proxyIdPath, identity);
+  log("baseline_paired", { proxyId: identity.proxyId });
   if (mode === "system")
     service = await installAcceptanceService({
       home: runtimeHome,
@@ -424,6 +440,7 @@ try {
       : null;
   });
   proxyId = baseline.info!.relay!.proxyId;
+  assert.equal(proxyId, identity.proxyId);
   const host =
     mode === "system"
       ? await requestServiceHost(paths.serviceHostPath, profile, { action: "probe" })
@@ -431,7 +448,7 @@ try {
   if (mode === "system") assert.equal(host?.status, "host");
   if (host?.status === "host") log("system_service_identity", service!.verifyHost(host.pid));
   log("baseline_connected", { daemonPid: baseline.pid, host, service: service?.label });
-  await connectBrowser(baselineControlProtocolVersion);
+  await connectBrowser();
   send({
     type: "session_create",
     requestId: "create",

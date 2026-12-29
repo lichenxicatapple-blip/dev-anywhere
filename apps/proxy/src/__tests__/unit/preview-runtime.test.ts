@@ -53,7 +53,6 @@ const TARGET: DevicePreviewTarget = {
 const RELAY = {
   relayUrl: "ws://relay.invalid",
   proxyId: "runtime-test-proxy",
-  token: "test-token",
   connectionId: "serve-connection-1",
 };
 const SCOPE = { proxyId: RELAY.proxyId, bindingId: "binding-1" };

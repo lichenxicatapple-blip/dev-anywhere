@@ -1,3 +1,6 @@
+import { localApprover } from "#src/common/local-pairing.js";
+import { requestProxyTicket } from "#src/common/device-auth.js";
+import { pairDevice } from "#src/common/pair-device.js";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -64,6 +67,8 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     manager: RemoteDesktopManager,
     events: DesktopCallbacks;
   const sockets: WebSocket[] = [];
+  let browser: Awaited<ReturnType<typeof localApprover>>;
+  let device: Awaited<ReturnType<typeof pairDevice>>;
   let ticket: string | undefined;
   const capture = {
     preciseScroll: false,
@@ -81,7 +86,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
   async function connect(path: string, secure = true, headers = {}) {
     const ws = new WebSocket(url + path, {
       headers,
-      origin: secure ? url.replace("ws:", "https:") : undefined,
+      origin: url.replace("ws:", secure ? "https:" : "http:"),
     });
     sockets.push(ws);
     await once(ws, "open");
@@ -92,7 +97,9 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     versions = [6],
     platform: "darwin" | "win32" = "darwin",
   ) {
-    const ws = await connect("/proxy?token=p");
+    const ws = await connect("/proxy", true, {
+      "x-proxy-ticket": await requestProxyTicket(device),
+    });
     const registered = next(ws, "proxy_register_response");
     ws.send(
       serializeControl({
@@ -151,7 +158,8 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     });
   }
   async function client(id: string, secure = true, remoteDesktopVersions = [6]) {
-    const ws = await connect("/client?token=c", secure);
+    const session = secure ? browser : await localApprover(url, "c");
+    const ws = await connect("/client", secure, session.headers);
     const registration = next(ws, "client_register_response");
     ws.send(
       serializeControl({
@@ -205,12 +213,20 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       dataDir: dir,
       webAssetDir: false,
       clientToken: "c",
-      proxyToken: "p",
     });
     await new Promise<void>((resolve) => relay.httpServer.listen(0, "127.0.0.1", resolve));
     const address = relay.httpServer.address();
     if (!address || typeof address === "string") throw new Error("no port");
     url = `ws://127.0.0.1:${address.port}`;
+    browser = await localApprover(url, "c", true);
+    device = await pairDevice({
+      relayUrl: url,
+      deviceName: "desktop",
+      osName: "macOS",
+      requestedProxyId: proxyId,
+      timeoutMs: 5000,
+      onPending: browser.approve,
+    });
     await register(true);
   });
   afterEach(async () => {
@@ -304,7 +320,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
         const http = fetch(
           url.replace("ws:", "http:") + "/api/remote-desktop-streams/" + offer.streamId,
           {
-            headers: { Authorization: "Bearer c", "x-desktop-ticket": offer.ticket },
+            headers: { ...browser.headers, "x-desktop-ticket": offer.ticket },
             signal: AbortSignal.timeout(5000),
           },
         );
@@ -511,7 +527,7 @@ describe("desktop control and dedicated media via isolated Relay", () => {
       const http = fetch(
         url.replace("ws:", "http:") + "/api/remote-desktop-streams/" + access.streamId,
         {
-          headers: { Authorization: "Bearer c", "x-desktop-ticket": access.ticket },
+          headers: { ...browser.headers, "x-desktop-ticket": access.ticket },
           signal: AbortSignal.timeout(4000),
         },
       );
@@ -689,9 +705,9 @@ describe("desktop control and dedicated media via isolated Relay", () => {
     const access = await viewer.request({ kind: "relay", leaseId, displayGeneration: 1 });
     if (access.kind !== "relay") throw new Error("no ticket");
     const path = url.replace("ws:", "http:") + "/api/remote-desktop-streams/" + access.streamId;
-    const headers = { Authorization: "Bearer c", "x-desktop-ticket": access.ticket };
+    const headers = { ...browser.headers, "x-desktop-ticket": access.ticket };
     expect((await fetch(path)).status).toBe(401);
-    expect((await fetch(path, { headers: { Authorization: "Bearer c" } })).status).toBe(404);
+    expect((await fetch(path, { headers: { ...browser.headers } })).status).toBe(404);
     const http = fetch(path, { headers, signal: AbortSignal.timeout(5000) });
     await vi.waitFor(() =>
       expect(capture.capture).toHaveBeenCalledWith(

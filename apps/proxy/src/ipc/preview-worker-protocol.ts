@@ -54,7 +54,7 @@ export const PreviewWorkerRelaySchema = z.object({
   relayUrl: z.string().min(1),
   supportsDirectPreview: z.boolean().optional(),
   proxyId: z.string().min(1),
-  token: z.string().optional(),
+  deviceAuth: z.boolean().optional(),
   connectionId: z.string().min(1).nullable(),
 });
 export type PreviewWorkerRelay = z.infer<typeof PreviewWorkerRelaySchema>;

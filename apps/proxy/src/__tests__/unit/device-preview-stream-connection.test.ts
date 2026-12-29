@@ -68,15 +68,19 @@ describe("DevicePreviewStreamConnection", () => {
       relayUrl: "wss://relay.example/ws/",
       supportsDirectPreview: true,
       proxyId: "proxy-1",
-      token: "secret token",
+      getTicket: async () => "one-use",
       onFlow,
       createWebSocket,
     });
 
     connection.register("connection-1");
+    await Promise.resolve();
     expect(createWebSocket).toHaveBeenCalledWith(
-      "wss://relay.example/ws/proxy-stream?token=secret%20token",
-      expect.objectContaining({ perMessageDeflate: false }),
+      "wss://relay.example/ws/proxy-stream",
+      expect.objectContaining({
+        perMessageDeflate: false,
+        headers: { "x-proxy-ticket": "one-use" },
+      }),
     );
     const socket = sockets[0]!;
     socket.open();
@@ -131,6 +135,38 @@ describe("DevicePreviewStreamConnection", () => {
       ["stream-1", true, false],
       ["stream-1", false, true],
     ]);
+    connection.close();
+  });
+
+  it("discards a superseded ticket and rejects queued and future frames after revocation", async () => {
+    const socket = new FakeWebSocket();
+    const createWebSocket = vi.fn(() => socket as unknown as WebSocket);
+    const getTicket = vi.fn(
+      async (_signal: AbortSignal, connectionId: string) => "ticket-" + connectionId,
+    );
+    const connection = new DevicePreviewStreamConnection({
+      relayUrl: "wss://relay.example",
+      proxyId: "proxy-1",
+      getTicket,
+      createWebSocket,
+      onFlow: vi.fn(),
+    });
+    connection.register("old");
+    connection.register("new");
+    await Promise.resolve();
+    expect(getTicket.mock.calls[0][0].aborted).toBe(true);
+    expect(createWebSocket).toHaveBeenCalledTimes(1);
+    expect(createWebSocket).toHaveBeenCalledWith(
+      "wss://relay.example/proxy-stream",
+      expect.objectContaining({ headers: { "x-proxy-ticket": "ticket-new" } }),
+    );
+    socket.open();
+    const frame = () =>
+      connection.sendFrame("stream-1", 7, Buffer.from([0xff, 0xd8, 1, 0xff, 0xd9]));
+    const queued = frame();
+    socket.emit("close", 4406, Buffer.from("auth_revoked"));
+    await expect(queued).rejects.toThrow();
+    await expect(frame()).rejects.toThrow();
     connection.close();
   });
 

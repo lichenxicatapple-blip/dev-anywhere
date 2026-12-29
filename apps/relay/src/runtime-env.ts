@@ -13,7 +13,7 @@ interface RelayRuntimeEnv {
   // DATA_DIR 显式置 "" 表示关闭持久化目录；未设置时回落到 ~/.dev-anywhere/relay-data。
   dataDir: string | undefined;
   heartbeatInterval: number;
-  // 任一 token 未设置（或空串）→ 对应端点关闭鉴权（仅 dev 可用）。
+  // 任一口令存在即启用设备鉴权。旧 proxyToken 只作为防降级标记。
   proxyToken: string | undefined;
   clientToken: string | undefined;
   // ALLOWED_ORIGINS=https://app.example.com,https://www.example.com — 逗号分隔。

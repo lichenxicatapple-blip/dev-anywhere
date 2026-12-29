@@ -27,7 +27,7 @@ const display = {
 };
 function fixture(versions = [6], clientVersions: number[] | null = [6]) {
   const registry = new RelayRegistry();
-  const bridge = new RemoteDesktopBridge(registry, "test-token");
+  const bridge = new RemoteDesktopBridge(registry);
   const proxy = socket();
   registry.registerProxy("p", proxy.ws, "0.19.5");
   bridge.register("p", proxy.ws, "connection", versions);

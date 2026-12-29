@@ -671,7 +671,7 @@ export function handleClientConnection(
   clientAdmissionTimeoutMs = DEFAULT_CLIENT_ADMISSION_TIMEOUT_MS,
   desktop?: RemoteDesktopBridge,
   secureDesktop = false,
-): void {
+): () => void {
   const clientWs = ws as ClientSocket;
   clientWs.isAlive = true;
   clientWs.admissionPhase = "awaiting";
@@ -1480,7 +1480,10 @@ export function handleClientConnection(
     }
   });
 
-  clientWs.on("close", (code: number, reason: Buffer) => {
+  let detached = false;
+  const detach = () => {
+    if (detached) return;
+    detached = true;
     clearAdmissionTimeout();
     clientWs.admissionPhase = "rejected";
     ptySnapshotRoutes.abandonSocket(clientWs);
@@ -1493,6 +1496,9 @@ export function handleClientConnection(
     if (clientWs.clientId) {
       registry.unbindClientSocket(clientWs.clientId, clientWs);
     }
+  };
+  clientWs.on("close", (code: number, reason: Buffer) => {
+    detach();
     logger.info(
       {
         clientId: clientWs.clientId,
@@ -1507,4 +1513,5 @@ export function handleClientConnection(
   clientWs.on("error", (err) => {
     logger.error({ err }, "Client WebSocket error");
   });
+  return detach;
 }

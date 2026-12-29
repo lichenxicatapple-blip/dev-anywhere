@@ -39,7 +39,7 @@ export function handleVoiceRealtimeConnection(
   logger: Logger,
   provider: VoiceProvider,
   dataDir?: string,
-): void {
+): () => void {
   const turnLogger = createVoiceTurnLogger(dataDir);
   let active: Connection | undefined;
 
@@ -283,4 +283,5 @@ export function handleVoiceRealtimeConnection(
   });
   ws.on("close", disconnect);
   ws.on("error", disconnect);
+  return disconnect;
 }

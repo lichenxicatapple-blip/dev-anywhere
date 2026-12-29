@@ -1,3 +1,7 @@
+import { dirname } from "node:path";
+import { PROXY_ID_PATH } from "../../common/paths.js";
+import { InvalidIdentity, loadIdentity } from "../../common/device-identity.js";
+import { requestProxyTicket } from "../../common/device-auth.js";
 import type { Socket } from "node:net";
 import {
   ControlErrorCode,
@@ -270,7 +274,7 @@ export class PreviewRuntime {
       !previous ||
       previous.relayUrl !== relay.relayUrl ||
       previous.proxyId !== relay.proxyId ||
-      previous.token !== relay.token ||
+      previous.deviceAuth !== relay.deviceAuth ||
       Boolean(previous.supportsDirectPreview) !== Boolean(relay.supportsDirectPreview);
     if (!replaceStream && previous.connectionId === relay.connectionId) return;
     this.disconnect();
@@ -278,6 +282,14 @@ export class PreviewRuntime {
       this.stream?.close();
       this.stream = new DevicePreviewStreamConnection({
         ...relay,
+        getTicket: relay.deviceAuth
+          ? async (signal, connectionId) => {
+              const identity = loadIdentity(dirname(PROXY_ID_PATH), relay.relayUrl);
+              if (!identity || identity.proxyId !== relay.proxyId)
+                throw new InvalidIdentity("Missing preview device identity");
+              return requestProxyTicket(identity, signal, connectionId);
+            }
+          : undefined,
         onFlow: (streamId, paused, resyncRequired) =>
           this.device.setFlowPaused(streamId, paused, resyncRequired),
       });

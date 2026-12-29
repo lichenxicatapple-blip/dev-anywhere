@@ -255,7 +255,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     };
   };
   const relayUrl = options?.relayUrl ?? proxyConfig.relayUrl;
-  const relayToken = proxyConfig.relayToken;
   const statusConfig = {
     profile: PROFILE_NAME,
     version: PROXY_VERSION,
@@ -264,7 +263,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relayNameSource: proxyConfig.sources.relayName,
     relayUrl,
     relayUrlSource: proxyConfig.sources.relayUrl,
-    relayTokenSource: proxyConfig.sources.relayToken,
     hookPort: proxyConfig.hookPort ?? 17654,
     hookPortSource: proxyConfig.sources.hookPort,
   };
@@ -277,7 +275,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   }
   const relayConnection = new RelayConnection(relayUrl, {
     name: proxyName,
-    token: relayToken,
     version: PROXY_VERSION,
     proxyIdPath: PROXY_ID_PATH,
   });
@@ -296,7 +293,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   };
   const upgradeBootstrap = createRelayUpgradeBootstrapMonitor({
     relayUrl,
-    token: relayToken,
+    getTicket: (signal) => relayConnection.bootstrapTicket(signal),
     logger: serviceLogger,
     onAdmission: (event) => {
       if (event.relayVersion) considerRelayVersion(event.relayVersion);
@@ -305,7 +302,10 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   });
   relayConnection.on("relay_version", considerRelayVersion);
   relayConnection.on("connected", () => upgradeBootstrap.markControlProtocolConnected());
-  relayConnection.on("disconnected", () => upgradeBootstrap.request());
+  relayConnection.on("auth_blocked", () => upgradeBootstrap.markControlProtocolConnected());
+  relayConnection.on("disconnected", () => {
+    if (!relayConnection.authBlocked) upgradeBootstrap.request();
+  });
   relayConnection.on("protocol_blocked", (event: { source: string }) => {
     if (event.source !== "http_bootstrap") upgradeBootstrap.request();
   });
@@ -315,7 +315,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relay: {
       relayUrl,
       proxyId: relayConnection.getProxyId(),
-      token: relayToken,
       supportsDirectPreview: true,
     },
     send: relaySend,
@@ -377,10 +376,9 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     delegationReplies,
     uploads,
   );
-  const desktop =
-    relayToken && relayUrl.startsWith("wss://")
-      ? new RemoteDesktopManager(relayConnection, relayUrl, createDesktopAdapter())
-      : undefined;
+  const desktop = relayUrl.startsWith("wss://")
+    ? new RemoteDesktopManager(relayConnection, relayUrl, createDesktopAdapter())
+    : undefined;
   const directFileTransfers = new DirectFileTransfers(
     sessionManager,
     relayConnection,
@@ -398,7 +396,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
 
   relayConnection.on("stream_connection", (connectionId: string) => {
     desktop?.register(connectionId);
-    previewRuntime.register(connectionId);
+    previewRuntime.register(connectionId, relayConnection.usingDevice);
   });
 
   const relayRouter = new RelayRouter({
@@ -506,7 +504,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
       profile: PROFILE_NAME,
       relayUrl,
       proxyName,
-      tokenSet: !!relayToken,
+      deviceAuth: relayConnection.usingDevice,
       relayUrlSource: proxyConfig.sources.relayUrl,
     },
     "Connecting to relay server",
@@ -609,6 +607,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   control = await startServiceControl({
     socketPath: SERVICE_CONTROL_PATH,
     onStop: stop,
+    onReloadRelayAuth: (input) => relayConnection.reloadAuth(input),
     subagent: relayRouter.subagents ? (input) => relayRouter.subagents!.execute(input) : undefined,
     delegate: (input, context) => agentDelegation.send(input, context),
     getStatus: () => ({

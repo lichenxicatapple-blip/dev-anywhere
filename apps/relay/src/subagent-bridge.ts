@@ -37,7 +37,7 @@ export class SubagentBridge {
   private readonly pending = new Map<string, Pending>();
   constructor(
     private readonly registry: RelayRegistry,
-    readonly trusted: boolean,
+    readonly trusted: (ws: WebSocket) => boolean,
   ) {}
 
   register(
@@ -98,7 +98,10 @@ export class SubagentBridge {
       this.send(peer, {
         type: "agent_subagent_peers",
         connectionId: peer.connectionId,
-        peers: (this.trusted ? peers : [peer]).map(({ proxyId, name, supported, generation }) => ({
+        peers: (this.trusted(peer.socket)
+          ? peers.filter((p) => this.trusted(p.socket))
+          : [peer]
+        ).map(({ proxyId, name, supported, generation }) => ({
           proxyId,
           name,
           supported,
@@ -159,10 +162,11 @@ export class SubagentBridge {
     )
       return;
     if (message.type === "agent_subagent_child_update") {
-      if (!this.trusted || message.peerProxyId === proxyId) return;
+      if (!this.trusted(socket) || message.peerProxyId === proxyId) return;
       const destination = this.peers.get(message.peerProxyId);
       if (
         destination?.supported &&
+        this.trusted(destination.socket) &&
         destination.syncSeq &&
         (message.child.status !== "ready" ||
           this.routed(destination, source, message.child.relation, source.syncSeq))
@@ -215,7 +219,7 @@ export class SubagentBridge {
       );
     }
     // Check deployment trust before *any* lookup of the requested peer.
-    if (!this.trusted) return reply(failure("cross_proxy_untrusted_relay"));
+    if (!this.trusted(socket)) return reply(failure("cross_proxy_untrusted_relay"));
     if (operation.kind === "barrier") return reply(failure("unsupported"));
     if (
       (operation.kind === "create" || operation.kind === "reconcile") &&
@@ -223,6 +227,7 @@ export class SubagentBridge {
     )
       return reply(failure("parent_unavailable", true));
     const target = this.peers.get(targetProxyId);
+    if (target && !this.trusted(target.socket)) return reply(failure("proxy_offline", true));
     if (target && !target.supported) return reply(failure("unsupported"));
     if (!target?.syncSeq || !this.current(target)) return reply(failure("proxy_offline", true));
     if (this.pending.size >= 2048) return reply(failure("busy", true));

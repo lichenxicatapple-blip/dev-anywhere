@@ -5,6 +5,7 @@ export const RelayCloseCode = {
   DEVICE_STREAM_PROTOCOL_REJECTED: 4403,
   DEVICE_STREAM_BINDING_REJECTED: 4404,
   PROXY_PROTOCOL_REJECTED: 4405,
+  PROXY_AUTH_REVOKED: 4406,
 } as const;
 
 // Stable machine-readable reasons used by the HTTP/WS admission layer. They intentionally live

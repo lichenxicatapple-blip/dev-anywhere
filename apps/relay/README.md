@@ -14,17 +14,23 @@ Requires Node.js >= 22.22.2.
 
 ## Quick start
 
-```bash
-# Minimal, plaintext WS on port 3100:
-PORT=3100 dev-anywhere-relay
+For an isolated development environment, run `PORT=3100 dev-anywhere-relay` and open `http://localhost:3100/`. With no authentication settings, anyone who can reach the server can access its machines. Keep port 3100 private.
 
-# With auth tokens (recommended for any public relay):
-RELAY_PROXY_TOKEN="$(openssl rand -hex 24)" \
-RELAY_CLIENT_TOKEN="$(openssl rand -hex 24)" \
+For a public deployment, put the Relay behind HTTPS, set a strong `RELAY_CLIENT_TOKEN` in your secret manager and start the Relay with a persistent data directory.
+
+```bash
+export DATA_DIR="$HOME/.dev-anywhere/relay-data"
+mkdir -p -m 700 "$DATA_DIR"
+: "${RELAY_CLIENT_TOKEN:?Set the browser enrollment password first}"
+export RELAY_CLIENT_TOKEN RELAY_REQUIRE_DEVICE_AUTH=1
 PORT=3100 dev-anywhere-relay
 ```
 
-Open `http://localhost:3100/` to load the bundled Web client.
+1. Open the HTTPS site and use the password to enroll your browser. Subsequent sessions use the browser's device key and an HttpOnly session cookie.
+2. On each development machine, install the current Proxy and run `dev-anywhere login https://relay.example.com`. Open the approval link in the enrolled browser and compare the six characters on both screens before approving.
+3. Run `dev-anywhere serve start` on that machine. Use the Web device list to revoke a machine or browser. Signing out retires the current browser identity.
+
+Keep `$DATA_DIR/identity.sqlite` and its SQLite WAL on the same persistent volume. Losing this database loses the network identity, enrolled keys and sessions. When upgrading a token-based deployment, rotate the browser enrollment password and manually update and pair each Proxy once. Older Proxies cannot join the new protected Relay to upgrade themselves.
 
 ## Endpoints
 
@@ -35,30 +41,32 @@ Open `http://localhost:3100/` to load the bundled Web client.
 | `/status`                       | HTTP GET — proxy/client counts                          |
 | `/api/*`                        | HTTP API, remote files, and uploads                     |
 | `/proxy`                        | WS — proxy daemon connection                            |
+| `/proxy-stream`                 | WS — device preview with a fresh device ticket          |
 | `/client`                       | WS — Web/PWA client connection                          |
 | `/voice/realtime`, `/voice/asr` | WS — duplex Voice Pilot session and compatibility alias |
 
 ## Environment variables
 
-| Variable                  | Default                        | Notes                                                                                     |
-| ------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------- |
-| `PORT`                    | `3100`                         | HTTP + WSS listen port                                                                    |
-| `DATA_DIR`                | `~/.dev-anywhere/relay-data`   | Persistent state. Set to empty string to disable.                                         |
-| `HEARTBEAT_INTERVAL`      | `30000` (ms)                   | WS ping cadence                                                                           |
-| `RELAY_PROXY_TOKEN`       | unset (open `/proxy` endpoint) | When set, `/proxy` rejects connections without it                                         |
-| `RELAY_CLIENT_TOKEN`      | unset                          | Protects `/client` and both voice WebSocket paths                                         |
-| `ALLOWED_ORIGINS`         | unset                          | Comma-separated browser origins allowed to upgrade                                        |
-| `VOLCENGINE_APP_ID`       | unset                          | Volcengine speech application ID                                                          |
-| `VOLCENGINE_ACCESS_TOKEN` | unset                          | Server-side speech access token                                                           |
-| `VOLCENGINE_OPENAPI_AK`   | unset                          | Optional Volcengine OpenAPI access key ID for cloned voice sync and Ark speech polishing  |
-| `VOLCENGINE_OPENAPI_SK`   | unset                          | Optional Volcengine OpenAPI signing secret for cloned voice sync and Ark speech polishing |
-| `VOLCENGINE_SPEAKER`      | `zh_female_vv_uranus_bigtts`   | Official or custom cloned speaker ID                                                      |
-| `VOLCENGINE_RESOURCE_ID`  | `volc.seedasr.sauc.duration`   | Streaming ASR resource ID (falls back to `volc.bigasr.sauc.duration` on `403`)            |
-| `LOG_LEVEL`               | `info`                         | pino log level                                                                            |
+| Variable                    | Default                      | Notes                                                                                     |
+| --------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------- |
+| `PORT`                      | `3100`                       | HTTP + WSS listen port                                                                    |
+| `DATA_DIR`                  | `~/.dev-anywhere/relay-data` | Persistent state. Set to empty string to disable.                                         |
+| `HEARTBEAT_INTERVAL`        | `30000` (ms)                 | WS ping cadence                                                                           |
+| `RELAY_REQUIRE_DEVICE_AUTH` | unset                        | Set to `1` to require device authentication and an existing writable data directory       |
+| `RELAY_CLIENT_TOKEN`        | unset                        | Administrator password for enrolling a new browser key. Enables device authentication     |
+| `RELAY_PROXY_TOKEN`         | unset                        | Legacy configuration flag. A nonempty value enables protection but grants no access       |
+| `ALLOWED_ORIGINS`           | unset                        | Comma-separated browser origins allowed to upgrade                                        |
+| `VOLCENGINE_APP_ID`         | unset                        | Volcengine speech application ID                                                          |
+| `VOLCENGINE_ACCESS_TOKEN`   | unset                        | Server-side speech access token                                                           |
+| `VOLCENGINE_OPENAPI_AK`     | unset                        | Optional Volcengine OpenAPI access key ID for cloned voice sync and Ark speech polishing  |
+| `VOLCENGINE_OPENAPI_SK`     | unset                        | Optional Volcengine OpenAPI signing secret for cloned voice sync and Ark speech polishing |
+| `VOLCENGINE_SPEAKER`        | `zh_female_vv_uranus_bigtts` | Official or custom cloned speaker ID                                                      |
+| `VOLCENGINE_RESOURCE_ID`    | `volc.seedasr.sauc.duration` | Streaming ASR resource ID (falls back to `volc.bigasr.sauc.duration` on `403`)            |
+| `LOG_LEVEL`                 | `info`                       | pino log level                                                                            |
 
-**Production warning:** always set both `RELAY_PROXY_TOKEN` and `RELAY_CLIENT_TOKEN`. Without a client token, anyone who can reach the relay can connect to `/client`, list proxies, and attempt to bind to a proxy.
+Any of the three authentication settings above enables protection. With protection enabled and no enrollment password, existing devices can sign in but new browser keys cannot enroll. Only a registered browser session can approve a pairing. Static tokens in query strings and Bearer headers cannot authenticate clients or Proxies.
 
-For the bundled web client, open the app URL, then paste `RELAY_CLIENT_TOKEN` in Settings -> Relay Token. The token is stored in browser-local storage and appended to `/client` WebSocket connections.
+Forward the original `Host` (including a nonstandard port) and `Origin`, and overwrite `X-Forwarded-Proto` with the public scheme at the trusted reverse proxy. Browser WebSockets and authenticated mutations require the same origin. Proxy control, device preview and version probes each consume a separate short-lived ticket.
 
 ## Voice Pilot
 
@@ -72,7 +80,7 @@ The same optional OpenAPI credentials sign `ListMegaTTSTrainStatus` for the curr
 
 Saved settings take precedence over environment defaults. You can clear the two credential pairs independently to restore their environment values. Clients can see the AppID, access key ID, and whether each secret is set. The Relay never returns either secret to clients. It writes saved settings to `$DATA_DIR/voice-config.json` (`0600`) and keeps environment secrets out of the file. On read, old `jupiter` presets map to their `uranus` equivalents and the retired `auto` tone becomes `natural`. Custom speaker IDs are preserved.
 
-**Transport and access.** Forward WebSocket upgrades for `/voice/realtime`. The legacy path `/voice/asr` accepts the same duplex protocol. JSON text frames carry controls, transcripts, and actions. Binary frames carry mono `pcm_s16le` at 16 kHz upstream and 24 kHz downstream. Use HTTPS/WSS, protect both paths with `RELAY_CLIENT_TOKEN`, and set `ALLOWED_ORIGINS` to the exact browser origins you trust. When the list is configured, the Relay rejects missing or unlisted origins.
+**Transport and access.** Forward WebSocket upgrades for `/voice/realtime`. The legacy path `/voice/asr` accepts the same duplex protocol. JSON text frames carry controls, transcripts, and actions. Binary frames carry mono `pcm_s16le` at 16 kHz upstream and 24 kHz downstream. Use HTTPS/WSS, require a browser device session on both paths, and set `ALLOWED_ORIGINS` to the exact browser origins you trust. When the list is configured, the Relay rejects missing or unlisted origins.
 
 **Recordings and privacy.** Microphone audio, including bystander speech, can reach Volcengine before filtering. The Relay also sends approval prompts and condensed replies for synthesis. With a data directory enabled, the Relay records unpaused microphone audio by default. Discarding a draft does not erase audio already recorded.
 
@@ -98,11 +106,11 @@ import { createRelayServer } from "@dev-anywhere/relay/server";
 import pino from "pino";
 
 const relay = createRelayServer({
-  port: 3100,
   logger: pino(),
-  proxyToken: process.env.RELAY_PROXY_TOKEN,
+  dataDir: process.env.DATA_DIR,
   clientToken: process.env.RELAY_CLIENT_TOKEN,
 });
+relay.httpServer.listen(3100, "127.0.0.1");
 ```
 
 ## License

@@ -16,7 +16,7 @@ import { createRelayServer, type RelayServer } from "#src/server.js";
 import { collectMessages, getPort, settle, waitForMessageType, waitForOpen } from "../helpers.js";
 
 const logger = createLogger({ name: "device-preview-streaming-test", silent: true });
-const PROXY_TOKEN = "device-proxy-secret";
+import { browser, pairProxy } from "../identity-helpers.js";
 const CLIENT_TOKEN = "device-client-secret";
 const untrustedProxyScope = { proxyId: "forged-proxy", bindingId: "forged-binding" } as const;
 
@@ -25,6 +25,9 @@ type JsonMessage = Record<string, unknown> & { type: string };
 describe("Device Preview Relay data plane", () => {
   let relay: RelayServer;
   let port: number;
+  let origin: string;
+  let clientAuth: Awaited<ReturnType<typeof browser>>;
+  let paired: Awaited<ReturnType<typeof pairProxy>>;
   const sockets: WebSocket[] = [];
   const clientScopes = new WeakMap<WebSocket, PreviewScope>();
 
@@ -33,12 +36,13 @@ describe("Device Preview Relay data plane", () => {
       port: 0,
       heartbeatInterval: 60_000,
       logger,
-      proxyToken: PROXY_TOKEN,
       clientToken: CLIENT_TOKEN,
       webAssetDir: false,
     });
     await new Promise<void>((resolve) => relay.httpServer.listen(0, "127.0.0.1", resolve));
     port = getPort(relay);
+    origin = "http://127.0.0.1:" + port;
+    clientAuth = await browser(origin, CLIENT_TOKEN);
   });
 
   afterEach(async () => {
@@ -49,8 +53,16 @@ describe("Device Preview Relay data plane", () => {
     await relay.close();
   });
 
-  function connect(path: string): WebSocket {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+  function connect(path: string, ticket?: string): WebSocket {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, {
+      origin,
+      headers:
+        path === "/client"
+          ? { cookie: clientAuth.cookie }
+          : ticket
+            ? { "x-proxy-ticket": ticket }
+            : {},
+    });
     sockets.push(ws);
     return ws;
   }
@@ -63,7 +75,8 @@ describe("Device Preview Relay data plane", () => {
     streamTransport: WebSocket;
     connectionId: string;
   }> {
-    const proxy = connect(`/proxy?token=${PROXY_TOKEN}`);
+    paired = await pairProxy(origin, clientAuth, proxyId);
+    const proxy = connect("/proxy", await paired.ticket());
     await waitForOpen(proxy);
     const registeredPromise = waitForMessageType(proxy, "proxy_register_response");
     proxy.send(
@@ -79,7 +92,7 @@ describe("Device Preview Relay data plane", () => {
     };
     expect(registered.connectionId).toEqual(expect.any(String));
 
-    const streamTransport = connect(`/proxy-stream?token=${PROXY_TOKEN}`);
+    const streamTransport = connect("/proxy-stream", await paired.ticket(registered.connectionId));
     await waitForOpen(streamTransport);
     const streamRegisteredPromise = waitForMessageType(
       streamTransport,
@@ -115,7 +128,7 @@ describe("Device Preview Relay data plane", () => {
   }
 
   async function setupClient(clientId: string, proxyId = "device-proxy"): Promise<WebSocket> {
-    const client = connect(`/client?token=${CLIENT_TOKEN}`);
+    const client = connect("/client");
     await waitForOpen(client);
     const registeredPromise = waitForMessageType(client, "client_register_response");
     client.send(
@@ -188,7 +201,7 @@ describe("Device Preview Relay data plane", () => {
     const startPromise = waitForMessageType(proxy, "device_preview_stream_start");
     const responsePromise = fetch(`http://127.0.0.1:${port}${access.url}`, {
       headers: {
-        authorization: `Bearer ${CLIENT_TOKEN}`,
+        cookie: clientAuth.cookie,
         ...(frameAck ? { "X-Device-Preview-Frame-Ack": "1" } : {}),
       },
       signal,
@@ -241,7 +254,7 @@ describe("Device Preview Relay data plane", () => {
     expect(response.headers.has("x-device-preview-direct")).toBe(false);
 
     const replay = await fetch(`http://127.0.0.1:${port}${access.url}`, {
-      headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      headers: { cookie: clientAuth.cookie },
     });
     expect(replay.status).toBe(404);
 
@@ -460,7 +473,7 @@ describe("Device Preview Relay data plane", () => {
     const controller = new AbortController();
     const startPromise = waitForMessageType(proxy, "device_preview_stream_start");
     const responsePromise = fetch(`http://127.0.0.1:${port}${access.url}`, {
-      headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      headers: { cookie: clientAuth.cookie },
       signal: controller.signal,
     });
     const start = JSON.parse(await startPromise) as JsonMessage & { streamId: string };
@@ -559,7 +572,7 @@ describe("Device Preview Relay data plane", () => {
     );
     const startPromise = waitForMessageType(proxy, "device_preview_stream_start");
     const responsePromise = fetch(`http://127.0.0.1:${port}${access.url}`, {
-      headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      headers: { cookie: clientAuth.cookie },
     });
     const start = JSON.parse(await startPromise) as JsonMessage & { streamId: string };
     expect(start).toMatchObject({ format: "h264_annex_b" });
@@ -594,7 +607,7 @@ describe("Device Preview Relay data plane", () => {
     const controller = new AbortController();
     const startPromise = waitForMessageType(proxy, "device_preview_stream_start");
     const responsePromise = fetch(`http://127.0.0.1:${port}${access.url}`, {
-      headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      headers: { cookie: clientAuth.cookie },
       signal: controller.signal,
     });
     const start = JSON.parse(await startPromise) as JsonMessage & { streamId: string };
@@ -1001,13 +1014,13 @@ describe("Device Preview Relay data plane", () => {
     expect(await unexpectedClientMessages).toEqual([]);
   });
 
-  it("rejects a stale dedicated transport binding and requires the Proxy token", async () => {
+  it("rejects a stale dedicated transport binding and requires an independent Proxy ticket", async () => {
     const { connectionId } = await setupProxy();
 
     const unauthorized = connect("/proxy-stream?token=wrong");
     await expect(waitForOpen(unauthorized)).rejects.toBeDefined();
 
-    const stale = connect(`/proxy-stream?token=${PROXY_TOKEN}`);
+    const stale = connect("/proxy-stream", await paired.ticket(`${connectionId}-stale`));
     await waitForOpen(stale);
     const rejectedPromise = waitForMessageType(stale, "device_preview_stream_register_response");
     const closedPromise = new Promise<number>((resolve) => stale.once("close", resolve));
@@ -1030,7 +1043,7 @@ describe("Device Preview Relay data plane", () => {
     const active = await startHttpStream(proxy, access, controller.signal);
 
     const stopPromise = waitForMessageType(proxy, "device_preview_stream_stop");
-    const replacement = connect(`/proxy-stream?token=${PROXY_TOKEN}`);
+    const replacement = connect("/proxy-stream", await paired.ticket(connectionId));
     await waitForOpen(replacement);
     const registeredPromise = waitForMessageType(
       replacement,
@@ -1102,7 +1115,7 @@ describe("Device Preview Relay data plane", () => {
     expect(second.leaseId).not.toBe(first.leaseId);
     expect(second.controlMode).toBe("controller");
     const stale = await fetch(`http://127.0.0.1:${port}${first.url}`, {
-      headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      headers: { cookie: clientAuth.cookie },
     });
     expect(stale.status).toBe(404);
   });
@@ -1113,7 +1126,7 @@ describe("Device Preview Relay data plane", () => {
     const access = await requestStreamUrl(client, "stream-url-start-failure");
     const startPromise = waitForMessageType(proxy, "device_preview_stream_start");
     const responsePromise = fetch(`http://127.0.0.1:${port}${access.url}`, {
-      headers: { authorization: `Bearer ${CLIENT_TOKEN}` },
+      headers: { cookie: clientAuth.cookie },
     });
     const start = JSON.parse(await startPromise) as JsonMessage & { streamId: string };
     proxy.send(

@@ -49,6 +49,11 @@ async function showStatus(): Promise<number> {
             ? `Relay:   ${relay.connected ? "connected" : "disconnected"} (proxy: ${relay.proxyId}, queued: ${relay.queueDepth}, reconnect attempts: ${relay.reconnectAttempt})`
             : "Relay:   not configured",
         );
+        if (relay?.authBlocked) {
+          lines.push(
+            `Device authorization required. Run dev-anywhere --profile ${PROFILE_NAME} login`,
+          );
+        }
         lines.push("", sessions.length ? "Sessions:" : "Sessions: none");
         for (const session of sessions) {
           lines.push(
@@ -288,22 +293,28 @@ for (const action of ["start", "stop", "restart"] as const) {
     .action(async (options) => runServiceCommand(action, { ...options, hostCommand: true }));
 }
 
-const relay = new Command("relay").description("Inspect and manage relay configuration");
-
-relay
-  .command("token")
-  .description("Print the relay's current client token (auth: proxy token)")
+program
+  .command("login [relay-url]")
+  .description("Pair this Proxy with a Relay using an approved browser device")
   .option("--relay <name>", "Use a named relay from config")
-  .action(async (opts) => {
-    if (!isInitialized()) {
-      console.error(`Dev Anywhere is not initialized. Run "dev-anywhere init" first.`);
-      process.exit(1);
+  .option("--name <device-name>", "Device name shown on the approval page")
+  .option("--timeout <sec>", "Maximum time to wait for approval", "300")
+  .option("--no-open", "Print the link without opening a browser")
+  .action(async (relayUrl, opts) => {
+    try {
+      const { runLogin } = await import("./login.js");
+      await runLogin({
+        relayUrl,
+        relayName: opts.relay,
+        name: opts.name,
+        timeout: Number(opts.timeout),
+        open: opts.open,
+      });
+    } catch (error) {
+      console.error("Login failed: " + getErrorMessage(error));
+      process.exitCode = 1;
     }
-    const { runRelayTokenCommand } = await import("./relay-token.js");
-    await runRelayTokenCommand({ relayName: opts.relay });
   });
-
-program.addCommand(relay);
 
 program.addCommand(createDelegateCommand());
 program.addCommand(createSubagentCommand());

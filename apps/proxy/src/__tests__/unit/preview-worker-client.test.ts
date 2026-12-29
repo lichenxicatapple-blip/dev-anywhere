@@ -21,7 +21,7 @@ import {
 import { PreviewWorkerClient } from "#src/serve/preview/preview-worker-client.js";
 
 const PROFILE = "preview-worker-client-test";
-const RELAY = { relayUrl: "ws://relay.invalid", proxyId: "test-proxy", token: "test-token" };
+const RELAY = { relayUrl: "ws://relay.invalid", proxyId: "test-proxy" };
 const SCOPE = { proxyId: RELAY.proxyId, bindingId: "binding-1" };
 const HELLO = {
   type: "preview_worker_hello" as const,

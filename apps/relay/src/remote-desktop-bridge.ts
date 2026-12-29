@@ -66,10 +66,7 @@ export class RemoteDesktopBridge {
   private readonly pending = new Map<string, Pending>();
   private readonly tickets = new Map<string, Stream>();
   private readonly unsubscribe: () => void;
-  constructor(
-    private readonly registry: RelayRegistry,
-    private readonly clientToken?: string,
-  ) {
+  constructor(private readonly registry: RelayRegistry) {
     this.unsubscribe = registry.onBindingCleared((id) => this.forget(id));
   }
 
@@ -176,7 +173,7 @@ export class RemoteDesktopBridge {
     if (!generation) return reply(closeCode);
     const version = desktopVersion(generation.versions, msg.remoteDesktopVersions);
     if (!version) return reply({ kind: "error", code: "unsupported" });
-    if (!secure || !this.clientToken) return reply({ kind: "error", code: "insecure" });
+    if (!secure) return reply({ kind: "error", code: "insecure" });
     const identity = { ...base, generation };
     if (!this.valid(identity)) return reply(closeCode);
     const viewer = this.viewers.get(scope.bindingId);
@@ -477,15 +474,11 @@ export class RemoteDesktopBridge {
     this.reply(p.client, p, p.requestId, result);
   }
 
-  handleHttpRequest(req: Request, res: Response) {
+  handleHttpRequest(req: Request, res: Response, authDeviceId: string) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Accel-Buffering", "no");
-    if (
-      req.method !== "GET" ||
-      !this.clientToken ||
-      req.get("authorization") !== "Bearer " + this.clientToken
-    ) {
+    if (req.method !== "GET") {
       res.sendStatus(401);
       return;
     }
@@ -495,6 +488,7 @@ export class RemoteDesktopBridge {
     if (
       !v ||
       !offer ||
+      (v.client as { authDeviceId?: string }).authDeviceId !== authDeviceId ||
       !this.valid(v) ||
       v.paused ||
       offer.ticket !== req.get("x-desktop-ticket")

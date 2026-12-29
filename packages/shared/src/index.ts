@@ -452,3 +452,13 @@ export {
   type RemoteDesktopErrorCode,
   type RemoteDesktopQuality,
 } from "./schemas/remote-desktop.js";
+export {
+  clientSessionText,
+  proxyTicketText,
+  pairRequestText,
+  pairGrantText,
+  pairClaimText,
+  sasCode,
+  type DevicePublicKeys,
+  type PairRequest,
+} from "./device-auth.js";
