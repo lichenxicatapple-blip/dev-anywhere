@@ -65,6 +65,8 @@ export interface AcpSessionOptions {
   resumeSessionId?: string;
   permissionMode?: string;
   requestTimeoutMs?: number;
+  /** Reuse a read-only ACP process across history queries. The caller owns stop(). */
+  reuseHistoryProcess?: boolean;
   promptTimeoutMs?: number;
   cancelAcknowledgeTimeoutMs?: number;
   onControlsChange?: () => void;
@@ -264,6 +266,8 @@ export class AcpSession {
   private readonly permissionMode?: string;
   private readonly acpMode: string;
   private readonly requestTimeoutMs: number;
+  private readonly reuseHistoryProcess: boolean;
+  private historyCapabilities?: Promise<Record<string, unknown>>;
   private readonly promptTimeoutMs: number;
   private readonly cancelAcknowledgeTimeoutMs: number;
   private readonly controls: AcpSessionControls;
@@ -294,6 +298,7 @@ export class AcpSession {
     this.permissionMode = options.permissionMode;
     this.acpMode = resolveMode(options.permissionMode);
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.reuseHistoryProcess = options.reuseHistoryProcess ?? false;
     this.promptTimeoutMs = options.promptTimeoutMs ?? 0;
     this.cancelAcknowledgeTimeoutMs =
       options.cancelAcknowledgeTimeoutMs ?? DEFAULT_CANCEL_ACKNOWLEDGE_TIMEOUT_MS;
@@ -372,14 +377,16 @@ export class AcpSession {
     });
   }
 
-  async loadHistory(sessionId: string): Promise<void> {
+  async loadHistory(sessionId: string, cwd = this.workDir): Promise<void> {
     await this.queryServer(async (capabilities) => {
       if (capabilities.loadSession !== true) return;
       const loaded = await this.request("session/load", {
         sessionId,
-        cwd: this.workDir,
+        cwd,
         mcpServers: [],
       });
+      // A replay can end with unfinished tools. Don't retain their inputs across reads.
+      if (this.reuseHistoryProcess) this.toolCalls.clear();
       this.controls.captureInitial(loaded);
     });
   }
@@ -387,13 +394,16 @@ export class AcpSession {
   private async queryServer<T>(
     query: (capabilities: Record<string, unknown>) => Promise<T>,
   ): Promise<T> {
-    // Queries have their own short-lived ACP process and no live prompt session.
+    // History queries never start a live prompt session.
+    if (this.historyCapabilities) return query(await this.historyCapabilities);
     void this.sessionReady.catch(() => {});
     try {
       this.spawnServer();
-      return await query(await this.initialize());
+      const capabilities = this.initialize();
+      if (this.reuseHistoryProcess) this.historyCapabilities = capabilities;
+      return await query(await capabilities);
     } finally {
-      await this.stop(200);
+      if (!this.reuseHistoryProcess) await this.stop(200);
     }
   }
 

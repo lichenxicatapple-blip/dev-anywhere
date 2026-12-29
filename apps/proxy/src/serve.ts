@@ -57,6 +57,7 @@ import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
 import { RemoteDesktopManager } from "./serve/remote-desktop/manager.js";
 import { createDesktopAdapter } from "./serve/remote-desktop/platform.js";
 import { createServeShutdown } from "./serve/shutdown.js";
+import { closeAcpHistoryClients } from "./serve/history/acp.js";
 import { FileUploadReceiver } from "./serve/file-upload-receiver.js";
 import { recoverInterruptedUploads } from "./serve/upload-storage.js";
 import { AgentDelegation } from "./serve/agent-delegation.js";
@@ -581,6 +582,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relayRouterDestroy: () => relayRouter.destroy(),
     previewRuntimeDetach: () => previewRuntime.close(),
     hookServerClose: () => hookRuntime.hookServer.close(),
+    closeAcpHistoryClients,
     relayFileChannelDispose: () => relayFileChannel.dispose(),
     relayConnectionClose: () => relayConnection.close(),
     workerRegistryDestroyAll: () => workerRegistry.destroyAll(),
@@ -650,6 +652,7 @@ if (isMainModule) {
     const message = err instanceof Error ? err.message : String(err);
     serviceLogger.error({ err: message }, "Service failed to start");
     console.error(message);
+    await closeAcpHistoryClients();
     await flushLogger(serviceLogger);
     process.exit(1);
   });

@@ -68,6 +68,26 @@ type MarkdownAstNode = {
 const SSH_REMOTE_SUFFIX_TOKEN_RE = /^:[^\s`"'<>),，。；：！？、]+/u;
 const SSH_REMOTE_PATH_RE = /^:[A-Za-z0-9._~%+-]+(?:\/[A-Za-z0-9._~%+-]+)+$/;
 
+// Only mdast text contains prose soft breaks. The HTML conversion later adds
+// layout newlines around list items and nested blocks, which must stay collapsible.
+function remarkPreserveSoftBreaks() {
+  return function visit(node: MarkdownAstNode): void {
+    if (!node.children) return;
+    node.children = node.children.flatMap((child) => {
+      if (child.type !== "text" || !child.value || !/[\r\n]/.test(child.value)) {
+        visit(child);
+        return child;
+      }
+      const parts: MarkdownAstNode[] = [];
+      for (const [index, line] of child.value.split(/\r\n?|\n/).entries()) {
+        if (index) parts.push({ type: "break" });
+        if (line) parts.push({ type: "text", value: line });
+      }
+      return parts;
+    });
+  };
+}
+
 // Insert a React slot after parsing. Streaming math and code must never receive
 // the cursor as part of their source, even if the closing fence hasn't arrived.
 function remarkTrailingInline() {
@@ -589,6 +609,7 @@ export const MarkdownView = memo(function MarkdownView({
           remarkCjkFriendly,
           ...(assistant ? [remarkVisualize] : []),
           [remarkInlinePathLinks, tone === "on-primary" ? delegatedPaths(text) : []],
+          ...(preserveSoftBreaks ? [remarkPreserveSoftBreaks] : []),
           ...(trailingInline ? [remarkTrailingInline] : []),
         ]}
         rehypePlugins={[
@@ -625,16 +646,6 @@ export const MarkdownView = memo(function MarkdownView({
               </Suspense>
             );
           },
-          p: ({ children, className, ...rest }) => (
-            <p className={cn(className, preserveSoftBreaks && "whitespace-pre-wrap")} {...rest}>
-              {children}
-            </p>
-          ),
-          li: ({ children, className, ...rest }) => (
-            <li className={cn(className, preserveSoftBreaks && "whitespace-pre-wrap")} {...rest}>
-              {children}
-            </li>
-          ),
           a: ({ href = "", children }) => (
             <InlinePathAction href={href} tone={tone}>
               {children}

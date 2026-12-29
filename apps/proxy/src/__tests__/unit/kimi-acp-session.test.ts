@@ -1,5 +1,5 @@
 import { sessionControlErrorMessage } from "#src/common/session-control-error.js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AcpPermissionDecision, AcpSessionOptions } from "#src/providers/acp-session.js";
 import { PROXY_VERSION } from "#src/version.js";
 import { createChildProcessFake } from "./test-fakes.js";
@@ -985,12 +985,14 @@ describe("AcpSession", () => {
         provider: "antigravity",
         onExtensionRequest: () => ({ cancelled: true }),
       });
+      const stop = vi.spyOn(session, "stop").mockResolvedValue();
       const read =
         method === "listSessions" ? session.listSessions() : session.loadHistory("history");
       const [init] = readStdinLines();
       expect(init.params).not.toHaveProperty("clientCapabilities.elicitation");
       writeStdout({ id: init.id, result: { protocolVersion: 1, agentCapabilities: {} } });
       await read;
+      expect(stop).toHaveBeenCalledExactlyOnceWith(200);
     },
   );
 
@@ -1050,7 +1052,10 @@ describe("AcpSession", () => {
   });
 
   it("reads Antigravity history without advertising forms and maps a standalone compact after joining chunks", async () => {
-    const { readAntigravityMessages } = await import("#src/serve/history/acp.js");
+    const { closeAcpHistoryClients, readAntigravityMessages } = await import(
+      "#src/serve/history/acp.js"
+    );
+    onTestFinished(closeAcpHistoryClients);
     const history = readAntigravityMessages("h1", "/tmp", process.env);
     const [init] = await waitForStdinLines();
     expect(init.params).not.toHaveProperty("clientCapabilities.elicitation");

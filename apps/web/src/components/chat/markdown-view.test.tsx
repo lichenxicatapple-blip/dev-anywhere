@@ -32,6 +32,80 @@ function mockCoarsePointer(matches: boolean): void {
   }));
 }
 
+describe("MarkdownView soft breaks", () => {
+  it("preserves single returns only when requested and never doubles Markdown hard breaks", () => {
+    const text = "第一行\r\n第二行\n第三行  \n第四行";
+    const { container, rerender } = render(<MarkdownView text={text} />);
+    expect(container.querySelectorAll("p br")).toHaveLength(1);
+
+    rerender(<MarkdownView text={text} tone="on-primary" preserveSoftBreaks />);
+    expect(container.querySelectorAll("p br")).toHaveLength(3);
+    expect(container.querySelector("p")?.textContent).toBe("第一行\n第二行\n第三行\n第四行");
+    expect(container.querySelector("p")).not.toHaveClass("whitespace-pre-wrap");
+  });
+
+  it.each([
+    ["tight", "- 第一项\n- 第二项", 0],
+    ["loose", "- 第一项\n\n- 第二项", 2],
+  ])("keeps layout whitespace in a %s list collapsible", (_, text, paragraphs) => {
+    const { container } = render(<MarkdownView text={text} tone="on-primary" preserveSoftBreaks />);
+    expect(container.querySelectorAll("ul > li")).toHaveLength(2);
+    expect(container.querySelectorAll("li > p")).toHaveLength(paragraphs);
+    expect(container.querySelector("br, .whitespace-pre-wrap")).toBeNull();
+  });
+
+  it("keeps nested bullet lists compact around bold text and inline code", () => {
+    const text = "- Flova Lab：\n  - 当前 **HEAD**\n  - 本轮增量 `abc`";
+    const { container } = render(<MarkdownView text={text} tone="on-primary" preserveSoftBreaks />);
+    expect(container.querySelectorAll("ul > li > ul > li")).toHaveLength(2);
+    expect(container.querySelector("li strong")).toHaveTextContent("HEAD");
+    expect(container.querySelector("li code")).toHaveTextContent("abc");
+    expect(container.querySelector("br, .whitespace-pre-wrap")).toBeNull();
+  });
+
+  it("breaks only prose inside nested lists and keeps the cursor in the final item", () => {
+    const text = "- Flova Lab：\n  1. 当前 **HEAD**\n     下一行\n  2. 本轮 `code`";
+    const { container } = render(
+      <MarkdownView
+        text={text}
+        tone="on-primary"
+        preserveSoftBreaks
+        trailingInline={<span data-testid="cursor" />}
+      />,
+    );
+    const list = container.querySelector("ul > li > ol")!;
+    expect(list).toBeInTheDocument();
+    expect(list.querySelector("li:first-child > strong + br")).toBeInTheDocument();
+    expect(list.querySelector("li:last-child > code")?.nextSibling).toBe(
+      within(container).getByTestId("cursor"),
+    );
+    expect(container.querySelectorAll("br")).toHaveLength(1);
+    expect(container.querySelector(".whitespace-pre-wrap")).toBeNull();
+  });
+
+  it("preserves soft breaks within formatted text without splitting math or code", () => {
+    const text = [
+      "抽象的**“心像”\n第二行**是核心",
+      "",
+      "$$",
+      "x +",
+      "y",
+      "$$",
+      "",
+      "```text",
+      "one",
+      "  two",
+      "```",
+    ].join("\n");
+    const { container } = render(<MarkdownView text={text} tone="on-primary" preserveSoftBreaks />);
+    expect(container.querySelector("strong > br")).toBeInTheDocument();
+    expect(container.querySelectorAll("br")).toHaveLength(1);
+    const formula = container.querySelector(".katex-display annotation");
+    expect(formula?.textContent?.trim()).toBe("x +\ny");
+    expect(container.querySelector("pre code")?.textContent).toBe("one\n  two\n");
+  });
+});
+
 describe("MarkdownView math", () => {
   function expressions(container: HTMLElement) {
     return Array.from(container.querySelectorAll(".katex annotation"), (node) =>

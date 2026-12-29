@@ -134,6 +134,27 @@ describe("createServeShutdown reentry guard", () => {
     expect(spies.exit).toHaveBeenCalledWith(0);
   });
 
+  it("waits for ACP history processes before exiting, even on repeated signals", async () => {
+    let release!: () => void;
+    const closeAcpHistoryClients = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const { deps, spies, releaseHookClose } = buildDeps({ closeAcpHistoryClients });
+    const shutdown = createServeShutdown(deps);
+    const first = shutdown();
+    releaseHookClose();
+    await shutdown();
+    expect(closeAcpHistoryClients).toHaveBeenCalledOnce();
+    expect(spies.workerRegistryDestroyAll).not.toHaveBeenCalled();
+    expect(spies.exit).not.toHaveBeenCalled();
+    release();
+    await first;
+    expect(spies.exit).toHaveBeenCalledOnce();
+  });
+
   it("removes sock and pid files when they exist", async () => {
     const { deps, releaseHookClose } = buildDeps();
     const shutdown = createServeShutdown(deps);

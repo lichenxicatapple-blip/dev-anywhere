@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ControlErrorCode } from "@dev-anywhere/shared";
 import { AcpSession } from "#src/providers/acp-session.js";
-import { scanAcpHistory } from "#src/serve/history/acp.js";
+import { closeAcpHistoryClients, scanAcpHistory } from "#src/serve/history/acp.js";
 import { buildHistoryCatalog } from "#src/serve/history/catalog.js";
 import { RelaySessionCreateHandler } from "#src/serve/relay-session-create-handler.js";
 import { createSessionManagerFake, createWorkerRegistryFake } from "./test-fakes.js";
@@ -28,7 +28,8 @@ beforeEach(() => {
   Object.defineProperty(process, "platform", { value: "win32" });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await closeAcpHistoryClients();
   Object.defineProperty(process, "platform", platform);
   statSync.mockReset();
   vi.restoreAllMocks();

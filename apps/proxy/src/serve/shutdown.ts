@@ -12,6 +12,7 @@ export interface ServeShutdownDeps {
   relayRouterDestroy: () => void;
   previewRuntimeDetach?: () => void;
   hookServerClose: () => Promise<void>;
+  closeAcpHistoryClients?: () => Promise<void>;
   desktopDispose?: () => void;
   relayFileChannelDispose: () => void;
   relayConnectionClose: () => void;
@@ -47,7 +48,7 @@ export function createServeShutdown(deps: ServeShutdownDeps): () => Promise<void
     const hooksClosed = deps.hookServerClose();
     deps.relayFileChannelDispose();
     deps.relayConnectionClose();
-    await hooksClosed;
+    await Promise.all([hooksClosed, deps.closeAcpHistoryClients?.()]);
     deps.workerRegistryDestroyAll();
     deps.terminalAdmissionDestroyAll?.();
     deps.ipcServerClose();
