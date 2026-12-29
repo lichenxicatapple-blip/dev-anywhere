@@ -2040,61 +2040,7 @@ const relayControlDefinitions = [
     { bindingId: IdSchema, relationId: IdSchema, parentSessionId: IdSchema },
     "client_to_proxy",
   ),
-  strictControl("agent_delegate_send", {
-    requestId: DelegationId,
-    ...delegationContent,
-    replyProof: z.string().length(43).optional(),
-  }),
-  strictControl("agent_delegate_prepare", {
-    deliveryId: IdSchema,
-    messageId: DelegationId,
-    sourceProxyId: IdSchema,
-    targetProxyId: IdSchema,
-    ...delegationContent,
-    replyProof: z.string().length(43),
-  }),
-  strictControl("agent_delegate_prepared", { deliveryId: IdSchema }),
-  strictControl("agent_delegate_ready", {
-    requestId: DelegationId,
-    deliveryId: IdSchema,
-    targetProxyId: IdSchema,
-  }),
-  strictControl("agent_delegate_commit", { requestId: DelegationId, deliveryId: IdSchema }),
-  strictControl("agent_delegate_cancel", { requestId: DelegationId }),
-  strictControl("agent_delegate_abort", { deliveryId: IdSchema }),
-  strictControl("agent_delegate_ack", { deliveryId: IdSchema, status: DelegationStatusSchema }),
-  strictControl("agent_delegate_result", {
-    requestId: DelegationId,
-    status: DelegationStatusSchema,
-  }),
-
-  // This peer only accepts ordered attachment writes for the prepared delivery.
-  // No browser binding or Web file/preview control is shared with the other Proxy.
-  strictControl("agent_delegate_peer_offer", { ...delegationPeer, offer: delegationSdp }),
-  strictControl("agent_delegate_peer_answer", { ...delegationPeer, answer: delegationSdp }),
-  strictControl("agent_delegate_peer_candidate", {
-    ...delegationPeer,
-    candidate: FileIceCandidateSchema,
-  }),
-  strictControl("agent_delegate_peer_close", delegationPeer),
-  strictControl("agent_delegate_peer_progress", {
-    ...delegationPeer,
-    index: UploadBytes,
-    offset: UploadBytes,
-  }),
-  strictControl("agent_delegate_peer_published", { ...delegationPeer, index: UploadBytes }),
-
-  // These messages travel on /proxy-files with the binary stream. A fresh
-  // streamId on recovery fences late frames from the interrupted attempt.
-  strictControl("agent_delegate_file_open", {
-    ...delegationStream,
-    deliveryId: IdSchema,
-    index: UploadBytes,
-  }),
-  strictControl("agent_delegate_file_ack", { ...delegationStream, offset: UploadBytes }),
-  strictControl("agent_delegate_file_finish", delegationStream),
-  strictControl("agent_delegate_file_saved", delegationStream),
-  strictControl("agent_delegate_file_reset", { ...delegationStream, retryable: z.boolean() }),
+  ...delegationControls(),
 
   // PTY 会话订阅，client -> proxy，触发 terminal serialize() 返回当前状态
   control("session_subscribe", { sessionId: IdSchema, requestId: IdSchema }, "client_to_proxy"),
@@ -2113,6 +2059,135 @@ const relayControlDefinitions = [
     "proxy_to_client",
   ),
 ] as const;
+
+// Keep the legacy content schema disjoint from the authenticated handshake.
+// In particular an init or challenge cannot carry a plaintext fallback copy.
+function delegationControls() {
+  const key = z.string().regex(/^[A-Za-z0-9_-]{59}$/u);
+  const proof = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
+  const signature = z.string().regex(/^[A-Za-z0-9_-]{86}$/u);
+  const peer = z.strictObject({
+    networkId: IdSchema,
+    proxyId: IdSchema,
+    deviceId: IdSchema,
+    authEpoch: z.number().int().positive(),
+    ed25519PublicKey: key,
+    x25519PublicKey: key,
+  });
+  const handshake = z.strictObject({ ephemeral: key, nonce: proof, signature });
+  const route = {
+    sourceSessionId: DelegationId,
+    targetSessionId: DelegationId,
+    replyTo: DelegationId.optional(),
+    sizes: z.array(UploadBytes).max(65536),
+    hello: handshake,
+  };
+  const transaction = { requestId: DelegationId, deliveryId: IdSchema };
+  const encoded = (limit: number) =>
+    z
+      .string()
+      .min(38)
+      .max(limit)
+      .regex(/^[A-Za-z0-9_-]+$/u);
+  const sealed = (limit: number) => z.strictObject({ ciphertext: encoded(limit) });
+  return [
+    strictControl("agent_delegate_send", {
+      requestId: DelegationId,
+      ...delegationContent,
+      replyProof: z.string().length(43).optional(),
+    }),
+    strictControl("agent_delegate_prepare", {
+      deliveryId: IdSchema,
+      messageId: DelegationId,
+      sourceProxyId: IdSchema,
+      targetProxyId: IdSchema,
+      ...delegationContent,
+      replyProof: z.string().length(43),
+    }),
+    strictControl("agent_delegate_init", {
+      ...route,
+      requestId: DelegationId,
+      replyProof: z.string().length(43).optional(),
+    }),
+    strictControl("agent_delegate_challenge", {
+      ...route,
+      deliveryId: IdSchema,
+      messageId: DelegationId,
+      targetProxyId: IdSchema,
+      source: peer,
+      replyProof: proof,
+    }),
+    strictControl("agent_delegate_prepared", {
+      deliveryId: IdSchema,
+      answer: handshake.optional(),
+    }),
+    strictControl("agent_delegate_ready", {
+      ...transaction,
+      targetProxyId: IdSchema,
+      security: z.strictObject({ target: peer, answer: handshake }).optional(),
+    }),
+    strictControl("agent_delegate_payload", {
+      ...transaction,
+      ciphertext: encoded(8 * 1024 * 1024),
+      signature,
+    }),
+    strictControl("agent_delegate_accepted", { ...transaction, proof }),
+    strictControl("agent_delegate_commit", { ...transaction, proof: proof.optional() }),
+    strictControl("agent_delegate_cancel", { requestId: DelegationId }),
+    strictControl("agent_delegate_abort", { deliveryId: IdSchema }),
+    strictControl("agent_delegate_ack", {
+      deliveryId: IdSchema,
+      status: DelegationStatusSchema,
+      proof: proof.optional(),
+    }),
+    strictControl("agent_delegate_result", {
+      requestId: DelegationId,
+      status: DelegationStatusSchema,
+      proof: proof.optional(),
+    }),
+    // Only the Relay can report time actually spent waiting on its data budget.
+    strictControl("agent_delegate_pacing", {
+      ...delegationStream,
+      deliveryId: IdSchema,
+      index: UploadBytes,
+      waitedMs: UploadBytes,
+    }),
+
+    // This peer only accepts ordered attachment writes for the prepared delivery.
+    // No browser binding or Web file/preview control is shared with the other Proxy.
+    strictControl("agent_delegate_peer_offer", {
+      ...delegationPeer,
+      offer: delegationSdp.or(sealed(128 * 1024)),
+    }),
+    strictControl("agent_delegate_peer_answer", {
+      ...delegationPeer,
+      answer: delegationSdp.or(sealed(128 * 1024)),
+    }),
+    strictControl("agent_delegate_peer_candidate", {
+      ...delegationPeer,
+      candidate: FileIceCandidateSchema.or(sealed(16 * 1024)),
+    }),
+    strictControl("agent_delegate_peer_close", delegationPeer),
+    strictControl("agent_delegate_peer_progress", {
+      ...delegationPeer,
+      index: UploadBytes,
+      offset: UploadBytes,
+    }),
+    strictControl("agent_delegate_peer_published", { ...delegationPeer, index: UploadBytes }),
+
+    // These messages travel on /proxy-files with the binary stream. A fresh
+    // streamId on recovery fences late frames from the interrupted attempt.
+    strictControl("agent_delegate_file_open", {
+      ...delegationStream,
+      deliveryId: IdSchema,
+      index: UploadBytes,
+    }),
+    strictControl("agent_delegate_file_ack", { ...delegationStream, offset: UploadBytes }),
+    strictControl("agent_delegate_file_finish", delegationStream),
+    strictControl("agent_delegate_file_saved", delegationStream),
+    strictControl("agent_delegate_file_reset", { ...delegationStream, retryable: z.boolean() }),
+  ] as const;
+}
 
 const relayControlSchemas = relayControlDefinitions.map((definition) => definition.schema) as [
   (typeof relayControlDefinitions)[number]["schema"],

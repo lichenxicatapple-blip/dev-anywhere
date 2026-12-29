@@ -2,15 +2,18 @@ import { randomUUID } from "node:crypto";
 import type { DataChannel, PeerConnection } from "node-datachannel";
 import {
   DIRECT_FILE_CHUNK_BYTES,
+  DELEGATION_RECORD_OVERHEAD,
+  RelayControlSchema,
   RemoteIceCandidates,
   expectFileControl,
   sendDirectFile,
   serializeControl,
-  type DirectFileChannel,
+  DirectFileChannel,
   type DelegationPeerMessage,
 } from "@dev-anywhere/shared";
 import type { RelayConnection } from "./relay-connection.js";
-import type { AttachmentTransfer } from "./delegation-file-sender.js";
+import type { DelegationCipher } from "../common/delegation-crypto.js";
+import { readRecord, type AttachmentTransfer } from "./delegation-file-sender.js";
 import type { DelegationFileReceiver } from "./delegation-file-receiver.js";
 import { FilePeerStun } from "./file-peer-stun.js";
 import { activateIce, loadFileRtc, nativeFileChannel } from "./native-file-channel.js";
@@ -28,20 +31,28 @@ type Relay = Pick<RelayConnection, "sendRawNow">;
 export class DelegationPeers {
   private readonly peers = new Map<string, DelegationPeer>();
   private readonly stun = new FilePeerStun();
-  constructor(private readonly relay: Relay) {}
+  constructor(
+    private readonly relay: Relay,
+    private readonly invalid: (deliveryId: string) => void,
+  ) {}
 
-  private create(identity: Identity) {
+  private create(identity: Identity, cipher?: DelegationCipher) {
     const { deliveryId } = identity;
-    const peer = new DelegationPeer(identity, this.relay, this.stun, () =>
-      this.peers.delete(deliveryId),
+    const peer = new DelegationPeer(
+      identity,
+      this.relay,
+      this.stun,
+      () => this.peers.delete(deliveryId),
+      () => this.invalid(deliveryId),
+      cipher,
     );
     this.peers.set(deliveryId, peer);
     return peer;
   }
 
-  offer(deliveryId: string) {
+  offer(deliveryId: string, cipher?: DelegationCipher) {
     if (this.peers.size >= MAX_PEERS || this.peers.has(deliveryId)) return;
-    return this.create({ deliveryId, peerId: randomUUID() });
+    return this.create({ deliveryId, peerId: randomUUID() }, cipher);
   }
 
   handle(message: DelegationPeerMessage, receiver: DelegationFileReceiver) {
@@ -55,7 +66,7 @@ export class DelegationPeers {
         );
         return;
       }
-      const incoming = this.create({ deliveryId, peerId });
+      const incoming = this.create({ deliveryId, peerId }, receiver.peerCipher(deliveryId));
       if (!receiver.bindPeer(deliveryId, () => incoming.close(false))) return incoming.close();
       incoming.answer(message.offer, receiver);
       return;
@@ -68,12 +79,14 @@ export class DelegationPeers {
   }
 }
 
-async function* chunks({ file, signal }: AttachmentTransfer, chunkBytes: number) {
+async function* chunks({ file, signal, cipher }: AttachmentTransfer, chunkBytes: number) {
   const { size } = file.manifest;
   file.verify();
   for (let offset = 0; offset < size; ) {
     signal.throwIfAborted();
-    const bytes = await file.read(offset, Math.min(size - offset, chunkBytes));
+    const bytes = cipher
+      ? await readRecord(file, offset)
+      : await file.read(offset, Math.min(size - offset, chunkBytes));
     offset += bytes.length;
     yield bytes;
   }
@@ -96,10 +109,38 @@ class DelegationPeer {
     private readonly relay: Relay,
     private readonly stun: FilePeerStun,
     private readonly remove: () => void,
+    private readonly invalid: () => void,
+    private readonly cipher?: DelegationCipher,
   ) {}
 
   private signal(message: DelegationPeerMessage) {
-    if (!this.closed && !this.relay.sendRawNow(serializeControl(message))) this.close(false);
+    if (this.closed) return;
+    if (this.cipher) {
+      const { type, peerId } = message;
+      if (type === "agent_delegate_peer_offer")
+        message = { ...message, offer: this.cipher.encrypt(type, message.offer, peerId) };
+      else if (type === "agent_delegate_peer_answer")
+        message = { ...message, answer: this.cipher.encrypt(type, message.answer, peerId) };
+      else if (type === "agent_delegate_peer_candidate")
+        message = { ...message, candidate: this.cipher.encrypt(type, message.candidate, peerId) };
+    }
+    if (!this.relay.sendRawNow(serializeControl(message))) this.close(false);
+  }
+
+  private reject() {
+    this.close(false);
+    this.invalid();
+  }
+
+  // Authenticate the entire SDP (including every DTLS fingerprint and
+  // in-band ICE candidate) before it can reach the native WebRTC stack.
+  private sdp(kind: "offer" | "answer", value: string | { ciphertext: string }) {
+    if (!this.cipher && typeof value === "string") return value;
+    if (!this.cipher || typeof value === "string") throw new Error("委派 SDP 加密状态不匹配");
+    const text = this.cipher.decrypt("agent_delegate_peer_" + kind, value, this.identity.peerId);
+    if (typeof text !== "string" || text.length > 65536 || !/^a=fingerprint:/mu.test(text))
+      throw new Error("委派 SDP 指纹无效");
+    return text;
   }
 
   close(notify = true) {
@@ -130,17 +171,36 @@ class DelegationPeer {
       case "agent_delegate_peer_close":
         this.ice?.finish("failed");
         return this.close(false);
-      case "agent_delegate_peer_candidate":
-        return this.remote.add(message.candidate);
+      case "agent_delegate_peer_candidate": {
+        try {
+          const { candidate } = message;
+          if (candidate && "ciphertext" in candidate) {
+            if (!this.cipher) return this.reject();
+            const value = this.cipher.decrypt(message.type, candidate, message.peerId);
+            const parsed = RelayControlSchema.parse({ ...message, candidate: value });
+            if (
+              parsed.type !== message.type ||
+              (parsed.candidate && "ciphertext" in parsed.candidate)
+            )
+              return this.reject();
+            return this.remote.add(parsed.candidate);
+          }
+          if (this.cipher) return this.reject();
+          return this.remote.add(candidate);
+        } catch {
+          return this.reject();
+        }
+      }
       case "agent_delegate_peer_published":
         if (this.publication?.index === message.index) this.publication.confirm();
         return;
       case "agent_delegate_peer_answer":
         if (!pc || pc.signalingState() !== "have-local-offer") return;
         try {
-          pc.setRemoteDescription(message.answer, "answer");
+          pc.setRemoteDescription(this.sdp("answer", message.answer), "answer");
           activateIce(pc, this.remote, () => !this.closed);
         } catch {
+          if (this.cipher) return this.reject();
           this.ice?.finish("failed");
           this.close();
         }
@@ -155,7 +215,7 @@ class DelegationPeer {
     this.ice = stun;
     const pc = new rtc.PeerConnection(this.identity.peerId, {
       iceServers: [stun.url],
-      maxMessageSize: DIRECT_FILE_CHUNK_BYTES,
+      maxMessageSize: DIRECT_FILE_CHUNK_BYTES + (this.cipher ? DELEGATION_RECORD_OVERHEAD : 0),
     });
     this.connection = pc;
     pc.onLocalDescription((sdp, type) => {
@@ -200,7 +260,13 @@ class DelegationPeer {
     return pc;
   }
 
-  answer(offer: string, receiver: DelegationFileReceiver) {
+  answer(value: string | { ciphertext: string }, receiver: DelegationFileReceiver) {
+    let offer: string;
+    try {
+      offer = this.sdp("offer", value);
+    } catch {
+      return this.reject();
+    }
     this.arm(SETUP_MS);
     void this.connect(receiver)
       .then((pc) => {
@@ -214,14 +280,53 @@ class DelegationPeer {
       });
   }
 
-  private attach(data: DataChannel) {
-    const channel = nativeFileChannel(data);
+  private attach(
+    data: DataChannel,
+    records?: ReturnType<DelegationCipher["records"]>,
+    sending = false,
+  ) {
+    let offset = 0;
+    // DirectFileChannel's ACKs, windows and disk offsets stay in plaintext
+    // units. Only the native SCTP boundary sees the extra record overhead.
+    const channel =
+      records && sending
+        ? new DirectFileChannel(
+            (frame) => {
+              if (!data.isOpen()) throw new Error("文件直连已断开");
+              let sent: boolean;
+              if (typeof frame === "string") sent = data.sendMessage(frame);
+              else {
+                sent = data.sendMessageBinary(records.encrypt(offset, frame));
+                offset += frame.byteLength;
+              }
+              if (!sent && !data.bufferedAmount()) throw new Error("文件直连发送失败");
+            },
+            {
+              maxMessageSize: DIRECT_FILE_CHUNK_BYTES,
+              bufferedAmount: () => data.bufferedAmount(),
+              onLow(threshold, notify) {
+                data.setBufferedAmountLowThreshold(threshold);
+                data.onBufferedAmountLow(notify);
+              },
+            },
+          )
+        : nativeFileChannel(data);
     this.channel = channel;
     data.onClosed(() => channel.close());
     data.onError(() => channel.close());
-    data.onMessage((value) =>
-      channel.receive(value instanceof ArrayBuffer ? new Uint8Array(value) : value),
-    );
+    data.onMessage((value) => {
+      if (this.closed || this.channel !== channel) return;
+      const frame = value instanceof ArrayBuffer ? new Uint8Array(value) : value;
+      if (!records || typeof frame === "string") return channel.receive(frame);
+      if (sending) return this.reject();
+      try {
+        const bytes = records.decrypt(offset, frame);
+        offset += bytes.byteLength;
+        channel.receive(bytes);
+      } catch {
+        this.reject();
+      }
+    });
     return channel;
   }
 
@@ -230,8 +335,11 @@ class DelegationPeer {
     if (!match || this.channel) throw new Error("无效的委派文件通道");
     clearTimeout(this.timer);
     this.ice?.finish("connected", this.connection);
-    const channel = this.attach(data);
     const index = Number(match[1]);
+    const channel = this.attach(
+      data,
+      receiver.directRecords(this.identity.deliveryId, index, this.identity.peerId),
+    );
     let lastReport = -Infinity;
     await receiver.receiveDirect(this.identity.deliveryId, index, channel, {
       written: (offset) => {
@@ -261,7 +369,11 @@ class DelegationPeer {
       const pc = this.connection ?? (await Promise.race([this.connect(), interrupted]));
       if (!pc || this.closed) return false;
       const data = pc.createDataChannel(`delegate:${index}`);
-      const channel = this.attach(data);
+      const channel = this.attach(
+        data,
+        this.cipher?.records(this.identity.peerId, index, file.manifest.size),
+        true,
+      );
       // A cold ICE budget must not hide a missing ready on connected SCTP.
       let waiting = true;
       const opened = () => {
@@ -274,6 +386,13 @@ class DelegationPeer {
       const ready = expectFileControl(await channel.read(), "ready");
       waiting = false;
       const { size } = file.manifest;
+      // Before the answer arrives the native API reports a default 64 KiB.
+      // Check the negotiated wire limit only after opening the channel.
+      if (
+        this.cipher &&
+        data.maxMessageSize() < Math.min(size, DIRECT_FILE_CHUNK_BYTES) + DELEGATION_RECORD_OVERHEAD
+      )
+        throw new Error("委派直连记录长度超限");
       if (ready.size !== size) throw new Error("委派文件大小不一致");
 
       this.arm(STALL_MS);

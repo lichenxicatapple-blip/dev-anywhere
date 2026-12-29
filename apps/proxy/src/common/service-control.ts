@@ -117,11 +117,17 @@ const progressSchema = z.union([
   z
     .object({
       targetSessionId: IdSchema,
-      phase: z.enum(["written", "published"]),
+      phase: z.enum(["written", "published", "hashing"]),
       index: z.number().int().nonnegative().safe(),
       offset: z.number().int().nonnegative().safe(),
     })
     .strict(),
+  z.strictObject({
+    targetSessionId: IdSchema,
+    phase: z.literal("throttled"),
+    index: z.number().int().nonnegative().safe(),
+    waitedMs: z.number().int().positive().safe(),
+  }),
 ]);
 export type DelegationProgress = z.infer<typeof progressSchema>;
 export interface DelegationContext {
@@ -134,22 +140,39 @@ export interface DelegationContext {
 function trackProgress(input: DelegationInput) {
   const targets = input.destination.kind === "targets" ? new Set(input.destination.ids) : null;
   const latest = new Map<string, { step: number; offset: number }>();
+  const waited = new Map<string, number>();
   return (event: DelegationProgress) => {
     const { targetSessionId: id, phase } = event;
     const last = latest.get(id);
     if (targets ? !targets.has(id) : !last && latest.size > 0) return false;
     if (
       "index" in event &&
-      (event.index >= input.files.length || (phase === "written" && !event.offset))
+      (event.index >= input.files.length ||
+        ((phase === "written" || phase === "hashing") && !event.offset))
     )
       return false;
+    if (event.phase === "throttled") {
+      // A separate monotone counter cannot grant disk credit, skip a file
+      // or keep a committed request alive on a late/duplicate notice.
+      if (
+        !last ||
+        last.step < 2 * event.index ||
+        last.step > 2 * event.index + 1 ||
+        event.waitedMs <= (waited.get(id) ?? 0)
+      )
+        return false;
+      waited.set(id, event.waitedMs);
+      return true;
+    }
     const step =
-      "index" in event
-        ? 2 * event.index + (phase === "published" ? 2 : 1)
-        : phase === "prepared"
-          ? 0
-          : 2 * input.files.length + 1;
-    const offset = "offset" in event && phase === "written" ? event.offset : 0;
+      phase === "hashing"
+        ? event.index - input.files.length
+        : "index" in event
+          ? 2 * event.index + (phase === "published" ? 2 : 1)
+          : phase === "prepared"
+            ? 0
+            : 2 * input.files.length + 1;
+    const offset = "offset" in event && phase !== "published" ? event.offset : 0;
     if (last && (step < last.step || (step === last.step && offset <= last.offset))) return false;
     latest.set(id, { step, offset });
     return true;

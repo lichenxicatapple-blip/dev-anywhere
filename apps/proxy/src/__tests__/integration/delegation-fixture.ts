@@ -12,6 +12,9 @@ import {
   RelayControlSchema,
   serializeControl,
 } from "@dev-anywhere/shared";
+import { requestProxyTicket } from "#src/common/device-auth.js";
+import { localApprover } from "#src/common/local-pairing.js";
+import { pairDevice } from "#src/common/pair-device.js";
 import { localIpcEndpointPath } from "#src/common/paths.js";
 import { startServiceControl, type DelegationInput } from "#src/common/service-control.js";
 import { AgentDelegation } from "#src/serve/agent-delegation.js";
@@ -33,14 +36,26 @@ export function paths(prompt: string) {
     .map((line) => line.slice(2));
 }
 
-export function useDelegationHarness({ relayOnly = false } = {}) {
+export function useDelegationHarness({
+  relayOnly = false,
+  paired = false,
+  bitsPerSecond = 0,
+} = {}) {
+  let admin: Awaited<ReturnType<typeof localApprover>> | undefined;
+  const password = "delegation-test-only";
   let root: string;
   let url: string;
   let relay: RelayServer;
   const close: (() => void)[] = [];
   beforeEach(async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "da-d-")));
+    vi.stubEnv(
+      "DEV_ANYWHERE_RELAY_FILE_BITS_PER_SECOND",
+      bitsPerSecond ? String(bitsPerSecond) : undefined,
+    );
     relay = createRelayServer({
+      clientToken: paired ? password : undefined,
+      webAssetDir: false,
       heartbeatInterval: 60_000,
       dataDir: join(root, "data"),
       logger: createLogger({ name: "delegation-test", silent: true }),
@@ -50,6 +65,7 @@ export function useDelegationHarness({ relayOnly = false } = {}) {
     const address = relay.httpServer.address();
     if (!address || typeof address === "string") throw new Error("Missing test address");
     url = "ws://127.0.0.1:" + address.port;
+    if (paired) admin = await localApprover(url, password);
   });
 
   afterEach(async () => {
@@ -57,11 +73,23 @@ export function useDelegationHarness({ relayOnly = false } = {}) {
     for (const cleanup of close.splice(0).reverse()) cleanup();
     await relay?.close();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
 
   async function proxy(id: string, ids: string[]) {
-    const ws = new WebSocket(url + "/proxy");
+    const identity =
+      admin &&
+      (await pairDevice({
+        relayUrl: url,
+        requestedProxyId: id,
+        deviceName: "Test Proxy " + id,
+        osName: process.platform,
+        timeoutMs: 5000,
+        onPending: admin.approve,
+      }));
+    const headers = identity ? { "x-proxy-ticket": await requestProxyTicket(identity) } : undefined;
+    const ws = new WebSocket(url + "/proxy", { headers });
     close.push(() => ws.terminate());
     await once(ws, "open");
     ws.send(
@@ -99,7 +127,7 @@ export function useDelegationHarness({ relayOnly = false } = {}) {
     const agent = new AgentDelegation(
       key,
       sessions,
-      { getProxyId: () => id, sendRawNow: control },
+      { getProxyId: () => id, sendRawNow: control, ...(identity && { deviceIdentity: identity }) },
       replies,
       uploads,
     );
@@ -109,6 +137,12 @@ export function useDelegationHarness({ relayOnly = false } = {}) {
     const canSend = vi.fn((_id: string) => true);
     const observer = createJsonObserverFake();
     const echo = createRelayConnectionFake();
+    if (identity) {
+      echo.sendEnvelope.mockImplementation((message: unknown) => {
+        echo.envelopes.push(message);
+        ws.send(JSON.stringify(message));
+      });
+    }
     const handlers = new RelayInputHandlers({
       workerRegistry: createWorkerRegistryFake({ send: worker, canSend }),
       sessionManager: sessions,
@@ -154,6 +188,7 @@ export function useDelegationHarness({ relayOnly = false } = {}) {
     });
     return {
       agent,
+      identity,
       fileSocket: connected.mock.calls[0][0],
       dir,
       uploads,
@@ -195,6 +230,9 @@ export function useDelegationHarness({ relayOnly = false } = {}) {
     serve,
     file,
     close,
+    get admin() {
+      return admin;
+    },
     get url() {
       return url;
     },

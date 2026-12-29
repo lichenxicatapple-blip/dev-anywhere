@@ -157,7 +157,7 @@ describe("service control", () => {
     expect(request).toEqual({ version: 1, action: "delegate_v2", input: attachment });
   });
 
-  it("keeps both ends alive across repeated idle budgets with actual progress", async () => {
+  it("keeps both ends alive across hashing, pacing and advancing disk writes", async () => {
     const path = socketPath();
     const result = [{ targetSessionId: "s", status: "delivered" as const }];
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -170,8 +170,16 @@ describe("service control", () => {
       onStop: vi.fn(),
       getStatus: () => status,
       async delegate(_input, { progress }) {
-        progress({ targetSessionId: "s", phase: "prepared" });
         start();
+        for (const offset of [100, 200]) {
+          await new Promise((resolve) => setTimeout(resolve, 20_000));
+          progress({ targetSessionId: "s", phase: "hashing", index: 0, offset });
+        }
+        progress({ targetSessionId: "s", phase: "prepared" });
+        for (const waitedMs of [20_000, 40_000]) {
+          await new Promise((resolve) => setTimeout(resolve, 20_000));
+          progress({ targetSessionId: "s", phase: "throttled", index: 0, waitedMs });
+        }
         for (const offset of [100, 200, 300]) {
           await new Promise((resolve) => setTimeout(resolve, 20_000));
           progress({ targetSessionId: "s", phase: "written", index: 0, offset });
@@ -182,7 +190,7 @@ describe("service control", () => {
     cleanups.push(() => server.close());
     const completed = requestDelegation(path, attachment);
     await started;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 7; i++) {
       await vi.advanceTimersByTimeAsync(20_000);
       await new Promise((resolve) => setImmediate(resolve));
     }
@@ -203,10 +211,21 @@ describe("service control", () => {
       getStatus: () => status,
       async delegate(_input, { progress, signal }) {
         const written = { targetSessionId: "a", phase: "written" as const, index: 0, offset: 10 };
+        const paused = {
+          targetSessionId: "a",
+          phase: "throttled" as const,
+          index: 0,
+          waitedMs: 100,
+        };
         progress(written);
+        progress(paused);
         start();
         setTimeout(() => {
           progress(written);
+          progress(paused);
+          progress({ ...paused, waitedMs: 90 });
+          progress({ ...paused, index: 1, waitedMs: 200 });
+          progress({ ...written, phase: "hashing", offset: 15 });
           progress({ ...written, offset: 9 });
           progress({ targetSessionId: "a", phase: "prepared" });
         }, 20_000);
@@ -216,7 +235,12 @@ describe("service control", () => {
       },
     });
     cleanups.push(() => server.close());
-    const closed = expect(requestDelegation(path, attachment)).rejects.toThrow(/closed|timed out/);
+    const closed = expect(
+      requestDelegation(path, {
+        ...attachment,
+        files: [...attachment.files, "/tmp/next.txt"],
+      }),
+    ).rejects.toThrow(/closed|timed out/);
     await started;
     await vi.advanceTimersByTimeAsync(35_000);
     await closed;

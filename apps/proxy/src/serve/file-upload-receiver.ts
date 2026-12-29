@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { lstatSync, rmdirSync, unlinkSync } from "node:fs";
 import { mkdir, open, statfs, type FileHandle } from "node:fs/promises";
 import { receiveDirectFile, type FileUpload, type DirectFileChannel } from "@dev-anywhere/shared";
@@ -9,7 +9,12 @@ import { REMOTE_UPLOAD_DIR, stageUpload } from "./upload-storage.js";
 // have a Relay binding and cannot select a delivery or a destination directory.
 type Upload = { sessionId: string } & (
   | (FileUpload & { bindingId: string })
-  | (Omit<FileUpload, "kind"> & { kind: "delegate"; deliveryId: string; fileName: string })
+  | (Omit<FileUpload, "kind"> & {
+      kind: "delegate";
+      deliveryId: string;
+      fileName: string;
+      sha256?: string;
+    })
 );
 export type DelegatedUpload = Extract<Upload, { kind: "delegate" }>;
 type Receipt = { offset: number; path?: string };
@@ -21,6 +26,7 @@ type Session = {
   upload: Upload;
   staged: ReturnType<typeof stageUpload>;
   file?: FileHandle;
+  digest?: Hash;
   offset: number;
   idle?: NodeJS.Timeout;
   writer?: { transport: "direct" | "relay"; source?: Source; done: Promise<Receipt> };
@@ -31,6 +37,7 @@ const MAX_PARTIAL_UPLOADS = 32;
 const PARTIAL_IDLE_MS = 5 * 60_000;
 
 export class UploadConflict extends Error {}
+export class DelegationIntegrityError extends Error {}
 
 // Keep the original Web key stable. A delivery and a browser binding with
 // identical IDs never share a writer, reservation or committed receipt.
@@ -60,11 +67,21 @@ export class FileUploadReceiver {
         upload.size !== transfer.size ||
         upload.kind !== transfer.kind ||
         upload.fileName !== transfer.fileName ||
-        upload.mimeType !== transfer.mimeType
+        upload.mimeType !== transfer.mimeType ||
+        (upload.kind === "delegate" &&
+          transfer.kind === "delegate" &&
+          upload.sha256 !== transfer.sha256)
       )
         throw new UploadConflict("上传信息不一致");
     }
     return session;
+  }
+
+  // The Relay may legitimately need more than a partial-upload lease to
+  // release a single record. A pacing notice cannot claim a written offset.
+  delegationThrottled(transfer: DelegatedUpload) {
+    const session = this.find(transfer);
+    if (session?.writer?.transport === "relay" && !session.discarding) session.idle?.refresh();
   }
 
   status(transfer: Upload): Receipt {
@@ -135,6 +152,7 @@ export class FileUploadReceiver {
       if (offset !== 0) throw new UploadConflict("上传偏移不一致");
       if (this.sessions.size >= MAX_PARTIAL_UPLOADS) throw new Error("开发机上传任务过多");
       session = { upload: transfer, staged: staging(transfer, this.directory), offset: 0 };
+      if (transfer.kind === "delegate" && transfer.sha256) session.digest = createHash("sha256");
       this.sessions.set(uploadKey(transfer), session);
     }
     if (session.offset !== offset) throw new UploadConflict("上传偏移不一致");
@@ -190,6 +208,9 @@ export class FileUploadReceiver {
             session.offset,
           );
           if (!bytesWritten) throw new Error("无法写入上传文件");
+          // The digest belongs to the staged file, across retries and a
+          // direct-to-Relay takeover, and advances only with successful writes.
+          session.digest?.update(chunk.subarray(cursor, cursor + bytesWritten));
           cursor += bytesWritten;
           session.offset += bytesWritten;
           this.reservedBytes -= BigInt(bytesWritten);
@@ -202,6 +223,12 @@ export class FileUploadReceiver {
     try {
       // A chunk ACK covers completed writes. Sync the entire file once before publication.
       try {
+        if (
+          upload.kind === "delegate" &&
+          upload.sha256 &&
+          session.digest?.digest("hex") !== upload.sha256
+        )
+          throw new DelegationIntegrityError("委派文件摘要验证失败");
         await file.datasync();
       } finally {
         await file.close();

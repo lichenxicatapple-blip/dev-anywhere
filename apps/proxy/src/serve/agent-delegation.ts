@@ -7,20 +7,30 @@ import {
   type RelayControlMessage,
   type DelegationResult,
 } from "@dev-anywhere/shared";
+import { initiateDelegation, type DelegationCipher } from "../common/delegation-crypto.js";
+import type { DeviceIdentity } from "../common/device-identity.js";
 import { hasDelegationProof } from "../common/delegation-identity.js";
 import type { DelegationContext, DelegationInput } from "../common/service-control.js";
 import { DelegationPeers } from "./delegation-peer.js";
-import { DelegationFileSender, type AttachmentTransfer } from "./delegation-file-sender.js";
-import { DelegationInbox, type DelegationHandlers } from "./delegation-inbox.js";
+import {
+  DelegationFileSender,
+  attachmentHashes,
+  type AttachmentTransfer,
+} from "./delegation-file-sender.js";
+import {
+  DelegationInbox,
+  type DelegationHandlers,
+  type DelegationRelay,
+} from "./delegation-inbox.js";
 import { DelegationSource } from "./delegation-sources.js";
 import type { FileUploadReceiver } from "./file-upload-receiver.js";
-import type { RelayConnection } from "./relay-connection.js";
 import type { SessionManager } from "./session-manager.js";
 import type { DelegationReplies } from "./delegation-replies.js";
 
 type Status = DelegationResult["status"];
 type Send = ControlMessage<"agent_delegate_send">;
 type Source = Pick<Send, "sourceSessionId" | "replyTo" | "replyProof">;
+type Security = { identity: DeviceIdentity; hashes: string[] };
 
 interface Pending {
   request: Send;
@@ -29,6 +39,9 @@ interface Pending {
   context?: DelegationContext;
   timer: NodeJS.Timeout;
   deliveryId?: string;
+  exchange?: ReturnType<typeof initiateDelegation>;
+  ready?: ControlMessage<"agent_delegate_ready">;
+  cipher?: DelegationCipher;
   committing: boolean;
   finish(status: Status, cancel?: boolean): void;
 }
@@ -44,11 +57,17 @@ export class AgentDelegation {
   constructor(
     private readonly key: Buffer,
     private readonly sessions: Pick<SessionManager, "getSession">,
-    private readonly relay: Pick<RelayConnection, "getProxyId" | "sendRawNow">,
+    private readonly relay: DelegationRelay,
     private readonly replies: DelegationReplies,
     uploads: FileUploadReceiver,
   ) {
-    this.peers = new DelegationPeers(relay);
+    this.peers = new DelegationPeers(relay, (deliveryId) => {
+      this.inbox.reject(deliveryId);
+      for (const entry of this.pending.values()) {
+        if (entry.deliveryId === deliveryId && !entry.committing)
+          entry.finish("transfer_failed", true);
+      }
+    });
     this.inbox = new DelegationInbox(relay, replies, uploads, (message) =>
       this.localPaths(message),
     );
@@ -82,11 +101,18 @@ export class AgentDelegation {
   async send(input: DelegationInput, context?: DelegationContext): Promise<DelegationResult[]> {
     const { source, targets } = this.resolve(input);
     const files: DelegationSource[] = [];
+    let security: Security | undefined;
     try {
       try {
+        // Only legacy in-memory transports have no device identity API.
+        const identity = this.relay.deviceIdentity;
+        if ("deviceIdentity" in this.relay && !identity) throw new Error("委派需要已配对的设备");
         for (const path of input.files) {
           context?.signal.throwIfAborted();
           files.push(await DelegationSource.open(path));
+        }
+        if (identity) {
+          security = { identity, hashes: await attachmentHashes(files, targets[0], context) };
         }
       } catch {
         return targets.map((targetSessionId) => ({ targetSessionId, status: "transfer_failed" }));
@@ -105,6 +131,7 @@ export class AgentDelegation {
               files: manifest,
             },
             files,
+            security,
             context,
           ),
         ),
@@ -117,6 +144,7 @@ export class AgentDelegation {
   private sendTo(
     request: Send,
     files: DelegationSource[],
+    security: Security | undefined,
     context?: DelegationContext,
   ): Promise<DelegationResult> {
     const { requestId, targetSessionId } = request;
@@ -147,7 +175,21 @@ export class AgentDelegation {
       this.pending.set(requestId, entry);
       if (context?.signal.aborted) return entry.finish("transfer_failed");
       context?.signal.addEventListener("abort", cancel, { once: true });
-      if (!this.relay.sendRawNow(serializeControl(request))) entry.finish("proxy_offline");
+      try {
+        if (security) {
+          const { identity, hashes } = security;
+          if (
+            identity !== this.relay.deviceIdentity ||
+            identity.proxyId !== this.relay.getProxyId()
+          )
+            return entry.finish("transfer_failed");
+          entry.exchange = initiateDelegation(identity, request, hashes);
+        }
+        if (!this.relay.sendRawNow(serializeControl(entry.exchange?.init ?? request)))
+          entry.finish("proxy_offline");
+      } catch {
+        entry.finish("transfer_failed");
+      }
     });
   }
 
@@ -179,6 +221,25 @@ export class AgentDelegation {
     });
   }
 
+  private ready(entry: Pending, ready: ControlMessage<"agent_delegate_ready">) {
+    if (entry.deliveryId) return;
+    entry.deliveryId = ready.deliveryId;
+    if (!entry.exchange) {
+      if (ready.security) return entry.finish("transfer_failed", true);
+      return void this.transfer(entry, ready);
+    }
+    try {
+      const { cipher, payload } = entry.exchange.finish(ready);
+      entry.exchange = undefined;
+      entry.cipher = cipher;
+      entry.ready = ready;
+      entry.timer.refresh();
+      if (!this.relay.sendRawNow(serializeControl(payload))) entry.finish("proxy_offline");
+    } catch {
+      entry.finish("transfer_failed", true);
+    }
+  }
+
   private async transfer(
     entry: Pending,
     { deliveryId, requestId, targetProxyId }: ControlMessage<"agent_delegate_ready">,
@@ -189,14 +250,14 @@ export class AgentDelegation {
       context,
       files,
     } = entry;
-    entry.deliveryId = deliveryId;
     clearTimeout(entry.timer);
     entry.timer = setTimeout(
       () => entry.finish("transfer_failed", true),
       DELEGATION_IDLE_MS,
     ).unref();
     const cross = targetProxyId !== this.relay.getProxyId() && files.length > 0;
-    const peer = cross ? this.peers.offer(deliveryId) : undefined;
+    const peer = cross ? this.peers.offer(deliveryId, entry.cipher) : undefined;
+    let waitedMs = 0;
     try {
       context?.progress({ targetSessionId, phase: "prepared" });
       if (cross) {
@@ -207,6 +268,13 @@ export class AgentDelegation {
             index,
             file,
             signal,
+            cipher: entry.cipher,
+            throttled(elapsedMs) {
+              if (signal.aborted) return;
+              waitedMs += elapsedMs;
+              entry.timer.refresh();
+              context?.progress({ targetSessionId, phase: "throttled", index, waitedMs });
+            },
             written(offset) {
               if (signal.aborted || offset <= confirmed) return;
               confirmed = offset;
@@ -236,7 +304,12 @@ export class AgentDelegation {
       entry.timer = setTimeout(() => entry.finish("delivery_unknown"), 5_000).unref();
       if (
         !this.relay.sendRawNow(
-          serializeControl({ type: "agent_delegate_commit", deliveryId, requestId }),
+          serializeControl({
+            type: "agent_delegate_commit",
+            deliveryId,
+            requestId,
+            proof: entry.cipher?.proof("commit"),
+          }),
         )
       )
         return entry.finish("transfer_failed");
@@ -253,12 +326,42 @@ export class AgentDelegation {
     switch (message.type) {
       case "agent_delegate_ready": {
         const entry = this.pending.get(message.requestId);
-        if (entry && !entry.deliveryId) void this.transfer(entry, message);
+        if (entry) this.ready(entry, message);
         break;
       }
-      case "agent_delegate_result":
-        this.pending.get(message.requestId)?.finish(message.status);
+      case "agent_delegate_accepted": {
+        const entry = this.pending.get(message.requestId);
+        if (!entry?.ready || entry.deliveryId !== message.deliveryId) return;
+        if (!entry.cipher?.authentic("accepted", message.proof))
+          return entry.finish("transfer_failed", true);
+        const ready = entry.ready;
+        entry.ready = undefined;
+        void this.transfer(entry, ready);
         break;
+      }
+      case "agent_delegate_result": {
+        const entry = this.pending.get(message.requestId);
+        if (!entry) return;
+        if (!entry.committing && message.status === "delivered" && (entry.exchange || entry.cipher))
+          return entry.finish("transfer_failed", true);
+        // After commit a forged negative receipt could prompt a duplicate retry.
+        if (
+          entry.committing &&
+          entry.cipher &&
+          !entry.cipher.authentic("result:" + message.status, message.proof)
+        )
+          return entry.finish("delivery_unknown");
+        entry.finish(message.status);
+        break;
+      }
+      case "agent_delegate_pacing":
+        this.sender.handle(message);
+        this.receiver.paced(message);
+        break;
+      case "agent_delegate_payload":
+        this.inbox.accept(message);
+        break;
+      case "agent_delegate_challenge":
       case "agent_delegate_prepare":
         this.inbox.prepare(message, handlers);
         break;

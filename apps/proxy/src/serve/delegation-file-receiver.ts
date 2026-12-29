@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { WebSocket } from "ws";
 import {
@@ -10,10 +11,16 @@ import {
   type DelegationFileMessage,
   type DirectFileChannel,
 } from "@dev-anywhere/shared";
+import type { DelegationCipher } from "../common/delegation-crypto.js";
 import { serviceLogger } from "../common/logger.js";
-import type { DelegatedUpload, FileUploadReceiver } from "./file-upload-receiver.js";
+import {
+  DelegationIntegrityError,
+  type DelegatedUpload,
+  type FileUploadReceiver,
+} from "./file-upload-receiver.js";
 
 interface Batch {
+  cipher?: DelegationCipher;
   uploads: DelegatedUpload[];
   paths: string[];
   progress(): void;
@@ -34,6 +41,8 @@ interface Stream {
   sequence: number;
   received: number;
   acknowledged: number;
+  waitedMs: number;
+  records?: ReturnType<DelegationCipher["records"]>;
   phase: "opening" | "writing" | "written" | "finishing";
 }
 
@@ -50,16 +59,27 @@ export class DelegationFileReceiver {
   private readonly batches = new Map<string, Batch>();
   private readonly streams = new Map<string, Stream>();
 
-  constructor(private readonly receiver: FileUploadReceiver) {}
+  constructor(
+    private readonly receiver: FileUploadReceiver,
+    private readonly invalid: (deliveryId: string) => void,
+  ) {}
 
-  prepare(message: ControlMessage<"agent_delegate_prepare">, progress: () => void) {
+  prepare(
+    message: ControlMessage<"agent_delegate_prepare">,
+    progress: () => void,
+    security?: { cipher: DelegationCipher; hashes: string[] },
+  ) {
     const { deliveryId, targetSessionId, files } = message;
     this.batches.set(deliveryId, {
+      cipher: security?.cipher,
       uploads: files.map(({ size, fileName }, index) => ({
         deliveryId,
         sessionId: targetSessionId,
         kind: "delegate",
-        uploadId: String(index),
+        // A repeated Relay delivery ID must never reuse an earlier file's
+        // receipt. Keep this local ID stable only for retries in this batch.
+        uploadId: security ? randomUUID() : String(index),
+        sha256: security?.hashes[index],
         size,
         fileName,
         mimeType: "application/octet-stream",
@@ -69,6 +89,15 @@ export class DelegationFileReceiver {
       tail: Promise.resolve(),
       progress,
     });
+  }
+
+  peerCipher(deliveryId: string) {
+    return this.batches.get(deliveryId)?.cipher;
+  }
+
+  directRecords(deliveryId: string, index: number, peerId: string) {
+    const batch = this.batches.get(deliveryId);
+    return batch?.cipher?.records(peerId, index, batch.uploads[index].size);
   }
 
   bindPeer(deliveryId: string, close: () => void): boolean {
@@ -112,6 +141,9 @@ export class DelegationFileReceiver {
     batch.direct = direct;
     try {
       await direct;
+    } catch (error) {
+      if (error instanceof DelegationIntegrityError) this.invalid(deliveryId);
+      throw error;
     } finally {
       batch.direct = undefined;
     }
@@ -190,6 +222,22 @@ export class DelegationFileReceiver {
       streamId: stream.id,
       retryable: false,
     });
+    if (stream.batch.cipher) this.invalid(stream.upload.deliveryId);
+  }
+
+  paced({ streamId, deliveryId, index, waitedMs }: ControlMessage<"agent_delegate_pacing">) {
+    const stream = this.streams.get(streamId);
+    if (
+      !stream ||
+      stream.upload.deliveryId !== deliveryId ||
+      stream.index !== index ||
+      stream.phase !== "writing" ||
+      stream.waitedMs >= waitedMs
+    )
+      return;
+    stream.waitedMs = waitedMs;
+    stream.batch.progress();
+    this.receiver.delegationThrottled(stream.upload);
   }
 
   open(
@@ -218,6 +266,8 @@ export class DelegationFileReceiver {
       sequence: 0,
       received: 0,
       acknowledged: 0,
+      waitedMs: 0,
+      records: batch.cipher?.records(streamId, index, upload.size),
       phase: "opening",
       body: new Readable({ objectMode: true, read() {} }),
     };
@@ -242,6 +292,8 @@ export class DelegationFileReceiver {
     // first. A concurrent direct finish may already have published the file.
     const { offset } = await this.receiver.recover(upload);
     if (batch.current !== stream) return;
+    if (stream.records && offset !== upload.size && offset % DELEGATION_CHUNK_BYTES)
+      throw new Error("委派文件断点未对齐");
     stream.received = offset;
     if (offset < upload.size) {
       const receipt = await this.receiver.append(upload, offset, {
@@ -269,10 +321,16 @@ export class DelegationFileReceiver {
   binary(frame: DecodedFileStreamFrame) {
     const stream = this.streams.get(frame.streamId);
     if (!stream) return;
-    const length = frame.data.byteLength;
+    if (stream.phase !== "writing" || frame.chunkSeq !== stream.sequence)
+      return this.reject(stream);
+    let data = frame.data;
+    try {
+      if (stream.records) data = stream.records.decrypt(stream.received, data);
+    } catch {
+      return this.reject(stream);
+    }
+    const length = data.byteLength;
     if (
-      stream.phase !== "writing" ||
-      frame.chunkSeq !== stream.sequence ||
       !length ||
       length > DELEGATION_CHUNK_BYTES ||
       stream.received + length >
@@ -281,7 +339,7 @@ export class DelegationFileReceiver {
       return this.reject(stream);
     stream.sequence++;
     stream.received += length;
-    stream.body.push(frame.data);
+    stream.body.push(data);
     if (stream.received === stream.upload.size) stream.body.push(null);
   }
 

@@ -239,6 +239,10 @@ export class RelayConnection extends EventEmitter {
     return !!this.identity;
   }
 
+  get deviceIdentity(): DeviceIdentity | undefined {
+    return this.identity;
+  }
+
   async bootstrapTicket(signal?: AbortSignal): Promise<string | undefined> {
     const identity = this.identity;
     try {

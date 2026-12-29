@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { SessionState, type ControlMessage } from "@dev-anywhere/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { signDelegationReceipt } from "../../common/delegation-identity.js";
+import { generateDeviceKeys, type DeviceIdentity } from "../../common/device-identity.js";
 import { AgentDelegation } from "../../serve/agent-delegation.js";
 import { FileUploadReceiver } from "../../serve/file-upload-receiver.js";
 import { DelegationReplies } from "../../serve/delegation-replies.js";
@@ -140,6 +141,54 @@ describe("Agent delegation reply IDs", () => {
         { targetSessionId, status: "delivered", messageId: message.requestId },
       ]);
     }
+  });
+
+  it("fails closed without a paired identity or when it disappears during attachment hashing", async () => {
+    const sendRawNow = vi.fn((_message: string) => true);
+    let identity: DeviceIdentity | undefined;
+    const relay = {
+      sendRawNow,
+      getProxyId: () => "receiver",
+      get deviceIdentity() {
+        return identity;
+      },
+    };
+    const replies = new DelegationReplies(key, join(directory, "state"));
+    const agent = new AgentDelegation(
+      key,
+      { getSession },
+      relay,
+      replies,
+      new FileUploadReceiver(directory),
+    );
+    const reference = replies.store({
+      sourceSessionId: "sender",
+      targetSessionId: "recipient",
+      messageId: "message",
+    });
+    const rejected = [{ targetSessionId: "sender", status: "transfer_failed" }];
+    await expect(agent.send(reply(reference))).resolves.toEqual(rejected);
+    identity = {
+      ...generateDeviceKeys(),
+      version: 1,
+      deviceId: "device",
+      networkId: "network",
+      relayUrl: "ws://localhost",
+      proxyId: "receiver",
+      authEpoch: 1,
+    };
+    const file = join(directory, "private.txt");
+    writeFileSync(file, "attachment");
+    const result = agent.send({ ...reply(reference), files: [file] });
+    identity = undefined;
+    await expect(result).resolves.toEqual(rejected);
+    expect(sendRawNow).not.toHaveBeenCalled();
+    agent.handle(prepare(), handlers);
+    expect(JSON.parse(sendRawNow.mock.lastCall![0])).toMatchObject({
+      type: "agent_delegate_ack",
+      status: "transfer_failed",
+    });
+    expect(handlers.onDelegation).not.toHaveBeenCalled();
   });
 
   it("only creates a reply ID at commit and deduplicates delivery and message retries", () => {
