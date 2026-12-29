@@ -7,6 +7,7 @@ import { PtyTest } from "@/pages/pty-test";
 import { TokenShowcase } from "@/pages/token-showcase";
 import { MarkdownTest } from "@/pages/markdown-test";
 import { DevicePreviewPage } from "@/pages/device-preview";
+import { WebPreviewLaunchPage } from "@/pages/web-preview-launch";
 import { RemoteDesktopPage } from "@/pages/remote-desktop";
 import { PairPage } from "@/pages/pair";
 import { captureInitialRelayClientToken } from "./relay-client-token";
@@ -17,6 +18,7 @@ captureInitialRelayClientToken();
 // /pty-test 与 /tokens 是调试/校验页，不进入 shell，避免被 master-detail 布局干扰。
 export const router = createHashRouter([
   { path: "/pair/:pairId", element: <PairPage /> },
+  { path: "/preview/web/:proxyId/:previewId", element: <WebPreviewLaunchPage /> },
   {
     path: "/",
     element: <AppShell />,

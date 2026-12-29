@@ -206,12 +206,26 @@ describe("ProxySwitcher offline removal", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
-  it("keeps the new pairing link when a mobile proxy selection finishes late", async () => {
+  it.each(["/#/pair/new-machine?h=secret", "/#/preview/web/proxy-1/site"])(
+    "keeps %s when a mobile proxy selection finishes late",
+    async (link) => {
+      renderSwitcher("page");
+      fireEvent.click(screen.getByRole("button", { name: /工作站/ }));
+      window.history.replaceState(null, "", link);
+      await waitFor(() => expect(useAppStore.getState().proxySwitchTarget).toBeNull());
+      expect(selectProxy).toHaveBeenCalledOnce();
+      expect(navigateMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a private preview link when a proxy removal finishes late", async () => {
+    useAppStore.setState({ selectedProxyId: "proxy-offline", proxyOnline: false });
     renderSwitcher("page");
-    fireEvent.click(screen.getByRole("button", { name: /工作站/ }));
-    window.history.replaceState(null, "", "/#/pair/new-machine?h=secret");
-    await waitFor(() => expect(useAppStore.getState().proxySwitchTarget).toBeNull());
-    expect(selectProxy).toHaveBeenCalledOnce();
+    revealOfflineMobileRow();
+    fireEvent.click(screen.getByRole("button", { name: "移除 旧 Mac" }));
+    fireEvent.click(screen.getByRole("button", { name: "移除" }));
+    window.history.replaceState(null, "", "/#/preview/web/proxy-1/site");
+    await waitFor(() => expect(useAppStore.getState().selectedProxyId).toBeNull());
     expect(navigateMock).not.toHaveBeenCalled();
   });
 

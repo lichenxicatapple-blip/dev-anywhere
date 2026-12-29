@@ -87,28 +87,66 @@ describe("preview-dispatcher", () => {
     copyText.mockResolvedValue("clipboard");
   });
 
-  afterEach(() => previewController.dispose());
+  afterEach(() => {
+    previewController.dispose();
+    window.history.replaceState(null, "", "/");
+    vi.restoreAllMocks();
+  });
 
-  it("routes web pushes through the active controller and exposes a working copy action", async () => {
+  it.each([
+    ["cloudflare", readyPreview.publicUrl],
+    ["cpolar", "https://example.cpolar.top/"],
+  ] as const)("offers to copy the public %s URL", async (tunnelProvider, publicUrl) => {
+    const preview = { ...readyPreview, tunnelProvider, publicUrl };
     dispatchPreviewMessage(relay, {
       type: "preview_state_push",
       scope,
       epoch: "web-epoch",
       revision: 1,
-      preview: readyPreview,
+      preview,
     });
 
-    expect(selectWebPreviews(usePreviewStore.getState())).toEqual([readyPreview]);
+    expect(selectWebPreviews(usePreviewStore.getState())).toEqual([preview]);
     expect(toastSuccess).toHaveBeenCalledOnce();
 
-    const options = toastSuccess.mock.calls[0][1] as { action: { onClick: () => void } };
-    expect(options.action.onClick).toEqual(expect.any(Function));
+    const options = toastSuccess.mock.calls[0][1];
+    expect(options.action.label).toBe("复制链接");
     options.action.onClick();
     await vi.waitFor(() =>
-      expect(copyText).toHaveBeenCalledWith(readyPreview.publicUrl, {
+      expect(copyText).toHaveBeenCalledWith(publicUrl, {
         allowUserGestureFallback: true,
       }),
     );
+  });
+
+  it("opens a private launch link synchronously on a single ready transition", () => {
+    window.history.replaceState(null, "", "/dev/?token=secret#/sessions?relayToken=private");
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const preview = {
+      ...readyPreview,
+      tunnelProvider: "relay" as const,
+      publicUrl: "https://p1.preview.example/path?ticket=secret",
+    };
+    for (const revision of [1, 2]) {
+      dispatchPreviewMessage(relay, {
+        type: "preview_state_push",
+        scope,
+        epoch: "web-epoch",
+        revision,
+        preview: { ...preview, updatedAt: preview.updatedAt + revision },
+      });
+    }
+    expect(toastSuccess).toHaveBeenCalledOnce();
+    const { action } = toastSuccess.mock.calls[0][1];
+    expect(action.label).toBe("打开");
+    expect(open).not.toHaveBeenCalled();
+    action.onClick();
+    expect(open).toHaveBeenCalledWith(
+      `${window.location.origin}/dev/#/preview/web/proxy-a/preview-1`,
+      "_blank",
+      "noopener,noreferrer",
+    );
+    expect(copyText).not.toHaveBeenCalled();
   });
 
   it("routes device state and removal pushes through the same dispatcher", () => {

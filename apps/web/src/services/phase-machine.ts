@@ -3,7 +3,7 @@ import { ControlErrorCode, type ProxyInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
 import { toast } from "@/components/toast";
 import { router } from "@/lib/router";
-import { isPairingRoute } from "@/lib/route-restore";
+import { isStandaloneLinkRoute } from "@/lib/route-restore";
 import { ensureBinding, isBindingError } from "@/services/ensure-binding";
 import type { RelayClient } from "@/services/relay-client";
 import type { WebSocketStatusDetails } from "@/services/websocket";
@@ -170,7 +170,7 @@ function clearReconnectRecovery(timers: Timers): void {
 }
 
 function navigateAfterProxyChange(target: "/" | "/sessions") {
-  if (!isPairingRoute()) void router.navigate(target);
+  if (!isStandaloneLinkRoute()) void router.navigate(target);
 }
 
 function handleExplicitProxyRemoval(proxyId: string, timers: Timers, relay: RelayClient): void {

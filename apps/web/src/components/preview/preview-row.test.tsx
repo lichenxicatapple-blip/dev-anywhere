@@ -49,6 +49,7 @@ describe("PreviewRow", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+    window.history.replaceState(null, "", "/");
     copyText.mockReset();
     toastSuccess.mockReset();
     toastError.mockReset();
@@ -89,7 +90,13 @@ describe("PreviewRow", () => {
         source: { kind: "static", rootPath: root, entryPath: "pages/index.html" },
       };
       const { getByTitle } = render(
-        <PreviewRow preview={item} onRename={vi.fn()} onReconnect={vi.fn()} onClose={vi.fn()} />,
+        <PreviewRow
+          proxyId="proxy-a"
+          preview={item}
+          onRename={vi.fn()}
+          onReconnect={vi.fn()}
+          onClose={vi.fn()}
+        />,
       );
 
       expect(getByTitle(full)).toHaveTextContent(display);
@@ -109,6 +116,7 @@ describe("PreviewRow", () => {
     const full = "/Users/dev/site/index.html";
     const { getByTitle } = render(
       <PreviewRow
+        proxyId="proxy-a"
         preview={{
           ...preview("ready"),
           source: { kind: "static", rootPath: "/Users/dev/site", entryPath: "index.html" },
@@ -130,6 +138,7 @@ describe("PreviewRow", () => {
     const url = "http://localhost:5173/Users/dev/site";
     const { getByTitle } = render(
       <PreviewRow
+        proxyId="proxy-a"
         preview={{ ...preview("ready"), source: { kind: "local", url } }}
         onRename={vi.fn()}
         onReconnect={vi.fn()}
@@ -139,47 +148,59 @@ describe("PreviewRow", () => {
     expect(getByTitle(url)).toHaveTextContent(url);
   });
 
-  it("renders a ready preview as a real external anchor with copy/share/close actions", async () => {
-    const share = vi.fn().mockResolvedValue(undefined);
-    vi.stubGlobal("navigator", { ...navigator, share });
-    copyText.mockResolvedValue("clipboard");
-    const onClose = vi.fn();
+  it.each([
+    [
+      "relay",
+      "https://p1.preview.example/private?ticket=secret",
+      `${window.location.origin}/dev/#/preview/web/machine%20%2F%201/site%3F%23%25`,
+    ],
+    [
+      "cloudflare",
+      "https://preview-row.trycloudflare.com/admin",
+      "https://preview-row.trycloudflare.com/admin",
+    ],
+    ["cpolar", "https://example.cpolar.cn/home?tab=2", "https://example.cpolar.cn/home?tab=2"],
+  ] as const)(
+    "opens, copies and shares the correct %s link without requesting a ticket",
+    async (tunnelProvider, publicUrl, href) => {
+      window.history.replaceState(null, "", "/dev/?token=secret#/chat/a?relayToken=private");
+      const request = vi.fn();
+      vi.stubGlobal("fetch", request);
+      const share = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal("navigator", { ...navigator, share });
+      copyText.mockResolvedValue("clipboard");
+      const { findByRole } = render(
+        <PreviewRow
+          proxyId="machine / 1"
+          preview={{ ...preview("ready"), previewId: "site?#%", tunnelProvider, publicUrl }}
+          onRename={vi.fn()}
+          onReconnect={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
 
-    render(
-      <PreviewRow
-        preview={preview("ready")}
-        onRename={vi.fn()}
-        onReconnect={vi.fn()}
-        onClose={onClose}
-      />,
-    );
+      const link = document.querySelector('[data-slot="preview-row-open"]')!;
+      expect(link).toHaveAttribute("href", href);
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
 
-    const link = document.querySelector('[data-slot="preview-row-open"]')!;
-    expect(link).toHaveAttribute("href", "https://preview-row.trycloudflare.com/admin");
-    expect(link).toHaveAttribute("target", "_blank");
-    expect(link).toHaveAttribute("rel", "noopener noreferrer");
-
-    openMenu();
-    await vi.waitFor(() =>
-      expect(document.querySelector('[data-slot="preview-row-copy-item"]')).toBeInTheDocument(),
-    );
-    const shareItem = document.querySelector('[data-slot="preview-row-share-item"]');
-    expect(shareItem).toBeInTheDocument();
-    fireEvent.click(shareItem!);
-    await vi.waitFor(() =>
-      expect(share).toHaveBeenCalledWith({
-        title: "localhost:5173",
-        url: "https://preview-row.trycloudflare.com/admin",
-      }),
-    );
-  });
+      openMenu();
+      fireEvent.click(await findByRole("menuitem", { name: "复制链接" }));
+      expect(copyText).toHaveBeenCalledWith(href, { allowUserGestureFallback: true });
+      openMenu();
+      fireEvent.click(await findByRole("menuitem", { name: "分享…" }));
+      expect(share).toHaveBeenCalledWith({ title: "localhost:5173", url: href });
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
 
   it("offers reconnect and close for failed/disconnected previews without an open link", async () => {
     const onReconnect = vi.fn();
     const onClose = vi.fn();
-    const failedPreview = preview("failed");
+    const failedPreview = { ...preview("failed"), tunnelProvider: "relay" as const };
     render(
       <PreviewRow
+        proxyId="proxy-a"
         preview={failedPreview}
         onRename={vi.fn()}
         onReconnect={onReconnect}
@@ -211,6 +232,7 @@ describe("PreviewRow", () => {
   it("keeps close available while starting and disables every action while stopping", async () => {
     render(
       <PreviewRow
+        proxyId="proxy-a"
         preview={preview("starting")}
         onRename={vi.fn()}
         onReconnect={vi.fn()}
@@ -228,6 +250,7 @@ describe("PreviewRow", () => {
     cleanup();
     render(
       <PreviewRow
+        proxyId="proxy-a"
         preview={preview("stopping")}
         onRename={vi.fn()}
         onReconnect={vi.fn()}
@@ -241,6 +264,7 @@ describe("PreviewRow", () => {
     const onRename = vi.fn();
     render(
       <PreviewRow
+        proxyId="proxy-a"
         preview={preview("ready")}
         onRename={onRename}
         onReconnect={vi.fn()}
@@ -262,6 +286,7 @@ describe("PreviewRow", () => {
   it("shows command progress without changing the authoritative preview state", () => {
     render(
       <PreviewRow
+        proxyId="proxy-a"
         preview={preview("disconnected")}
         pendingOperation="reconnect"
         onRename={vi.fn()}

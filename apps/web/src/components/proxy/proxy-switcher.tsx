@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/shell/empty-state";
 import { cn } from "@/lib/utils";
-import { isPairingRoute } from "@/lib/route-restore";
+import { isStandaloneLinkRoute } from "@/lib/route-restore";
 import {
   applyExplicitProxyRemovalState,
   clearPendingProxyRemoval,
@@ -74,7 +74,8 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
     }
 
     const applyRemoval = () => {
-      if (applyExplicitProxyRemovalState(target.proxyId, relay) && !isPairingRoute()) navigate("/");
+      if (applyExplicitProxyRemovalState(target.proxyId, relay) && !isStandaloneLinkRoute())
+        navigate("/");
     };
 
     // UI 只给离线项入口；确认时再读一次实时列表，服务端还会做最终原子校验。

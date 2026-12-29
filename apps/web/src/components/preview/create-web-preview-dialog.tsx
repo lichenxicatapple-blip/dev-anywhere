@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, Cloud, Loader2, RefreshCw } from "lucide-react";
+import { CheckCircle2, Cloud, Loader2, RefreshCw } from "lucide-react";
 import type {
   TunnelProvider,
   WebPreviewCapability,
@@ -37,6 +37,7 @@ import { RemotePathSelector } from "@/components/path/remote-path-selector";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { readStorageValue, STORAGE_KEYS, writeStorageValue } from "@/lib/storage-keys";
 import { cn } from "@/lib/utils";
+import { isLoopbackPreviewUrl } from "@/lib/web-preview-url";
 import { createClientOperationId } from "@/lib/client-operation-id";
 import { previewController } from "@/services/preview-controller";
 import type { WebPreviewStaticInspection } from "@/types/web-preview";
@@ -53,12 +54,11 @@ type InspectionState =
   | { status: "error"; message: string }
   | { status: "ready"; path: string; result: WebPreviewStaticInspection };
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const TUNNEL_PROVIDER_META: Record<
   TunnelProvider,
-  { label: string; executable: string; installUrl?: string }
+  { label: string; executable?: string; installUrl?: string }
 > = {
-  relay: { label: "私密直连", executable: "relay" },
+  relay: { label: "私密直连" },
   cloudflare: {
     label: "Cloudflare Tunnel",
     executable: "cloudflared",
@@ -69,22 +69,98 @@ const TUNNEL_PROVIDER_META: Record<
 
 function loadTunnelProviderPreference(): TunnelProvider | null {
   const provider = readStorageValue("local", STORAGE_KEYS.webPreviewTunnelProvider);
-  return provider === "cpolar" || provider === "cloudflare" ? provider : null;
+  return provider === "relay" || provider === "cpolar" || provider === "cloudflare"
+    ? provider
+    : null;
 }
 
 function executableStatusForProvider(
-  capability: WebPreviewCapability | null,
-  provider: TunnelProvider,
-): WebPreviewTunnelStatus | undefined {
-  if (!capability) return undefined;
+  capability: WebPreviewCapability,
+  provider: Exclude<TunnelProvider, "relay">,
+): WebPreviewTunnelStatus {
   return provider === "cloudflare" ? capability.cloudflared : capability.cpolar;
 }
 
-function providerAvailable(
+function defaultTunnelProvider(
   capability: WebPreviewCapability | null,
+  preferred: TunnelProvider | null,
+  relayReachable: boolean | null,
+): TunnelProvider {
+  if (!capability) return preferred ?? "cloudflare";
+  if (
+    preferred &&
+    preferred !== "relay" &&
+    executableStatusForProvider(capability, preferred).available
+  ) {
+    return preferred;
+  }
+  // Wait for the browser probe before allowing an automatic public fallback.
+  if (capability.relay?.available && relayReachable !== false) return "relay";
+  if (capability.cloudflared.available) return "cloudflare";
+  if (capability.cpolar.available) return "cpolar";
+  return preferred === "cpolar" ? "cpolar" : "cloudflare";
+}
+
+async function probeRelay(
+  probeUrl: string,
+  controller: AbortController,
+  onResult: (reachable: boolean) => void,
+): Promise<void> {
+  const { signal } = controller;
+  const timer = window.setTimeout(() => {
+    controller.abort();
+    onResult(false);
+  }, 2_500);
+  const clearTimer = () => window.clearTimeout(timer);
+  signal.addEventListener("abort", clearTimer, { once: true });
+  try {
+    const response = await fetch(probeUrl, {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      cache: "no-store",
+      signal,
+    });
+    if (!signal.aborted) onResult(response.ok);
+  } catch {
+    if (!signal.aborted) onResult(false);
+  } finally {
+    clearTimer();
+    signal.removeEventListener("abort", clearTimer);
+  }
+}
+
+type TunnelStatus =
+  | { kind: "loading" | "ready" }
+  | { kind: "error"; message: string }
+  | { kind: "missing"; executable: WebPreviewTunnelStatus };
+
+function resolveTunnelStatus(
   provider: TunnelProvider,
-): boolean {
-  return executableStatusForProvider(capability, provider)?.available === true;
+  capability: WebPreviewCapability | null,
+  status: ReturnType<typeof usePreviewStore.getState>["capabilityStatus"],
+  error: string | null,
+  relayReachable: boolean | null,
+): TunnelStatus {
+  if (status === "error") {
+    return { kind: "error", message: error || `无法检测 ${TUNNEL_PROVIDER_META[provider].label}` };
+  }
+  if (status !== "loaded" || !capability) return { kind: "loading" };
+  if (provider !== "relay") {
+    const executable = executableStatusForProvider(capability, provider);
+    return executable.available ? { kind: "ready" } : { kind: "missing", executable };
+  }
+  if (!capability.relay?.available) {
+    return { kind: "error", message: capability.relay?.error ?? "此 Relay 未启用私密直连" };
+  }
+  if (relayReachable === null) return { kind: "loading" };
+  if (!relayReachable) {
+    return {
+      kind: "error",
+      message: "当前网络无法连接预览入口，可改用 Cloudflare Tunnel 或 Cpolar",
+    };
+  }
+  return { kind: "ready" };
 }
 
 function validateLocalPreviewUrl(value: string): string | null {
@@ -96,12 +172,7 @@ function validateLocalPreviewUrl(value: string): string | null {
   } catch {
     return "请输入完整的 http:// 本机网站地址";
   }
-  if (
-    url.protocol !== "http:" ||
-    !LOOPBACK_HOSTS.has(url.hostname) ||
-    url.username !== "" ||
-    url.password !== ""
-  ) {
+  if (!isLoopbackPreviewUrl(url)) {
     return "只支持 localhost、127.0.0.1 或 [::1] 的 http:// 地址";
   }
   return null;
@@ -116,7 +187,8 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
   const [preferredTunnelProvider, setPreferredTunnelProvider] = useState<TunnelProvider | null>(
     loadTunnelProviderPreference,
   );
-  const tunnelProvider = preferredTunnelProvider ?? "cloudflare";
+  const [manualProvider, setManualProvider] = useState<TunnelProvider | null>(null);
+  const [relayReachable, setRelayReachable] = useState<boolean | null>(null);
   const [sourceKind, setSourceKind] = useState<PreviewSourceKind>("local");
   const [localUrl, setLocalUrl] = useState("");
   const [staticPath, setStaticPath] = useState("");
@@ -127,7 +199,6 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
   const inspectionAbortRef = useRef<AbortController | null>(null);
   const pendingCreateRef = useRef<{ sourceKey: string; operationId: string } | null>(null);
   const activeCreateOperationIdRef = useRef<string | null>(null);
-  const providerPreferenceRef = useRef(preferredTunnelProvider);
   const latestOpenRef = useRef(open);
   latestOpenRef.current = open;
   const isDesktop = useMediaQuery("(min-width: 768px)");
@@ -139,12 +210,13 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
   const previewScopeKey = previewScope
     ? `${previewScope.proxyId}\0${previewScope.bindingId}`
     : null;
+  const tunnelProvider =
+    manualProvider ?? defaultTunnelProvider(capability, preferredTunnelProvider, relayReachable);
 
-  const selectTunnelProvider = useCallback((provider: TunnelProvider): void => {
-    providerPreferenceRef.current = provider;
-    setPreferredTunnelProvider(provider);
+  function selectTunnelProvider(provider: TunnelProvider): void {
+    setManualProvider(provider);
     writeStorageValue("local", STORAGE_KEYS.webPreviewTunnelProvider, provider);
-  }, []);
+  }
 
   function resetForm(): void {
     setName("");
@@ -165,6 +237,7 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
   const detectCapability = useCallback(
     async (refreshPath: boolean): Promise<void> => {
       capabilityAbortRef.current?.abort();
+      setRelayReachable(null);
       const abort = new AbortController();
       capabilityAbortRef.current = abort;
       const scope = previewController.getActiveScope();
@@ -175,22 +248,14 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
         const result = await previewController.requestWebPreviewCapability(scope, refreshPath, {
           signal: abort.signal,
         });
-        if (!result || abort.signal.aborted || !latestOpenRef.current) {
-          return;
-        }
-        // A manual refresh updates availability, and a chosen provider survives later probes.
-        if (!result.success || refreshPath || providerPreferenceRef.current !== null) return;
-        if (
-          !providerAvailable(result.capability, "cloudflare") &&
-          providerAvailable(result.capability, "cpolar")
-        ) {
-          selectTunnelProvider("cpolar");
-        }
+        if (!result?.success || abort.signal.aborted || !latestOpenRef.current) return;
+        const relay = result.capability.relay;
+        if (relay?.available) await probeRelay(relay.probeUrl, abort, setRelayReachable);
       } catch {
         // Capability failures are already reflected by the controller-owned store state.
       }
     },
-    [selectTunnelProvider, selectedProxyId],
+    [selectedProxyId],
   );
 
   function handleOpenChange(nextOpen: boolean): void {
@@ -203,6 +268,8 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
       resetForm();
       return;
     }
+    setPreferredTunnelProvider(loadTunnelProviderPreference());
+    setManualProvider(null);
     void detectCapability(false);
     // Opening the dialog is the product-level capability probe. It intentionally reruns for every
     // open instead of trusting a possibly stale executable result from the previous attempt.
@@ -292,10 +359,15 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
     inspection.status === "ready" &&
     inspection.path === staticPath.trim() &&
     !!(inspection.result.entryPath || selectedEntryPath);
-  const capabilityReady =
-    capabilityStatus === "loaded" && providerAvailable(capability, tunnelProvider);
+  const tunnelStatus = resolveTunnelStatus(
+    tunnelProvider,
+    capability,
+    capabilityStatus,
+    capabilityError,
+    relayReachable,
+  );
   const formReady = sourceKind === "local" ? localUrlError === null : staticReady;
-  const createDisabled = submitting || !capabilityReady || !formReady;
+  const createDisabled = submitting || tunnelStatus.kind !== "ready" || !formReady;
 
   async function handleSubmit(): Promise<void> {
     if (createDisabled) return;
@@ -404,14 +476,14 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
         data-slot="web-preview-tunnel-provider-field"
         data-provider={tunnelProvider}
       >
-        <span className="text-sm">内网穿透服务</span>
+        <span className="text-sm">预览通道</span>
         <Select
           value={tunnelProvider}
           disabled={submitting}
           onValueChange={(value) => selectTunnelProvider(value as TunnelProvider)}
         >
           <SelectTrigger
-            aria-label="内网穿透服务"
+            aria-label="预览通道"
             data-slot="web-preview-tunnel-provider-select"
             data-provider={tunnelProvider}
             className="min-h-11 w-full md:min-h-0"
@@ -431,16 +503,13 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
             ))}
           </SelectContent>
         </Select>
+        <CapabilityStatus
+          status={tunnelStatus}
+          provider={tunnelProvider}
+          disabled={submitting}
+          onRetry={() => void detectCapability(true)}
+        />
       </section>
-
-      <CapabilityStatus
-        status={capabilityStatus}
-        capability={capability}
-        provider={tunnelProvider}
-        error={capabilityError}
-        disabled={submitting}
-        onRetry={() => void detectCapability(true)}
-      />
 
       <section aria-label="网页来源" className="flex min-w-0 flex-col gap-2">
         <span className="text-sm">网页来源</span>
@@ -589,7 +658,9 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
         >
           <SheetHeader className="px-0 pb-1 pt-0 text-left">
             <SheetTitle>新建网页预览</SheetTitle>
-            <SheetDescription>输入本机网站地址，或选择 HTML 网页文件或目录</SheetDescription>
+            <SheetDescription className="sr-only">
+              输入本机网站地址，或选择 HTML 网页文件或目录
+            </SheetDescription>
           </SheetHeader>
           {form}
         </SheetContent>
@@ -613,7 +684,9 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
       >
         <DialogHeader>
           <DialogTitle>新建网页预览</DialogTitle>
-          <DialogDescription>输入本机网站地址，或选择 HTML 网页文件或目录</DialogDescription>
+          <DialogDescription className="sr-only">
+            输入本机网站地址，或选择 HTML 网页文件或目录
+          </DialogDescription>
         </DialogHeader>
         {form}
       </DialogContent>
@@ -623,27 +696,23 @@ export function CreateWebPreviewDialog({ open, onOpenChange }: CreateWebPreviewD
 
 function CapabilityStatus({
   status,
-  capability,
   provider,
-  error,
   disabled,
   onRetry,
 }: {
-  status: ReturnType<typeof usePreviewStore.getState>["capabilityStatus"];
-  capability: ReturnType<typeof usePreviewStore.getState>["capability"];
+  status: TunnelStatus;
   provider: TunnelProvider;
-  error: string | null;
   disabled: boolean;
   onRetry: () => void;
 }) {
   const providerMeta = TUNNEL_PROVIDER_META[provider];
-  if (status === "loading" || status === "idle") {
+  if (status.kind === "loading") {
     return (
       <div
         data-slot="web-preview-capability-status"
         data-status="loading"
         data-provider={provider}
-        className="flex items-center gap-2 rounded-md border border-border/70 bg-muted/20 px-3 py-2 text-sm text-muted-foreground"
+        className="flex items-center gap-2 py-1 text-sm text-muted-foreground"
         role="status"
       >
         <Loader2 className="size-4 animate-spin" aria-hidden="true" />
@@ -652,35 +721,27 @@ function CapabilityStatus({
     );
   }
 
-  if (status === "error") {
+  if (status.kind === "error") {
     return (
       <div
         data-slot="web-preview-capability-status"
         data-status="error"
         data-provider={provider}
-        className="rounded-md border border-destructive/45 bg-destructive/5 p-3"
+        className="flex items-center gap-2 text-sm text-destructive"
         role="alert"
       >
-        <div className="flex items-start gap-2">
-          <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium">无法检测 {providerMeta.label}</p>
-            {error ? (
-              <p className="mt-1 break-words text-xs text-muted-foreground">{error}</p>
-            ) : null}
-          </div>
-          <RetryButton onClick={onRetry} disabled={disabled} />
-        </div>
+        <span className="min-w-0 flex-1 break-words">{status.message}</span>
+        <RetryButton onClick={onRetry} disabled={disabled} />
       </div>
     );
   }
 
-  const executableStatus = executableStatusForProvider(capability, provider);
-  if (!executableStatus?.available) {
-    const suggestions = executableStatus?.suggestions ?? [];
+  if (status.kind === "missing") {
+    const executableStatus = status.executable;
+    const suggestions = executableStatus.suggestions ?? [];
     const missingHeading = `未找到 ${providerMeta.label}`;
     const errorDiffersFromHeading =
-      executableStatus?.error && executableStatus.error !== missingHeading;
+      executableStatus.error && executableStatus.error !== missingHeading;
     return (
       <div
         data-slot="web-preview-capability-status"
@@ -749,14 +810,13 @@ function CapabilityStatus({
       data-slot="web-preview-capability-status"
       data-status="ready"
       data-provider={provider}
-      className="flex items-center gap-2 rounded-md border border-[var(--color-status-success)]/35 bg-[var(--color-status-success)]/5 px-3 py-2 text-sm"
+      className="flex items-center gap-2 py-1 text-sm text-muted-foreground"
       role="status"
     >
       <CheckCircle2 className="size-4 text-[var(--color-status-success)]" aria-hidden="true" />
-      <span>{providerMeta.label} 已安装</span>
-      {executableStatus.version ? (
-        <span className="truncate text-xs text-muted-foreground">· {executableStatus.version}</span>
-      ) : null}
+      <span>
+        {provider === "relay" ? "私密直连可用" : `${providerMeta.label} 已安装，将生成公开链接`}
+      </span>
     </div>
   );
 }

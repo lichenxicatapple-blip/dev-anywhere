@@ -212,6 +212,25 @@ describe("PreviewList", () => {
     expect(document.querySelector('[data-slot="preview-section"]')).not.toBeInTheDocument();
   });
 
+  it("builds private links from the current preview binding, even when preview IDs repeat", () => {
+    const item = {
+      ...preview("ready"),
+      tunnelProvider: "relay" as const,
+      publicUrl: "https://p1.preview.example/",
+    };
+    replaceWebSnapshot(item);
+    renderList();
+    const link = () => screen.getByRole("link", { name: /home.html/ });
+    expect(link()).toHaveAttribute("href", `${location.origin}/#/preview/web/proxy-a/preview-1`);
+    act(() => {
+      const scope = { proxyId: "proxy-b", bindingId: "binding-b" };
+      scopeState.current = scope;
+      usePreviewStore.getState().activateScope(scope);
+      replaceWebSnapshot(item, scope);
+    });
+    expect(link()).toHaveAttribute("href", `${location.origin}/#/preview/web/proxy-b/preview-1`);
+  });
+
   it("restores collapsed previews across remounts and new bindings of the same proxy only", () => {
     const target = devicePreview("ready");
     replaceDeviceSnapshot(target);

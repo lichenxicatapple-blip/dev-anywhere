@@ -13,10 +13,12 @@ import { copyText } from "@/lib/copy-text";
 import { formatRemotePath } from "@/lib/format-remote-path";
 import { resolveRemotePath } from "@/lib/remote-path";
 import { cn } from "@/lib/utils";
+import { webPreviewLaunchHref } from "@/lib/web-preview-url";
 import { useFileStore } from "@/stores/file-store";
 import type { PreviewPendingOperationKind } from "@/services/preview-pending-operations";
 
 interface PreviewRowProps {
+  proxyId: string;
   preview: PreviewSummary;
   pendingOperation?: Exclude<PreviewPendingOperationKind, "create">;
   onRename: () => void;
@@ -83,6 +85,7 @@ async function sharePreview(name: string, url: string): Promise<void> {
 }
 
 export function PreviewRow({
+  proxyId,
   preview,
   pendingOperation,
   onRename,
@@ -107,8 +110,13 @@ export function PreviewRow({
             busy: true,
           }
         : authoritativeStyle;
-  const publicUrl = preview.state === "ready" ? preview.publicUrl : null;
-  const canOpen = publicUrl !== null;
+  const href =
+    preview.state !== "ready"
+      ? null
+      : preview.tunnelProvider === "relay"
+        ? webPreviewLaunchHref(proxyId, preview.previewId)
+        : preview.publicUrl;
+  const canOpen = href !== null;
   const canReconnect = preview.state === "failed" || preview.state === "disconnected";
   const canShare =
     canOpen && typeof navigator !== "undefined" && typeof navigator.share === "function";
@@ -159,7 +167,7 @@ export function PreviewRow({
     >
       {canOpen ? (
         <a
-          href={publicUrl}
+          href={href}
           target="_blank"
           rel="noopener noreferrer"
           data-slot="preview-row-open"
@@ -201,7 +209,7 @@ export function PreviewRow({
           {canOpen ? (
             <DropdownMenuItem
               data-slot="preview-row-copy-item"
-              onSelect={() => void copyPreviewLink(publicUrl)}
+              onSelect={() => void copyPreviewLink(href)}
             >
               复制链接
             </DropdownMenuItem>
@@ -209,7 +217,7 @@ export function PreviewRow({
           {canShare ? (
             <DropdownMenuItem
               data-slot="preview-row-share-item"
-              onSelect={() => void sharePreview(preview.name, publicUrl)}
+              onSelect={() => void sharePreview(preview.name, href)}
             >
               分享…
             </DropdownMenuItem>

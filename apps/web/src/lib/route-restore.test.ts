@@ -1,12 +1,33 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   clearLastChatRoute,
   consumeRestoredTarget,
+  isStandaloneLinkRoute,
   markRestoredTarget,
   pickRouteToRestore,
   readLastChatRoute,
   writeLastChatRoute,
 } from "./route-restore";
+
+describe("standalone links", () => {
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it.each([
+    ["/pair/a?h=hash", true],
+    ["/preview/web/machine%2F1/site%23a", true],
+    ["/preview/web/proxy-a/site/?mode=preview", true],
+    ["/preview/web/proxy-a", false],
+    ["/preview/web/a/b/c", false],
+    ["/preview/device/a", false],
+    ["/chat/a?from=/preview/web/a/b", false],
+  ])("checks the current hash for %s", (path, protectedRoute) => {
+    window.history.replaceState(null, "", "/#" + path);
+    expect(isStandaloneLinkRoute()).toBe(protectedRoute);
+    expect(
+      pickRouteToRestore({ pathname: path, alreadyRestored: false, lastRoute: "/chat/last" }),
+    ).toBeNull();
+  });
+});
 
 describe("pickRouteToRestore", () => {
   it("keeps one-time Relay credentials out of saved and restored routes", () => {
