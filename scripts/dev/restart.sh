@@ -231,7 +231,19 @@ pnpm --filter @dev-anywhere/relay exec tsup src/preview-transport.ts --no-config
 echo ""
 echo "=== Restarting relay ==="
 kill_port "$RELAY_PORT" "relay"
-kill_port "$PREVIEW_PORT" "relay preview"
+preview_pids="$(lsof -tiTCP:"$PREVIEW_PORT" -sTCP:LISTEN 2>/dev/null || true)"
+if [ -n "$preview_pids" ]; then
+  for pid in $preview_pids; do
+    cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    if [[ "$cmd" == *"apps/relay"* || "$cmd" == *"dev-anywhere"* ]]; then
+      kill_port "$PREVIEW_PORT" "relay preview"
+      break
+    else
+      echo "ERROR: PREVIEW_PORT :$PREVIEW_PORT is already in use by an unrelated process (PID $pid: $cmd)" >&2
+      exit 1
+    fi
+  done
+fi
 RELAY_LOG="$(prepare_run_log "$LOG_DIR/relay-dev.log")"
 # 本地开发 Relay 设计为无鉴权。显式丢弃父进程里可能残留的生产 Token，
 # 避免从部署命令或长期存活的终端会话中误继承后，网页突然要求 client token。

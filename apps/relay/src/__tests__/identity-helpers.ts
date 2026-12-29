@@ -143,7 +143,7 @@ export async function pairProxy(
   };
 }
 
-export async function ticket(
+async function ticket(
   origin: string,
   deviceId: string,
   key: ReturnType<typeof keys>,

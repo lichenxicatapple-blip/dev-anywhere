@@ -254,7 +254,7 @@ CERT_PATH="$CERT_LIVE_ROOT/$CERT_NAME/fullchain.pem"
 NEED_CERT=0
 if [ ! -f "$CERT_PATH" ]; then
   NEED_CERT=1
-elif ! dev_anywhere_certificate_covers "$CERT_PATH" "$PUBLIC_HOST" "$PREVIEW_MODE"; then
+elif ! dev_anywhere_certificate_covers "$CERT_PATH" "$PUBLIC_HOST" "$PREVIEW_MODE" "${PREVIEW_SUBDOMAIN_NAMES:-}"; then
   echo "==> existing cert '$CERT_NAME' lacks required names for $PUBLIC_HOST ($PREVIEW_MODE); renewing"
   NEED_CERT=1
 else
@@ -263,7 +263,7 @@ fi
 
 if [ "$NEED_CERT" -eq 1 ]; then
   echo "==> preparing nginx ACME challenge route"
-  render_dev_anywhere_nginx_challenge_conf "$PUBLIC_HOST" "$PREVIEW_MODE" > "$NGINX_SITE_PATH"
+  render_dev_anywhere_nginx_challenge_conf "$PUBLIC_HOST" "$PREVIEW_MODE" "${PREVIEW_SUBDOMAIN_NAMES:-}" > "$NGINX_SITE_PATH"
   nginx -t
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable nginx >/dev/null 2>&1 || true
@@ -273,7 +273,7 @@ if [ "$NEED_CERT" -eq 1 ]; then
   fi
 
   echo "==> requesting TLS cert for $PUBLIC_HOST (cert name: $CERT_NAME)"
-  request_dev_anywhere_certificate \
+  if ! request_dev_anywhere_certificate \
     "$CERTBOT_BIN" \
     "$TARGET_KIND" \
     "$PUBLIC_HOST" \
@@ -282,7 +282,38 @@ if [ "$NEED_CERT" -eq 1 ]; then
     "$CERTBOT_CONFIG_DIR" \
     "$CERTBOT_WORK_DIR" \
     "$CERTBOT_LOGS_DIR" \
-    "$PREVIEW_MODE"
+    "$PREVIEW_MODE" \
+    "${PREVIEW_SUBDOMAIN_NAMES:-}"; then
+    if [ "${PREVIEW_AUTO:-0}" = 1 ] && [ "$PREVIEW_MODE" = subdomain ]; then
+      echo "warning: preview subdomain certificate order failed; falling back to port preview mode so main HTTPS stays online" >&2
+      PREVIEW_MODE=port
+      PREVIEW_SUBDOMAIN_NAMES=""
+      PREVIEW_HTTPS_PORTS=""
+      dev_anywhere_add_preview_port "${DEV_ANYWHERE_PREVIEW_HTTPS_PORT:-8443}"
+      PREVIEW_ORIGINS="https://$PUBLIC_HOST:$PREVIEW_HTTPS_PORTS"
+      if [ ! -f "$CERT_PATH" ] || ! dev_anywhere_certificate_covers "$CERT_PATH" "$PUBLIC_HOST" port; then
+        render_dev_anywhere_nginx_challenge_conf "$PUBLIC_HOST" port > "$NGINX_SITE_PATH"
+        nginx -t
+        if command -v systemctl >/dev/null 2>&1; then
+          systemctl reload nginx || systemctl restart nginx
+        else
+          nginx -s reload 2>/dev/null || nginx
+        fi
+        request_dev_anywhere_certificate \
+          "$CERTBOT_BIN" \
+          "$TARGET_KIND" \
+          "$PUBLIC_HOST" \
+          "$CERTBOT_WEBROOT" \
+          "$CERT_NAME" \
+          "$CERTBOT_CONFIG_DIR" \
+          "$CERTBOT_WORK_DIR" \
+          "$CERTBOT_LOGS_DIR" \
+          port
+      fi
+    else
+      exit 1
+    fi
+  fi
 fi
 
 # Step 4: write host nginx route and docker deployment manifest. No build, no Dockerfile.
@@ -295,6 +326,7 @@ render_dev_anywhere_nginx_conf \
   "$PREVIEW_MODE" \
   "$DEV_ANYWHERE_PREVIEW_PORT" \
   "$PREVIEW_HTTPS_PORTS" \
+  "${PREVIEW_SUBDOMAIN_NAMES:-}" \
   > "$NGINX_SITE_PATH"
 nginx -t
 if command -v systemctl >/dev/null 2>&1; then

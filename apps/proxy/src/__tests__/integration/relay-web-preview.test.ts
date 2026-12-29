@@ -579,21 +579,40 @@ describe("Relay native web previews", () => {
     expect(grant.entryUrl).toBe(first.publicUrl);
     const redeemed = await f.redeem(grant);
     expect(redeemed.headers.location).toBe("/app?foo=bar#hash");
+    expect(redeemed.headers["clear-site-data"]).toBe('"cache", "storage"');
     const setCookie = redeemed.headers["set-cookie"]![0];
     expect(setCookie).toMatch(
       /^__Host-da-pv-p1=[\w-]+; HttpOnly; Secure; Path=\/; SameSite=Lax; Max-Age=43200$/u,
     );
     const cookie = setCookie.split(";")[0];
     expect(
+      (
+        await f.http(one + "/sw.js", {
+          headers: { cookie, "sec-fetch-dest": "serviceworker" },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
       (await f.http(two + "/", { headers: { cookie: cookie.replace("pv-p1", "pv-p2") } })).status,
     ).toBe(401);
+    const firstPage = await f.http(grant.entryUrl, {
+      headers: {
+        cookie:
+          cookie +
+          "; stale=leaked; __Host-da-session=token; __Host-da-extra=hidden; da-pv-8443=hidden; da_session=hidden",
+      },
+    });
+    const scopedAppCookie = firstPage.headers["set-cookie"]![0];
+    expect(scopedAppCookie).toMatch(/^__dapv_[A-Za-z0-9]{12}_app=ok; Path=\/app; HttpOnly$/u);
+    expect(s.observed[0].headers.cookie).toBeUndefined();
+    expect(s.observed[0].headers["x-forwarded-port"]).toBe("443");
     const mixed =
       cookie +
-      "; app=ok; __Host-da-session=token; __Host-da-extra=hidden; da-pv-8443=hidden; da_session=hidden";
-    const page = await f.http(grant.entryUrl, { headers: { cookie: mixed } });
-    expect(page.headers["set-cookie"]).toEqual(["app=ok; Path=/app; HttpOnly"]);
-    expect(s.observed[0].headers.cookie).toBe("app=ok");
-    expect(s.observed[0].headers["x-forwarded-port"]).toBe("443");
+      "; " +
+      scopedAppCookie.split(";")[0] +
+      "; __Host-da-session=token; __Host-da-extra=hidden; da-pv-8443=hidden; da_session=hidden";
+    await f.http(grant.entryUrl, { headers: { cookie: mixed } });
+    expect(s.observed[1].headers.cookie).toBe("app=ok");
     s.hmr.on("headers", (headers) => {
       headers.push("Set-Cookie: da_session=bad", "Set-Cookie: ws=ok; Secure", "Clear-Site-Data: *");
     });
@@ -603,9 +622,22 @@ describe("Relay native web previews", () => {
     });
     cleanup.push(() => ws.terminate());
     const [upgrade] = (await once(ws, "upgrade")) as [IncomingMessage];
-    expect(upgrade.headers["set-cookie"]).toEqual(["ws=ok; Secure"]);
+    expect(upgrade.headers["set-cookie"]?.[0]).toMatch(/^__dapv_[A-Za-z0-9]{12}_ws=ok; Secure$/u);
     expect(upgrade.headers["clear-site-data"]).toBeUndefined();
     expect(s.observed.at(-1)?.headers.cookie).toBe("app=ok");
+
+    // Reusing p1 for a new preview lease must never inherit Project A's scoped app cookies:
+    ws.terminate();
+    await a.web.close(first.previewId);
+    await a.web.close(second.previewId);
+    const nextProject = await a.start(s.source);
+    if (nextProject.state !== "ready") throw new Error("expected ready preview");
+    expect(nextProject.publicUrl.startsWith(one)).toBe(true);
+    const nextCookie = await a.session(nextProject.previewId);
+    await f.http(nextProject.publicUrl, {
+      headers: { cookie: nextCookie + "; " + scopedAppCookie.split(";")[0] + "; stale=leaked" },
+    });
+    expect(s.observed.at(-1)?.headers.cookie).toBeUndefined();
   });
 
   it("isolates a custom HTTPS port pool and rejects foreign WebSocket origins", async () => {

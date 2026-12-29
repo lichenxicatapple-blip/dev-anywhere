@@ -181,12 +181,12 @@ assert_not_contains "$ip_certbot" $'\n-d\n'
   dns_answer=203.0.113.10
   nic_address=203.0.113.10
   dig() {
-    [ "$1" = +short ] && [ "$2" = "p1.preview.$host" ] || return 1
+    [ "$1" = +short ] && [[ "$2" =~ ^p[1-8]\.preview\."$host"$ ]] || return 1
     printf 'alias.example.com.\n203.0.113.1\n%s\n' "$dns_answer"
   }
   ip() { echo "2: eth0 inet $nic_address/24 scope global eth0"; }
   curl() { echo "203.0.113.11"; }
-  getent() { [ "$*" = "ahosts p1.preview.$host" ] && echo "$dns_answer STREAM host"; }
+  getent() { [[ "$*" =~ ^ahosts\ p[1-8]\.preview\."$host"$ ]] && echo "$dns_answer STREAM host"; }
   dev_anywhere_configure_preview "$host" "$env_file"
   [ "$PREVIEW_MODE" = subdomain ] || fail "DNS on the local interface should enable slots"
   expected_origins=""
@@ -256,6 +256,17 @@ assert_not_contains "$ip_certbot" $'\n-d\n'
   echo "PREVIEW_ORIGINS='https://$host:8444, https://$host:8445' # custom pool" > "$env_file"
   dev_anywhere_configure_preview "$host" "$env_file"
   [ "$PREVIEW_HTTPS_PORTS" = "8444 8445" ] || fail "quoted pool was not parsed"
+
+  # Partial DNS (only p1 resolves) must fall back to port mode, whereas explicit custom p1 signs only p1:
+  rm -f "$env_file"
+  getent() { [ "$*" = "ahosts p1.preview.$host" ] && echo "203.0.113.11 STREAM host"; }
+  dev_anywhere_configure_preview "$host" "$env_file"
+  [ "$PREVIEW_MODE" = port ] || fail "partial p1-only DNS must not auto-request 8 SANs"
+  echo "PREVIEW_ORIGINS=https://p1.preview.$host" > "$env_file"
+  dev_anywhere_configure_preview "$host" "$env_file"
+  [ "$PREVIEW_SUBDOMAIN_NAMES" = "p1.preview.$host" ] || fail "custom single subdomain SAN list"
+  single_cert_args="$(request_dev_anywhere_certificate capture_certbot domain "$host" /webroot relay '' '' '' subdomain "$PREVIEW_SUBDOMAIN_NAMES")"
+  [ "$(grep -cx -- '-d' <<< "$single_cert_args")" = 2 ] || fail "expected 2 SAN arguments for custom single subdomain"
 )
 
 deploy_hook="$(render_dev_anywhere_certbot_deploy_hook)"

@@ -289,9 +289,8 @@ export class WebPreviewBridge {
     if (!origin) return rejectPreview(target, 421);
     const path = req.url?.split("?", 1)[0];
     if (
-      origin.mode === "port" &&
-      (req.headers["service-worker"]?.toString().toLowerCase() === "script" ||
-        req.headers["sec-fetch-dest"]?.toString().toLowerCase() === "serviceworker")
+      req.headers["service-worker"]?.toString().toLowerCase() === "script" ||
+      req.headers["sec-fetch-dest"]?.toString().toLowerCase() === "serviceworker"
     )
       return rejectPreview(target, 403);
     if (target.response && path === PING && req.method === "GET") {
@@ -391,6 +390,7 @@ export class WebPreviewBridge {
       const secure = origin.url.protocol === "https:" ? " Secure;" : "";
       response
         .writeHead(303, {
+          ...(origin.mode === "subdomain" ? { "Clear-Site-Data": '"cache", "storage"' } : {}),
           "Set-Cookie":
             origin.cookieName +
             "=" +

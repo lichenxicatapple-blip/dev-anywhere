@@ -11,7 +11,7 @@ const SHARED_PATH_MAX_LENGTH = 4_096;
 const SHARED_VERSION_MAX_LENGTH = 256;
 const SHARED_SUGGESTION_MAX_COUNT = 32;
 
-export type CloudflaredCapability = WebPreviewTunnelStatus;
+type CloudflaredCapability = WebPreviewTunnelStatus;
 
 interface LocatedCloudflared {
   capability: CloudflaredCapability;

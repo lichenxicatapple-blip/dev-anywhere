@@ -84,9 +84,18 @@ function connectionHeaders(value: string | string[] | undefined): Set<string> {
   );
 }
 
-function requestHeaders(req: IncomingMessage, origin: PreviewOrigin): PreviewRequest["headers"] {
+function leaseCookiePrefix(leaseId: string): string {
+  return "__dapv_" + leaseId.replace(/[^A-Za-z0-9]/gu, "x").slice(0, 12) + "_";
+}
+
+function requestHeaders(
+  req: IncomingMessage,
+  origin: PreviewOrigin,
+  leaseId: string,
+): PreviewRequest["headers"] {
   const headers: PreviewRequest["headers"] = Object.create(null);
   const excluded = connectionHeaders(req.headers.connection);
+  const cookiePrefix = leaseCookiePrefix(leaseId);
   for (const [name, value] of Object.entries(req.headers)) {
     if (
       value === undefined ||
@@ -101,11 +110,14 @@ function requestHeaders(req: IncomingMessage, origin: PreviewOrigin): PreviewReq
     )
       continue;
     if (name === "cookie") {
-      // In port mode even unrelated main-site cookies share this host.
+      // Reusable subdomain slots scope app cookies to the active lease prefix so a
+      // subsequent project reusing p1..p8 never inherits prior HttpOnly cookies.
       if (origin.mode === "subdomain") {
         const filtered = String(value)
           .split(";")
           .map((pair) => pair.trim())
+          .filter((pair) => pair.startsWith(cookiePrefix))
+          .map((pair) => pair.slice(cookiePrefix.length))
           .filter(appCookie)
           .join("; ");
         if (filtered) headers.cookie = filtered;
@@ -122,9 +134,14 @@ function requestHeaders(req: IncomingMessage, origin: PreviewOrigin): PreviewReq
   return headers;
 }
 
-function responseHeaders(source: PreviewResponse["headers"], origin: PreviewOrigin) {
+function responseHeaders(
+  source: PreviewResponse["headers"],
+  origin: PreviewOrigin,
+  leaseId: string,
+) {
   const headers: PreviewResponse["headers"] = Object.create(null);
   const excluded = connectionHeaders(source.connection);
+  const cookiePrefix = leaseCookiePrefix(leaseId);
   for (const [rawName, value] of Object.entries(source)) {
     const name = rawName.toLowerCase();
     if (
@@ -142,7 +159,9 @@ function responseHeaders(source: PreviewResponse["headers"], origin: PreviewOrig
       if (origin.mode === "subdomain") {
         const safe = [value]
           .flat()
-          .filter((cookie) => appCookie(cookie) && !/;\s*domain\s*=/iu.test(cookie));
+          .map((cookie) => cookie.trimStart())
+          .filter((cookie) => appCookie(cookie) && !/;\s*domain\s*=/iu.test(cookie))
+          .map((cookie) => cookiePrefix + cookie);
         if (safe.length) headers[name] = safe;
       }
       continue;
@@ -199,9 +218,17 @@ export function forwardPreview(
   }
   const timeout = setTimeout(() => stream.destroy(), 60_000).unref();
   let answered = false;
+  let uploadEnded = Boolean(target.socket || req.complete);
   stream.on("activity", () => {
     if (!answered) timeout.refresh();
   });
+  if (!uploadEnded) {
+    req.on("data", () => timeout.refresh());
+    req.once("end", () => {
+      uploadEnded = true;
+      if (answered) clearTimeout(timeout);
+    });
+  }
   const cancel = () => stream.destroy();
   const client = target.socket ?? target.response;
   client.once("close", cancel);
@@ -215,10 +242,11 @@ export function forwardPreview(
     else client.destroy();
   });
   stream.once("response", ({ status, headers }: PreviewResponse) => {
-    clearTimeout(timeout);
+    if (uploadEnded) clearTimeout(timeout);
+    else timeout.refresh();
     if (stream.destroyed || client.destroyed) return;
     try {
-      const filtered = responseHeaders(headers, origin);
+      const filtered = responseHeaders(headers, origin, leaseId);
       if (target.socket) {
         if (status !== 101) {
           rejectPreview(target, status >= 400 ? status : 502);
@@ -256,7 +284,7 @@ export function forwardPreview(
     streamId,
     path,
     method: req.method ?? "GET",
-    headers: requestHeaders(req, origin),
+    headers: requestHeaders(req, origin, leaseId),
     upgrade: !!target.socket,
   });
   if (!target.socket) req.pipe(stream);

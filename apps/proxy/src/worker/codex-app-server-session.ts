@@ -186,14 +186,30 @@ export class CodexAppServerSession {
           threadId,
           input: this.controls.input(content),
           ...(permission.approvalPolicy ? { approvalPolicy: permission.approvalPolicy } : {}),
-        }).then((result) => {
-          // A turn notification can arrive before the RPC promise resolves.
-          if (this.startingTurn !== start) return;
-          this.startingTurn = undefined;
-          if (isRecord(result) && isRecord(result.turn) && typeof result.turn.id === "string") {
-            this.activeTurnId = result.turn.id;
-          }
-        });
+        })
+          .then((result) => {
+            // A turn notification can arrive before the RPC promise resolves.
+            if (this.startingTurn !== start) return;
+            this.startingTurn = undefined;
+            if (isRecord(result) && isRecord(result.turn) && typeof result.turn.id === "string") {
+              this.activeTurnId = result.turn.id;
+            }
+          })
+          .catch((err) => {
+            if (this.startingTurn === start) this.startingTurn = undefined;
+            this.onEvent?.({
+              type: "codex_app_server",
+              method: "turn/completed",
+              params: {
+                turn: {
+                  status: "failed",
+                  error: {
+                    message: err instanceof Error ? err.message : "Failed to start Codex turn",
+                  },
+                },
+              },
+            } as StreamJsonEvent);
+          });
       })
       .catch(() => {
         if (this.startingTurn === start) this.startingTurn = undefined;
@@ -224,7 +240,7 @@ export class CodexAppServerSession {
       if (this.interruptingTurnId === turnId) this.interruptingTurnId = undefined;
       throw error;
     }
-    return true;
+    return this.lastFinishedTurnId !== turnId;
   }
 
   isAlive(): boolean {

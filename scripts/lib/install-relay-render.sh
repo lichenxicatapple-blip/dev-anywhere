@@ -55,29 +55,49 @@ dev_anywhere_preview_names() {
   printf '%s\n' "$names"
 }
 
-dev_anywhere_preview_resolves_here() {
-  local host="$1" answers="" addresses="" ip
-  dev_anywhere_is_domain_name "p1.preview.$host" || return 1
+dev_anywhere_name_resolves_to_ip() {
+  local name="$1" target_ip="$2" answers=""
   if command -v dig >/dev/null 2>&1; then
-    answers="$(dig +short "p1.preview.$host" A +time=3 +tries=1 2>/dev/null || true)"
+    answers="$(dig +short "$name" A +time=3 +tries=1 2>/dev/null || true)"
   fi
   if [ -z "$answers" ] && command -v getent >/dev/null 2>&1; then
-    answers="$(getent ahosts "p1.preview.$host" 2>/dev/null | awk '{ print $1 }' || true)"
+    answers="$(getent ahosts "$name" 2>/dev/null | awk '{ print $1 }' || true)"
   fi
-  [ -n "$answers" ] || return 1
+  [ -n "$answers" ] && grep -Fxq "$target_ip" <<< "$answers"
+}
+
+dev_anywhere_preview_resolves_here() {
+  local host="$1" addresses="" ip candidate="" name
+  local public_ips=()
+  dev_anywhere_is_domain_name "p1.preview.$host" || return 1
   if command -v ip >/dev/null 2>&1; then
     addresses="$(ip -o -4 addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true)"
   fi
   # Cloud instances behind NAT may only have a private address on the NIC.
   for ip in $addresses; do
     if dev_anywhere_is_ipv4_address "$ip" &&
-      ! [[ "$ip" =~ ^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]] &&
-      grep -Fxq "$ip" <<< "$answers"; then
-      return 0
+      ! [[ "$ip" =~ ^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; then
+      public_ips+=("$ip")
     fi
   done
   ip="$(curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
-  dev_anywhere_is_ipv4_address "$ip" && grep -Fxq "$ip" <<< "$answers"
+  if dev_anywhere_is_ipv4_address "$ip"; then
+    public_ips+=("$ip")
+  fi
+  [ "${#public_ips[@]}" -gt 0 ] || return 1
+  for candidate in "${public_ips[@]}"; do
+    local all_ok=1
+    for name in $(dev_anywhere_preview_names "$host"); do
+      if ! dev_anywhere_name_resolves_to_ip "$name" "$candidate"; then
+        all_ok=0
+        break
+      fi
+    done
+    if [ "$all_ok" -eq 1 ]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 dev_anywhere_add_preview_port() {
@@ -98,6 +118,7 @@ dev_anywhere_configure_preview() {
   PREVIEW_MODE=port
   PREVIEW_ORIGINS=""
   PREVIEW_HTTPS_PORTS=""
+  PREVIEW_SUBDOMAIN_NAMES=""
   PREVIEW_AUTO=1
   if [ -f "$env_file" ]; then
     saved="$(sed -n 's/^[[:space:]]*PREVIEW_ORIGINS[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -n 1)"
@@ -118,13 +139,18 @@ dev_anywhere_configure_preview() {
         return 1
       elif dev_anywhere_is_domain_name "$host" && [[ "$origin" == https://* && " $names " == *" ${origin#https://} "* ]]; then
         PREVIEW_MODE=subdomain
+        local sub="${origin#https://}"
+        if [[ " $PREVIEW_SUBDOMAIN_NAMES " != *" $sub "* ]]; then
+          PREVIEW_SUBDOMAIN_NAMES+="${PREVIEW_SUBDOMAIN_NAMES:+ }$sub"
+        fi
       else
         echo "==> custom preview origin $origin requires an operator-managed HTTPS route" >&2
       fi
     done
   elif dev_anywhere_is_domain_name "$host" && dev_anywhere_preview_resolves_here "$host"; then
     PREVIEW_MODE=subdomain
-    for name in $(dev_anywhere_preview_names "$host"); do
+    PREVIEW_SUBDOMAIN_NAMES="$(dev_anywhere_preview_names "$host")"
+    for name in $PREVIEW_SUBDOMAIN_NAMES; do
       PREVIEW_ORIGINS+="${PREVIEW_ORIGINS:+,}https://$name"
     done
   else
@@ -141,14 +167,16 @@ render_dev_anywhere_preview_env() {
 }
 
 dev_anywhere_certificate_covers() {
-  local cert_path="$1" host="$2" mode="$3" names="$2" san name
+  local cert_path="$1" host="$2" mode="$3" custom_subdomains="${4:-}" names="$2" san name
   # Some OpenSSL versions report a -checkhost mismatch on stdout but exit successfully.
   san="$(openssl x509 -in "$cert_path" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed 's/^[[:space:]]*//')" || return 1
   if dev_anywhere_is_ipv4_address "$host"; then
     grep -Fxiq "IP Address:$host" <<< "$san"
     return
   fi
-  if [ "$mode" = subdomain ]; then names+=" $(dev_anywhere_preview_names "$host")"; fi
+  if [ "$mode" = subdomain ]; then
+    names+=" ${custom_subdomains:-$(dev_anywhere_preview_names "$host")}"
+  fi
   for name in $names; do
     grep -Fxiq "DNS:$name" <<< "$san" || return 1
   done
@@ -212,7 +240,7 @@ request_dev_anywhere_certificate() {
   local certbot_config_dir="${6:-}"
   local certbot_work_dir="${7:-}"
   local certbot_logs_dir="${8:-}"
-  local preview_mode="${9:-port}" name
+  local preview_mode="${9:-port}" custom_subdomains="${10:-}" name
   local domains=(-d "$public_host")
 
   if [ "$target_kind" = "ip" ]; then
@@ -233,7 +261,7 @@ request_dev_anywhere_certificate() {
   fi
 
   if [ "$preview_mode" = subdomain ]; then
-    for name in $(dev_anywhere_preview_names "$public_host"); do
+    for name in ${custom_subdomains:-$(dev_anywhere_preview_names "$public_host")}; do
       domains+=(-d "$name")
     done
   fi
@@ -340,9 +368,9 @@ EOF
 }
 
 render_dev_anywhere_nginx_challenge_conf() {
-  local public_host="$1" preview_mode="${2:-port}"
+  local public_host="$1" preview_mode="${2:-port}" custom_subdomains="${3:-}"
   if [ "$preview_mode" = subdomain ]; then
-    public_host+=" $(dev_anywhere_preview_names "$1")"
+    public_host+=" ${custom_subdomains:-$(dev_anywhere_preview_names "$1")}"
   fi
 
   cat <<EOF
@@ -366,7 +394,7 @@ render_dev_anywhere_nginx_conf() {
   local cert_name="$2"
   local relay_port="$3"
   local cert_live_root="${4:-/etc/letsencrypt/live}"
-  local preview_mode="${5:-port}" preview_port="${6:-3101}" preview_ports="${7-8443}"
+  local preview_mode="${5:-port}" preview_port="${6:-3101}" preview_ports="${7-8443}" custom_subdomains="${8:-}"
   local challenge_names="$public_host" preview_names="" port
   local https_listen="listen 443 ssl http2;"
 
@@ -374,7 +402,7 @@ render_dev_anywhere_nginx_conf() {
     https_listen="listen 443 ssl http2 default_server;"
   fi
   if [ "$preview_mode" = subdomain ]; then
-    preview_names="$(dev_anywhere_preview_names "$public_host")"
+    preview_names="${custom_subdomains:-$(dev_anywhere_preview_names "$public_host")}"
     challenge_names+=" $preview_names"
     if [ "$#" -lt 7 ]; then preview_ports=""; fi
   fi

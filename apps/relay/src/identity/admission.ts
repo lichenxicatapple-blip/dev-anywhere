@@ -52,7 +52,7 @@ export function sessionName(req: IncomingMessage): string {
   return secure(req) ? "__Host-da-session" : "da_session";
 }
 
-export function sessionCookie(req: IncomingMessage): string | undefined {
+function sessionCookie(req: IncomingMessage): string | undefined {
   const prefix = sessionName(req) + "=";
   const entry = req.headers.cookie
     ?.split(";")

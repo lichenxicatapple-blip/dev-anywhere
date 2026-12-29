@@ -74,7 +74,7 @@ export interface PairRequest extends DevicePublicKeys {
   status: string;
 }
 
-export interface PairGrant {
+interface PairGrant {
   approvedAt: number;
   grantSignature: string;
 }
