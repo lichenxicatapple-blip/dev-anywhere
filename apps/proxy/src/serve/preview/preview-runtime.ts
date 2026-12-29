@@ -18,6 +18,7 @@ import type {
   PreviewControlRequest,
 } from "../../ipc/preview-worker-protocol.js";
 import { PreviewManager } from "./preview-manager.js";
+import { LEGACY_PREVIEW_ERROR, RelayPreviewConnection } from "./relay-preview-connection.js";
 import { DirectPreviewJpegWindow } from "../device-preview/direct-preview-jpeg-window.js";
 import {
   DevicePreviewManager,
@@ -37,11 +38,13 @@ export class PreviewRuntime {
   readonly device: DevicePreviewManager;
   private readonly router: PreviewControlRouter;
   private stream?: DevicePreviewStreamConnection;
+  private readonly webRelay = new RelayPreviewConnection();
   private relay?: PreviewWorkerRelay;
 
   constructor(
     private readonly options: {
-      web: Omit<WebOptions, "onEvent">;
+      web: Omit<WebOptions, "onEvent" | "relay" | "legacy">;
+      identityDir?: string;
       backend?: DevicePreviewBackend;
       send: (message: string) => void;
       webHandoff?: {
@@ -55,6 +58,8 @@ export class PreviewRuntime {
     this.createWeb = () =>
       new PreviewManager({
         ...options.web,
+        relay: this.webRelay,
+        legacy: options.webHandoff,
         onEvent: (event) =>
           send(
             serializeControl(
@@ -278,24 +283,31 @@ export class PreviewRuntime {
       Boolean(previous.supportsDirectPreview) !== Boolean(relay.supportsDirectPreview);
     if (!replaceStream && previous.connectionId === relay.connectionId) return;
     this.disconnect();
+    const getTicket = relay.deviceAuth
+      ? async (signal: AbortSignal, connectionId: string) => {
+          const identity = loadIdentity(
+            this.options.identityDir ?? dirname(PROXY_ID_PATH),
+            relay.relayUrl,
+          );
+          if (!identity || identity.proxyId !== relay.proxyId)
+            throw new InvalidIdentity("Missing preview device identity");
+          return requestProxyTicket(identity, signal, connectionId);
+        }
+      : undefined;
     if (replaceStream) {
       this.stream?.close();
       this.stream = new DevicePreviewStreamConnection({
         ...relay,
-        getTicket: relay.deviceAuth
-          ? async (signal, connectionId) => {
-              const identity = loadIdentity(dirname(PROXY_ID_PATH), relay.relayUrl);
-              if (!identity || identity.proxyId !== relay.proxyId)
-                throw new InvalidIdentity("Missing preview device identity");
-              return requestProxyTicket(identity, signal, connectionId);
-            }
-          : undefined,
+        getTicket,
         onFlow: (streamId, paused, resyncRequired) =>
           this.device.setFlowPaused(streamId, paused, resyncRequired),
       });
     }
     this.relay = { ...relay };
-    if (relay.connectionId) this.stream?.register(relay.connectionId);
+    if (relay.connectionId) {
+      this.stream?.register(relay.connectionId);
+      this.webRelay.register({ ...relay, connectionId: relay.connectionId, getTicket });
+    }
   }
 
   /** Queue admission and replies belong to one attachment/configuration; resource events do not.
@@ -325,9 +337,30 @@ export class PreviewRuntime {
           if (!isCurrent() || generation !== receivedGeneration || !receivedRouter) return;
           const legacy = this.options.webHandoff;
           if (legacy?.active && message.type.startsWith("preview_")) {
+            if (message.type === "preview_create_request" && message.tunnelProvider === "relay") {
+              reply(
+                serializeControl({
+                  type: "preview_create_response",
+                  requestId: message.requestId,
+                  scope: message.scope,
+                  operationId: message.operationId,
+                  accepted: false,
+                  error: LEGACY_PREVIEW_ERROR,
+                  errorCode: ControlErrorCode.PROCESS_START_FAILED,
+                }),
+              );
+              return;
+            }
             const result = await legacy.forward(message);
             if (!isCurrent() || generation !== receivedGeneration) return;
             if (result !== undefined) {
+              if (message.type === "preview_capability_request") {
+                const response = JSON.parse(result);
+                if (response.capability)
+                  response.capability.relay = { available: false, error: LEGACY_PREVIEW_ERROR };
+                reply(JSON.stringify(response));
+                return;
+              }
               reply(result);
               return;
             }
@@ -339,6 +372,7 @@ export class PreviewRuntime {
   }
 
   disconnect(): void {
+    this.webRelay.disconnect();
     this.stream?.disconnectMain();
     this.device.disconnectTransport();
     if (this.relay) this.relay = { ...this.relay, connectionId: null };
@@ -353,6 +387,7 @@ export class PreviewRuntime {
   }
 
   async shutdown(): Promise<void> {
+    this.webRelay.disconnect();
     this.stream?.close();
     await Promise.all([this.localWeb?.shutdown(), this.device.shutdown()]);
   }

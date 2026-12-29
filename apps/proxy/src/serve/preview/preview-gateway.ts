@@ -18,6 +18,7 @@ export interface PreviewGateway {
 
 interface PreviewGatewayOptions {
   source: PreviewSource;
+  relay?: boolean;
   localHost?: "127.0.0.1" | "::1";
   createServer?: typeof createServer;
 }
@@ -103,6 +104,8 @@ export async function startPreviewGateway(options: PreviewGatewayOptions): Promi
       }
     },
   );
+  // Native previews enforce upload idle timeouts at the Relay.
+  if (options.relay) server.requestTimeout = 0;
   server.on("connection", (socket) => {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));

@@ -31,6 +31,7 @@ import {
 import { rewriteForwardedControl } from "../forwarded-control.js";
 import { RELAY_VERSION } from "../version.js";
 import type { DevicePreviewBridge } from "../device-preview-bridge.js";
+import type { WebPreviewBridge } from "../web-preview-bridge.js";
 import {
   parseProxyUpgradeBootstrapRequest,
   sendProxyUpgradeBootstrapResponse,
@@ -161,7 +162,11 @@ function notifyClientsProxyOnline(
   for (const raw of clients) {
     const clientWs = raw as BoundClientSocket;
     // Even a hot replacement without an offline edge must rotate keys.
-    if (e2ee && (e2ee.protectedClient(clientWs) || Boolean(clientWs.authDeviceId)) && clientWs.clientId) {
+    if (
+      e2ee &&
+      (e2ee.protectedClient(clientWs) || Boolean(clientWs.authDeviceId)) &&
+      clientWs.clientId
+    ) {
       const scope = registry.restoreClientBinding(clientWs.clientId, clientWs);
       if (!scope) continue;
       const security = e2ee.selection(clientWs, proxyId, scope.bindingId);
@@ -252,6 +257,7 @@ export function handleProxyConnection(
   subagents?: SubagentBridge,
   admitProxy?: (proxyId: string) => boolean,
   e2ee?: E2eeRelay,
+  webPreviewBridge?: WebPreviewBridge,
 ): void {
   const proxyWs = ws as ProxySocket;
   proxyWs.isAlive = true;
@@ -392,6 +398,7 @@ export function handleProxyConnection(
       proxyWs.proxyId = proxyId;
       registrationCompleted = true;
       const connectionId = devicePreviewBridge.registerProxyConnection(proxyId, proxyWs);
+      webPreviewBridge?.registerProxy(proxyId, proxyWs, connectionId);
       desktop?.register(proxyId, proxyWs, connectionId, result.message.remoteDesktopVersions);
       const subagentCapable = !!result.message.subagentVersions?.includes(1);
       subagents?.register(proxyId, proxyWs, connectionId, subagentCapable, name);
@@ -453,6 +460,7 @@ export function handleProxyConnection(
         ptySnapshotRoutes.clearProxy(proxyWs.proxyId);
         sessionHistoryRoutes.clearProxy(proxyWs.proxyId);
         webPreviewRoutes.clearProxy(proxyWs.proxyId);
+        webPreviewBridge?.disconnectProxy(proxyWs.proxyId);
         devicePreviewBridge.clearProxy(proxyWs.proxyId);
         remoteFileBridge?.disconnectProxy(proxyWs.proxyId);
         desktop?.disconnected(proxyWs.proxyId, proxyWs);
@@ -808,6 +816,7 @@ export function handleProxyConnection(
     ptySnapshotRoutes.clearProxy(proxyWs.proxyId);
     sessionHistoryRoutes.clearProxy(proxyWs.proxyId);
     webPreviewRoutes.clearProxy(proxyWs.proxyId);
+    webPreviewBridge?.disconnectProxy(proxyWs.proxyId);
     devicePreviewBridge.clearProxy(proxyWs.proxyId);
     remoteFileBridge?.disconnectProxy(proxyWs.proxyId);
     notifyClientsProxyOffline(proxyWs.proxyId, registry, logger, chaos);

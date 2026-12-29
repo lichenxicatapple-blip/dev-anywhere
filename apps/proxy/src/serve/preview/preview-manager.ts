@@ -5,7 +5,9 @@ import {
   ControlErrorCode,
   type TunnelProvider,
   type WebPreviewCapability,
+  type WebPreviewRelayStatus,
 } from "@dev-anywhere/shared";
+import { PREVIEW_POOL_FULL } from "@dev-anywhere/relay/preview-transport";
 import { nanoid } from "nanoid";
 import type { CloudflaredQuickTunnel } from "../../common/cloudflared-quick-tunnel.js";
 import {
@@ -15,8 +17,14 @@ import {
 import type { CpolarQuickTunnel } from "../../common/cpolar-quick-tunnel.js";
 import { cpolarFailureMessage, startCpolarQuickTunnel } from "../../common/cpolar-quick-tunnel.js";
 import { serviceLogger } from "../../common/logger.js";
-import { CloudflaredLocator, type CloudflaredCapability } from "./cloudflared-locator.js";
-import { CpolarLocator, type CpolarCapability } from "./cpolar-locator.js";
+import { CloudflaredLocator } from "./cloudflared-locator.js";
+import { CpolarLocator } from "./cpolar-locator.js";
+import {
+  LEGACY_PREVIEW_ERROR,
+  RelayPreviewError,
+  type RelayPreviewConnection,
+  type RelayPreviewLease,
+} from "./relay-preview-connection.js";
 import { normalizeLocalPreviewUrl, probeLocalPreviewTarget } from "./local-preview-url.js";
 import { startPreviewGateway, type PreviewGateway } from "./preview-gateway.js";
 import { normalizeOptionalPreviewName, normalizeRequiredPreviewName } from "./preview-name.js";
@@ -64,6 +72,8 @@ interface PreviewRuntime {
   provider: TunnelProvider;
   localHost?: "127.0.0.1" | "::1";
   gateway?: PreviewGateway;
+  lease?: RelayPreviewLease;
+  acquisition?: AbortController;
   tunnel?: CloudflaredQuickTunnel | CpolarQuickTunnel;
   runtimeDir?: string;
   expectedTunnelStop: boolean;
@@ -86,6 +96,8 @@ interface PreviewManagerOptions {
   runtimeRoot: string;
   locator?: CloudflaredLocator;
   cpolarLocator?: CpolarLocator;
+  relay?: Pick<RelayPreviewConnection, "inspect" | "acquire">;
+  legacy?: { readonly active: boolean };
   store?: PreviewStore;
   onEvent?: (event: PreviewManagerEvent) => void;
   startGateway?: typeof startPreviewGateway;
@@ -118,6 +130,9 @@ export function buildPreviewPublicUrl(publicBase: string, summary: PreviewSummar
 }
 
 function publicFailureMessage(error: unknown, provider: TunnelProvider, output = ""): string {
+  if (provider === "relay") {
+    return error instanceof RelayPreviewError ? error.message : "Relay 原生预览启动失败，请重试";
+  }
   const message = error instanceof Error ? error.message : String(error);
   if (provider === "cpolar") {
     const actionable = cpolarFailureMessage(output);
@@ -133,11 +148,11 @@ function publicFailureMessage(error: unknown, provider: TunnelProvider, output =
   return "无法创建临时预览链接";
 }
 
-interface LocatedTunnelProvider {
-  capability: CloudflaredCapability | CpolarCapability;
-  command?: string;
-  env: NodeJS.ProcessEnv;
-}
+type LocatedTunnelProvider =
+  | { relay: NonNullable<PreviewManagerOptions["relay"]> }
+  | { command: string; env: NodeJS.ProcessEnv };
+
+type StartOptions = { localHost?: "127.0.0.1" | "::1"; provider: LocatedTunnelProvider };
 
 export class PreviewManager {
   readonly epoch = nanoid();
@@ -187,23 +202,40 @@ export class PreviewManager {
   }
 
   async inspectCapabilities(refreshPath = false): Promise<WebPreviewCapability> {
-    const [cloudflared, cpolar] = await Promise.all([
+    const [cloudflared, cpolar, relay] = await Promise.all([
       this.locator.inspect({ refreshPath }),
       this.cpolarLocator.inspect({ refreshPath }),
+      this.inspectRelay(),
     ]);
     return {
       cloudflared: cloudflared.capability,
       cpolar: cpolar.capability,
+      relay,
     };
   }
 
-  private locateProvider(
-    provider: TunnelProvider,
-    refreshPath = false,
-  ): Promise<LocatedTunnelProvider> {
-    return provider === "cloudflare"
-      ? this.locator.inspect({ refreshPath })
-      : this.cpolarLocator.inspect({ refreshPath });
+  private async inspectRelay(): Promise<WebPreviewRelayStatus> {
+    if (this.options.legacy?.active) return { available: false, error: LEGACY_PREVIEW_ERROR };
+    return this.options.relay?.inspect() ?? { available: false, error: "尚未连接到 Relay" };
+  }
+
+  private async locateProvider(provider: TunnelProvider): Promise<LocatedTunnelProvider> {
+    if (provider === "relay") {
+      const status = await this.inspectRelay();
+      if (!status.available)
+        throw new PreviewOperationError(status.error, ControlErrorCode.PROCESS_START_FAILED);
+      return { relay: this.options.relay! };
+    }
+    const locator = provider === "cloudflare" ? this.locator : this.cpolarLocator;
+    const located = await locator.inspect({ refreshPath: false });
+    if (!located.capability.available || !located.command) {
+      throw new PreviewOperationError(
+        located.capability.error ??
+          (provider === "cloudflare" ? "未找到 Cloudflare Tunnel" : "未找到 Cpolar"),
+        ControlErrorCode.PROCESS_START_FAILED,
+      );
+    }
+    return { command: located.command, env: located.env };
   }
 
   inspectStatic(path: string): Promise<StaticPreviewInspection> {
@@ -245,7 +277,7 @@ export class PreviewManager {
       }
       return Promise.resolve(cloneSummary(existing.summary));
     }
-    this.assertCreateCapacity();
+    this.assertCreateCapacity(tunnelProvider);
     const reservation = Symbol("preview-create");
     this.activeCreateReservations.add(reservation);
     return this.createOnce(operationId, operationFingerprint, input, tunnelProvider, customName)
@@ -262,13 +294,6 @@ export class PreviewManager {
   ): Promise<PreviewSummary> {
     if (this.shuttingDown) throw new PreviewOperationError("Proxy 正在停止");
     const located = await this.locateProvider(tunnelProvider);
-    if (!located.capability.available || !located.command) {
-      throw new PreviewOperationError(
-        located.capability.error ??
-          (tunnelProvider === "cloudflare" ? "未找到 Cloudflare Tunnel" : "未找到 Cpolar"),
-        ControlErrorCode.PROCESS_START_FAILED,
-      );
-    }
 
     let definition: PreviewDefinition;
     let localHost: "127.0.0.1" | "::1" | undefined;
@@ -332,7 +357,7 @@ export class PreviewManager {
       throw new PreviewOperationError("无法保存网页预览，请重试");
     }
     this.emitState(record.summary);
-    this.scheduleStart(record, { localHost, command: located.command, env: located.env });
+    this.scheduleStart(record, { localHost, provider: located });
     return record.summary;
   }
 
@@ -372,7 +397,7 @@ export class PreviewManager {
     if (record.runtime) {
       throw new PreviewOperationError("上一次连接尚未停止，请先关闭预览");
     }
-    this.assertActiveCapacity();
+    this.assertActiveCapacity(record.summary.tunnelProvider);
     this.activeReconnectReservations.add(previewId);
     const operation = this.reconnectOnce(record).finally(() => {
       this.reconnectOperations.delete(previewId);
@@ -385,13 +410,6 @@ export class PreviewManager {
   private async reconnectOnce(record: PreviewRecord): Promise<void> {
     const tunnelProvider = record.summary.tunnelProvider;
     const located = await this.locateProvider(tunnelProvider);
-    if (!located.capability.available || !located.command) {
-      throw new PreviewOperationError(
-        located.capability.error ??
-          (tunnelProvider === "cloudflare" ? "未找到 Cloudflare Tunnel" : "未找到 Cpolar"),
-        ControlErrorCode.PROCESS_START_FAILED,
-      );
-    }
 
     let localHost: "127.0.0.1" | "::1" | undefined;
     if (record.summary.source.kind === "local") {
@@ -414,7 +432,7 @@ export class PreviewManager {
     }
     if (record.summary.state === "starting" || record.summary.state === "ready") return;
     this.transition(record, "starting");
-    this.startInBackground(record, { localHost, command: located.command, env: located.env });
+    this.startInBackground(record, { localHost, provider: located });
   }
 
   close(previewId: string): Promise<void> {
@@ -472,14 +490,7 @@ export class PreviewManager {
     }
   }
 
-  private startInBackground(
-    record: PreviewRecord,
-    located: {
-      localHost?: "127.0.0.1" | "::1";
-      command: string;
-      env: NodeJS.ProcessEnv;
-    },
-  ): void {
+  private startInBackground(record: PreviewRecord, located: StartOptions): void {
     record.generation += 1;
     const runtime: PreviewRuntime = {
       generation: record.generation,
@@ -488,17 +499,10 @@ export class PreviewManager {
       expectedTunnelStop: false,
     };
     record.runtime = runtime;
-    void this.runStart(record, runtime, located.command, located.env);
+    void this.runStart(record, runtime, located.provider);
   }
 
-  private scheduleStart(
-    record: PreviewRecord,
-    located: {
-      localHost?: "127.0.0.1" | "::1";
-      command: string;
-      env: NodeJS.ProcessEnv;
-    },
-  ): void {
+  private scheduleStart(record: PreviewRecord, located: StartOptions): void {
     setImmediate(() => {
       if (
         this.shuttingDown ||
@@ -514,19 +518,47 @@ export class PreviewManager {
   private async runStart(
     record: PreviewRecord,
     runtime: PreviewRuntime,
-    tunnelCommand: string,
-    env: NodeJS.ProcessEnv,
+    provider: LocatedTunnelProvider,
   ): Promise<void> {
     try {
       const gateway = await this.startGateway({
         source: record.summary.source,
         localHost: runtime.localHost,
+        relay: runtime.provider === "relay",
       });
       runtime.gateway = gateway;
-      if (!this.isCurrentRuntime(record, runtime)) {
+      if (!this.isStartingRuntime(record, runtime)) {
         await gateway.close();
         return;
       }
+
+      if ("relay" in provider) {
+        runtime.acquisition = new AbortController();
+        const entry = new URL(buildPreviewPublicUrl(gateway.originUrl, record.summary));
+        const lease = await provider.relay.acquire(
+          record.summary.previewId,
+          entry.pathname + entry.search + entry.hash,
+          {
+            gateway: gateway.originUrl,
+            onDisconnect: () => {
+              if (!this.isCurrentRuntime(record, runtime) || runtime.expectedTunnelStop) return;
+              record.runtime = undefined;
+              gateway.deactivate();
+              void gateway.close().catch(() => undefined);
+              this.transition(record, "disconnected");
+            },
+          },
+          runtime.acquisition.signal,
+        );
+        if (!this.isStartingRuntime(record, runtime)) {
+          lease.close();
+          return;
+        }
+        runtime.lease = lease;
+        this.transition(record, "ready", { publicUrl: lease.entryUrl });
+        return;
+      }
+      const { command: tunnelCommand, env } = provider;
 
       const runtimeDir = join(
         this.options.runtimeRoot,
@@ -597,7 +629,7 @@ export class PreviewManager {
         "Web preview is ready",
       );
     } catch (error) {
-      if (!this.isCurrentRuntime(record, runtime)) return;
+      if (!this.isCurrentRuntime(record, runtime) || runtime.expectedTunnelStop) return;
       let stopFailed = false;
       try {
         await this.stopRuntime(runtime);
@@ -717,6 +749,8 @@ export class PreviewManager {
 
   private async stopRuntime(runtime: PreviewRuntime): Promise<void> {
     runtime.expectedTunnelStop = true;
+    runtime.acquisition?.abort();
+    runtime.lease?.close();
     runtime.gateway?.deactivate();
     await runtime.tunnel?.stop();
     await runtime.gateway?.close();
@@ -743,7 +777,7 @@ export class PreviewManager {
     return this.isCurrentRuntime(record, runtime) && record.summary.state === "starting";
   }
 
-  private assertActiveCapacity(): void {
+  private assertActiveCapacity(provider: TunnelProvider): void {
     const activeCount = Array.from(this.records.values()).filter(
       (record) =>
         record.runtime !== undefined ||
@@ -756,14 +790,16 @@ export class PreviewManager {
       MAX_ACTIVE_PREVIEWS
     ) {
       throw new PreviewOperationError(
-        `最多同时开启 ${MAX_ACTIVE_PREVIEWS} 个网页预览，请先关闭一个`,
+        provider === "relay"
+          ? PREVIEW_POOL_FULL
+          : `最多同时开启 ${MAX_ACTIVE_PREVIEWS} 个网页预览，请先关闭一个`,
         ControlErrorCode.PROCESS_START_FAILED,
       );
     }
   }
 
-  private assertCreateCapacity(): void {
-    this.assertActiveCapacity();
+  private assertCreateCapacity(provider: TunnelProvider): void {
+    this.assertActiveCapacity(provider);
     if (this.records.size + this.activeCreateReservations.size >= MAX_PERSISTED_PREVIEWS) {
       throw new PreviewOperationError(
         `最多保留 ${MAX_PERSISTED_PREVIEWS} 个网页预览，请先关闭一个`,

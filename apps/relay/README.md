@@ -42,6 +42,8 @@ Keep `$DATA_DIR/identity.sqlite` and its SQLite WAL on the same persistent volum
 | `/api/*`                        | HTTP API, remote files, and uploads                     |
 | `/proxy`                        | WS — proxy daemon connection                            |
 | `/proxy-stream`                 | WS — device preview with a fresh device ticket          |
+| `/proxy-preview`                | WS — private Web preview data channel                   |
+| `/api/preview/open`             | POST — issue a single-use Web preview ticket            |
 | `/client`                       | WS — Web/PWA client connection                          |
 | `/voice/realtime`, `/voice/asr` | WS — duplex Voice Pilot session and compatibility alias |
 
@@ -50,6 +52,8 @@ Keep `$DATA_DIR/identity.sqlite` and its SQLite WAL on the same persistent volum
 | Variable                    | Default                      | Notes                                                                                     |
 | --------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------- |
 | `PORT`                      | `3100`                       | HTTP + WSS listen port                                                                    |
+| `PREVIEW_PORT`              | `3101`                       | Internal Web preview HTTP and WebSocket listener when origins are configured              |
+| `PREVIEW_ORIGINS`           | unset                        | Comma-separated public preview origins. Leave empty to disable native previews.           |
 | `DATA_DIR`                  | `~/.dev-anywhere/relay-data` | Persistent state. Set to empty string to disable.                                         |
 | `HEARTBEAT_INTERVAL`        | `30000` (ms)                 | WS ping cadence                                                                           |
 | `RELAY_REQUIRE_DEVICE_AUTH` | unset                        | Set to `1` to require device authentication and an existing writable data directory       |
@@ -67,6 +71,16 @@ Keep `$DATA_DIR/identity.sqlite` and its SQLite WAL on the same persistent volum
 Any of the three authentication settings above enables protection. With protection enabled and no enrollment password, existing devices can sign in but new browser keys cannot enroll. Only a registered browser session can approve a pairing. Static tokens in query strings and Bearer headers cannot authenticate clients or Proxies.
 
 Forward the original `Host` (including a nonstandard port) and `Origin`, and overwrite `X-Forwarded-Proto` with the public scheme at the trusted reverse proxy. Browser WebSockets and authenticated mutations require the same origin. Proxy control, device preview and version probes each consume a separate short-lived ticket.
+
+## Private Web previews
+
+The VPS installer checks whether `p1.preview.<domain>` resolves to the VPS IPv4 address. Point a wildcard A record for `*.preview.<domain>` at the VPS to enable eight independent HTTPS origins on port 443. The installer uses HTTP-01 for the main domain and the eight slot names on one certificate. No DNS API credentials are needed.
+
+Without that record, or with a public IPv4 address, the installer uses HTTPS port 8443 on the same host. Allow the selected public port through your firewall. To change it, set `DEV_ANYWHERE_PREVIEW_HTTPS_PORT` when installing. For a pool, set `PREVIEW_ORIGINS=https://relay.example.com:8443,https://relay.example.com:9443` in `/opt/dev-anywhere/.env` and rerun the installer. Manually edited origins survive upgrades. Remove the setting to resume automatic detection.
+
+Keep the internal preview listener private. The installer publishes it on loopback only, with `DEV_ANYWHERE_PREVIEW_PORT` overriding the host port. Forward each preview origin's entire path space, including WebSocket upgrades, to this listener. Preserve the public host and port, overwrite the forwarded scheme, and turn off request and response buffering. Keep the main Web UI, API and `/proxy-preview` on the main listener.
+
+For local development, run `PREVIEW_PORT=3101 PREVIEW_ORIGINS=http://127.0.0.1:3101 dev-anywhere-relay`. Plain HTTP origins are restricted to loopback. A credential-free GET to `/.well-known/da-preview/ping` on a preview origin reports reachability and mode. Open previews through the Web UI to exchange a 30-second ticket for a host-only, HttpOnly session. Closing a preview or disconnecting its Proxy invalidates the lease. A new lease requires a fresh exchange.
 
 ## Voice Pilot
 

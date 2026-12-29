@@ -13,6 +13,8 @@ cd "$ROOT"
 LOG_DIR="$HOME/.dev-anywhere/logs"
 LOG_RETENTION="50"
 RELAY_PORT="3100"
+PREVIEW_PORT="${PREVIEW_PORT:-3101}"
+PREVIEW_ORIGINS="${PREVIEW_ORIGINS:-http://127.0.0.1:$PREVIEW_PORT}"
 WEB_PORT="5173"
 # 默认空：未显式指定 --profile/--relay 时由 resolve-dev-profile.mjs 按 URL 在
 # ~/.dev-anywhere/config.json 里解析，避免和具体名字（"local"/"dev"/...）耦合。
@@ -32,6 +34,8 @@ Defaults:
 
 Environment:
   RELAY_URL                  Direct Proxy at an isolated Relay without a config entry
+  PREVIEW_PORT               Isolated Relay preview listener (default: 3101)
+  PREVIEW_ORIGINS            Comma-separated preview origins (default: loopback HTTP)
   DEV_ANYWHERE_HOOK_PORT     Override the Proxy hook port (useful for parallel E2E runs)
 EOF
 }
@@ -107,12 +111,16 @@ while [[ "$#" -gt 0 ]]; do
   esac
 done
 
-for port in "$RELAY_PORT" "$WEB_PORT"; do
-  if ! [[ "$port" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: ports must be numeric" >&2
+for port in "$RELAY_PORT" "$WEB_PORT" "$PREVIEW_PORT"; do
+  if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+    echo "ERROR: ports must be between 1 and 65535" >&2
     exit 2
   fi
 done
+if [[ "$PREVIEW_PORT" == "$WEB_PORT" || "$PREVIEW_PORT" == "$RELAY_PORT" ]]; then
+  echo "ERROR: PREVIEW_PORT must be separate from the Web and Relay ports" >&2
+  exit 2
+fi
 
 if [[ -z "$DEV_PROFILE" ]]; then
   resolved="$(node "$ROOT/scripts/lib/resolve-dev-profile.mjs" --relay-url "ws://localhost:$RELAY_PORT")" || exit $?
@@ -216,14 +224,20 @@ fi
 echo ""
 echo "=== Building shared protocol package ==="
 pnpm --filter @dev-anywhere/shared run build
+# The worker imports the Relay's wire codec. Build just this entry on a fresh checkout,
+# without cleaning the Relay's other bundles or copying production Web assets.
+pnpm --filter @dev-anywhere/relay exec tsup src/preview-transport.ts --no-config --format esm --target node20
 
 echo ""
 echo "=== Restarting relay ==="
 kill_port "$RELAY_PORT" "relay"
+kill_port "$PREVIEW_PORT" "relay preview"
 RELAY_LOG="$(prepare_run_log "$LOG_DIR/relay-dev.log")"
 # 本地开发 Relay 设计为无鉴权。显式丢弃父进程里可能残留的生产 Token，
 # 避免从部署命令或长期存活的终端会话中误继承后，网页突然要求 client token。
-start_detached "$ROOT/apps/relay" "$RELAY_LOG" env -u RELAY_PROXY_TOKEN -u RELAY_CLIENT_TOKEN -u ALLOWED_ORIGINS PORT="$RELAY_PORT" "$ROOT/node_modules/.bin/tsx" src/index.ts
+start_detached "$ROOT/apps/relay" "$RELAY_LOG" env -u RELAY_PROXY_TOKEN -u RELAY_CLIENT_TOKEN -u ALLOWED_ORIGINS \
+  PORT="$RELAY_PORT" PREVIEW_PORT="$PREVIEW_PORT" PREVIEW_ORIGINS="$PREVIEW_ORIGINS" \
+  "$ROOT/node_modules/.bin/tsx" src/index.ts
 for _ in $(seq 1 50); do
   if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$RELAY_PORT/api/status" >/dev/null 2>&1; then
     echo "Relay ready on :$RELAY_PORT (log: $RELAY_LOG)"
@@ -261,6 +275,7 @@ echo ""
 echo "=== All services restarted ==="
 echo "  Log run: $LOG_RUN_ID"
 echo "  Relay: http://localhost:$RELAY_PORT"
+echo "  Preview: $PREVIEW_ORIGINS"
 echo "  Web:   $WEB_SCHEME://localhost:$WEB_PORT"
 echo "  Proxy profile: $DEV_PROFILE"
 echo "  Proxy relay: $PROXY_RELAY_DESCRIPTION"

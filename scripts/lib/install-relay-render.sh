@@ -43,6 +43,117 @@ dev_anywhere_public_host_kind() {
   fi
 }
 
+dev_anywhere_valid_port() {
+  [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
+}
+
+dev_anywhere_preview_names() {
+  local host="$1" slot names=""
+  for slot in {1..8}; do
+    names+="${names:+ }p$slot.preview.$host"
+  done
+  printf '%s\n' "$names"
+}
+
+dev_anywhere_preview_resolves_here() {
+  local host="$1" answers="" addresses="" ip
+  dev_anywhere_is_domain_name "p1.preview.$host" || return 1
+  if command -v dig >/dev/null 2>&1; then
+    answers="$(dig +short "p1.preview.$host" A +time=3 +tries=1 2>/dev/null || true)"
+  fi
+  if [ -z "$answers" ] && command -v getent >/dev/null 2>&1; then
+    answers="$(getent ahosts "p1.preview.$host" 2>/dev/null | awk '{ print $1 }' || true)"
+  fi
+  [ -n "$answers" ] || return 1
+  if command -v ip >/dev/null 2>&1; then
+    addresses="$(ip -o -4 addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true)"
+  fi
+  # Cloud instances behind NAT may only have a private address on the NIC.
+  for ip in $addresses; do
+    if dev_anywhere_is_ipv4_address "$ip" &&
+      ! [[ "$ip" =~ ^(10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]] &&
+      grep -Fxq "$ip" <<< "$answers"; then
+      return 0
+    fi
+  done
+  ip="$(curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+  dev_anywhere_is_ipv4_address "$ip" && grep -Fxq "$ip" <<< "$answers"
+}
+
+dev_anywhere_add_preview_port() {
+  local port="$1"
+  if ! dev_anywhere_valid_port "$port" || [ "$port" = 80 ] || [ "$port" = 443 ] ||
+    [ "$port" = "${DEV_ANYWHERE_RELAY_PORT:-3100}" ] || [ "$port" = "${DEV_ANYWHERE_PREVIEW_PORT:-3101}" ] ||
+    [[ " $PREVIEW_HTTPS_PORTS " == *" $port "* ]]; then
+    echo "error: invalid, duplicate or conflicting preview HTTPS port '$port'" >&2
+    return 1
+  fi
+  PREVIEW_HTTPS_PORTS+="${PREVIEW_HTTPS_PORTS:+ }$port"
+}
+
+# Detect before stopping the old deployment. Never source the operator's .env as root.
+dev_anywhere_configure_preview() {
+  local host="$1" env_file="$2" saved="" generated="" name origin names
+  local pool=()
+  PREVIEW_MODE=port
+  PREVIEW_ORIGINS=""
+  PREVIEW_HTTPS_PORTS=""
+  PREVIEW_AUTO=1
+  if [ -f "$env_file" ]; then
+    saved="$(sed -n 's/^[[:space:]]*PREVIEW_ORIGINS[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -n 1)"
+    saved="$(printf '%s\n' "$saved" | sed 's/[[:space:]]#.*$//' | tr -d "\"'[:space:]")"
+    generated="$(sed -n 's/^# DEV_ANYWHERE_GENERATED_PREVIEW_ORIGINS=//p' "$env_file" | tail -n 1)"
+  fi
+  if [ -n "$saved" ] && [ "$saved" != "$generated" ]; then
+    PREVIEW_AUTO=0
+    PREVIEW_ORIGINS="$saved"
+    names="$(dev_anywhere_preview_names "$host")"
+    IFS=, read -r -a pool <<< "$saved"
+    for origin in "${pool[@]}"; do
+      origin="${origin%/}"
+      if [[ "$origin" == "https://$host:"* ]]; then
+        dev_anywhere_add_preview_port "${origin#"https://$host:"}" || return 1
+      elif [ "$origin" = "https://$host" ] || [ -z "$origin" ]; then
+        echo "error: PREVIEW_ORIGINS must contain separate, non-empty origins" >&2
+        return 1
+      elif dev_anywhere_is_domain_name "$host" && [[ "$origin" == https://* && " $names " == *" ${origin#https://} "* ]]; then
+        PREVIEW_MODE=subdomain
+      else
+        echo "==> custom preview origin $origin requires an operator-managed HTTPS route" >&2
+      fi
+    done
+  elif dev_anywhere_is_domain_name "$host" && dev_anywhere_preview_resolves_here "$host"; then
+    PREVIEW_MODE=subdomain
+    for name in $(dev_anywhere_preview_names "$host"); do
+      PREVIEW_ORIGINS+="${PREVIEW_ORIGINS:+,}https://$name"
+    done
+  else
+    dev_anywhere_add_preview_port "${DEV_ANYWHERE_PREVIEW_HTTPS_PORT:-8443}" || return 1
+    PREVIEW_ORIGINS="https://$host:$PREVIEW_HTTPS_PORTS"
+  fi
+}
+
+render_dev_anywhere_preview_env() {
+  printf 'PREVIEW_PORT=3101\nPREVIEW_ORIGINS=%s\n' "$PREVIEW_ORIGINS"
+  if [ "$PREVIEW_AUTO" = 1 ]; then
+    printf '# DEV_ANYWHERE_GENERATED_PREVIEW_ORIGINS=%s\n' "$PREVIEW_ORIGINS"
+  fi
+}
+
+dev_anywhere_certificate_covers() {
+  local cert_path="$1" host="$2" mode="$3" names="$2" san name
+  # Some OpenSSL versions report a -checkhost mismatch on stdout but exit successfully.
+  san="$(openssl x509 -in "$cert_path" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed 's/^[[:space:]]*//')" || return 1
+  if dev_anywhere_is_ipv4_address "$host"; then
+    grep -Fxiq "IP Address:$host" <<< "$san"
+    return
+  fi
+  if [ "$mode" = subdomain ]; then names+=" $(dev_anywhere_preview_names "$host")"; fi
+  for name in $names; do
+    grep -Fxiq "DNS:$name" <<< "$san" || return 1
+  done
+}
+
 cleanup_dev_anywhere_relay_images() {
   local repository="$1"
   local container_ids container_id keep_ids candidates name tag image_id
@@ -101,6 +212,8 @@ request_dev_anywhere_certificate() {
   local certbot_config_dir="${6:-}"
   local certbot_work_dir="${7:-}"
   local certbot_logs_dir="${8:-}"
+  local preview_mode="${9:-port}" name
+  local domains=(-d "$public_host")
 
   if [ "$target_kind" = "ip" ]; then
     "$certbot_bin" certonly \
@@ -119,10 +232,15 @@ request_dev_anywhere_certificate() {
     return
   fi
 
+  if [ "$preview_mode" = subdomain ]; then
+    for name in $(dev_anywhere_preview_names "$public_host"); do
+      domains+=(-d "$name")
+    done
+  fi
   "$certbot_bin" certonly \
     --webroot \
     --webroot-path "$certbot_webroot" \
-    -d "$public_host" \
+    "${domains[@]}" \
     --non-interactive \
     --agree-tos \
     --email "admin@$public_host" \
@@ -196,6 +314,7 @@ render_dev_anywhere_certbot_renew_cron() {
 render_dev_anywhere_compose() {
   local relay_image="$1"
   local relay_port="$2"
+  local preview_port="${3:-3101}"
 
   cat <<EOF
 services:
@@ -206,6 +325,7 @@ services:
     env_file: .env
     ports:
       - "127.0.0.1:$relay_port:3100"
+      - "127.0.0.1:$preview_port:3101"
     volumes:
       - relay-data:/data
     healthcheck:
@@ -220,7 +340,10 @@ EOF
 }
 
 render_dev_anywhere_nginx_challenge_conf() {
-  local public_host="$1"
+  local public_host="$1" preview_mode="${2:-port}"
+  if [ "$preview_mode" = subdomain ]; then
+    public_host+=" $(dev_anywhere_preview_names "$1")"
+  fi
 
   cat <<EOF
 server {
@@ -243,16 +366,23 @@ render_dev_anywhere_nginx_conf() {
   local cert_name="$2"
   local relay_port="$3"
   local cert_live_root="${4:-/etc/letsencrypt/live}"
+  local preview_mode="${5:-port}" preview_port="${6:-3101}" preview_ports="${7-8443}"
+  local challenge_names="$public_host" preview_names="" port
   local https_listen="listen 443 ssl http2;"
 
   if dev_anywhere_is_ipv4_address "$public_host"; then
     https_listen="listen 443 ssl http2 default_server;"
   fi
+  if [ "$preview_mode" = subdomain ]; then
+    preview_names="$(dev_anywhere_preview_names "$public_host")"
+    challenge_names+=" $preview_names"
+    if [ "$#" -lt 7 ]; then preview_ports=""; fi
+  fi
 
   cat <<EOF
 server {
     listen 80;
-    server_name $public_host;
+    server_name $challenge_names;
 
     location /.well-known/acme-challenge/ {
         root /var/www/certbot;
@@ -274,7 +404,7 @@ server {
 
     client_max_body_size 20m;
 
-    location ~ ^/(proxy|proxy-stream|proxy-desktop|proxy-files|client|voice/realtime|voice/asr)$ {
+    location ~ ^/(proxy|proxy-stream|proxy-preview|proxy-desktop|proxy-files|client|voice/realtime|voice/asr)$ {
         proxy_pass http://127.0.0.1:$relay_port;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
@@ -348,6 +478,45 @@ server {
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+  if [ -n "$preview_names" ]; then
+    render_dev_anywhere_preview_server "$preview_names" 443 "$cert_live_root/$cert_name" "$preview_port"
+  fi
+  for port in $preview_ports; do
+    render_dev_anywhere_preview_server "$public_host" "$port" "$cert_live_root/$cert_name" "$preview_port"
+  done
+}
+
+render_dev_anywhere_preview_server() {
+  local names="$1" port="$2" cert="$3" preview_port="$4" authority='$host'
+  if [ "$port" != 443 ]; then authority='$host:$server_port'; fi
+  cat <<EOF
+
+server {
+    listen $port ssl http2;
+    server_name $names;
+
+    ssl_certificate $cert/fullchain.pem;
+    ssl_certificate_key $cert/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    client_max_body_size 0;
+
+    location / {
+        proxy_pass http://127.0.0.1:$preview_port;
+        proxy_http_version 1.1;
+        proxy_set_header Host $authority;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Port \$server_port;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
     }
 }
 EOF
