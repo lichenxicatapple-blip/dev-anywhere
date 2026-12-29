@@ -413,6 +413,141 @@ describe("chat-store per-session", () => {
     ]);
   });
 
+  it("dedupes a replayed streaming paragraph and late completion snapshot when JSONL history already persisted it with clock skew", () => {
+    const paragraph =
+      "已确认候选配方要从 revision 58 升到 59。我会用合成数据在内存里复现这两处问题。";
+    useChatStore.getState().upsertAssistantSnapshot("s1", {
+      turnId: "msg-59",
+      revision: 4,
+      text: paragraph,
+      status: "streaming",
+    });
+
+    useChatStore.getState().loadHistoryPage("s1", {
+      mode: "replace",
+      preserveLiveSince: Date.now() - 100,
+      messages: [
+        {
+          role: "activity",
+          toolId: "call-exec-1",
+          toolName: "exec",
+          text: "使用工具: exec",
+          status: "done",
+          cursor: "b:1",
+        },
+        {
+          role: "assistant",
+          text: paragraph,
+          timestamp: Date.now() - 15_000,
+          cursor: "b:2",
+        },
+      ],
+    });
+
+    useChatStore.getState().upsertAssistantSnapshot("s1", {
+      turnId: "msg-59",
+      revision: 5,
+      text: paragraph,
+      status: "completed",
+    });
+    useChatStore.getState().upsertActivityMessage("s1", {
+      id: "cmd-live-1",
+      source: "claude-native",
+      kind: "tool",
+      toolName: "Bash",
+      status: "running",
+      text: "运行命令: /bin/zsh -lc python",
+      durable: false,
+    });
+
+    expect(useChatStore.getState().bySessionId.s1.messages.map((message) => message.text)).toEqual([
+      "使用工具: exec",
+      paragraph,
+      "运行命令: /bin/zsh -lc python",
+    ]);
+  });
+
+  it("preserves an identical assistant reply emitted after a subsequent tool call in the same turn", () => {
+    const now = Date.now();
+    useChatStore.setState({
+      bySessionId: {
+        s1: {
+          ...EMPTY_SLICE,
+          historyInitialized: true,
+          messages: [
+            {
+              id: "history-s1-b:1",
+              historyId: "history-s1-b:1",
+              role: "user",
+              text: "检查状态",
+              isPartial: false,
+              timestamp: now - 20_000,
+              toolCalls: [],
+            },
+            {
+              id: "history-s1-b:2",
+              historyId: "history-s1-b:2",
+              role: "assistant",
+              text: "OK",
+              isPartial: false,
+              timestamp: now - 15_000,
+              toolCalls: [],
+            },
+            {
+              id: "s1-activity-tool-after",
+              role: "activity",
+              text: "运行命令: ls",
+              isPartial: false,
+              timestamp: now - 100,
+              toolCalls: [],
+              activity: {
+                id: "tool-after",
+                source: "claude-native",
+                kind: "tool",
+                status: "done",
+                text: "运行命令: ls",
+                durable: false,
+              },
+            },
+            {
+              id: "s1-assistant-msg-2",
+              role: "assistant",
+              text: "OK",
+              isPartial: false,
+              timestamp: now - 50,
+              toolCalls: [],
+              revision: 2,
+            },
+          ],
+        },
+      },
+    });
+
+    useChatStore.getState().loadHistoryPage("s1", {
+      mode: "refresh",
+      preserveLiveSince: now - 200,
+      messages: [
+        { role: "user", text: "检查状态", timestamp: now - 20_000, cursor: "b:1" },
+        { role: "assistant", text: "OK", timestamp: now - 15_000, cursor: "b:2" },
+        {
+          role: "activity",
+          toolId: "tool-after",
+          toolName: "Bash",
+          text: "运行命令: ls",
+          status: "done",
+          cursor: "b:3",
+        },
+      ],
+    });
+
+    expect(useChatStore.getState().bySessionId.s1.messages.map((message) => message.text)).toEqual([
+      "检查状态",
+      "OK",
+      "运行命令: ls",
+      "OK",
+    ]);
+  });
+
   it("restores historical tool calls as durable activity messages", () => {
     useChatStore.getState().loadHistoryPage("s1", {
       mode: "replace",

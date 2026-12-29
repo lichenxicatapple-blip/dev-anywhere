@@ -276,6 +276,10 @@ function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMe
   return [...incoming.filter((message) => !existingIds.has(message.id)), ...current];
 }
 
+function isHistoryRecord(sessionId: string, message: ChatMessage): boolean {
+  return (message.historyId ?? message.id).startsWith(`history-${sessionId}-`);
+}
+
 function isExactHistoryDuplicate(message: ChatMessage, history: ChatMessage[]): boolean {
   if (message.activity)
     return (
@@ -287,6 +291,88 @@ function isExactHistoryDuplicate(message: ChatMessage, history: ChatMessage[]): 
       candidate.text.trim() === message.text.trim() &&
       Math.abs(candidate.timestamp - message.timestamp) <= 2_000,
   );
+}
+
+function isTrailingTurnHistoryDuplicate(
+  sessionId: string,
+  message: ChatMessage,
+  messageIndex: number,
+  allMessages: ChatMessage[],
+  history: ChatMessage[],
+): boolean {
+  if (message.activity || (message.role !== "user" && message.role !== "assistant")) return false;
+  const trimmed = message.text.trim();
+  if (!trimmed || history.length === 0) return false;
+
+  const historyActivityIds = new Set(
+    history.flatMap((item) => (item.activity ? [item.activity.id] : [])),
+  );
+  for (let i = 0; i < messageIndex; i += 1) {
+    const prior = allMessages[i];
+    if (!prior || isHistoryRecord(sessionId, prior)) continue;
+    if (
+      prior.activity &&
+      !prior.activity.receiptOnly &&
+      !historyActivityIds.has(prior.activity.id)
+    ) {
+      return false;
+    }
+  }
+
+  const tail = history.at(-1);
+  if (tail?.role === message.role && tail.text.trim() === trimmed) return true;
+  if (message.role !== "assistant" || message.isPartial) return false;
+
+  let lastUserIndex = -1;
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    if (history[i]?.role === "user") {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  let matchedIndex = -1;
+  for (let i = history.length - 1; i > lastUserIndex; i -= 1) {
+    const candidate = history[i];
+    if (candidate?.role === "assistant") {
+      if (candidate.text.trim() === trimmed) matchedIndex = i;
+      break;
+    }
+  }
+  if (matchedIndex < 0) return false;
+
+  const afterActivityIds = new Set(
+    history
+      .slice(matchedIndex + 1)
+      .flatMap((item) => (item.activity ? [item.activity.id] : [])),
+  );
+  if (afterActivityIds.size > 0) {
+    for (let i = 0; i < messageIndex; i += 1) {
+      const activityId = allMessages[i]?.activity?.id;
+      if (activityId && afterActivityIds.has(activityId)) return false;
+    }
+  }
+  return true;
+}
+
+function hasPersistedCurrentTurnAssistant(
+  sessionId: string,
+  messages: ChatMessage[],
+  text: string,
+): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const item = messages[i];
+    if (!item || item.role === "user") return false;
+    if (item.activity) {
+      if (!item.activity.receiptOnly && !isHistoryRecord(sessionId, item)) return false;
+      continue;
+    }
+    if (item.role === "assistant") {
+      return isHistoryRecord(sessionId, item) && item.text.trim() === trimmed;
+    }
+  }
+  return false;
 }
 
 let liveMessageCounter = 0;
@@ -352,9 +438,17 @@ export const useChatStore = create<ChatStoreState>()(
               };
               return { ...slice, messages: next };
             }
+            const role = snapshot.role ?? "assistant";
+            if (
+              role === "assistant" &&
+              snapshot.status === "completed" &&
+              hasPersistedCurrentTurnAssistant(sessionId, slice.messages, snapshot.text)
+            ) {
+              return slice;
+            }
             const newMsg: ChatMessage = {
               id: messageId,
-              role: snapshot.role ?? "assistant",
+              role,
               text: snapshot.text,
               isPartial: snapshot.status === "streaming",
               timestamp: Date.now(),
@@ -714,9 +808,18 @@ export const useChatStore = create<ChatStoreState>()(
               toHistoryChatMessage(sessionId, m),
             );
             const liveMessages = slice.messages.filter(
-              (m) =>
-                !(m.historyId ?? m.id).startsWith(`history-${sessionId}-`) &&
-                (m.deliveryStatus === "queued" || (m.role === "assistant" && m.isPartial)),
+              (m, index) =>
+                !isHistoryRecord(sessionId, m) &&
+                (m.deliveryStatus === "queued" ||
+                  (m.role === "assistant" &&
+                    m.isPartial &&
+                    !isTrailingTurnHistoryDuplicate(
+                      sessionId,
+                      m,
+                      index,
+                      slice.messages,
+                      historyMessagesNext,
+                    ))),
             );
             return {
               ...slice,
@@ -754,12 +857,26 @@ export const useChatStore = create<ChatStoreState>()(
               ];
               const preserveLiveSince = page.preserveLiveSince ?? Number.POSITIVE_INFINITY;
               const liveMessages = slice.messages.filter(
-                (message) =>
-                  !(message.historyId ?? message.id).startsWith(historyPrefix) &&
+                (message, index) =>
+                  !isHistoryRecord(sessionId, message) &&
                   (message.deliveryStatus === "queued" ||
-                    (message.role === "assistant" && message.isPartial) ||
-                    (message.timestamp >= preserveLiveSince &&
-                      !isExactHistoryDuplicate(message, refreshedHistory))),
+                    (message.role === "assistant" && message.isPartial
+                      ? !isTrailingTurnHistoryDuplicate(
+                          sessionId,
+                          message,
+                          index,
+                          slice.messages,
+                          refreshedHistory,
+                        )
+                      : message.timestamp >= preserveLiveSince &&
+                        !isExactHistoryDuplicate(message, refreshedHistory) &&
+                        !isTrailingTurnHistoryDuplicate(
+                          sessionId,
+                          message,
+                          index,
+                          slice.messages,
+                          refreshedHistory,
+                        ))),
               );
               nextMessages = [...refreshedHistory, ...liveMessages];
             } else {
@@ -767,12 +884,26 @@ export const useChatStore = create<ChatStoreState>()(
               nextMessages = [
                 ...historyMessages,
                 ...slice.messages.filter(
-                  (m) =>
-                    !(m.historyId ?? m.id).startsWith(historyPrefix) &&
+                  (m, index) =>
+                    !isHistoryRecord(sessionId, m) &&
                     (m.deliveryStatus === "queued" ||
-                      (m.role === "assistant" && m.isPartial) ||
-                      (m.timestamp >= preserveLiveSince &&
-                        !isExactHistoryDuplicate(m, historyMessages))),
+                      (m.role === "assistant" && m.isPartial
+                        ? !isTrailingTurnHistoryDuplicate(
+                            sessionId,
+                            m,
+                            index,
+                            slice.messages,
+                            historyMessages,
+                          )
+                        : m.timestamp >= preserveLiveSince &&
+                          !isExactHistoryDuplicate(m, historyMessages) &&
+                          !isTrailingTurnHistoryDuplicate(
+                            sessionId,
+                            m,
+                            index,
+                            slice.messages,
+                            historyMessages,
+                          ))),
                 ),
               ];
             }

@@ -834,4 +834,46 @@ describe("WorkerRegistry Codex app-server events", () => {
       });
     },
   );
+
+  it("completes Codex agentMessage snapshots on item/completed so replayAssistantSnapshot skips finished paragraphs", async () => {
+    const { registry, relay } = await createConnectedRegistry();
+    acceptedSocket?.write(
+      serializeWorkerMsg({
+        type: "worker_event",
+        seq: 1,
+        event: {
+          type: "codex_app_server",
+          method: "item/agentMessage/delta",
+          params: { itemId: "msg-59", delta: "已确认候选配方要从 revision 58 升到 59。" },
+        },
+      }) +
+        serializeWorkerMsg({
+          type: "worker_event",
+          seq: 2,
+          event: {
+            type: "codex_app_server",
+            method: "item/completed",
+            params: {
+              item: {
+                type: "agentMessage",
+                id: "msg-59",
+                text: "已确认候选配方要从 revision 58 升到 59。",
+              },
+            },
+          },
+        }),
+    );
+    await vi.waitFor(() => expect(relay.envelopes).toHaveLength(2));
+    expect(relay.envelopes[0]).toMatchObject({
+      type: "assistant_message",
+      payload: { turnId: "msg-59", revision: 1, status: "streaming" },
+    });
+    expect(relay.envelopes[1]).toMatchObject({
+      type: "assistant_message",
+      payload: { turnId: "msg-59", revision: 2, status: "completed" },
+    });
+
+    registry.replayAssistantSnapshot("s1");
+    expect(relay.envelopes).toHaveLength(2);
+  });
 });

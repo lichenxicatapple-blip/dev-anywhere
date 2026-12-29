@@ -19,6 +19,21 @@ describe("mapCodexAppServerEvent", () => {
     ]);
   });
 
+  it("maps completed agent messages to assistant completion markers", () => {
+    const mapped = mapCodexAppServerEvent("s1", 12, {
+      type: "codex_app_server",
+      method: "item/completed",
+      params: { item: { type: "agentMessage", id: "msg-1", text: "OK" } },
+    });
+
+    expect(mapped).toEqual([
+      {
+        kind: "assistant_completed",
+        turnId: "msg-1",
+      },
+    ]);
+  });
+
   it("maps completed turns to turn_result controls", () => {
     const mapped = mapCodexAppServerEvent("s1", 12, {
       type: "codex_app_server",

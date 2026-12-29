@@ -1378,6 +1378,8 @@ export class WorkerRegistry {
       } else if (mapped.kind === "assistant_text") {
         this.appendAssistantSnapshot(sessionId, seq, mapped.text, mapped.turnId);
         forwardedActivity = true;
+      } else if (mapped.kind === "assistant_completed") {
+        this.completeAssistantSnapshot(sessionId, seq, mapped.turnId);
       } else if (mapped.kind === "envelope") {
         if (mapped.envelope.type === "assistant_tool_use") {
           this.completeAssistantSnapshot(sessionId, seq);
@@ -1503,9 +1505,16 @@ export class WorkerRegistry {
     this.sendAssistantSnapshot(sessionId, seq, next);
   }
 
-  private completeAssistantSnapshot(sessionId: string, seq: number): void {
+  private completeAssistantSnapshot(sessionId: string, seq: number, turnId?: string): void {
     const previous = this.assistantSnapshots.get(sessionId);
     if (!previous || previous.status === "completed") return;
+    if (
+      turnId &&
+      previous.turnId !== turnId &&
+      !previous.turnId.startsWith(`${sessionId}-assistant-`)
+    ) {
+      return;
+    }
     const completed: AssistantSnapshotState = {
       ...previous,
       revision: previous.revision + 1,

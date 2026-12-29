@@ -14,6 +14,7 @@ interface CodexFileChange {
 
 type MappedCodexAppServerEvent =
   | { kind: "assistant_text"; text: string; turnId?: string }
+  | { kind: "assistant_completed"; turnId?: string }
   | { kind: "envelope"; envelope: MessageEnvelope }
   | { kind: "compacted"; turnId?: string }
   | { kind: "control"; raw: string; notifyTurnResult: boolean };
@@ -83,6 +84,15 @@ export function mapCodexAppServerEvent(
   }
 
   const item = isRecord(params.item) ? params.item : null;
+
+  if (method === "item/completed" && item?.type === "agentMessage") {
+    return [
+      {
+        kind: "assistant_completed",
+        ...(typeof item.id === "string" && item.id ? { turnId: item.id } : {}),
+      },
+    ];
+  }
 
   if (
     method === "thread/compacted" ||
