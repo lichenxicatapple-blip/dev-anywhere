@@ -1,3 +1,4 @@
+import { RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
 import { chromium, type Page } from "@playwright/test";
 import { installFakeRelay } from "../helpers";
 
@@ -119,7 +120,16 @@ async function waitForAuditState(
 
 async function connectToMobilePage(): Promise<Page> {
   phaseLog(`connecting to ${CDP_ENDPOINT}`);
-  const browser = await chromium.connectOverCDP(CDP_ENDPOINT);
+  let browser;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      browser = await chromium.connectOverCDP(CDP_ENDPOINT);
+      break;
+    } catch (error) {
+      if (attempt >= 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+    }
+  }
   const pages = browser.contexts().flatMap((context) => context.pages());
   const page =
     pages.find((candidate) => candidate.url().startsWith(VITE_BASE_URL)) ?? pages.at(0) ?? null;
@@ -137,10 +147,47 @@ async function setup(): Promise<Record<string, unknown>> {
   phaseLog("installing fake relay");
   // This phase runs through tsx in a short-lived child process. esbuild annotates
   // serialized function declarations with __name; define the helper before the
-  // fake-relay init script executes in a fresh browser document.
+  // fake-relay init script executes in a fresh browser document. Also answer
+  // device-auth preflight in-page so foreground wakeups work while CDP is detached.
   await page.addInitScript({
-    content:
-      'globalThis.__name ??= (target, value) => Object.defineProperty(target, "name", { configurable: true, value });',
+    content: `
+      globalThis.__name ??= (target, value) =>
+        Object.defineProperty(target, "name", { configurable: true, value });
+      (() => {
+        const nativeFetch = window.fetch.bind(window);
+        const jsonResponse = (body) =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        window.fetch = async (input, init) => {
+          const rawUrl =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const pathname = new URL(rawUrl, window.location.href).pathname;
+          if (pathname === "/health") {
+            return jsonResponse({
+              status: "ok",
+              networkId: "fake-relay",
+              controlProtocolVersion: ${JSON.stringify(RELAY_CONTROL_PROTOCOL_VERSION)},
+              auth: {
+                deviceAuthEnabled: true,
+                deviceAuthRequired: false,
+                clientTokenRequired: false,
+              },
+            });
+          }
+          if (pathname === "/api/auth/client") {
+            return jsonResponse({
+              authenticated: true,
+              authMode: "device",
+              deviceId: "browser-current",
+              canApprovePairing: true,
+            });
+          }
+          return nativeFetch(input, init);
+        };
+      })();
+    `,
   });
   await installFakeRelay(page);
   phaseLog("loading a fresh document");
