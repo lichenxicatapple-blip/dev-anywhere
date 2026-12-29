@@ -2,6 +2,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 const relaySetupMocks = vi.hoisted(() => {
   const wsManager = {
+    close: vi.fn(),
     connect: vi.fn<(url: string) => void>(),
     failPermanently:
       vi.fn<(reason: "page_outdated" | "service_outdated" | "protocol_mismatch") => void>(),
@@ -18,20 +19,7 @@ const relaySetupMocks = vi.hoisted(() => {
 
   return {
     checkRelayClientPreflight:
-      vi.fn<
-        (
-          relayUrl: string,
-          token: string | null,
-          signal?: AbortSignal,
-        ) => Promise<
-          | "missing_client_token"
-          | "invalid_client_token"
-          | "page_outdated"
-          | "service_outdated"
-          | "protocol_mismatch"
-          | null
-        >
-      >(),
+      vi.fn<typeof import("@/lib/relay-client-auth").checkRelayClientPreflight>(),
     wsManager,
   };
 });
@@ -40,14 +28,17 @@ vi.mock("@/lib/relay-client-auth", () => ({
   checkRelayClientPreflight: relaySetupMocks.checkRelayClientPreflight,
 }));
 
-import { reconnectRelayClient } from "./use-relay-setup";
+import { reconnectRelayClient, logoutRelayClient } from "./use-relay-setup";
 import { RelayReconnectAttemptTimeoutError } from "@/services/relay-reconnect-loop";
-import {
-  clearRelayClientToken,
-  getRelayClientToken,
-  persistRelayClientToken,
-} from "@/lib/relay-client-token";
+import { clearRelayClientToken } from "@/lib/relay-client-token";
 import { useAppStore } from "@/stores/app-store";
+import { browserSession, installIdentityStorage, jsonResponse } from "@/test/device-auth";
+import {
+  getOrCreateBrowserIdentity,
+  readBrowserIdentity,
+  registerBrowserIdentity,
+} from "@/lib/browser-identity";
+import type { BrowserAuth } from "@/lib/device-auth";
 
 function deferred<T>(): {
   promise: Promise<T>;
@@ -78,25 +69,49 @@ describe("reconnectRelayClient", () => {
       proxies: [],
       proxyListLoaded: false,
       relayUrl: "https://relay.example.com",
-      relayClientAuthIssue: null,
+      relayAuth: null,
       relayConnectionIssue: null,
     });
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     clearRelayClientToken();
   });
 
+  it("logs out the server and removes local keys before retrying without credentials", async () => {
+    installIdentityStorage();
+    const identity = await getOrCreateBrowserIdentity();
+    await registerBrowserIdentity(identity, browserSession.deviceId, browserSession.networkId);
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    useAppStore.setState({ relayAuth: browserSession, connected: true });
+    relaySetupMocks.checkRelayClientPreflight.mockImplementationOnce(async (_url, token) => {
+      expect(token).toBeNull();
+      expect(await readBrowserIdentity()).toBeNull();
+      return { authMode: "login", issue: "missing_client_token" };
+    });
+    await logoutRelayClient();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://relay.example.com/api/auth/client/logout",
+      expect.objectContaining({ credentials: "include", method: "POST" }),
+    );
+    expect(useAppStore.getState()).toMatchObject({
+      connected: false,
+      relayAuth: { authMode: "login", issue: "missing_client_token" },
+    });
+    expect(relaySetupMocks.wsManager.connect).not.toHaveBeenCalled();
+  });
+
   it("ignores an old invalid-token result after a newer token has connected", async () => {
-    const oldAuth = deferred<"invalid_client_token" | null>();
-    const newAuth = deferred<"invalid_client_token" | null>();
+    const oldAuth = deferred<BrowserAuth>();
+    const newAuth = deferred<BrowserAuth>();
     relaySetupMocks.checkRelayClientPreflight
       .mockReturnValueOnce(oldAuth.promise)
       .mockReturnValueOnce(newAuth.promise);
 
-    persistRelayClientToken("old-token");
-    const oldReconnect = reconnectRelayClient();
+    const oldReconnect = reconnectRelayClient(undefined, "old-token");
     expect(relaySetupMocks.checkRelayClientPreflight).toHaveBeenNthCalledWith(
       1,
       "https://relay.example.com",
@@ -104,24 +119,22 @@ describe("reconnectRelayClient", () => {
       expect.any(AbortSignal),
     );
 
-    persistRelayClientToken("new-token");
-    const newReconnect = reconnectRelayClient();
+    const newReconnect = reconnectRelayClient(undefined, "new-token");
     const oldSignal = relaySetupMocks.checkRelayClientPreflight.mock.calls[0]?.[2];
     expect(oldSignal?.aborted).toBe(true);
-    newAuth.resolve(null);
+    newAuth.resolve(browserSession);
     await newReconnect;
 
-    oldAuth.resolve("invalid_client_token");
+    oldAuth.resolve({ authMode: "login", issue: "invalid_client_token" });
     await oldReconnect;
 
-    expect(getRelayClientToken()).toBe("new-token");
     expect(useAppStore.getState()).toMatchObject({
-      relayClientAuthIssue: null,
+      relayAuth: browserSession,
       relayConnectionIssue: null,
     });
     expect(relaySetupMocks.wsManager.connect).toHaveBeenCalledTimes(1);
     expect(relaySetupMocks.wsManager.connect).toHaveBeenCalledWith(
-      "wss://relay.example.com/client?token=new-token",
+      "wss://relay.example.com/client",
     );
   });
 
@@ -162,7 +175,7 @@ describe("reconnectRelayClient", () => {
     expect(useAppStore.getState()).toMatchObject({
       connected: false,
       proxyOnline: false,
-      relayClientAuthIssue: null,
+      relayAuth: null,
       relayConnectionIssue: "service_outdated",
     });
   });

@@ -18,7 +18,9 @@ import { registerPreviewDispatcher } from "@/services/preview-dispatcher";
 import { previewController } from "@/services/preview-controller";
 import { loadFontCSS } from "@/lib/font-assets";
 import { checkRelayClientPreflight } from "@/lib/relay-client-auth";
-import type { RelayClientAuthIssue, RelayClientPreflightIssue } from "@/lib/relay-client-auth";
+import { forgetBrowserIdentity } from "@/lib/browser-identity";
+import { deviceRequest } from "@/lib/device-api";
+import type { BrowserAuth } from "@/lib/device-auth";
 import { isRelayProtocolIssue, type RelayProtocolIssue } from "@/lib/relay-protocol-admission";
 import {
   createRelayReconnectLoop,
@@ -27,8 +29,8 @@ import {
 } from "@/services/relay-reconnect-loop";
 import {
   clearRelayClientToken,
-  consumeRelayClientTokenFromFragment,
-  getRelayClientToken,
+  consumeInitialRelayClientToken,
+  takeRelayTokenFromHash,
   toClientWsUrl,
 } from "@/lib/relay-client-token";
 
@@ -60,10 +62,12 @@ function setRuntimeRefs(refs: RelayRuntime): void {
   relayClientRef = refs.relayClientRef;
 }
 
-function applyRelayClientAuthIssue(authIssue: RelayClientAuthIssue): void {
-  if (authIssue === "invalid_client_token") clearRelayClientToken();
+function requireLogin(auth: BrowserAuth): void {
   const store = useAppStore.getState();
-  store.setRelayClientAuthIssue(authIssue);
+  wsManagerRef?.close();
+  relayClientRef?.clearBoundProxy();
+  useAppStore.setState({ relayAuth: auth });
+  store.setProxySwitchTarget(null);
   store.setRelayConnectionIssue(null);
   store.setConnected(false);
   store.setProxyOnline(false);
@@ -75,7 +79,7 @@ function applyRelayClientAuthIssue(authIssue: RelayClientAuthIssue): void {
 
 function applyRelayProtocolIssue(issue: RelayProtocolIssue): void {
   const store = useAppStore.getState();
-  store.setRelayClientAuthIssue(null);
+  useAppStore.setState({ relayAuth: null });
   store.setRelayConnectionIssue(issue);
   store.setConnected(false);
   store.setProxyOnline(false);
@@ -98,7 +102,27 @@ function prepareRelayReconnect(): void {
   }
 }
 
-export async function reconnectRelayClient(signal?: AbortSignal): Promise<void> {
+function stopDeviceSession(revoked: boolean) {
+  relayReconnectGeneration += 1;
+  activeRelayReconnectLoop?.stop();
+  activeRelayReconnectController?.abort();
+  clearRelayClientToken();
+  requireLogin({ authMode: "login", issue: "missing_client_token", revoked });
+}
+
+export async function logoutRelayClient(): Promise<void> {
+  const { relayUrl } = useAppStore.getState();
+  await deviceRequest(relayUrl, "/api/auth/client/logout", { body: {} });
+  stopDeviceSession(false);
+  // A retained signing key would silently log the browser back in on reconnect.
+  await forgetBrowserIdentity();
+  await reconnectRelayClient();
+}
+
+export async function reconnectRelayClient(
+  signal?: AbortSignal,
+  loginToken: string | null = null,
+): Promise<void> {
   const ws = wsManagerRef;
   if (!ws) return;
   const generation = ++relayReconnectGeneration;
@@ -122,10 +146,9 @@ export async function reconnectRelayClient(signal?: AbortSignal): Promise<void> 
       }, 5_000);
   const isCurrent = (): boolean => generation === relayReconnectGeneration;
   const relayUrl = useAppStore.getState().relayUrl || window.location.origin;
-  const token = getRelayClientToken();
-  let preflightIssue: RelayClientPreflightIssue | null;
+  let result: BrowserAuth | RelayProtocolIssue;
   try {
-    preflightIssue = await checkRelayClientPreflight(relayUrl, token, attemptSignal);
+    result = await checkRelayClientPreflight(relayUrl, loginToken, attemptSignal);
   } catch (err) {
     if (
       !isCurrent() ||
@@ -157,18 +180,18 @@ export async function reconnectRelayClient(signal?: AbortSignal): Promise<void> 
     return;
   }
   useAppStore.getState().setRelayConnectionIssue(null);
-  if (isRelayProtocolIssue(preflightIssue)) {
-    ws.failPermanently(preflightIssue);
-    applyRelayProtocolIssue(preflightIssue);
+  if (isRelayProtocolIssue(result)) {
+    ws.failPermanently(result);
+    applyRelayProtocolIssue(result);
     activeRelayReconnectLoop?.stop();
     return;
   }
-  if (preflightIssue) {
-    applyRelayClientAuthIssue(preflightIssue);
+  if (result.authMode === "login" || (result.authMode === "unsupported" && result.required)) {
+    requireLogin(result);
     if (!signal) activeRelayReconnectLoop?.stop();
     return;
   }
-  useAppStore.getState().setRelayClientAuthIssue(null);
+  useAppStore.setState({ relayAuth: result });
   prepareRelayReconnect();
   ws.connect(toClientWsUrl(relayUrl));
   // A successful user-triggered reconnect supersedes any retry which the cold-start loop already
@@ -199,15 +222,24 @@ export function useRelaySetup(): void {
   const wsRef = useRef<WebSocketManager | null>(null);
   const relayRef = useRef<RelayClient | null>(null);
   const timersRef = useRef<Timers | null>(null);
+  const initialTokenRef = useRef<string | null>(null);
 
   useEffect(() => {
     // dev 经 vite.config.ts server.proxy 把 /client /fonts 反代到 localhost:3100, prod 同域部署走 nginx 分流
     const relayUrl = window.location.origin;
     useAppStore.getState().setRelayUrl(relayUrl);
     loadFontCSS(relayUrl);
-    consumeRelayClientTokenFromFragment();
+    initialTokenRef.current ??= consumeInitialRelayClientToken();
 
-    const ws = new WebSocketManager();
+    const ws = new WebSocketManager({
+      onReconnect() {
+        if (useAppStore.getState().relayAuth?.authMode !== "device") return false;
+        // Route timer retries and foreground wakeups through the same abortable
+        // preflight as startup, including when the HttpOnly cookie has expired.
+        if (!activeRelayReconnectController) activeRelayReconnectLoop?.start();
+        return true;
+      },
+    });
     wsRef.current = ws;
 
     const clientId = useAppStore.getState().clientId;
@@ -221,6 +253,15 @@ export function useRelaySetup(): void {
     const unsubStatus = ws.onStatusChange((connected, status) => {
       if (!connected) relay.resetFileRoutes();
       handleWsStatusChange(connected, timersRef.current!, relayRef.current!, status);
+      if (status?.sessionEnded) {
+        const auth = useAppStore.getState().relayAuth;
+        stopDeviceSession(status.sessionEnded === "auth_revoked");
+        if (auth?.authMode !== "device") return;
+        void forgetBrowserIdentity({ deviceId: auth.deviceId }).catch(() => {
+          // An inaccessible keystore cannot authenticate. The next preflight
+          // will also discard the key if Relay reports device_revoked.
+        });
+      }
     });
 
     const unsubRelay = relay.onMessage((msg) => {
@@ -243,11 +284,36 @@ export function useRelaySetup(): void {
     // 网页和设备预览共享同一条按 Relay binding 隔离的事件分发链路。
     const unregisterPreview = registerPreviewDispatcher();
 
-    const reconnectLoop = createRelayReconnectLoop((signal) => reconnectRelayClient(signal));
+    const reconnectLoop = createRelayReconnectLoop(async (signal) => {
+      try {
+        await reconnectRelayClient(signal, initialTokenRef.current);
+      } finally {
+        // StrictMode tears down the first effect immediately, before preflight
+        // can consume the link. Keep it for that remount only.
+        if (!signal.aborted || signal.reason instanceof RelayReconnectAttemptTimeoutError) {
+          initialTokenRef.current = null;
+        }
+      }
+    });
     activeRelayReconnectLoop = reconnectLoop;
     reconnectLoop.start();
 
+    // Opening a Quick Tunnel link in the same tab may only change the fragment.
+    // Scrub it in the capture phase, before the hash router reads the new URL.
+    const onTokenLink = () => {
+      const token = takeRelayTokenFromHash();
+      if (token && useAppStore.getState().relayAuth?.authMode !== "device") {
+        void reconnectRelayClient(undefined, token).catch(() => {
+          // The reconnect supervisor owns network errors and subsequent retries.
+        });
+      }
+    };
+    window.addEventListener("popstate", onTokenLink, true);
+    window.addEventListener("hashchange", onTokenLink, true);
+
     return () => {
+      window.removeEventListener("popstate", onTokenLink, true);
+      window.removeEventListener("hashchange", onTokenLink, true);
       reconnectLoop.stop();
       if (activeRelayReconnectLoop === reconnectLoop) activeRelayReconnectLoop = null;
       // Invalidate an in-flight manual preflight before tearing down its WebSocket runtime. A late

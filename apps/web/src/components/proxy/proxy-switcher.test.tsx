@@ -194,15 +194,25 @@ describe("ProxySwitcher offline removal", () => {
       selectedProxyName: "工作站",
       proxyOnline: true,
       proxySwitchTarget: null,
-      relayClientAuthIssue: null,
+      relayAuth: null,
     });
   });
 
   afterEach(async () => {
     cleanup();
+    window.history.replaceState(null, "", "/");
     previewController.dispose();
     sessionStorage.clear();
     await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  it("keeps the new pairing link when a mobile proxy selection finishes late", async () => {
+    renderSwitcher("page");
+    fireEvent.click(screen.getByRole("button", { name: /工作站/ }));
+    window.history.replaceState(null, "", "/#/pair/new-machine?h=secret");
+    await waitFor(() => expect(useAppStore.getState().proxySwitchTarget).toBeNull());
+    expect(selectProxy).toHaveBeenCalledOnce();
+    expect(navigateMock).not.toHaveBeenCalled();
   });
 
   it.each(["page", "dropdown"] as const)(

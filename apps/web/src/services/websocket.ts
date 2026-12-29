@@ -33,6 +33,8 @@ const CONNECTION_READY_TIMEOUT_MS = 10_000;
 
 interface WebSocketManagerOptions {
   probeConnectionAfterBackground?: boolean;
+  // Return true when the owner takes over a retry (e.g. to renew a device session).
+  onReconnect?: () => boolean;
 }
 
 export interface WebSocketStatusDetails {
@@ -40,6 +42,7 @@ export interface WebSocketStatusDetails {
   transportOpen?: boolean;
   protocolReady?: boolean;
   closeCode?: number;
+  sessionEnded?: "auth_revoked" | "logged_out";
   disconnectReason?: RelayProtocolRejectReasonType;
 }
 
@@ -93,7 +96,7 @@ export class WebSocketManager {
   private readonly pageHideListener = (): void => this.markBackgrounded();
   private readonly pageShowListener = (): void => this.resumeFromBackground();
 
-  constructor(options: WebSocketManagerOptions = {}) {
+  constructor(private readonly options: WebSocketManagerOptions = {}) {
     const deviceKind = describeCurrentClientDevice().deviceKind;
     this.probeConnectionLiveness =
       options.probeConnectionAfterBackground ?? (deviceKind === "phone" || deviceKind === "tablet");
@@ -361,7 +364,11 @@ export class WebSocketManager {
         // 已死的 ws close 可能抛，忽略
       }
     }
-    this.doConnect();
+    this.retryConnection();
+  }
+
+  private retryConnection(): void {
+    if (!this.options.onReconnect?.()) this.doConnect();
   }
 
   /** Credentials and viewer tickets may only traverse the live same-origin WSS. */
@@ -606,6 +613,10 @@ export class WebSocketManager {
           transportOpen: false,
           protocolReady: false,
           ...(event.code ? { closeCode: event.code } : {}),
+          ...(event.code === RelayCloseCode.CLIENT_KICKED &&
+          (event.reason === "auth_revoked" || event.reason === "logged_out")
+            ? { sessionEnded: event.reason }
+            : {}),
           ...(protocolRejectReason ? { disconnectReason: protocolRejectReason } : {}),
         }),
       );
@@ -626,7 +637,7 @@ export class WebSocketManager {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.closed) return;
-      this.doConnect();
+      this.retryConnection();
     }, delay);
   }
 

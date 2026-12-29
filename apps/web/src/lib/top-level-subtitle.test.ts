@@ -40,39 +40,4 @@ describe("getTopLevelSubtitle", () => {
       ).toBeNull();
     }
   });
-
-  it("explains that a relay client token is required", () => {
-    const copy = getTopLevelSubtitle({
-      ...baseInput,
-      relayClientAuthIssue: "missing_client_token",
-    });
-
-    expect(copy).toContain("需要 client token");
-    expect(copy).toContain("设置");
-    expect(copy).not.toContain("relayToken");
-  });
-
-  it("explains that a stored relay client token is invalid", () => {
-    const copy = getTopLevelSubtitle({
-      ...baseInput,
-      relayClientAuthIssue: "invalid_client_token",
-    });
-
-    expect(copy).toContain("client token 无效");
-    expect(copy).toContain("设置");
-    expect(copy).not.toContain("relayToken");
-  });
-
-  it.each([
-    ["missing_client_token" as const, "Relay 需要 client token，请在设置中填写"],
-    ["invalid_client_token" as const, "client token 无效或已过期，请在设置中更新"],
-  ])("prioritizes %s over an unloaded proxy list", (relayClientAuthIssue, expected) => {
-    expect(
-      getTopLevelSubtitle({
-        ...baseInput,
-        proxyListLoaded: false,
-        relayClientAuthIssue,
-      }),
-    ).toBe(expected);
-  });
 });

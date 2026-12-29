@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/shell/empty-state";
 import { cn } from "@/lib/utils";
+import { isPairingRoute } from "@/lib/route-restore";
 import {
   applyExplicitProxyRemovalState,
   clearPendingProxyRemoval,
@@ -36,7 +37,6 @@ interface ProxySwitcherProps {
 export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProps) {
   const proxies = useAppStore((s) => s.proxies);
   const proxyListLoaded = useAppStore((s) => s.proxyListLoaded);
-  const relayClientAuthIssue = useAppStore((s) => s.relayClientAuthIssue);
   const selectedProxyId = useAppStore((s) => s.selectedProxyId);
   const proxySwitchTarget = useAppStore((s) => s.proxySwitchTarget);
   const location = useLocation();
@@ -73,6 +73,10 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
       return;
     }
 
+    const applyRemoval = () => {
+      if (applyExplicitProxyRemovalState(target.proxyId, relay) && !isPairingRoute()) navigate("/");
+    };
+
     // UI 只给离线项入口；确认时再读一次实时列表，服务端还会做最终原子校验。
     const latest = useAppStore.getState().proxies.find((proxy) => proxy.proxyId === target.proxyId);
     if (!latest) {
@@ -80,7 +84,7 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
         toast.info("正在重新连接 Relay，请稍后再试");
         return;
       }
-      if (applyExplicitProxyRemovalState(target.proxyId, relay)) navigate("/");
+      applyRemoval();
       toast.info("这台开发机已经不在列表中");
       setRemovalTarget(null);
       return;
@@ -97,7 +101,7 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
       const result = await relay.removeOfflineProxy(target.proxyId);
       if (result.success) {
         clearPendingProxyRemoval(target.proxyId);
-        if (applyExplicitProxyRemovalState(target.proxyId, relay)) navigate("/");
+        applyRemoval();
         toast.success(`已移除 ${target.name ?? target.proxyId}`);
         setRemovalTarget(null);
         return;
@@ -112,7 +116,7 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
       if (result.errorCode === ControlErrorCode.PROXY_NOT_FOUND) {
         // 并发标签页已经移除、或 ACK 丢失后重试，都视为目标状态已达成。
         clearPendingProxyRemoval(target.proxyId);
-        if (applyExplicitProxyRemovalState(target.proxyId, relay)) navigate("/");
+        applyRemoval();
         toast.info("这台开发机已经不在列表中");
         setRemovalTarget(null);
         relay.listProxies();
@@ -143,12 +147,6 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
   );
 
   if (layout === "page") {
-    if (relayClientAuthIssue === "missing_client_token") {
-      return <EmptyState variant="client-token-missing" />;
-    }
-    if (relayClientAuthIssue === "invalid_client_token") {
-      return <EmptyState variant="client-token-invalid" />;
-    }
     // 冷启动/重连期间 WS 未回 proxy_list_response 前, proxies=[] 但不是"真的没有", 显示加载态避免空态一闪而过
     if (!proxyListLoaded) {
       return (

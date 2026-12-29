@@ -96,21 +96,18 @@ describe("Sidebar", () => {
     expect(localStorage.getItem(STORAGE_KEYS.sidebarCollapsed)).toBe("0");
   });
 
-  it.each(["client-token-invalid", "client-token-missing", "no-session"] as const)(
-    "keeps settings within reach in the %s fallback",
-    (variant) => {
-      useAppStore.setState({ sidebarCollapsed: true });
-      render(
-        <TooltipProvider>
-          <Sidebar />
-          <EmptyState variant={variant} />
-        </TooltipProvider>,
-      );
-      expect(screen.queryByRole("button", { name: "设置" })).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "展开侧边栏" }));
-      expect(screen.getByRole("button", { name: "设置" })).toBeInTheDocument();
-    },
-  );
+  it("keeps settings within reach in the no-session fallback", () => {
+    useAppStore.setState({ sidebarCollapsed: true });
+    render(
+      <TooltipProvider>
+        <Sidebar />
+        <EmptyState variant="no-session" />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "设置" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开侧边栏" }));
+    expect(screen.getByRole("button", { name: "设置" })).toBeInTheDocument();
+  });
 
   it("blurs the PTY helper textarea before sidebar interactions", () => {
     useAppStore.setState({ sidebarCollapsed: false });

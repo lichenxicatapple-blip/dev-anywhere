@@ -4,7 +4,6 @@ import {
   encodeDevicePreviewHttpFrame,
 } from "@dev-anywhere/shared";
 import { watchDirectDevicePreview } from "./device-preview-direct";
-import { clearRelayClientToken, persistRelayClientToken } from "@/lib/relay-client-token";
 import {
   consumeDevicePreviewH264Stream,
   consumeDevicePreviewStream,
@@ -87,7 +86,6 @@ describe("DevicePreviewHttpH264PacketParser", () => {
 
 describe("consumeDevicePreviewStream", () => {
   it("drops superseded frames from the same network chunk", async () => {
-    clearRelayClientToken();
     const first = encodeDevicePreviewHttpFrame(1, Uint8Array.from([0xff, 0xd8, 1, 0xff, 0xd9]));
     const second = encodeDevicePreviewHttpFrame(2, Uint8Array.from([0xff, 0xd8, 2, 0xff, 0xd9]));
     const body = new Uint8Array(first.byteLength + second.byteLength);
@@ -142,8 +140,7 @@ describe("consumeDevicePreviewStream", () => {
     },
   );
 
-  it("authenticates the private stream with the stored Relay client token", async () => {
-    persistRelayClientToken("private-client-token");
+  it("authenticates the private stream with only the same-origin cookie", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(
       new Response(
         new ReadableStream<Uint8Array>({
@@ -163,13 +160,11 @@ describe("consumeDevicePreviewStream", () => {
 
     expect(fetchImpl).toHaveBeenCalledWith(
       "/api/device-preview-streams/one-use-token",
-      expect.objectContaining({ headers: { Authorization: "Bearer private-client-token" } }),
+      expect.objectContaining({ credentials: "same-origin", headers: {} }),
     );
-    clearRelayClientToken();
   });
 
-  it("never sends the Relay client token to a cross-origin stream URL", async () => {
-    persistRelayClientToken("private-client-token");
+  it("never requests a cross-origin stream URL", async () => {
     const fetchImpl = vi.fn();
 
     await expect(
@@ -181,14 +176,12 @@ describe("consumeDevicePreviewStream", () => {
     ).rejects.toThrow("不受信任");
 
     expect(fetchImpl).not.toHaveBeenCalled();
-    clearRelayClientToken();
   });
 
   it.each([
     ["missing", undefined],
     ["wrong", "h264_annex_b"],
   ])("rejects a %s JPEG response format", async (_case, format) => {
-    clearRelayClientToken();
     const headers = format ? { "X-Device-Preview-Format": format } : undefined;
     const fetchImpl = vi.fn().mockResolvedValue(
       new Response(new ReadableStream({ start: (controller) => controller.close() }), {
@@ -208,7 +201,6 @@ describe("consumeDevicePreviewStream", () => {
 
 describe("consumeDevicePreviewH264Stream", () => {
   it("requires the H.264 response format and forwards all packets with screen dimensions", async () => {
-    clearRelayClientToken();
     const records = [
       encodeDevicePreviewH264HttpPacket({
         packetSequence: 0,

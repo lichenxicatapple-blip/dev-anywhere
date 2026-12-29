@@ -3,20 +3,20 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
-  kickRelayClient,
+  listProxies,
   requestBrowserNotificationPermission,
-  requestRelayClients,
   requestVoiceConfig,
   reconnectRelayClient,
+  logoutRelayClient,
   toastError,
   toastInfo,
   toastSuccess,
 } = vi.hoisted(() => ({
-  kickRelayClient: vi.fn(),
+  listProxies: vi.fn(),
   requestBrowserNotificationPermission: vi.fn(),
-  requestRelayClients: vi.fn(),
   requestVoiceConfig: vi.fn(),
   reconnectRelayClient: vi.fn(),
+  logoutRelayClient: vi.fn(),
   toastError: vi.fn(),
   toastInfo: vi.fn(),
   toastSuccess: vi.fn(),
@@ -36,21 +36,68 @@ vi.mock("@/components/toast", () => ({
 
 vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: {
-    kickRelayClient,
-    requestRelayClients,
+    listProxies,
     requestVoiceConfig,
   },
   reconnectRelayClient,
+  logoutRelayClient,
   wsManagerRef: null,
 }));
 
 import { SettingsDialog } from "./settings-dialog";
+import { browserSession, jsonResponse } from "@/test/device-auth";
+import type { DeviceList } from "@/lib/device-auth";
 import { useAppStore } from "@/stores/app-store";
 
 const SAFARI_MACINTOSH_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.5 Safari/605.1.15";
 
 let currentMaxTouchPoints = 5;
+const fetchMock = vi.fn<typeof fetch>();
+
+function devices(): DeviceList {
+  const base = {
+    current: false,
+    createdAt: Date.now() - 600_000,
+    lastSeenAt: Date.now() - 180_000,
+    online: true,
+  };
+  return {
+    networkId: browserSession.networkId,
+    currentDeviceId: browserSession.deviceId,
+    devices: [
+      {
+        ...base,
+        deviceId: browserSession.deviceId,
+        role: "client",
+        name: "iPad Safari",
+        platform: "iPad",
+        current: true,
+      },
+      {
+        ...base,
+        deviceId: "mac-1",
+        proxyId: "proxy-1",
+        role: "proxy",
+        name: "Work Mac",
+        osName: "macOS",
+      },
+      {
+        ...base,
+        deviceId: "client-other",
+        role: "client",
+        name: "Chrome",
+        platform: "Android",
+        online: false,
+      },
+    ],
+  };
+}
+
+function openDevices() {
+  render(<SettingsDialog open onOpenChange={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "已授权设备" }));
+}
 
 function installCurrentDeviceHints() {
   Object.defineProperties(window.navigator, {
@@ -86,6 +133,7 @@ describe("SettingsDialog", () => {
     currentMaxTouchPoints = 5;
     installCurrentDeviceHints();
     localStorage.clear();
+    sessionStorage.clear();
     document.documentElement.removeAttribute("data-theme");
     document.querySelector('meta[name="color-scheme"]')?.remove();
     const colorSchemeMeta = document.createElement("meta");
@@ -93,6 +141,8 @@ describe("SettingsDialog", () => {
     colorSchemeMeta.setAttribute("content", "light");
     document.head.append(colorSchemeMeta);
     useAppStore.setState({
+      relayAuth: browserSession,
+      relayUrl: window.location.origin,
       inputModePreference: "auto",
       latencyMonitorEnabled: false,
       proxies: [
@@ -103,35 +153,10 @@ describe("SettingsDialog", () => {
       sessionIdleNotificationsEnabled: false,
       themePreference: "auto",
     });
-    requestRelayClients.mockReset();
-    requestRelayClients.mockResolvedValue([
-      {
-        clientId: "current-client",
-        connectedAt: Date.now() - 60_000,
-        current: true,
-        userAgent:
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.5 Safari/605.1.15",
-        platform: "MacIntel",
-        maxTouchPoints: 5,
-        browserName: "Safari",
-        osName: "iPad",
-        deviceKind: "tablet",
-        remoteAddress: "127.0.0.1",
-      },
-      {
-        clientId: "other-client",
-        proxyId: "proxy-1",
-        connectedAt: Date.now() - 120_000,
-        userAgent:
-          "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/26.5 Safari/605.1.15",
-        browserName: "Safari",
-        osName: "iPad",
-        deviceKind: "tablet",
-        remoteAddress: "192.168.1.23",
-      },
-    ]);
-    kickRelayClient.mockReset();
-    kickRelayClient.mockResolvedValue({ clientId: "other-client", success: true });
+    fetchMock.mockReset().mockImplementation(async () => jsonResponse(devices()));
+    vi.stubGlobal("fetch", fetchMock);
+    listProxies.mockReset();
+    logoutRelayClient.mockReset().mockResolvedValue(undefined);
     requestBrowserNotificationPermission.mockReset();
     requestBrowserNotificationPermission.mockResolvedValue("granted");
     toastError.mockReset();
@@ -230,9 +255,8 @@ describe("SettingsDialog", () => {
       return button.getAttribute("data-slot") === "settings-menu-item";
     });
     expect(menuItems.map((item) => item.textContent)).toEqual([
-      "Relay Token未设置 · 受保护的 Relay 服务器",
+      "已授权设备",
       "Voice Pilot用语音输入、听取回复和处理审批",
-      "客户端管理已连接的浏览器页面和设备",
       "版本",
     ]);
   });
@@ -241,16 +265,15 @@ describe("SettingsDialog", () => {
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
 
     const dialog = screen.getByRole("dialog");
-    const relayTokenButton = screen.getByRole("button", { name: "Relay Token" });
+    const devicesButton = screen.getByRole("button", { name: "已授权设备" });
     const voicePilotButton = screen.getByRole("button", { name: "Voice Pilot" });
     expect(
       Boolean(
-        relayTokenButton.compareDocumentPosition(voicePilotButton) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
+        devicesButton.compareDocumentPosition(voicePilotButton) & Node.DOCUMENT_POSITION_FOLLOWING,
       ),
     ).toBe(true);
     await waitFor(() => expect(document.activeElement).toBe(dialog));
-    expect(document.activeElement).not.toBe(relayTokenButton);
+    expect(document.activeElement).not.toBe(devicesButton);
     expect(document.activeElement).not.toBe(voicePilotButton);
 
     fireEvent.click(voicePilotButton);
@@ -271,7 +294,7 @@ describe("SettingsDialog", () => {
   it("keeps settings subview headers left-aligned consistently", () => {
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
 
-    for (const label of ["Relay Token", "客户端管理", "版本", "Voice Pilot"]) {
+    for (const label of ["已授权设备", "版本", "Voice Pilot"]) {
       fireEvent.click(screen.getByRole("button", { name: label }));
 
       const header = document.querySelector<HTMLElement>('[data-slot="dialog-header"]');
@@ -292,32 +315,100 @@ describe("SettingsDialog", () => {
     }
   });
 
-  it("lists connected relay clients and can disconnect another client", async () => {
-    render(<SettingsDialog open onOpenChange={vi.fn()} />);
-
-    fireEvent.click(screen.getByRole("button", { name: "客户端管理" }));
-
-    expect(await screen.findByRole("heading", { name: "客户端管理" })).not.toBeNull();
-    await waitFor(() => expect(requestRelayClients).toHaveBeenCalledTimes(1));
-    expect(screen.getByText("2 个在线客户端")).not.toBeNull();
-    expect(screen.getByRole("button", { name: "刷新客户端列表" })).not.toBeNull();
-    expect(screen.getByText("当前设备")).not.toBeNull();
-    expect(document.querySelector('[data-client-id="current-client"]')).not.toBeNull();
-    expect(document.querySelector('[data-client-id="other-client"]')).not.toBeNull();
-    expect(screen.getAllByText("Safari · iPad")).toHaveLength(2);
-    expect(screen.getByText("连接到")).not.toBeNull();
-    expect(screen.getByText("Work Mac")).not.toBeNull();
-    expect(screen.queryByText("连接到 Work Mac")).toBeNull();
-
-    const buttons = screen.getAllByRole("button", { name: "断开" });
-    expect(buttons).toHaveLength(1);
-    fireEvent.click(buttons[0]!);
-
-    await waitFor(() => expect(kickRelayClient).toHaveBeenCalledWith("other-client"));
-    await waitFor(() =>
-      expect(document.querySelector('[data-client-id="other-client"]')).toBeNull(),
+  it("groups authorized machines and browsers and only offers logout for this browser", async () => {
+    openDevices();
+    const proxyGroup = await screen.findByRole("heading", { name: "开发机" });
+    const clientGroup = screen.getByRole("heading", { name: "浏览器" });
+    expect(proxyGroup.parentElement).toHaveTextContent("Work Mac");
+    expect(proxyGroup.parentElement).toHaveTextContent("macOS");
+    expect(clientGroup.parentElement).toHaveTextContent("iPad Safari");
+    expect(clientGroup.parentElement).toHaveTextContent("当前浏览器");
+    expect(clientGroup.parentElement).toHaveTextContent("Android");
+    expect(clientGroup.parentElement).toHaveTextContent("3 分钟前离线");
+    expect(screen.getAllByRole("img", { name: "在线" })).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "移除 iPad Safari" })).toBeNull();
+    expect(screen.getByRole("button", { name: "退出登录" })).toBeEnabled();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.queryByText(/来源 IP|已连接|客户端管理/)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith(
+      window.location.origin + "/api/devices",
+      expect.objectContaining({ method: "GET", credentials: "include", cache: "no-store" }),
     );
-    expect(document.querySelector('[data-client-id="current-client"]')).not.toBeNull();
+  });
+
+  it.each([
+    ["Work Mac", "mac-1", "dev-anywhere login"],
+    ["Chrome", "client-other", "Relay Token"],
+  ])(
+    "confirms removal of %s before revoking and refreshing both lists",
+    async (name, id, instruction) => {
+      const data = devices();
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse(data))
+        .mockResolvedValueOnce(jsonResponse({ deviceId: id, status: "revoked", revoked: true }))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            ...data,
+            devices: data.devices.filter((device) => device.deviceId !== id),
+          }),
+        );
+      openDevices();
+      const remove = await screen.findByRole("button", { name: "移除 " + name });
+      fireEvent.click(remove);
+      expect(screen.getByRole("alertdialog")).toHaveTextContent("立即断开");
+      expect(screen.getByRole("alertdialog")).toHaveTextContent(instruction);
+      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      fireEvent.click(remove);
+      fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        window.location.origin + "/api/devices/" + id + "/revoke",
+        expect.objectContaining({ method: "POST", credentials: "include", body: "{}" }),
+      );
+      expect(listProxies).toHaveBeenCalledOnce();
+      expect(screen.queryByText(name)).toBeNull();
+      expect(screen.getByText("当前浏览器")).toBeVisible();
+    },
+  );
+
+  it("uses the authenticated id to protect this browser even if current is false", async () => {
+    const data = devices();
+    data.devices[0].current = false;
+    fetchMock.mockResolvedValueOnce(jsonResponse(data));
+    openDevices();
+    fireEvent.click(await screen.findByRole("button", { name: "退出登录" }));
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("退出登录？");
+    expect(logoutRelayClient).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认退出" }));
+    await waitFor(() => expect(logoutRelayClient).toHaveBeenCalledOnce());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(listProxies).not.toHaveBeenCalled();
+  });
+
+  it("renews the session once on an expired device list read and never loops on another 401", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({}, 401))
+      .mockResolvedValueOnce(jsonResponse({}, 401));
+    openDevices();
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法读取已授权设备");
+    expect(reconnectRelayClient).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByText("当前浏览器")).toBeVisible();
+  });
+
+  it("keeps the device when the Relay rejects its revocation", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(devices()))
+      .mockResolvedValueOnce(jsonResponse({}, 403));
+    openDevices();
+    fireEvent.click(await screen.findByRole("button", { name: "移除 Chrome" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("移除设备失败");
+    expect(screen.getByText("Chrome")).toBeVisible();
+    expect(listProxies).not.toHaveBeenCalled();
   });
 
   it("persists theme preference while keeping auto as the default", () => {
@@ -435,76 +526,6 @@ describe("SettingsDialog", () => {
     expect(useAppStore.getState().ptyScrollTraceEnabled).toBe(false);
     expect(localStorage.getItem("dev_anywhere_pty_scroll_trace")).toBe("0");
     expect(toggle.getAttribute("aria-checked")).toBe("false");
-  });
-
-  it("saves relay client token from settings and reconnects without reloading", () => {
-    render(<SettingsDialog open onOpenChange={vi.fn()} />);
-
-    fireEvent.click(screen.getByRole("button", { name: "Relay Token" }));
-    expect(screen.queryByText("未保存")).toBeNull();
-    fireEvent.change(screen.getByLabelText("Token"), {
-      target: { value: " client-secret " },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-
-    expect(localStorage.getItem("dev_anywhere_relayClientToken")).toBe("client-secret");
-    expect(sessionStorage.getItem("dev_anywhere_relayClientToken")).toBe("client-secret");
-    expect(toastSuccess).toHaveBeenCalledWith("Relay Token 已保存，正在重新连接");
-    expect(reconnectRelayClient).toHaveBeenCalledTimes(1);
-  });
-
-  it("reports relay client token storage failures without reconnecting", () => {
-    const unavailableStorage = {
-      getItem: () => null,
-      setItem: () => {
-        throw new DOMException("Storage unavailable", "SecurityError");
-      },
-      removeItem: () => undefined,
-      clear: () => undefined,
-      key: () => null,
-      length: 0,
-    } as Storage;
-    vi.stubGlobal("localStorage", unavailableStorage);
-    vi.stubGlobal("sessionStorage", unavailableStorage);
-    render(<SettingsDialog open onOpenChange={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Relay Token" }));
-    fireEvent.change(screen.getByLabelText("Token"), {
-      target: { value: "client-secret" },
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-
-    expect(screen.getByText("Relay Token 保存失败，请检查浏览器存储权限。")).not.toBeNull();
-    expect(toastError).toHaveBeenCalledWith("Relay Token 保存失败，请检查浏览器存储权限。");
-    expect(toastSuccess).not.toHaveBeenCalled();
-    expect(reconnectRelayClient).not.toHaveBeenCalled();
-  });
-
-  it("shows saved relay client token state and can clear it from settings", () => {
-    localStorage.setItem("dev_anywhere_relayClientToken", "old-token");
-    sessionStorage.setItem("dev_anywhere_relayClientToken", "old-token");
-    render(<SettingsDialog open onOpenChange={vi.fn()} />);
-
-    expect(screen.getByRole("button", { name: "Relay Token" }).textContent).toContain("已保存");
-    fireEvent.click(screen.getByRole("button", { name: "Relay Token" }));
-    expect(document.querySelector('[data-slot="relay-token-card"]')).not.toBeNull();
-    expect(screen.queryByText("已保存 token")).toBeNull();
-    expect(screen.queryByText("未保存")).toBeNull();
-    expect(screen.getByText("已保存在此浏览器")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "清空" }));
-    expect(screen.getByRole("alertdialog", { name: "清空 Relay Token？" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(localStorage.getItem("dev_anywhere_relayClientToken")).toBe("old-token");
-    expect(sessionStorage.getItem("dev_anywhere_relayClientToken")).toBe("old-token");
-    expect(reconnectRelayClient).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "清空" }));
-    fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
-
-    expect(localStorage.getItem("dev_anywhere_relayClientToken")).toBeNull();
-    expect(sessionStorage.getItem("dev_anywhere_relayClientToken")).toBeNull();
-    expect(reconnectRelayClient).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: "清空" })).toBeNull();
-    expect(screen.getByText("未设置")).toBeInTheDocument();
   });
 
   it("uses the themed inset scroll area for Voice Pilot settings", async () => {

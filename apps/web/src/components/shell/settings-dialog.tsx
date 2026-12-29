@@ -7,29 +7,19 @@ import {
   BellRing,
   ChevronRight,
   Keyboard,
-  KeyRound,
-  LogOut,
   Monitor,
-  RefreshCw,
+  MonitorSmartphone,
   Server,
   SunMoon,
   Terminal,
-  Users,
 } from "lucide-react";
-import type { RelayClientInfo } from "@dev-anywhere/shared";
 import packageInfo from "../../../package.json" with { type: "json" };
 import { useAppStore, type InputModePreference } from "@/stores/app-store";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/toast";
-import { ClearCredentialDialog } from "@/components/shell/clear-credential-dialog";
+import { AuthorizedDevicesPanel } from "@/components/shell/authorized-devices-panel";
 import { VoiceSettingsPanel } from "@/components/shell/voice-settings-panel";
-import { reconnectRelayClient, relayClientRef } from "@/hooks/use-relay-setup";
-import {
-  clearRelayClientToken,
-  hasStoredRelayClientToken,
-  persistRelayClientToken,
-} from "@/lib/relay-client-token";
-import { describeCurrentClientDevice, formatClientDeviceLabel } from "@/lib/client-device";
+import { describeCurrentClientDevice } from "@/lib/client-device";
 import { requestBrowserNotificationPermission } from "@/lib/browser-notifications";
 import type { ThemePreference } from "@/lib/theme-preference";
 import {
@@ -51,7 +41,7 @@ type RelayHealthState =
   | { kind: "ready"; version: string; uptime: number }
   | { kind: "error"; message: string };
 
-type SettingsView = "menu" | "version" | "voice" | "relay-token" | "clients";
+type SettingsView = "menu" | "version" | "voice" | "devices";
 
 const themePreferenceOptions: Array<{ value: ThemePreference; label: string }> = [
   { value: "auto", label: "跟随系统" },
@@ -94,15 +84,13 @@ function healthUrl(relayUrl: string): string {
 
 function settingsViewTitle(view: SettingsView): string {
   if (view === "version") return "版本";
-  if (view === "relay-token") return "Relay Token";
-  if (view === "clients") return "客户端管理";
+  if (view === "devices") return "已授权设备";
   return "设置 Voice Pilot";
 }
 
 function settingsViewDescription(view: SettingsView): string {
   if (view === "version") return "Web 与 Relay 服务器版本";
-  if (view === "relay-token") return "连接受保护的 Relay 服务器，保存后立即重连";
-  if (view === "clients") return "管理当前连接的 Web 客户端";
+  if (view === "devices") return "管理开发机和浏览器的访问权限";
   return "设置豆包实时语音和音色";
 }
 
@@ -125,7 +113,6 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   const [relayHealth, setRelayHealth] = useState<RelayHealthState>({ kind: "idle" });
   const dialogSurfaceRef = useRef<HTMLDivElement>(null);
   const voiceScrollRef = useRef<HTMLDivElement>(null);
-  const relayTokenSaved = hasStoredRelayClientToken();
   const showInputModeSetting = useMemo(() => describeCurrentClientDevice().osName === "iPad", []);
 
   // Keep the active page stable throughout Radix's exit animation, then reset before the next open
@@ -261,12 +248,15 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
                 <div
                   className={cn(
                     "min-w-0 space-y-1.5 pt-0.5 text-left",
-                    view === "voice" && "self-center",
+                    (view === "voice" || view === "devices") && "self-center",
                   )}
                 >
                   <DialogTitle>{settingsViewTitle(view)}</DialogTitle>
                   <DialogDescription
-                    className={cn("max-w-[28rem] leading-5", view === "voice" && "sr-only")}
+                    className={cn(
+                      "max-w-[28rem] leading-5",
+                      (view === "voice" || view === "devices") && "sr-only",
+                    )}
                   >
                     {settingsViewDescription(view)}
                   </DialogDescription>
@@ -293,15 +283,14 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
             relayDetail={relayDetail}
             relayMuted={relayHealth.kind === "error"}
           />
-        ) : view === "relay-token" ? (
-          <RelayTokenPanel />
-        ) : view === "clients" ? (
-          <RelayClientsPanel />
+        ) : view === "devices" ? (
+          <div className={SETTINGS_SUBVIEW_BODY_CLASS} data-slot="settings-dialog-body">
+            <AuthorizedDevicesPanel />
+          </div>
         ) : view === "voice" ? (
           <VoiceSettingsPanel scrollRef={voiceScrollRef} />
         ) : (
           <SettingsMainView
-            relayTokenSaved={relayTokenSaved}
             themePreference={themePreference}
             onThemePreferenceChange={setThemePreference}
             inputModePreference={inputModePreference}
@@ -314,8 +303,7 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
             latencyMonitorEnabled={latencyMonitorEnabled}
             onLatencyMonitorEnabledChange={setLatencyMonitorEnabled}
             onOpenVoice={() => setView("voice")}
-            onOpenRelayToken={() => setView("relay-token")}
-            onOpenClients={() => setView("clients")}
+            onOpenDevices={() => setView("devices")}
             onOpenVersion={() => setView("version")}
           />
         )}
@@ -353,7 +341,6 @@ function SettingsVersionView({
 }
 
 function SettingsMainView({
-  relayTokenSaved,
   themePreference,
   onThemePreferenceChange,
   inputModePreference,
@@ -366,11 +353,9 @@ function SettingsMainView({
   latencyMonitorEnabled,
   onLatencyMonitorEnabledChange,
   onOpenVoice,
-  onOpenRelayToken,
-  onOpenClients,
+  onOpenDevices,
   onOpenVersion,
 }: {
-  relayTokenSaved: boolean;
   themePreference: ThemePreference;
   onThemePreferenceChange: (value: ThemePreference) => void;
   inputModePreference: InputModePreference;
@@ -383,8 +368,7 @@ function SettingsMainView({
   latencyMonitorEnabled: boolean;
   onLatencyMonitorEnabledChange: (checked: boolean) => void;
   onOpenVoice: () => void;
-  onOpenRelayToken: () => void;
-  onOpenClients: () => void;
+  onOpenDevices: () => void;
   onOpenVersion: () => void;
 }) {
   return (
@@ -394,22 +378,15 @@ function SettingsMainView({
     >
       <SettingsSection title="服务">
         <SettingsMenuItem
-          icon={<KeyRound className="size-4" aria-hidden="true" />}
-          label="Relay Token"
-          detail={`${relayTokenSaved ? "已保存" : "未设置"} · 受保护的 Relay 服务器`}
-          onClick={onOpenRelayToken}
+          icon={<MonitorSmartphone className="size-4" aria-hidden="true" />}
+          label="已授权设备"
+          onClick={onOpenDevices}
         />
         <SettingsMenuItem
           icon={<AudioLines className="size-4" aria-hidden="true" />}
           label="Voice Pilot"
           detail="用语音输入、听取回复和处理审批"
           onClick={onOpenVoice}
-        />
-        <SettingsMenuItem
-          icon={<Users className="size-4" aria-hidden="true" />}
-          label="客户端管理"
-          detail="已连接的浏览器页面和设备"
-          onClick={onOpenClients}
         />
       </SettingsSection>
       <SettingsSection title="外观">
@@ -544,299 +521,6 @@ function SettingsSegmentedItem<TValue extends string>({
           })}
         </div>
       </div>
-    </div>
-  );
-}
-
-function RelayTokenPanel() {
-  const inputId = useId();
-  const errorId = useId();
-  const [saved, setSaved] = useState(hasStoredRelayClientToken);
-  const [tokenInput, setTokenInput] = useState("");
-  const [error, setError] = useState<string | null>(null);
-
-  const reconnect = () => {
-    void reconnectRelayClient().catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : "Relay 重连失败。");
-    });
-  };
-
-  const saveToken = () => {
-    const token = tokenInput.trim();
-    if (!token) {
-      setError("请输入 token。");
-      return;
-    }
-    if (!persistRelayClientToken(token)) {
-      const message = "Relay Token 保存失败，请检查浏览器存储权限。";
-      setError(message);
-      toast.error(message);
-      return;
-    }
-    setTokenInput("");
-    setSaved(true);
-    setError(null);
-    toast.success("Relay Token 已保存，正在重新连接");
-    reconnect();
-  };
-
-  const clearToken = () => {
-    clearRelayClientToken();
-    if (hasStoredRelayClientToken()) {
-      setError("Relay Token 清空失败，请检查浏览器存储权限。");
-      return;
-    }
-    setTokenInput("");
-    setSaved(false);
-    setError(null);
-    toast.success("Relay Token 已清空，正在重新连接");
-    reconnect();
-  };
-
-  return (
-    <form
-      className={SETTINGS_SUBVIEW_BODY_CLASS}
-      data-slot="settings-dialog-body"
-      onSubmit={(event) => {
-        event.preventDefault();
-        saveToken();
-      }}
-    >
-      <div className="rounded-md border border-border bg-card/70 p-3" data-slot="relay-token-card">
-        <div className="flex items-center justify-between gap-2">
-          <label htmlFor={inputId} className="text-sm font-medium text-foreground">
-            Token
-          </label>
-          <span className="text-xs text-muted-foreground" aria-live="polite">
-            {tokenInput.trim() ? "待保存" : saved ? "已保存在此浏览器" : "未设置"}
-          </span>
-        </div>
-        <input
-          id={inputId}
-          type="password"
-          value={tokenInput}
-          onChange={(event) => {
-            setTokenInput(event.currentTarget.value);
-            if (error) setError(null);
-          }}
-          autoComplete="off"
-          spellCheck={false}
-          aria-describedby={error ? errorId : undefined}
-          className="mt-2 h-10 w-full rounded-md border border-border bg-background px-3 font-mono text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground focus:border-ring focus:ring-2 focus:ring-ring/75"
-        />
-        {error ? (
-          <p id={errorId} className="mt-2 text-xs text-destructive">
-            {error}
-          </p>
-        ) : null}
-      </div>
-      <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-        {saved ? (
-          <ClearCredentialDialog
-            title="清空 Relay Token？"
-            description="将删除此浏览器保存的 Token 并立即重连。如果服务器需要认证，你需要重新输入 Token。"
-            onConfirm={clearToken}
-          >
-            <Button type="button" variant="outline">
-              清空
-            </Button>
-          </ClearCredentialDialog>
-        ) : null}
-        <Button type="submit" disabled={!tokenInput.trim()}>
-          保存
-        </Button>
-      </div>
-    </form>
-  );
-}
-
-function formatClientId(clientId: string): string {
-  if (clientId.length <= 16) return clientId;
-  return `${clientId.slice(0, 8)}...${clientId.slice(-4)}`;
-}
-
-function formatProxyName(proxyId: string, proxyNameById: Map<string, string>): string {
-  const name = proxyNameById.get(proxyId)?.trim();
-  return name || formatClientId(proxyId);
-}
-
-function summarizeRelayClient(client: RelayClientInfo): string {
-  return formatClientDeviceLabel(client);
-}
-
-function connectedFor(connectedAt: number): string {
-  const seconds = Math.max(0, Math.floor((Date.now() - connectedAt) / 1000));
-  return formatUptime(seconds);
-}
-
-function RelayClientDetailRow({
-  label,
-  value,
-  title,
-}: {
-  label: string;
-  value: string;
-  title?: string;
-}) {
-  return (
-    <div className="grid grid-cols-[3.75rem_minmax(0,1fr)] items-baseline gap-2 text-xs leading-5">
-      <span className="shrink-0 text-muted-foreground/80">{label}</span>
-      <span className="min-w-0 truncate text-muted-foreground" title={title ?? value}>
-        {value}
-      </span>
-    </div>
-  );
-}
-
-function RelayClientsPanel() {
-  const proxies = useAppStore((s) => s.proxies);
-  const [clients, setClients] = useState<RelayClientInfo[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [kickingClientId, setKickingClientId] = useState<string | null>(null);
-  const proxyNameById = useMemo(() => {
-    return new Map(
-      proxies
-        .map((proxy) => [proxy.proxyId, proxy.name] as const)
-        .filter((entry): entry is readonly [string, string] => typeof entry[1] === "string"),
-    );
-  }, [proxies]);
-
-  const loadClients = useCallback(async () => {
-    const relay = relayClientRef;
-    if (!relay) {
-      setClients([]);
-      setError("Relay 未连接。");
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      setClients(await relay.requestRelayClients());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "读取客户端列表失败。");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadClients();
-  }, [loadClients]);
-
-  const kickClient = useCallback(async (clientId: string) => {
-    const relay = relayClientRef;
-    if (!relay) {
-      setError("Relay 未连接。");
-      return;
-    }
-    setKickingClientId(clientId);
-    setError(null);
-    try {
-      const result = await relay.kickRelayClient(clientId);
-      if (!result.success) {
-        setError(result.error ?? "断开客户端失败。");
-        return;
-      }
-      setClients((items) => items.filter((item) => item.clientId !== clientId));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "断开客户端失败。");
-    } finally {
-      setKickingClientId(null);
-    }
-  }, []);
-
-  return (
-    <div className={SETTINGS_SUBVIEW_BODY_CLASS} data-slot="settings-dialog-body">
-      <div className="flex min-h-9 items-center gap-2" data-slot="relay-clients-toolbar">
-        <div className="text-sm font-medium text-foreground">
-          {loading ? "正在读取客户端" : `${clients.length} 个在线客户端`}
-        </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label="刷新客户端列表"
-          title="刷新"
-          onClick={() => void loadClients()}
-          disabled={loading}
-          data-slot="relay-clients-refresh"
-        >
-          <RefreshCw className={cn("size-3.5", loading && "animate-spin")} aria-hidden="true" />
-        </Button>
-      </div>
-
-      {error ? (
-        <div className="rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          {error}
-        </div>
-      ) : null}
-
-      {!loading && clients.length === 0 ? (
-        <div className="rounded-md border border-border bg-card/70 px-3 py-6 text-center text-sm text-muted-foreground">
-          当前没有在线客户端
-        </div>
-      ) : null}
-
-      {clients.map((client) => {
-        const isCurrent = client.current === true;
-        const isKicking = kickingClientId === client.clientId;
-        return (
-          <div
-            key={client.clientId}
-            className="rounded-md border border-border bg-card/70 p-3"
-            data-slot="relay-client-row"
-            data-client-id={client.clientId}
-            title={`客户端 ${client.clientId}`}
-          >
-            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_7.5rem] sm:items-start">
-              <div className="min-w-0 space-y-1.5">
-                <div className="min-w-0">
-                  <div className="truncate text-sm font-medium leading-5 text-foreground">
-                    {summarizeRelayClient(client)}
-                  </div>
-                </div>
-                <div className="space-y-1">
-                  <RelayClientDetailRow label="已连接" value={connectedFor(client.connectedAt)} />
-                  {client.proxyId ? (
-                    <RelayClientDetailRow
-                      label="连接到"
-                      value={formatProxyName(client.proxyId, proxyNameById)}
-                      title={client.proxyId}
-                    />
-                  ) : null}
-                  {client.remoteAddress ? (
-                    <RelayClientDetailRow label="来源 IP" value={client.remoteAddress} />
-                  ) : null}
-                </div>
-              </div>
-              {isCurrent ? (
-                <div
-                  className="inline-flex h-9 w-full items-center justify-center rounded-md border border-primary/30 bg-primary/10 px-3 text-sm font-normal text-primary"
-                  aria-label="当前设备"
-                  data-slot="relay-client-current-indicator"
-                >
-                  当前设备
-                </div>
-              ) : (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-9 w-full justify-center"
-                  disabled={isKicking}
-                  onClick={() => void kickClient(client.clientId)}
-                  data-slot="relay-client-action"
-                >
-                  <LogOut className="size-3.5" aria-hidden="true" />
-                  {isKicking ? "断开中..." : "断开"}
-                </Button>
-              )}
-            </div>
-          </div>
-        );
-      })}
     </div>
   );
 }

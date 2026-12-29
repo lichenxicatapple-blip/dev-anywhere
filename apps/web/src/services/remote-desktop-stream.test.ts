@@ -4,7 +4,6 @@ import {
   type RemoteDesktopAction,
   type RemoteDesktopResult,
 } from "@dev-anywhere/shared";
-import { persistRelayClientToken, clearRelayClientToken } from "@/lib/relay-client-token";
 import type { DirectFileRoute } from "@/lib/direct-file-transfer";
 import { RemoteDesktopStream } from "./remote-desktop-stream";
 import { desktopPlayback } from "./remote-desktop-playback";
@@ -124,11 +123,9 @@ const tick = () => vi.advanceTimersByTimeAsync(0);
 describe("desktop route handoff", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    persistRelayClientToken("test");
   });
   afterEach(() => {
     for (const stream of streams.splice(0)) stream.close();
-    clearRelayClientToken();
     vi.restoreAllMocks();
     vi.clearAllMocks();
     vi.unstubAllGlobals();
@@ -336,7 +333,8 @@ describe("desktop route handoff", () => {
     await tick();
     const [url, init] = f.fetchMock.mock.calls[0]!;
     expect(url).toBe("/api/remote-desktop-streams/stream");
-    expect(init.headers).toEqual({ Authorization: "Bearer test", "x-desktop-ticket": "ticket" });
+    expect(init.headers).toEqual({ "x-desktop-ticket": "ticket" });
+    expect(init.credentials).toBe("same-origin");
     expect(init.redirect).toBe("error");
     f.http[0]!.enqueue(gop(4));
     await tick();

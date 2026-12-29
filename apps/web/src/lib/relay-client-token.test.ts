@@ -1,81 +1,51 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { STORAGE_KEYS } from "./storage-keys";
 import {
-  clearRelayClientToken,
-  consumeRelayClientTokenFromFragment,
-  getRelayClientToken,
-  hasStoredRelayClientToken,
-  persistRelayClientToken,
-  RELAY_CLIENT_TOKEN_KEY,
+  captureInitialRelayClientToken,
+  consumeInitialRelayClientToken,
   toClientWsUrl,
 } from "./relay-client-token";
 
-describe("relay client token handling", () => {
+describe("single-use browser enrollment token", () => {
   afterEach(() => {
     localStorage.clear();
     sessionStorage.clear();
     window.history.replaceState(null, "", "/");
   });
 
-  it("ignores relayToken query and only reads storage", () => {
+  it("ignores the public URL query", () => {
     window.history.replaceState(null, "", "/?relayToken=client-secret");
-
-    expect(getRelayClientToken()).toBeNull();
-    expect(hasStoredRelayClientToken()).toBe(false);
-    expect(localStorage.getItem(RELAY_CLIENT_TOKEN_KEY)).toBeNull();
-    expect(sessionStorage.getItem(RELAY_CLIENT_TOKEN_KEY)).toBeNull();
+    captureInitialRelayClientToken();
+    expect(consumeInitialRelayClientToken()).toBeNull();
   });
 
-  it("imports a relay token from the URL fragment and removes it from the address", () => {
-    window.history.replaceState(null, "", "/#/chat/session-1?mode=pty&relayToken=quick-secret");
-
-    expect(consumeRelayClientTokenFromFragment()).toBe("quick-secret");
-    expect(getRelayClientToken()).toBe("quick-secret");
-    expect(window.location.hash).toBe("#/chat/session-1?mode=pty");
-  });
-
-  it("lets a Quick Tunnel fragment replace a stale stored token", () => {
-    persistRelayClientToken("stale-token");
-    window.history.replaceState(null, "", "/#/?relayToken=fresh-token");
-
-    consumeRelayClientTokenFromFragment();
-
-    expect(getRelayClientToken()).toBe("fresh-token");
-    expect(window.location.hash).toBe("#/");
-  });
-
-  it("persists explicitly via persistRelayClientToken and survives URL strip", () => {
-    persistRelayClientToken("client-secret");
-
-    expect(localStorage.getItem(RELAY_CLIENT_TOKEN_KEY)).toBe("client-secret");
-    expect(sessionStorage.getItem(RELAY_CLIENT_TOKEN_KEY)).toBe("client-secret");
-
-    window.history.replaceState(null, "", "/");
-    sessionStorage.clear();
-
-    expect(getRelayClientToken()).toBe("client-secret");
-  });
-
-  it("stored token wins over relayToken query", () => {
-    persistRelayClientToken("old-stored");
-    window.history.replaceState(null, "", "/?relayToken=new-from-url");
-
-    expect(getRelayClientToken()).toBe("old-stored");
-    expect(hasStoredRelayClientToken()).toBe(true);
-  });
-
-  it("clearRelayClientToken removes from both storages", () => {
-    persistRelayClientToken("doomed");
-    clearRelayClientToken();
-
-    expect(localStorage.getItem(RELAY_CLIENT_TOKEN_KEY)).toBeNull();
-    expect(sessionStorage.getItem(RELAY_CLIENT_TOKEN_KEY)).toBeNull();
-  });
-
-  it("adds the stored relay client token to the client websocket URL", () => {
-    persistRelayClientToken("token with spaces");
-
-    expect(toClientWsUrl("https://relay.example.com")).toBe(
-      "wss://relay.example.com/client?token=token%20with%20spaces",
+  it("prefers the fragment, preserves other parameters and clears both legacy storage areas", () => {
+    localStorage.setItem(STORAGE_KEYS.relayClientToken, "old");
+    sessionStorage.setItem(STORAGE_KEYS.relayClientToken, "older");
+    window.history.replaceState(
+      { idx: 2 },
+      "",
+      "/#/chat/session-1?mode=pty&relayToken=quick-secret",
     );
+    captureInitialRelayClientToken();
+    expect(window.location.hash).toBe("#/chat/session-1?mode=pty");
+    expect(window.history.state).toEqual({ idx: 2 });
+    expect(localStorage.getItem(STORAGE_KEYS.relayClientToken)).toBeNull();
+    expect(sessionStorage.getItem(STORAGE_KEYS.relayClientToken)).toBeNull();
+    expect(consumeInitialRelayClientToken()).toBe("quick-secret");
+    expect(consumeInitialRelayClientToken()).toBeNull();
+  });
+
+  it.each(["localStorage", "sessionStorage"] as const)("migrates %s just once", (storage) => {
+    window[storage].setItem(STORAGE_KEYS.relayClientToken, "legacy");
+    captureInitialRelayClientToken();
+    expect(consumeInitialRelayClientToken()).toBe("legacy");
+    expect(consumeInitialRelayClientToken()).toBeNull();
+  });
+
+  it("never adds a token to the control socket, including when stale storage remains", () => {
+    localStorage.setItem(STORAGE_KEYS.relayClientToken, "secret");
+    expect(toClientWsUrl("https://relay.example.com")).toBe("wss://relay.example.com/client");
+    expect(toClientWsUrl("http://localhost:3100/proxy")).toBe("ws://localhost:3100/client");
   });
 });

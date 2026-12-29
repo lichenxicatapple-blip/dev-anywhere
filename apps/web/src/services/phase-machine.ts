@@ -3,6 +3,7 @@ import { ControlErrorCode, type ProxyInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
 import { toast } from "@/components/toast";
 import { router } from "@/lib/router";
+import { isPairingRoute } from "@/lib/route-restore";
 import { ensureBinding, isBindingError } from "@/services/ensure-binding";
 import type { RelayClient } from "@/services/relay-client";
 import type { WebSocketStatusDetails } from "@/services/websocket";
@@ -168,12 +169,16 @@ function clearReconnectRecovery(timers: Timers): void {
   invalidateBindingRecovery(timers);
 }
 
+function navigateAfterProxyChange(target: "/" | "/sessions") {
+  if (!isPairingRoute()) void router.navigate(target);
+}
+
 function handleExplicitProxyRemoval(proxyId: string, timers: Timers, relay: RelayClient): void {
   // ACK 负责请求标签页、proxy_removed 负责其他标签页；两条消息都会走这里，因此清理必须幂等。
   const clearedSelection = applyExplicitProxyRemovalState(proxyId, relay);
   if (!clearedSelection) return;
   clearReconnectRecovery(timers);
-  router.navigate("/");
+  navigateAfterProxyChange("/");
 }
 
 function ensureReconnectFallback(timers: Timers): void {
@@ -188,7 +193,7 @@ function ensureReconnectFallback(timers: Timers): void {
     useAppStore.getState().setProxyOnline(false);
     useAppStore.getState().invalidateProxyList();
     useAppStore.getState().transitionToPhase("connecting");
-    router.navigate("/");
+    navigateAfterProxyChange("/");
   }, RECONNECT_GRACE_PERIOD_MS);
 }
 
@@ -308,6 +313,9 @@ export function handleWsStatusChange(
     previewController.dispose();
     relay.register();
     if (useAppStore.getState().phase === "connecting") {
+      // The same transport owner survives logout. A new login needs to restore
+      // the saved machine/deep link just as it would on a fresh page.
+      if (!useAppStore.getState().selectedProxyId) timers.coldStartDone = false;
       useAppStore.getState().setPhase("registering");
     }
     return;
@@ -378,7 +386,9 @@ export async function handleRelayMessage(
 
   if (msg.type === "relay_client_kicked") {
     previewController.dispose();
-    toast.info("这个客户端已被断开");
+    if (msg.reason !== "auth_revoked" && msg.reason !== "logged_out") {
+      toast.info("这个客户端已被断开");
+    }
     return;
   }
 
@@ -458,7 +468,7 @@ export async function handleRelayMessage(
       const clearedSelection = applyExplicitProxyRemovalState(pendingProxyId, relay);
       if (clearedSelection) {
         clearReconnectRecovery(timers);
-        router.navigate("/");
+        navigateAfterProxyChange("/");
         return;
       }
     }
@@ -475,7 +485,7 @@ export async function handleRelayMessage(
         if (isBindingError(result)) {
           const errMsg = bindingErrorMessage(result.code);
           useAppStore.getState().setPendingToast({ kind: "error", message: errMsg });
-          router.navigate("/");
+          navigateAfterProxyChange("/");
           timers.coldStartDone = false;
           return;
         }
@@ -538,7 +548,7 @@ export async function handleRelayMessage(
         const restored = await restoreSelectedProxyBinding(relay, selected);
         if (restored) {
           useAppStore.getState().transitionToPhase("session_browsing");
-          router.navigate("/sessions");
+          navigateAfterProxyChange("/sessions");
         }
         return;
       }

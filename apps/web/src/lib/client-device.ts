@@ -40,13 +40,16 @@ function osNameFromHints(hints: ClientDeviceHints): string | undefined {
   if (userAgent.includes("Mac OS X") || userAgent.includes("Macintosh")) return "macOS";
   if (userAgent.includes("Windows")) return "Windows";
   if (userAgent.includes("Android")) return "Android";
+  if (userAgent.includes("CrOS")) return "ChromeOS";
+  if (userAgent.includes("Linux")) return "Linux";
   return undefined;
 }
 
 function deviceKindFromOs(osName: string | undefined): ClientDeviceKind {
   if (osName === "iPad") return "tablet";
   if (osName === "iPhone" || osName === "Android") return "phone";
-  if (osName === "macOS" || osName === "Windows") return "desktop";
+  if (osName === "macOS" || osName === "Windows" || osName === "Linux" || osName === "ChromeOS")
+    return "desktop";
   return "unknown";
 }
 
@@ -74,5 +77,7 @@ export function describeCurrentClientDevice(): ClientDeviceDescriptor {
 }
 
 export function formatClientDeviceLabel(descriptor: ClientDeviceDescriptor): string {
-  return `${descriptor.browserName} · ${descriptor.osName}`;
+  return descriptor.osName === "未知系统"
+    ? descriptor.browserName
+    : `${descriptor.osName} ${descriptor.browserName}`;
 }

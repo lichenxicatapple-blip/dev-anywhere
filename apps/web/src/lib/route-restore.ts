@@ -4,9 +4,17 @@
 // 过去, 让用户的"接着上次继续"成立。sessionStorage 标记防止 SPA 内重复 restore: 用户
 // 主动点回首页时不应被自动跳走。
 
+import { splitRelayToken } from "./relay-client-token";
+
 const LAST_CHAT_ROUTE_KEY = "dev-anywhere:last-chat-route";
 const RESTORED_FLAG_KEY = "dev-anywhere:route-restored";
 const RESTORED_TARGET_KEY = "dev-anywhere:restored-target";
+
+// A binding started on another route can finish after the user opens a pairing
+// link. Read the live hash at commit time, even before RouterProvider renders it.
+export function isPairingRoute(): boolean {
+  return /^#\/pair\/[^/?#]+\/?(?:[?#]|$)/i.test(window.location.hash);
+}
 
 // 决定是否要从 lastRoute 恢复。纯函数, 方便单测覆盖所有路径组合。
 export function pickRouteToRestore(opts: {
@@ -18,7 +26,7 @@ export function pickRouteToRestore(opts: {
   if (opts.pathname !== "/") return null;
   if (!opts.lastRoute) return null;
   if (!opts.lastRoute.startsWith("/chat/")) return null;
-  return opts.lastRoute;
+  return splitRelayToken(opts.lastRoute).route;
 }
 
 export function readLastChatRoute(): string | null {
@@ -31,7 +39,7 @@ export function readLastChatRoute(): string | null {
 
 export function writeLastChatRoute(route: string): void {
   try {
-    globalThis.localStorage?.setItem(LAST_CHAT_ROUTE_KEY, route);
+    globalThis.localStorage?.setItem(LAST_CHAT_ROUTE_KEY, splitRelayToken(route).route);
   } catch {
     // localStorage 不可用 (隐私模式 / quota) 时静默忽略, 损失只是下次启动不能续上
   }

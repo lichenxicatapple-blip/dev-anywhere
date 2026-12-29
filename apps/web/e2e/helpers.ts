@@ -109,6 +109,56 @@ type FakeSessionResources = Record<
   }
 >;
 
+export async function installFakeDeviceAuth(page: Page): Promise<void> {
+  const networkId = "fake-relay";
+  const currentDeviceId = "browser-current";
+  const now = Date.now();
+  const common = { createdAt: now, lastSeenAt: now, online: true, current: false };
+  const devices = [
+    { ...common, deviceId: currentDeviceId, name: "macOS Safari", role: "client", current: true },
+    { ...common, deviceId: "browser-ipad", name: "iPad Safari", role: "client" },
+    { ...common, deviceId: "machine-mac", name: "Local Mac", role: "proxy", proxyId: "proxy-1" },
+  ];
+  let authenticated = true;
+  await page.route("**/health", (route) =>
+    route.fulfill({
+      json: {
+        status: "ok",
+        networkId,
+        controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+        auth: { deviceAuthEnabled: true, deviceAuthRequired: true, clientTokenRequired: true },
+      },
+    }),
+  );
+  await page.route("**/api/auth/client", (route) =>
+    route.fulfill({
+      status: authenticated ? 200 : 401,
+      json: {
+        authenticated,
+        authMode: "device",
+        deviceId: currentDeviceId,
+        canApprovePairing: true,
+      },
+    }),
+  );
+  await page.route("**/api/auth/client/logout", (route) => {
+    authenticated = false;
+    return route.fulfill({ status: 204 });
+  });
+  await page.route("**/api/devices", (route) =>
+    route.fulfill({
+      json: { networkId, currentDeviceId, devices },
+    }),
+  );
+  await page.route("**/api/devices/*/revoke", (route) => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-2);
+    const index = devices.findIndex((item) => item.deviceId === id && !item.current);
+    if (index === -1) return route.fulfill({ status: 403 });
+    devices.splice(index, 1);
+    return route.fulfill({ json: { deviceId: id, status: "revoked", revoked: true } });
+  });
+}
+
 // 安装一个协议级 Fake Relay。它不是 mock 组件树，而是在浏览器 WebSocket 层模拟
 // relay/proxy 的真实控制消息，让测试像用户一样点 UI，同时避免依赖本机真实 CLI。
 const layoutBindings = new WeakSet<Page>();
@@ -134,25 +184,7 @@ export async function installFakeRelay(
     );
     layoutBindings.add(page);
   }
-  await page.route("**/health", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        status: "ok",
-        controlProtocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
-        auth: { clientTokenRequired: false },
-      }),
-    });
-  });
-
-  await page.route("**/api/auth/client", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ ok: true }),
-    });
-  });
+  await installFakeDeviceAuth(page);
 
   const uploadOffsets = new Map<string, number>();
   await page.route("**/api/remote-uploads/**", async (route) => {
@@ -276,32 +308,6 @@ export async function installFakeRelay(
         provider: resources[sessionId]?.provider ?? ("claude" as const),
         lastActive: now - (index + 3) * 60_000,
       })),
-    ];
-    const relayClients = [
-      {
-        clientId: "browser-current",
-        connectedAt: now - 30_000,
-        current: true,
-        userAgent:
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/26.5 Safari/605.1.15",
-        platform: "MacIntel",
-        maxTouchPoints: 5,
-        browserName: "Safari",
-        osName: "iPad",
-        deviceKind: "tablet",
-        remoteAddress: "127.0.0.1",
-      },
-      {
-        clientId: "browser-ipad",
-        proxyId: "proxy-1",
-        connectedAt: now - 120_000,
-        userAgent:
-          "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/26.5 Safari/605.1.15",
-        browserName: "Safari",
-        osName: "iPad",
-        deviceKind: "tablet",
-        remoteAddress: "192.168.1.23",
-      },
     ];
     const persistedSessions = localStorage.getItem(sessionStorageKey);
     const sessions: FakeSession[] = persistedSessions
@@ -628,37 +634,6 @@ export async function installFakeRelay(
               });
             }, proxySelectDelayMs);
             break;
-          case "relay_client_list_request":
-            this.emitJson({
-              type: "relay_client_list_response",
-              requestId: msg.requestId,
-              clients: relayClients,
-            });
-            break;
-          case "relay_client_kick": {
-            const clientId = String(msg.clientId ?? "");
-            if (relayClients.some((client) => client.clientId === clientId && client.current)) {
-              this.emitJson({
-                type: "relay_client_kick_response",
-                requestId: msg.requestId,
-                clientId,
-                success: false,
-                error: "不能断开当前客户端",
-              });
-              break;
-            }
-            const clientIndex = relayClients.findIndex((client) => client.clientId === clientId);
-            const success = clientIndex !== -1;
-            if (success) relayClients.splice(clientIndex, 1);
-            this.emitJson({
-              type: "relay_client_kick_response",
-              requestId: msg.requestId,
-              clientId,
-              success,
-              ...(success ? {} : { error: "客户端不在线" }),
-            });
-            break;
-          }
           case "session_layout_update": {
             if (!msg.scope || typeof msg.scope !== "object" || !msg.change || !msg.requestId) {
               throw new Error("invalid session_layout_update fixture input");

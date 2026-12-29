@@ -37,7 +37,6 @@ import type {
   ProviderId,
   PreviewSummary,
   PreviewScope,
-  RelayClientInfo,
   RelayControlMessage,
   SessionControlsState,
   TerminalShellOption,
@@ -94,12 +93,6 @@ type ProxyInfoResult = Array<{
   online: boolean;
   sessions: string[];
 }>;
-type RelayClientListResult = RelayClientInfo[];
-type RelayClientKickResponse = Extract<RelayControlMessage, { type: "relay_client_kick_response" }>;
-type RelayClientKickResult = {
-  clientId: string;
-  success: boolean;
-} & RequestError;
 type ProxyRemoveResult = {
   proxyId: string;
   success: boolean;
@@ -450,7 +443,7 @@ export class RelayClient {
     });
   }
 
-  // 发送 client_register，携带 clientId 和设备描述，便于客户端管理识别设备。
+  // clientId 标识此连接，设备会话已由 WebSocket 握手中的 Cookie 验证。
   // 注册意味着新连接，旧绑定对新 relay 实例无效
   register(): void {
     this.resetFileRoutes();
@@ -518,45 +511,6 @@ export class RelayClient {
         errorCode: resp.errorCode,
       };
     });
-  }
-
-  requestRelayClients(timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<RelayClientListResult> {
-    const requestId = nextRequestId("relay-clients");
-    return this.waitForMessage(
-      (msg): msg is Extract<RelayControlMessage, { type: "relay_client_list_response" }> =>
-        msg.type === "relay_client_list_response" && msg.requestId === requestId,
-      () => this.ws.send(JSON.stringify({ type: "relay_client_list_request", requestId })),
-      "读取客户端列表超时",
-      timeoutMs,
-      requestId,
-    ).then((msg) => msg.clients);
-  }
-
-  kickRelayClient(
-    clientId: string,
-    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
-  ): Promise<RelayClientKickResult> {
-    const requestId = nextRequestId("relay-client-kick");
-    return this.waitForMessage(
-      (msg): msg is RelayClientKickResponse =>
-        msg.type === "relay_client_kick_response" && msg.requestId === requestId,
-      () =>
-        this.ws.send(
-          JSON.stringify({
-            type: "relay_client_kick",
-            requestId,
-            clientId,
-          }),
-        ),
-      "断开客户端超时",
-      timeoutMs,
-      requestId,
-    ).then((resp) => ({
-      clientId: resp.clientId,
-      success: resp.success,
-      error: resp.error,
-      errorCode: resp.errorCode,
-    }));
   }
 
   // 选择并绑定一个代理，返回 Promise 等待 proxy_select_response ACK

@@ -51,6 +51,8 @@ import { usePreviewStore } from "@/stores/preview-store";
 import { MediaPreviewProvider, useMediaPreview } from "@/components/chat/media-preview";
 import { useAppStore } from "@/stores/app-store";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
+import { browserSession } from "@/test/device-auth";
+import { clearLastChatRoute, writeLastChatRoute } from "@/lib/route-restore";
 
 function makePtySession(sessionId: string, provider: "claude" | "codex" = "claude"): SessionInfo {
   return {
@@ -111,6 +113,59 @@ function renderAppShell(initialEntry: string) {
   return router;
 }
 
+describe("AppShell device admission", () => {
+  afterEach(() => {
+    cleanup();
+    window.history.replaceState(null, "", "/");
+    sessionStorage.clear();
+    clearLastChatRoute();
+    useAppStore.setState({ relayAuth: null });
+  });
+
+  it("keeps a late last-chat restore from replacing an incoming pairing link", () => {
+    sessionStorage.clear();
+    writeLastChatRoute("/chat/last");
+    window.history.replaceState(null, "", "/#/pair/first?h=hash");
+    const router = renderAppShell("/");
+    expect(router.state.location.pathname).toBe("/");
+    expect(screen.queryByTestId("chat-route")).toBeNull();
+  });
+
+  it("hides the active chat on revocation and restores the route after login", () => {
+    useAppStore.setState({ relayAuth: browserSession });
+    const router = renderAppShell("/chat/s1?mode=json");
+    expect(screen.getByTestId("chat-route")).toBeVisible();
+    act(() =>
+      useAppStore.setState({
+        relayAuth: { authMode: "login", issue: "missing_client_token", revoked: true },
+      }),
+    );
+    expect(screen.queryByTestId("chat-route")).toBeNull();
+    expect(screen.queryByTestId("sidebar")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("此浏览器已被移除");
+    expect(screen.getByLabelText("Relay Token")).toHaveAttribute("type", "password");
+    expect(screen.getByRole("button", { name: "登录" })).toBeDisabled();
+    act(() =>
+      useAppStore.setState({ relayAuth: { authMode: "login", issue: "invalid_client_token" } }),
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Relay Token 无效");
+    act(() => useAppStore.setState({ relayAuth: browserSession }));
+    expect(screen.getByTestId("chat-route")).toBeVisible();
+    expect(router.state.location.pathname).toBe("/chat/s1");
+    expect(router.state.location.search).toBe("?mode=json");
+  });
+
+  it("explains unsupported device authentication without prompting for a password over HTTP", () => {
+    useAppStore.setState({ relayAuth: { authMode: "unsupported", required: true } });
+    renderAppShell("/sessions");
+    expect(screen.getByRole("status")).toHaveTextContent("HTTPS");
+    expect(screen.queryByLabelText("Relay Token")).toBeNull();
+    expect(screen.queryByTestId("sessions-route")).toBeNull();
+    act(() => useAppStore.setState({ relayAuth: { authMode: "unsupported", required: false } }));
+    expect(screen.getByTestId("sessions-route")).toBeVisible();
+  });
+});
+
 describe("AppShell PTY Always yes controller", () => {
   afterEach(() => {
     cleanup();
@@ -131,7 +186,7 @@ describe("AppShell PTY Always yes controller", () => {
       proxies: [],
       proxyListLoaded: true,
       pendingToast: null,
-      relayClientAuthIssue: null,
+      relayAuth: null,
       relayConnectionIssue: null,
     });
     useSessionStore.setState({

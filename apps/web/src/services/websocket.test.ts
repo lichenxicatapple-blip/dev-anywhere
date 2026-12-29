@@ -70,6 +70,48 @@ describe("WebSocketManager", () => {
     globalThis.WebSocket = originalWebSocket;
   });
 
+  it("delegates both timed and foreground reconnects to device preflight before opening a socket", async () => {
+    vi.useFakeTimers();
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const onReconnect = vi.fn(() => true);
+    const manager = new WebSocketManager({ onReconnect });
+    try {
+      manager.connect("ws://relay/client");
+      openAndAdmit(manager, sockets[0]);
+      sockets[0].closeWithCode(1006);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+      expect(sockets).toHaveLength(1);
+      manager.connect("ws://relay/client");
+      openAndAdmit(manager, sockets[1]);
+      window.dispatchEvent(new Event("online"));
+      expect(onReconnect).toHaveBeenCalledTimes(2);
+      expect(sockets).toHaveLength(2);
+    } finally {
+      manager.close();
+    }
+  });
+
+  it.each(["auth_revoked", "logged_out", "kicked"])(
+    "treats a 4401 %s as terminal and distinguishes revocation",
+    async (reason) => {
+      vi.useFakeTimers();
+      globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+      const manager = new WebSocketManager();
+      const status = vi.fn();
+      manager.onStatusChange(status);
+      manager.connect("ws://relay/client");
+      sockets[0].closeWithCode(RelayCloseCode.CLIENT_KICKED, reason);
+      expect(status.mock.calls.at(-1)?.[1].willReconnect).toBe(false);
+      expect(status.mock.calls.at(-1)?.[1].sessionEnded).toBe(
+        reason === "kicked" ? undefined : reason,
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sockets).toHaveLength(1);
+      manager.close();
+    },
+  );
+
   it.each([
     ["https:", "wss://relay/client", true],
     ["https:", "ws://relay/client", false],

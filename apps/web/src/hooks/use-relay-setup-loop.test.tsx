@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -7,9 +8,13 @@ const setupMocks = vi.hoisted(() => {
     close: vi.fn<() => void>(),
     failPermanently:
       vi.fn<(reason: "page_outdated" | "service_outdated" | "protocol_mismatch") => void>(),
-    onStatusChange: vi.fn(() => vi.fn()),
+    onStatusChange: vi.fn(
+      (_handler: (connected: boolean, status: { sessionEnded?: string }) => void) => vi.fn(),
+    ),
+    onReconnect: (): boolean => false,
   };
   const relay = {
+    clearBoundProxy: vi.fn(),
     resetFileRoutes: vi.fn(),
     onMessage: vi.fn(() => vi.fn()),
   };
@@ -23,26 +28,14 @@ const setupMocks = vi.hoisted(() => {
     ws,
     relay,
     checkRelayClientPreflight:
-      vi.fn<
-        (
-          relayUrl: string,
-          token: string | null,
-          signal?: AbortSignal,
-        ) => Promise<
-          | "missing_client_token"
-          | "invalid_client_token"
-          | "page_outdated"
-          | "service_outdated"
-          | "protocol_mismatch"
-          | null
-        >
-      >(),
+      vi.fn<typeof import("@/lib/relay-client-auth").checkRelayClientPreflight>(),
     disposePreview: vi.fn(),
   };
 });
 
 vi.mock("@/services/websocket", () => ({
-  WebSocketManager: function WebSocketManager() {
+  WebSocketManager: function WebSocketManager(options: { onReconnect: () => boolean }) {
+    setupMocks.ws.onReconnect = options.onReconnect;
     return setupMocks.ws;
   },
 }));
@@ -75,8 +68,15 @@ vi.mock("@/lib/relay-client-auth", () => ({
 }));
 
 import { reconnectRelayClient, useRelaySetup } from "./use-relay-setup";
-import { clearRelayClientToken } from "@/lib/relay-client-token";
+import { captureInitialRelayClientToken, clearRelayClientToken } from "@/lib/relay-client-token";
 import { useAppStore } from "@/stores/app-store";
+import { browserSession, installIdentityStorage } from "@/test/device-auth";
+import {
+  getOrCreateBrowserIdentity,
+  readBrowserIdentity,
+  registerBrowserIdentity,
+} from "@/lib/browser-identity";
+import type { BrowserAuth } from "@/lib/device-auth";
 
 function deferred<T>(): {
   promise: Promise<T>;
@@ -112,21 +112,111 @@ describe("useRelaySetup reconnect ownership", () => {
       proxies: [],
       proxyListLoaded: false,
       relayUrl: "",
-      relayClientAuthIssue: null,
+      relayAuth: null,
       relayConnectionIssue: null,
     });
   });
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
+    history.replaceState(null, "", "/");
     vi.useRealTimers();
     clearRelayClientToken();
+  });
+
+  it("keeps a Quick Tunnel credential through the StrictMode remount but never replays it on wake", async () => {
+    setupMocks.checkRelayClientPreflight.mockResolvedValue(browserSession);
+    history.replaceState(null, "", "/#/?relayToken=quick-secret");
+    localStorage.setItem("dev_anywhere_relayClientToken", "old");
+    captureInitialRelayClientToken();
+    const hook = renderHook(() => useRelaySetup(), { wrapper: StrictMode });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(location.hash).toBe("#/");
+    expect(localStorage.getItem("dev_anywhere_relayClientToken")).toBeNull();
+    expect(setupMocks.checkRelayClientPreflight).toHaveBeenLastCalledWith(
+      location.origin,
+      "quick-secret",
+      expect.any(AbortSignal),
+    );
+    expect(setupMocks.ws.connect).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      expect(setupMocks.ws.onReconnect()).toBe(true);
+      expect(setupMocks.ws.onReconnect()).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(setupMocks.checkRelayClientPreflight).toHaveBeenLastCalledWith(
+      location.origin,
+      null,
+      expect.any(AbortSignal),
+    );
+    expect(setupMocks.ws.connect).toHaveBeenCalledTimes(2);
+    hook.unmount();
+  });
+
+  it.each(["logged_out", "auth_revoked"])(
+    "deletes the enrolled keys and returns to login on a %s close",
+    async (sessionEnded) => {
+      installIdentityStorage();
+      const identity = await getOrCreateBrowserIdentity();
+      await registerBrowserIdentity(identity, browserSession.deviceId, browserSession.networkId);
+      setupMocks.checkRelayClientPreflight.mockResolvedValue(browserSession);
+      renderHook(() => useRelaySetup());
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      expect(useAppStore.getState().relayAuth).toEqual(browserSession);
+      await act(async () => {
+        setupMocks.ws.onStatusChange.mock.calls[0][0](false, { sessionEnded });
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(useAppStore.getState()).toMatchObject({
+        relayAuth: {
+          authMode: "login",
+          issue: "missing_client_token",
+          revoked: sessionEnded === "auth_revoked",
+        },
+        connected: false,
+        relayConnectionIssue: null,
+      });
+      expect(await readBrowserIdentity()).toBeNull();
+      expect(setupMocks.ws.connect).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("scrubs and consumes a same-tab Quick Tunnel fragment once before the router sees it", async () => {
+    setupMocks.checkRelayClientPreflight
+      .mockResolvedValueOnce({ authMode: "login", issue: "missing_client_token" })
+      .mockResolvedValue(browserSession);
+    const hook = renderHook(() => useRelaySetup());
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    const observed: string[] = [];
+    window.addEventListener("popstate", () => observed.push(location.hash), { once: true });
+    history.replaceState(null, "", "/#/?relayToken=same-tab-secret");
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(observed).toEqual(["#/"]);
+    expect(setupMocks.checkRelayClientPreflight).toHaveBeenCalledTimes(2);
+    expect(setupMocks.checkRelayClientPreflight).toHaveBeenLastCalledWith(
+      location.origin,
+      "same-tab-secret",
+      expect.any(AbortSignal),
+    );
+    expect(setupMocks.ws.connect).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("dev_anywhere_relayClientToken")).toBeNull();
+    expect(sessionStorage.getItem("dev_anywhere_relayClientToken")).toBeNull();
+    history.replaceState(null, "", "/#/?relayToken=ignored-already-enrolled");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(location.hash).toBe("#/");
+    expect(setupMocks.checkRelayClientPreflight).toHaveBeenCalledTimes(2);
+    hook.unmount();
   });
 
   it("cancels a cold-start retry timer after a later manual reconnect succeeds", async () => {
     setupMocks.checkRelayClientPreflight
       .mockRejectedValueOnce(new Error("relay down"))
-      .mockResolvedValue(null);
+      .mockResolvedValue(browserSession);
 
     const hook = renderHook(() => useRelaySetup());
     expect(setupMocks.checkRelayClientPreflight).toHaveBeenCalledTimes(1);
@@ -150,17 +240,17 @@ describe("useRelaySetup reconnect ownership", () => {
   });
 
   it("keeps retry supervision after a manual reconnect supersedes an active startup attempt and fails", async () => {
-    const manualAuth = deferred<null>();
+    const manualAuth = deferred<BrowserAuth>();
     let startupSignal: AbortSignal | undefined;
     setupMocks.checkRelayClientPreflight
       .mockImplementationOnce((_relayUrl, _token, signal) => {
         startupSignal = signal;
-        return new Promise<null>((_resolve, reject) => {
+        return new Promise<BrowserAuth>((_resolve, reject) => {
           signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
       })
       .mockReturnValueOnce(manualAuth.promise)
-      .mockResolvedValue(null);
+      .mockResolvedValue(browserSession);
 
     const hook = renderHook(() => useRelaySetup());
     expect(setupMocks.checkRelayClientPreflight).toHaveBeenCalledTimes(1);
@@ -184,9 +274,9 @@ describe("useRelaySetup reconnect ownership", () => {
   });
 
   it("does not reconnect a disposed runtime when a manual preflight succeeds late", async () => {
-    const lateManualAuth = deferred<null>();
+    const lateManualAuth = deferred<BrowserAuth>();
     setupMocks.checkRelayClientPreflight
-      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(browserSession)
       .mockReturnValueOnce(lateManualAuth.promise);
 
     const hook = renderHook(() => useRelaySetup());
@@ -206,7 +296,7 @@ describe("useRelaySetup reconnect ownership", () => {
     expect(setupMocks.ws.close).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      lateManualAuth.resolve(null);
+      lateManualAuth.resolve(browserSession);
       await manualReconnect;
     });
 

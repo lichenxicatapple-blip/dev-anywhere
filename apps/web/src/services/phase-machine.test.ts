@@ -47,7 +47,7 @@ function resetAppStore(): void {
       { proxyId: "proxy-1", name: "DEV Mac", version: "0.9.0", online: true, sessions: ["s1"] },
     ],
     proxyListLoaded: true,
-    relayClientAuthIssue: null,
+    relayAuth: null,
     relayConnectionIssue: null,
     pendingToast: null,
   });
@@ -1131,6 +1131,80 @@ describe("phase-machine explicit proxy removal", () => {
       selectedProxyId: "proxy-1",
       phase: "chatting",
     });
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+});
+
+describe("pairing route protection", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetAppStore();
+    vi.mocked(router.navigate).mockClear();
+    window.history.replaceState(null, "", "/#/pair/scan-1");
+  });
+
+  afterEach(() => {
+    window.history.replaceState(null, "", "/#/");
+    localStorage.clear();
+    sessionStorage.clear();
+    vi.useRealTimers();
+  });
+
+  it("honors the reconnect timeout without leaving the approval page", () => {
+    const timers = reconnectTimers();
+    handleWsStatusChange(false, timers, {} as RelayClient);
+    vi.advanceTimersByTime(30_000);
+    expect(useAppStore.getState().phase).toBe("connecting");
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it("restores a late online proxy without replacing the pairing link with /sessions", async () => {
+    const relay = {
+      ...emptyPreviewSnapshotMethods(),
+      getBoundProxyId: vi.fn(() => null),
+      getPreviewScope: vi.fn(() => previewScope),
+      selectProxy: vi.fn().mockResolvedValue({ success: true, proxyId: "proxy-1" }),
+      sendControl: vi.fn(),
+      requestProxyInfo: vi.fn().mockResolvedValue(proxyStateInfo("/h")),
+      requestAgentStatuses: vi.fn().mockResolvedValue([]),
+      requestSessionHistory: vi.fn().mockResolvedValue([]),
+    } as unknown as RelayClient;
+    useAppStore.setState({ phase: "proxy_selecting", proxyOnline: false });
+    await handleRelayMessage(
+      { type: "proxy_list_response", proxies: useAppStore.getState().proxies },
+      reconnectTimers(),
+      relay,
+    );
+    expect(useAppStore.getState()).toMatchObject({ phase: "session_browsing", proxyOnline: true });
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it.each(["broadcast", "reconciliation"])(
+    "clears removed proxies via %s without leaving pairing",
+    async (event) => {
+      if (event === "reconciliation") markPendingProxyRemoval("proxy-1");
+      await handleRelayMessage(
+        event === "broadcast"
+          ? { type: "proxy_removed", proxyId: "proxy-1" }
+          : { type: "proxy_list_response", proxies: [] },
+        reconnectTimers(),
+        { clearBoundProxy: vi.fn() } as unknown as RelayClient,
+      );
+      expect(useAppStore.getState().selectedProxyId).toBeNull();
+      expect(router.navigate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rechecks the hash after a pending deep link has failed", async () => {
+    window.history.replaceState(null, "", "/#/chat/missing");
+    useAppStore.setState({ selectedProxyId: null, phase: "proxy_selecting" });
+    const pending = handleRelayMessage(
+      { type: "proxy_list_response", proxies: [] },
+      createPhaseMachineTimers(),
+      { requestProxyList: vi.fn().mockResolvedValue([]) } as unknown as RelayClient,
+    );
+    window.history.replaceState(null, "", "/#/pair/scan-1?h=secret");
+    await pending;
     expect(router.navigate).not.toHaveBeenCalled();
   });
 });
