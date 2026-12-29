@@ -296,9 +296,13 @@ it("does not block foreground message loading behind a slow background catalog r
   expect(loadReq).toBeDefined();
   agy.chunk("first", "hello while list is still running");
   agy.child.mockStdout.write(JSON.stringify({ id: loadReq.id, result: {} }) + "\n");
-  await expect(history).resolves.toEqual([{ role: "user", text: "hello while list is still running" }]);
+  await expect(history).resolves.toEqual([
+    { role: "user", text: "hello while list is still running" },
+  ]);
 
-  agy.child.mockStdout.write(JSON.stringify({ id: listReq.id, result: { sessions: [first] } }) + "\n");
+  agy.child.mockStdout.write(
+    JSON.stringify({ id: listReq.id, result: { sessions: [first] } }) + "\n",
+  );
   await vi.advanceTimersByTimeAsync(0);
   const cachedCheck = scanAcpHistory("antigravity", env);
   await vi.advanceTimersByTimeAsync(0);

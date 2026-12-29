@@ -347,9 +347,7 @@ function isTrailingTurnHistoryDuplicate(
   if (matchedIndex < 0) return false;
 
   const afterActivityIds = new Set(
-    history
-      .slice(matchedIndex + 1)
-      .flatMap((item) => (item.activity ? [item.activity.id] : [])),
+    history.slice(matchedIndex + 1).flatMap((item) => (item.activity ? [item.activity.id] : [])),
   );
   if (afterActivityIds.size > 0) {
     for (let i = 0; i < messageIndex; i += 1) {

@@ -1052,9 +1052,8 @@ describe("AcpSession", () => {
   });
 
   it("reads Antigravity history without advertising forms and maps a standalone compact after joining chunks", async () => {
-    const { closeAcpHistoryClients, readAntigravityMessages } = await import(
-      "#src/serve/history/acp.js"
-    );
+    const { closeAcpHistoryClients, readAntigravityMessages } =
+      await import("#src/serve/history/acp.js");
     onTestFinished(closeAcpHistoryClients);
     const history = readAntigravityMessages("h1", "/tmp", process.env);
     const [init] = await waitForStdinLines();

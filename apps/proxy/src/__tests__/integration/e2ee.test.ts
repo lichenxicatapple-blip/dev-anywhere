@@ -668,9 +668,7 @@ describe("blind Browser / Proxy Relay", () => {
     await once(proxy, "connected", { signal: AbortSignal.timeout(5000) });
     await vi.waitFor(() => {
       expect(
-        alice.received.some(
-          (m) => m.type === "turn_result" && m.sessionId === "s-offline-turn",
-        ),
+        alice.received.some((m) => m.type === "turn_result" && m.sessionId === "s-offline-turn"),
       ).toBe(true);
     });
 

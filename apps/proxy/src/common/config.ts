@@ -378,7 +378,10 @@ export function saveLoginTarget(relayUrl: string, requestedName?: string): strin
     file.relays = { ...file.relays, [name]: { ...file.relays[name], url: target.ws } };
   }
   const shouldSelectForProfile =
-    !requestedName && (!profile?.relay || file.relays[profile.relay]?.url === TEMPLATE_CLOUD_URL || profile.relay === name);
+    !requestedName &&
+    (!profile?.relay ||
+      file.relays[profile.relay]?.url === TEMPLATE_CLOUD_URL ||
+      profile.relay === name);
   if (shouldSelectForProfile || !profile?.relay) {
     file.profiles = { ...file.profiles, [PROFILE_NAME]: { ...profile, relay: name } };
   }
