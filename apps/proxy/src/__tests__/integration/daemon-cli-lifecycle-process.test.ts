@@ -1373,8 +1373,13 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
         .toContain(`FAKE_AGENT_PONG:${agentPid}`);
       expect((await snapshot()).data).toContain(`FAKE_AGENT_PONG:${agentPid}`);
       expect(messages.filter((msg) => msg.type === "session_snapshot")).toHaveLength(2);
-      attached.pty.write("\x1b[93;");
-      attached.pty.write("5u");
+      if (process.platform === "win32") {
+        // Windows ConPTY's host VT input parser drops Kitty CSI-u sequences before stdin.
+        attached.pty.write("\x1d");
+      } else {
+        attached.pty.write("\x1b[93;");
+        attached.pty.write("5u");
+      }
       await attached.exited();
       expect(processIsAlive(workerPid!)).toBe(true);
 
