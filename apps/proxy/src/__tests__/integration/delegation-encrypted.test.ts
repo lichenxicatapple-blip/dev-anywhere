@@ -477,30 +477,58 @@ describe("encrypted delegation under the shared Relay bandwidth budget", () => {
     bitsPerSecond: 1600,
   });
 
-  it("keeps IPC and the five-minute partial file lease alive across a 327s queue wait", async () => {
-    const a = await proxy("a", ["source"]);
-    const b = await proxy("b", ["target"]);
-    const socket = await serve(a.agent);
-    const payload = randomBytes(DELEGATION_CHUNK_BYTES + 123);
-    const chunks = vi.spyOn(b.agent.receiver, "binary");
-    const paced = vi.spyOn(b.agent.receiver, "paced");
-    const sender = vi.spyOn(a.agent.sender, "handle");
-    vi.useFakeTimers({
-      toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
-    });
-    const delivery = requestDelegation(socket, a.input([file(name, payload)]));
-    await vi.waitFor(() => expect(chunks).toHaveBeenCalledOnce(), { interval: 5 });
-    for (let i = 1; i <= 32; i++) {
-      await vi.advanceTimersByTimeAsync(10000);
-      await vi.waitFor(() => expect(paced).toHaveBeenCalledTimes(i), { interval: 5 });
-      expect(chunks).toHaveBeenCalledOnce();
-      expect(sender.mock.calls.filter(([m]) => m.type === "agent_delegate_file_ack")).toHaveLength(
-        1,
+  it.each([0, 25])(
+    "keeps IPC and the five-minute partial file lease alive across a 327s queue wait (tail delay %ims)",
+    async (tailDelayMs) => {
+      const realSetTimeout = globalThis.setTimeout;
+      const a = await proxy("a", ["source"]);
+      const b = await proxy("b", ["target"]);
+      if (tailDelayMs > 0) {
+        const rawSend = a.fileSocket.send.bind(a.fileSocket);
+        let binarySent = 0;
+        vi.spyOn(a.fileSocket, "send").mockImplementation((data, cb) => {
+          if (typeof data !== "string" && ++binarySent === 2) {
+            realSetTimeout(() => rawSend(data, cb), tailDelayMs);
+            return;
+          }
+          rawSend(data, cb);
+        });
+      }
+      const socket = await serve(a.agent);
+      const payload = randomBytes(DELEGATION_CHUNK_BYTES + 123);
+      const chunks = vi.spyOn(b.agent.receiver, "binary");
+      const paced = vi.spyOn(b.agent.receiver, "paced");
+      const sender = vi.spyOn(a.agent.sender, "handle");
+      vi.useFakeTimers({
+        toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+      });
+      // Wait until chunk 0 is delivered/ACKed and chunk 1 has actually entered
+      // Relay's rate-pacing interval before advancing fake time.
+      const intervals = vi.spyOn(globalThis, "setInterval");
+      const acks = () => sender.mock.calls.filter(([m]) => m.type === "agent_delegate_file_ack");
+      const delivery = requestDelegation(socket, a.input([file(name, payload)]));
+      delivery.catch(() => {});
+      await vi.waitFor(
+        () => {
+          expect(chunks).toHaveBeenCalledOnce();
+          expect(intervals).toHaveBeenCalledOnce();
+          expect(acks()).toHaveLength(1);
+        },
+        { interval: 5, timeout: 5000 },
       );
-    }
-    await vi.advanceTimersByTimeAsync(8000);
-    expect((await delivery)?.[0].status).toBe("delivered");
-    expect(chunks).toHaveBeenCalledTimes(2);
-    expect(readFileSync(paths(b.worker.mock.calls[0][1].content)[0]).equals(payload)).toBe(true);
-  });
+      for (let i = 1; i <= 32; i++) {
+        await vi.advanceTimersByTimeAsync(10000);
+        await vi.waitFor(() => expect(paced).toHaveBeenCalledTimes(i), {
+          interval: 5,
+          timeout: 5000,
+        });
+        expect(chunks).toHaveBeenCalledOnce();
+        expect(acks()).toHaveLength(1);
+      }
+      await vi.advanceTimersByTimeAsync(8000);
+      expect((await delivery)?.[0].status).toBe("delivered");
+      expect(chunks).toHaveBeenCalledTimes(2);
+      expect(readFileSync(paths(b.worker.mock.calls[0][1].content)[0]).equals(payload)).toBe(true);
+    },
+  );
 });
