@@ -176,6 +176,7 @@ export function LatencyMonitor() {
     readStoredPosition(),
   );
   const measuringRef = useRef(false);
+  const sampleGenerationRef = useRef(0);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
   const suppressClickRef = useRef(false);
@@ -200,6 +201,7 @@ export function LatencyMonitor() {
       return;
     }
 
+    const generation = ++sampleGenerationRef.current;
     measuringRef.current = true;
     setMeasurements((prev) => ({
       webRelay: { ...prev.webRelay, state: "measuring" },
@@ -216,6 +218,8 @@ export function LatencyMonitor() {
       proxyOnline ? relay.measureRelayProxyLatency() : Promise.resolve({ success: false }),
       proxyOnline ? relay.measureWebProxyLatency() : Promise.resolve({ success: false }),
     ]);
+
+    if (generation !== sampleGenerationRef.current || relay !== relayClientRef) return;
 
     setMeasurements({
       webRelay:
@@ -237,6 +241,10 @@ export function LatencyMonitor() {
   }
 
   useEffect(() => {
+    setMeasurements(initialMeasurements);
+  }, [selectedProxyId]);
+
+  useEffect(() => {
     if (!enabled) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -253,6 +261,7 @@ export function LatencyMonitor() {
     void tick();
     return () => {
       disposed = true;
+      sampleGenerationRef.current += 1;
       measuringRef.current = false;
       if (timer) clearTimeout(timer);
     };
@@ -387,11 +396,8 @@ export function LatencyMonitor() {
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-[320px] p-3" data-slot="latency-monitor-popover">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="text-sm font-medium text-foreground">连接延迟</div>
-            <div className="mt-1 text-xs text-muted-foreground">数值越低，操作响应通常越快。</div>
-          </div>
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-sm font-medium text-foreground">连接延迟</div>
           <Button
             type="button"
             variant="ghost"
@@ -403,7 +409,7 @@ export function LatencyMonitor() {
           </Button>
         </div>
 
-        <div className="mt-3 space-y-2">
+        <div className="mt-2.5 space-y-2">
           {(Object.keys(LINK_LABELS) as LinkKey[]).map((key) => (
             <LatencyRow key={key} label={LINK_LABELS[key]} measurement={measurements[key]} />
           ))}

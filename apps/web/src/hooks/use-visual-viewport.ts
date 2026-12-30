@@ -149,10 +149,6 @@ export function useDocumentScrollLock(): void {
   }, []);
 }
 
-export function useVisualViewportBottomOffset(): number {
-  return useVisualViewportInsets().bottomOffset;
-}
-
 export function useVisualViewportInsets(): VisualViewportInsets {
   const [insets, setInsets] = useState<VisualViewportInsets>({
     bottomOffset: 0,

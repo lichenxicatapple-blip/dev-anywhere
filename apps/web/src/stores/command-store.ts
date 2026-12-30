@@ -1,5 +1,5 @@
 // 命令列表缓存：slash command 列表和更新时间
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import { devtools } from "zustand/middleware";
 import { isControlSlashCommand, type CommandEntry } from "@dev-anywhere/shared";
 
@@ -11,10 +11,11 @@ interface CommandStoreState {
 
   setActiveSession: (sessionId: string | null) => void;
   setSessionCommands: (sessionId: string, commands: CommandEntry[]) => void;
+  retainSessions: (ids: Set<string>) => void;
   clear: () => void;
 }
 
-export const useCommandStore = create<CommandStoreState>()(
+export const useCommandStore = createProxyStore<CommandStoreState>()(
   devtools(
     (set) => ({
       commands: [],
@@ -40,6 +41,16 @@ export const useCommandStore = create<CommandStoreState>()(
           ...(state.activeSessionId === sessionId ? { commands, lastUpdated: Date.now() } : {}),
         }));
       },
+      retainSessions: (ids) =>
+        set((state) => {
+          const entries = Object.entries(state.commandsBySessionId);
+          if (entries.every(([id]) => ids.has(id))) return state;
+          const commandsBySessionId = Object.fromEntries(entries.filter(([id]) => ids.has(id)));
+          return {
+            commandsBySessionId,
+            commands: (state.activeSessionId && commandsBySessionId[state.activeSessionId]) || [],
+          };
+        }),
       clear: () =>
         set({
           commands: [],

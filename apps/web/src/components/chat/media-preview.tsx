@@ -44,10 +44,11 @@ export function MediaPreviewHost({
     [proxyId, bindingId],
   );
   useLayoutEffect(() => {
+    const relay = relayClientRef;
     return () => {
       cache?.clear();
       windows.clear();
-      if (proxyId && bindingId) relayClientRef?.clearImages?.({ proxyId, bindingId });
+      if (proxyId && bindingId) relay?.clearImages?.({ proxyId, bindingId });
     };
   }, [windows, proxyId, bindingId, cache]);
   useLayoutEffect(() => () => windows.closeTemporary(), [windows, routeKey]);

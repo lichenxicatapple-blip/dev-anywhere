@@ -352,6 +352,12 @@ export class RelayClient {
   private ws: RelayTransport;
   private clientId: string;
   private boundProxyId: string | null = null;
+  private bindingGeneration = 0;
+  private selecting?: {
+    generation: number;
+    proxyId: string;
+    promise: ReturnType<RelayClient["selectProxy"]>;
+  };
   private previewScope: PreviewScope | null = null;
   private messageHandlers = new Set<(msg: InboundMessage) => void>();
   private pendingMessages: InboundMessage[] = [];
@@ -428,6 +434,7 @@ export class RelayClient {
         this.resetFileRoutes();
       }
       if (parsed.type === "proxy_online" && parsed.bindingId) {
+        this.bindingGeneration++;
         this.resetFileRoutes();
         this.boundProxyId = parsed.proxyId;
         this.previewScope = Object.freeze({ proxyId: parsed.proxyId, bindingId: parsed.bindingId });
@@ -457,6 +464,7 @@ export class RelayClient {
   // clientId 标识此连接，设备会话已由 WebSocket 握手中的 Cookie 验证。
   // 注册意味着新连接，旧绑定对新 relay 实例无效
   register(): void {
+    this.bindingGeneration++;
     this.resetFileRoutes();
     this.registered = false;
     this.devicePreviewCapabilities = undefined;
@@ -531,35 +539,51 @@ export class RelayClient {
   ): Promise<
     { success: true; proxyId: string; bindingId: string } | ({ success: false } & RequestError)
   > {
+    // A manual visit can race a list-driven recovery on the same slot. They
+    // must share the in-flight ACK and handshake for this generation.
+    if (
+      this.selecting?.proxyId === proxyId &&
+      this.selecting.generation === this.bindingGeneration
+    ) {
+      return this.selecting.promise;
+    }
+    const generation = ++this.bindingGeneration;
     const requestId = nextRequestId("proxy-select");
-    return this.waitForMessage(
+    const promise = this.waitForMessage(
       (msg): msg is Extract<RelayControlMessage, { type: "proxy_select_response" }> =>
         msg.type === "proxy_select_response" && msg.requestId === requestId,
       () => this.ws.send(JSON.stringify({ type: "proxy_select", requestId, proxyId })),
       "连接开发机超时",
       timeoutMs,
       requestId,
-    ).then((resp) => {
-      if (resp.success) {
-        this.clearImages();
-        this.boundProxyId = resp.proxyId;
-        this.previewScope = Object.freeze({
-          proxyId: resp.proxyId,
-          bindingId: resp.bindingId,
-        });
-        this.startDirectFileRoute();
+    )
+      .then((resp) => {
+        if (generation !== this.bindingGeneration) throw new Error("开发机绑定已失效");
+        if (resp.success) {
+          this.clearImages();
+          this.boundProxyId = resp.proxyId;
+          this.previewScope = Object.freeze({
+            proxyId: resp.proxyId,
+            bindingId: resp.bindingId,
+          });
+          this.startDirectFileRoute();
+          return {
+            success: true as const,
+            proxyId: resp.proxyId,
+            bindingId: resp.bindingId,
+          };
+        }
         return {
-          success: true as const,
-          proxyId: resp.proxyId,
-          bindingId: resp.bindingId,
+          success: false as const,
+          error: resp.error,
+          errorCode: resp.errorCode,
         };
-      }
-      return {
-        success: false as const,
-        error: resp.error,
-        errorCode: resp.errorCode,
-      };
-    });
+      })
+      .finally(() => {
+        if (this.selecting?.generation === generation) this.selecting = undefined;
+      });
+    this.selecting = { generation, proxyId, promise };
+    return promise;
   }
 
   createDirectory(
@@ -2261,6 +2285,10 @@ export class RelayClient {
     });
   }
 
+  get id(): string {
+    return this.clientId;
+  }
+
   getBoundProxyId(): string | null {
     return this.boundProxyId;
   }
@@ -2271,6 +2299,7 @@ export class RelayClient {
 
   clearBoundProxy(proxyId?: string): void {
     if (!proxyId || this.boundProxyId === proxyId) {
+      this.bindingGeneration++;
       this.resetFileRoutes();
       this.boundProxyId = null;
       this.previewScope = null;

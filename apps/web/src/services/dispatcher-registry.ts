@@ -1,18 +1,20 @@
-import { relayClientRef } from "@/hooks/use-relay-setup";
-import type { InboundMessage, RelayClient } from "./relay-client";
+import { createChatMessageHandler } from "./chat-dispatcher";
+import { dispatchPreviewMessage } from "./preview-dispatcher";
+import type { ProxyContext } from "./proxy-context";
+import type { RelayClient } from "./relay-client";
+import { dispatchResourceMessage } from "./resource-dispatcher";
+import { createSessionMessageHandler } from "./session-dispatcher";
 
-// 各 dispatcher（chat / session / resource 等）共用的注册模板：拿到 relayClient 单例 → 调
-// onMessage 挂 handler → 返回 dispose 函数。无 relay 时 warn 一行后 return no-op，避免调用
-// 顺序无关导致的运行时崩溃。
-
-export function registerDispatcher(
-  name: string,
-  buildHandler: (relay: RelayClient) => (msg: InboundMessage) => void,
-): () => void {
-  const relay = relayClientRef;
-  if (!relay) {
-    console.warn(`${name} called before relayClient bound; skipping`);
-    return () => {};
-  }
-  return relay.onMessage(buildHandler(relay));
+export function registerDispatchers(relay: RelayClient, context: ProxyContext): () => void {
+  const chat = createChatMessageHandler(relay, context);
+  const session = createSessionMessageHandler(context);
+  return relay.onMessage((message) => {
+    const { selectedProxyId } = context.connection.getState();
+    if (!selectedProxyId || relay.getBoundProxyId() !== selectedProxyId) return;
+    // An idle snapshot can release queued user input. Only let a committed
+    // snapshot do so, and keep the resulting optimistic "working" state.
+    if (session(message)) chat(message);
+    dispatchResourceMessage(message, context);
+    dispatchPreviewMessage(relay, message, context);
+  });
 }

@@ -19,9 +19,9 @@ import { ChatFindBar } from "./chat-find-bar";
 import { useChatFindShortcuts } from "./use-chat-find-shortcuts";
 import { FOLLOW_OUTPUT_BOTTOM_THRESHOLD, useFollowOutput } from "@/hooks/use-follow-output";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { useVisualViewportBottomOffset } from "@/hooks/use-visual-viewport";
 import { EmptyState } from "@/components/shell/empty-state";
 import { Button } from "@/components/ui/button";
+import { beginSessionRequest } from "@/services/proxy-context";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { getEffectiveChatContentFontSize } from "@/lib/chat-font-size";
 import { estimateChatMessageHeight } from "@/lib/chat-message-size-estimate";
@@ -53,6 +53,7 @@ export function ChatJsonView({
   onScrollbarWidthChange,
   onReadHistory,
 }: ChatJsonViewProps) {
+  const chat = useChatStore.forScope();
   const messages = useChatStore((s) => s.bySessionId[sessionId]?.messages ?? EMPTY_SLICE.messages);
   const historyHasMore = useChatStore(
     (s) => s.bySessionId[sessionId]?.historyHasMore ?? EMPTY_SLICE.historyHasMore,
@@ -102,14 +103,21 @@ export function ChatJsonView({
     return () => observer.disconnect();
   }, [scrollEl, onScrollbarWidthChange]);
   const [savedReadingTop] = useState(
-    () => useChatStore.getState().bySessionId[sessionId]?.readingScrollTop ?? null,
+    () => chat.getState().bySessionId[sessionId]?.readingScrollTop ?? null,
   );
   const readingTopRef = useRef(savedReadingTop);
   useLayoutEffect(
-    () => () => useChatStore.getState().setReadingScrollTop(sessionId, readingTopRef.current),
-    [sessionId],
+    () => () => chat.getState().setReadingScrollTop(sessionId, readingTopRef.current),
+    [chat, sessionId],
   );
-  const { isAtBottom, scrollToBottom, releaseFollowLock } = useFollowOutput(scrollEl, {
+  const {
+    isAtBottom,
+    isFollowing,
+    isUserInteracting,
+    followIfPinned,
+    scrollToBottom,
+    releaseFollowLock,
+  } = useFollowOutput(scrollEl, {
     initialAtBottom: savedReadingTop === null,
   });
   const [newMsgsWhileAway, setNewMsgsWhileAway] = useState(false);
@@ -168,32 +176,20 @@ export function ChatJsonView({
       window.removeEventListener("popstate", updateTraceEnabled);
     };
   }, []);
-  // 键盘弹起/收起会改变滚动容器 clientHeight, 若用户本来就在底部则自动继续贴底; 离底阅读旧消息时不打断
-  const rawKbOffset = useVisualViewportBottomOffset();
-  const kbOffset = forceHardwareInput ? 0 : rawKbOffset;
-  const isAtBottomSnapshot = useRef(isAtBottom);
   useLayoutEffect(() => {
-    isAtBottomSnapshot.current = isAtBottom;
     if (isAtBottom) setNewMsgsWhileAway(false);
   }, [isAtBottom]);
-  useEffect(() => {
-    if (!scrollEl || !isAtBottomSnapshot.current) return;
-    // 等布局完成再 pin: paddingBottom change -> flex-1 收缩 -> scrollHeight 更新在同一帧末, 延后一拍
-    const raf = requestAnimationFrame(() => {
-      scrollEl.scrollTop = scrollEl.scrollHeight;
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [kbOffset, scrollEl]);
 
   // 拉取历史消息: 必须等 WS 连接 + proxy 已绑定 (relay NOT_BOUND 会丢请求)
   // 直接 URL 进入 /chat/:id 时, 本 effect 会在 connected/proxyOnline 变 true 后重放
   useEffect(() => {
     const relay = relayClientRef;
     if (!relay || !sessionId || !connected || !proxyOnline) return;
+    const { current } = beginSessionRequest(relay, sessionId, "messages");
     let cancelled = false;
     let pending = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const historySlice = useChatStore.getState().bySessionId[sessionId];
+    const historySlice = chat.getState().bySessionId[sessionId];
     const isRefresh = historySlice?.historyInitialized === true;
     // 自动重试也沿用第一次请求的时间，保留等待期间收到的实时消息。
     const refreshStartedAt = Date.now();
@@ -214,28 +210,32 @@ export function ChatJsonView({
         setHistoryLoading(sessionId, false);
         return;
       }
-      if (cancelled) return;
+      if (!current(cancelled)) return;
       pending = false;
-      traceJsonScrollRef.current(
-        isRefresh ? "history-refresh:response" : "history-initial:response",
-        {
-          historyHasMore: page.hasMore,
-        },
-      );
-      // A voice turn may complete while this route is unmounted. Its live messages
-      // can predate this refresh and still be newer than the provider's history.
-      const talking = useVoicePilotStore.getState().activeSessionId === sessionId;
-      if (talking && isRefresh && !page.messages.length && historySlice.messages.length) {
+      if (!cancelled)
+        traceJsonScrollRef.current(
+          isRefresh ? "history-refresh:response" : "history-initial:response",
+          {
+            historyHasMore: page.hasMore,
+          },
+        );
+      // Live output can arrive while this machine is hidden. Its latest turn
+      // may already be complete before the provider persists the history.
+      const talking = !cancelled && useVoicePilotStore.getState().activeSessionId === sessionId;
+      const preserveLive = talking || !!historySlice?.messages.length;
+      if (isRefresh && !page.messages.length && historySlice.messages.length) {
         setHistoryLoading(sessionId, false);
         return;
       }
       const latestSaved = page.messages.at(-1)?.timestamp ?? 0;
-      useChatStore.getState().loadHistoryPage(sessionId, {
+      chat.getState().loadHistoryPage(sessionId, {
         mode: isRefresh ? "refresh" : "replace",
         messages: page.messages,
         hasMore: page.hasMore,
         nextBefore: page.nextBefore,
-        preserveLiveSince: talking ? Math.min(latestSaved, refreshStartedAt) : refreshStartedAt,
+        preserveLiveSince: preserveLive
+          ? Math.min(latestSaved, refreshStartedAt)
+          : refreshStartedAt,
       });
     };
     // 避免 StrictMode 在首次挂载时发出两次请求。
@@ -249,9 +249,9 @@ export function ChatJsonView({
     return () => {
       cancelled = true;
       clearTimeout(retryTimer);
-      if (pending) setHistoryLoading(sessionId, false);
+      if (pending && chat.getState().bySessionId[sessionId]) setHistoryLoading(sessionId, false);
     };
-  }, [sessionId, connected, proxyOnline, setHistoryLoading, historyRetry]);
+  }, [chat, sessionId, connected, proxyOnline, setHistoryLoading, historyRetry]);
 
   const loadOlderHistory = useCallback(() => {
     const relay = relayClientRef;
@@ -271,10 +271,11 @@ export function ChatJsonView({
         before: history.nextBefore,
       })
       .then((page) => {
+        if (!chat.getState().bySessionId[sessionId]) return;
         traceJsonScrollRef.current("history-prepend:response", {
           historyHasMore: page.hasMore,
         });
-        useChatStore.getState().loadHistoryPage(sessionId, {
+        chat.getState().loadHistoryPage(sessionId, {
           mode: "prepend",
           messages: page.messages,
           hasMore: page.hasMore,
@@ -285,13 +286,13 @@ export function ChatJsonView({
         traceJsonScrollRef.current("history-prepend:error");
         preservePrependRef.current = null;
         historyStateRef.current = { ...historyStateRef.current, loading: false };
-        useChatStore.getState().setHistoryLoading(sessionId, false);
+        chat.getState().setHistoryLoading(sessionId, false);
       });
-  }, [connected, proxyOnline, readBottomClearance, scrollEl, sessionId, setHistoryLoading]);
+  }, [chat, connected, proxyOnline, readBottomClearance, scrollEl, sessionId, setHistoryLoading]);
 
   const loadAllHistoryForFind = useCallback(async (): Promise<void> => {
     const relay = relayClientRef;
-    const currentSlice = useChatStore.getState().bySessionId[sessionId];
+    const currentSlice = chat.getState().bySessionId[sessionId];
     if (!relay || !connected || !proxyOnline || !currentSlice?.historyHasMore) return;
     if (!currentSlice.historyNextBefore || findHistoryLoadingRef.current) return;
 
@@ -337,7 +338,7 @@ export function ChatJsonView({
         nextBefore: before ?? null,
         loading: false,
       };
-      useChatStore.getState().loadHistoryPage(sessionId, {
+      chat.getState().loadHistoryPage(sessionId, {
         mode: "prepend",
         messages: collected,
         hasMore,
@@ -346,7 +347,7 @@ export function ChatJsonView({
     } catch (error) {
       if (generation !== findHistoryLoadGenerationRef.current) return;
       console.error("[chat-find] failed to load complete history", { sessionId }, error);
-      useChatStore.getState().setHistoryLoading(sessionId, false);
+      chat.getState().setHistoryLoading(sessionId, false);
       historyStateRef.current = { ...historyStateRef.current, loading: false };
       setFindHistoryFailed(true);
       toast.error("搜索历史消息失败");
@@ -356,7 +357,7 @@ export function ChatJsonView({
         setFindHistoryLoading(false);
       }
     }
-  }, [connected, proxyOnline, sessionId, setHistoryLoading]);
+  }, [chat, connected, proxyOnline, sessionId, setHistoryLoading]);
 
   const cancelFindHistoryLoad = useCallback((): void => {
     findHistoryLoadGenerationRef.current += 1;
@@ -364,8 +365,8 @@ export function ChatJsonView({
     findHistoryLoadingRef.current = false;
     setFindHistoryLoading(false);
     historyStateRef.current = { ...historyStateRef.current, loading: false };
-    useChatStore.getState().setHistoryLoading(sessionId, false);
-  }, [sessionId]);
+    chat.getState().setHistoryLoading(sessionId, false);
+  }, [chat, sessionId]);
 
   useEffect(() => {
     if (!findOpen || !findQuery || findHistoryFailed) return;
@@ -385,10 +386,10 @@ export function ChatJsonView({
     return () => {
       findHistoryLoadGenerationRef.current += 1;
       if (findHistoryLoadingRef.current) {
-        useChatStore.getState().setHistoryLoading(sessionId, false);
+        chat.getState().setHistoryLoading(sessionId, false);
       }
     };
-  }, [sessionId]);
+  }, [chat, sessionId]);
 
   const previousScrollTop = useRef(0);
   const handleMessageListScroll = useCallback(() => {
@@ -429,6 +430,14 @@ export function ChatJsonView({
     overscan: touchEditingSurface ? 8 : 5,
     getItemKey: getMessageItemKey,
   });
+  // Single scroll authority: never let virtualizer main-thread corrections fight
+  // active touch compositor gestures, bottom-pinning, or explicit prepend preservation.
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    if (isFollowing() || isUserInteracting() || preservePrependRef.current !== null) {
+      return false;
+    }
+    return item.start < (instance.scrollOffset ?? scrollEl?.scrollTop ?? 0);
+  };
 
   const findMatchIndexes = useMemo(
     () => findChatMessageIndexes(messages, findQuery),
@@ -588,7 +597,7 @@ export function ChatJsonView({
           document.activeElement?.getAttribute("aria-label") ??
           document.activeElement?.tagName ??
           null,
-        atBottom: isAtBottomSnapshot.current,
+        atBottom: isFollowing(),
         historyLoading: historyStateRef.current.loading,
         historyHasMore: historyStateRef.current.hasMore,
         preservePrepend: Boolean(preservePrependRef.current),
@@ -615,18 +624,18 @@ export function ChatJsonView({
     virtualizer.measure();
     traceJsonScrollRef.current("virtualizer:measure");
     const messageCount = messageCountRef.current;
-    if (!scrollEl || !isAtBottomSnapshot.current || messageCount === 0) return;
+    if (!scrollEl || messageCount === 0 || !isFollowing()) return;
     let secondRaf = 0;
     const firstRaf = requestAnimationFrame(() => {
       secondRaf = requestAnimationFrame(() => {
-        if (isAtBottomSnapshot.current) scrollToBottom();
+        followIfPinned();
       });
     });
     return () => {
       cancelAnimationFrame(firstRaf);
       cancelAnimationFrame(secondRaf);
     };
-  }, [effectiveChatContentFontSize, scrollEl, scrollToBottom, virtualizer]);
+  }, [effectiveChatContentFontSize, followIfPinned, isFollowing, scrollEl, virtualizer]);
 
   useLayoutEffect(() => {
     const preserve = preservePrependRef.current;
@@ -661,7 +670,7 @@ export function ChatJsonView({
     releaseFollowLock();
     initialScrollDoneRef.current = false;
     handledFollowLatestRequestRef.current =
-      useChatStore.getState().bySessionId[sessionId]?.followLatestRequest ?? 0;
+      chat.getState().bySessionId[sessionId]?.followLatestRequest ?? 0;
     setStopPending(false);
     setFindOpen(false);
     setFindQuery("");
@@ -669,28 +678,42 @@ export function ChatJsonView({
     setFindHistoryLoading(false);
     setFindHistoryFailed(false);
     findHistoryLoadingRef.current = false;
-  }, [releaseFollowLock, sessionId]);
+  }, [chat, releaseFollowLock, sessionId]);
   useLayoutEffect(() => {
     if (!scrollEl || messages.length === 0 || initialScrollDoneRef.current) return;
     initialScrollDoneRef.current = true;
-    const position = () => {
-      scrollEl.scrollTop = savedReadingTop ?? scrollEl.scrollHeight;
+    const applyInitialPosition = (initial: boolean) => {
+      if (!initial && isUserInteracting()) return;
+      if (savedReadingTop !== null) {
+        scrollEl.scrollTop = savedReadingTop;
+      } else if (initial) {
+        scrollToBottom();
+      } else {
+        followIfPinned();
+      }
       traceJsonScrollRef.current(
         savedReadingTop === null ? "initial-pin" : "restore-reading-position",
       );
     };
-    position();
+    applyInitialPosition(true);
     let r2 = 0;
     const r1 = requestAnimationFrame(() => {
-      position();
-      r2 = requestAnimationFrame(position);
+      applyInitialPosition(false);
+      r2 = requestAnimationFrame(() => applyInitialPosition(false));
     });
     setNewMsgsWhileAway(false);
     return () => {
       cancelAnimationFrame(r1);
       cancelAnimationFrame(r2);
     };
-  }, [scrollEl, messages.length, savedReadingTop]);
+  }, [
+    followIfPinned,
+    isUserInteracting,
+    scrollEl,
+    messages.length,
+    savedReadingTop,
+    scrollToBottom,
+  ]);
 
   // 本机用户主动发送/排队是明确的“回到最新”意图。它与远端/助手新消息分开处理：
   // 后者仍尊重用户正在阅读历史的位置，前者无论发送前在哪都定位到刚发出的气泡。
@@ -700,19 +723,19 @@ export function ChatJsonView({
     if (!scrollEl || messages.length === 0) return;
     traceJsonScrollRef.current("local-submit-follow-latest");
     setNewMsgsWhileAway(false);
-    // Do not race virtualizer.scrollToIndex against a direct bottom pin. Its
-    // deferred alignment can run after scrollToBottom and leave a small gap at
-    // the bottom. Pin across a few frames while the new bubble is measured.
-    let remainingFrames = 3;
+    // Arm the follow lock once on submit; subsequent frames honor user interruption
+    // instead of re-arming the lock if the user starts scrolling immediately.
+    scrollToBottom({ lockUntilUserInteraction: true });
+    let remainingFrames = 2;
     let raf = 0;
     const pin = () => {
-      scrollToBottom({ lockUntilUserInteraction: true });
+      if (!followIfPinned()) return;
       remainingFrames -= 1;
       if (remainingFrames > 0) raf = requestAnimationFrame(pin);
     };
-    pin();
+    raf = requestAnimationFrame(pin);
     return () => cancelAnimationFrame(raf);
-  }, [followLatestRequest, messages.length, scrollEl, scrollToBottom]);
+  }, [followIfPinned, followLatestRequest, messages.length, scrollEl, scrollToBottom]);
 
   const restoringReadingPositionRef = useRef(savedReadingTop !== null);
 
@@ -725,20 +748,19 @@ export function ChatJsonView({
     }
     if (findOpen && findQuery) return;
     if (preservePrependRef.current) return;
-    const followLiveVoiceTranscript = isLiveVoiceTranscript(lastMsg);
-    if (isAtBottomSnapshot.current || followLiveVoiceTranscript) {
-      traceJsonScrollRef.current(
-        followLiveVoiceTranscript ? "follow-voice-transcript" : "follow-output",
-      );
-      // The virtual rows end above the thinking indicator and voice dock clearance.
+    const followLiveVoiceTranscript = !isUserInteracting() && isLiveVoiceTranscript(lastMsg);
+    if (followLiveVoiceTranscript) {
+      traceJsonScrollRef.current("follow-voice-transcript");
       scrollToBottom();
+    } else if (followIfPinned()) {
+      traceJsonScrollRef.current("follow-output");
     } else {
       traceJsonScrollRef.current("new-message-while-away");
       setNewMsgsWhileAway(true);
     }
     // Follow text deltas without treating a manual scroll as a new message.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [findOpen, findQuery, messages.length, lastMsg?.text, scrollToBottom]);
+  }, [findOpen, findQuery, messages.length, lastMsg?.text, followIfPinned, scrollToBottom]);
 
   const pendingApprovalQueue = pendingApprovals.filter((a) => a.status === "pending");
   const hasPendingApprovals = pendingApprovalQueue.length > 0;
@@ -765,8 +787,8 @@ export function ChatJsonView({
   // Pin in the same commit that opens the floating tray and adds bottom clearance.
   // useFollowOutput observes subsequent changes in content height / viewport.
   useLayoutEffect(() => {
-    if (hasTray && isAtBottomSnapshot.current && !preservePrependRef.current) scrollToBottom();
-  }, [hasTray, scrollToBottom]);
+    if (hasTray && !preservePrependRef.current) followIfPinned();
+  }, [followIfPinned, hasTray]);
 
   useEffect(() => {
     if (!isWorking) {
@@ -873,7 +895,8 @@ export function ChatJsonView({
         ) : null}
         <div
           ref={setScrollEl}
-          className="dev-render-scroll absolute inset-0 overflow-auto"
+          className="dev-render-scroll absolute inset-0 overflow-auto [overflow-anchor:none]"
+          style={{ overflowAnchor: "none" }}
           data-slot="message-list"
           onScroll={handleMessageListScroll}
         >

@@ -414,6 +414,12 @@ describe("SettingsDialog", () => {
   it("persists theme preference while keeping auto as the default", () => {
     render(<SettingsDialog open onOpenChange={vi.fn()} />);
 
+    const group = screen.getByRole("radiogroup", { name: "主题" });
+    const row = group.closest('[data-slot="settings-choice-item"]');
+    expect(row?.className).toContain("items-center");
+    expect(group.className).toContain("inline-flex");
+    expect(group.className).not.toContain("mt-3");
+
     const auto = screen.getByRole("radio", { name: "跟随系统" });
     const light = screen.getByRole("radio", { name: "浅色" });
     const dark = screen.getByRole("radio", { name: "深色" });

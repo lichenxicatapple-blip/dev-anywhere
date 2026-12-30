@@ -2,8 +2,9 @@
 // statusState 按优先级聚合 connection/terminated/approval/working/idle，StatusLine 放 Header 正下方
 // PTY 模式由 xterm 自己承载逐键输入，不再保留下方聊天式命令输入框。
 import type { PtyResizeRequest } from "@/lib/pty-fit-geometry";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { switchProxy } from "@/services/proxy-navigation";
 import { clearLastChatRoute, consumeRestoredTarget } from "@/lib/route-restore";
 import { toast } from "@/components/toast";
 import { ChatHeader } from "@/components/chat/chat-header";
@@ -39,18 +40,47 @@ import {
   resolveChatStatusState,
   shouldShowPtyApprovalHint,
 } from "./chat-status";
-import { applySessionResources } from "@/services/resource-dispatcher";
+import { syncSessionResources } from "@/services/resource-dispatcher";
 import { useChatCommandSession } from "./use-chat-command-session";
 
 export function ChatPage() {
   const { id } = useParams<{ id: string }>();
+  const location = useLocation();
+  const proxyId = useAppStore((s) => s.selectedProxyId);
+  const listLoaded = useAppStore((s) => s.proxyListLoaded);
+  const switching = useAppStore((s) => !!s.proxySwitchTarget);
   const [searchParams] = useSearchParams();
   const mode = (searchParams.get("mode") ?? "json") as "json" | "pty";
+  const target = searchParams.get("proxy");
+  // Claim the location once. A manual switch updates the foreground before
+  // Router commits its next entry, and the old URL must not switch it back.
+  const owner = useRef<{ location: typeof location; proxyId: string } | null>(null);
+  const [failed, setFailed] = useState<typeof location | null>(null);
+  useLayoutEffect(() => {
+    if (!id || owner.current?.location === location) return;
+    if (switching) return;
+    if (!target || target === proxyId) {
+      if (proxyId) owner.current = { location, proxyId };
+      return;
+    }
+    if (!proxyId && !listLoaded) return;
+    owner.current = { location, proxyId: target };
+    const name = useAppStore.getState().proxies.find((p) => p.proxyId === target)?.name;
+    void switchProxy(target, name, () => {}).then(() => {
+      if (useAppStore.getState().selectedProxyId !== target) setFailed(location);
+    });
+  }, [id, location, target, proxyId, switching, listLoaded]);
 
   if (!id) {
     return <EmptyState variant="no-session" />;
   }
-  return <ChatPageInner id={id} mode={mode} />;
+  if (target && target !== proxyId) {
+    return failed === location ? (
+      <EmptyState variant="no-session" action={<Link to="/">选择开发机</Link>} />
+    ) : null;
+  }
+  if (owner.current?.location === location && owner.current.proxyId !== proxyId) return null;
+  return <ChatPageInner key={proxyId} id={id} mode={mode} />;
 }
 
 function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
@@ -182,30 +212,7 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
     if (routeSessionEnded) return;
     const relay = relayClientRef;
     if (!relay) return;
-    let cancelled = false;
-    void relay
-      .requestSessionResources(id)
-      .then((resources) => {
-        if (!cancelled) applySessionResources(resources);
-      })
-      .catch((err: unknown) => {
-        console.error("[chat] requestSessionResources failed", { sessionId: id }, err);
-      });
-    void relay
-      .requestAgentStatuses(id)
-      .then((statuses) => {
-        if (cancelled) return;
-        const sessionStore = useSessionStore.getState();
-        for (const status of statuses) {
-          sessionStore.setAgentStatus(status.sessionId, status.payload);
-        }
-      })
-      .catch((err: unknown) => {
-        console.error("[chat] requestAgentStatuses failed", { sessionId: id }, err);
-      });
-    return () => {
-      cancelled = true;
-    };
+    return syncSessionResources(relay, id);
   }, [id, connected, proxyOnline, selectedProxyId, routeSessionEnded, isTerminalSession]);
 
   // session 通过任何路径被终止 (用户主动终止 / 子进程退出广播) 后清掉上次 chat 路由记录,

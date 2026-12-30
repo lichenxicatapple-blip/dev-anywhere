@@ -20,6 +20,7 @@ import type { InboundMessage, RelayClient } from "@/services/relay-client";
 import { useDevicePreviewStore } from "@/stores/device-preview-store";
 import { usePreviewOperationStore } from "@/stores/preview-operation-store";
 import { usePreviewStore } from "@/stores/preview-store";
+import type { ProxyStoreScope } from "@/stores/proxy-store";
 
 export type PreviewControllerRelay = Pick<
   RelayClient,
@@ -94,6 +95,7 @@ const RESYNC_RETRY_BASE_DELAY_MS = 100;
 const RESYNC_RETRY_MAX_DELAY_MS = 5_000;
 
 interface PreviewControllerOptions {
+  readonly storeScope?: ProxyStoreScope;
   readonly createOperationId?: (prefix: string) => string;
   readonly now?: () => number;
   readonly reportBackgroundError?: (task: PreviewControllerBackgroundTask, error: unknown) => void;
@@ -274,7 +276,18 @@ export class PreviewController {
   private deviceResyncRetryAttempt = 0;
   private readonly operationFlights = new Map<string, PreviewOperationFlight>();
 
+  private readonly web;
+  private readonly device;
+  private readonly operations;
+  private streams = new AbortController();
+  private readonly storeScope?: ProxyStoreScope;
+
   constructor(options: PreviewControllerOptions = {}) {
+    const scope = options.storeScope;
+    this.storeScope = scope;
+    this.web = scope ? usePreviewStore.forScope(scope) : usePreviewStore;
+    this.device = scope ? useDevicePreviewStore.forScope(scope) : useDevicePreviewStore;
+    this.operations = scope ? usePreviewOperationStore.forScope(scope) : usePreviewOperationStore;
     this.createOperationId = options.createOperationId ?? createClientOperationId;
     this.now = options.now ?? Date.now;
     this.reportBackgroundError = options.reportBackgroundError ?? defaultReportBackgroundError;
@@ -297,8 +310,8 @@ export class PreviewController {
       abortController: new AbortController(),
     };
     this.resetTransientState();
-    usePreviewStore.getState().activateScope(frozenScope);
-    useDevicePreviewStore.getState().activateScope(frozenScope);
+    this.web.getState().activateScope(frozenScope);
+    this.device.getState().activateScope(frozenScope);
   }
 
   deactivate(relay: PreviewControllerRelay, scope: PreviewScope): boolean {
@@ -307,18 +320,25 @@ export class PreviewController {
       return false;
     }
     this.releaseActiveBinding();
-    usePreviewStore.getState().clear();
-    useDevicePreviewStore.getState().clear();
+    this.web.getState().clear();
+    this.device.getState().clear();
     return true;
+  }
+
+  // Demotion only revokes media access. Keep the versioned snapshots, push
+  // subscriptions and pending control-plane operations alive for this binding.
+  stopStreams(): void {
+    this.streams.abort();
+    this.streams = new AbortController();
   }
 
   dispose(): void {
     if (this.active) this.releaseActiveBinding();
     this.resetTransientState();
     this.operationFlights.clear();
-    usePreviewOperationStore.getState().clear();
-    usePreviewStore.getState().clear();
-    useDevicePreviewStore.getState().clear();
+    this.operations.getState().clear();
+    this.web.getState().clear();
+    this.device.getState().clear();
   }
 
   getActiveScope(): PreviewScope | null {
@@ -341,7 +361,7 @@ export class PreviewController {
     void snapshot.catch(() => {
       if (
         this.isCurrent(active) &&
-        usePreviewStore.getState().authoritative?.syncStatus === "awaiting-snapshot"
+        this.web.getState().authoritative?.syncStatus === "awaiting-snapshot"
       ) {
         this.scheduleWebResyncRetry(active);
       }
@@ -355,7 +375,7 @@ export class PreviewController {
     void snapshot.catch(() => {
       if (
         this.isCurrent(active) &&
-        useDevicePreviewStore.getState().authoritative?.syncStatus === "awaiting-snapshot"
+        this.device.getState().authoritative?.syncStatus === "awaiting-snapshot"
       ) {
         this.scheduleDeviceResyncRetry(active);
       }
@@ -372,7 +392,7 @@ export class PreviewController {
   ): WebPreviewReduceResult {
     const active = this.currentForMessage(relay, scope);
     if (!active) return null;
-    const store = usePreviewStore.getState();
+    const store = this.web.getState();
     const result = store.applyPreviewState(active.scope, preview, epoch, revision);
     this.afterWebEvent(active, result);
     return result;
@@ -387,7 +407,7 @@ export class PreviewController {
   ): WebPreviewReduceResult {
     const active = this.currentForMessage(relay, scope);
     if (!active) return null;
-    const store = usePreviewStore.getState();
+    const store = this.web.getState();
     const result = store.applyPreviewRemoved(active.scope, previewId, epoch, revision);
     this.afterWebEvent(active, result);
     return result;
@@ -402,7 +422,7 @@ export class PreviewController {
   ): DevicePreviewReduceResult {
     const active = this.currentForMessage(relay, scope);
     if (!active) return null;
-    const store = useDevicePreviewStore.getState();
+    const store = this.device.getState();
     const result = store.applyPreviewState(active.scope, preview, epoch, revision);
     this.afterDeviceEvent(active, result);
     return result;
@@ -417,7 +437,7 @@ export class PreviewController {
   ): DevicePreviewReduceResult {
     const active = this.currentForMessage(relay, scope);
     if (!active) return null;
-    const store = useDevicePreviewStore.getState();
+    const store = this.device.getState();
     const result = store.applyPreviewRemoved(active.scope, previewId, epoch, revision);
     this.afterDeviceEvent(active, result);
     return result;
@@ -492,7 +512,7 @@ export class PreviewController {
   ): Promise<Awaited<ReturnType<PreviewControllerRelay["requestWebPreviewCapability"]>> | null> {
     const active = this.requireActive(scope);
     const signal = this.querySignal(active, options.signal);
-    usePreviewStore.getState().setCapabilityLoading(active.scope);
+    this.web.getState().setCapabilityLoading(active.scope);
     try {
       const result = await active.relay.requestWebPreviewCapability(active.scope, refreshPath, {
         timeoutMs: options.timeoutMs,
@@ -501,14 +521,14 @@ export class PreviewController {
       signal.throwIfAborted();
       if (!this.isCurrent(active)) return null;
       if (result.success) {
-        usePreviewStore.getState().setCapability(active.scope, result.capability);
+        this.web.getState().setCapability(active.scope, result.capability);
       } else {
-        usePreviewStore.getState().setCapabilityError(active.scope, result.error);
+        this.web.getState().setCapabilityError(active.scope, result.error);
       }
       return result;
     } catch (error) {
       if (this.isCurrent(active) && !options.signal?.aborted) {
-        usePreviewStore.getState().setCapabilityError(active.scope, errorMessage(error));
+        this.web.getState().setCapabilityError(active.scope, errorMessage(error));
       }
       throw error;
     }
@@ -521,7 +541,7 @@ export class PreviewController {
   ): Promise<Awaited<ReturnType<PreviewControllerRelay["requestDevicePreviewCapability"]>> | null> {
     const active = this.requireActive(scope);
     const signal = this.querySignal(active, options.signal);
-    useDevicePreviewStore.getState().setCapabilityLoading(active.scope);
+    this.device.getState().setCapabilityLoading(active.scope);
     try {
       const result = await active.relay.requestDevicePreviewCapability(active.scope, refreshPath, {
         timeoutMs: options.timeoutMs,
@@ -530,14 +550,14 @@ export class PreviewController {
       signal.throwIfAborted();
       if (!this.isCurrent(active)) return null;
       if (result.success) {
-        useDevicePreviewStore.getState().setCapability(active.scope, result.capability);
+        this.device.getState().setCapability(active.scope, result.capability);
       } else {
-        useDevicePreviewStore.getState().setCapabilityError(active.scope, result.error);
+        this.device.getState().setCapabilityError(active.scope, result.error);
       }
       return result;
     } catch (error) {
       if (this.isCurrent(active) && !options.signal?.aborted) {
-        useDevicePreviewStore.getState().setCapabilityError(active.scope, errorMessage(error));
+        this.device.getState().setCapabilityError(active.scope, errorMessage(error));
       }
       throw error;
     }
@@ -550,7 +570,7 @@ export class PreviewController {
   ): Promise<Awaited<ReturnType<PreviewControllerRelay["requestDevicePreviewTargets"]>> | null> {
     const active = this.requireActive(scope);
     const signal = this.querySignal(active, options.signal);
-    useDevicePreviewStore.getState().setTargetsLoading(active.scope);
+    this.device.getState().setTargetsLoading(active.scope);
     try {
       const result = await active.relay.requestDevicePreviewTargets(active.scope, refresh, {
         timeoutMs: options.timeoutMs,
@@ -559,14 +579,14 @@ export class PreviewController {
       signal.throwIfAborted();
       if (!this.isCurrent(active)) return null;
       if (result.success) {
-        useDevicePreviewStore.getState().setTargets(active.scope, result.targets);
+        this.device.getState().setTargets(active.scope, result.targets);
       } else {
-        useDevicePreviewStore.getState().setTargetsError(active.scope, result.error);
+        this.device.getState().setTargetsError(active.scope, result.error);
       }
       return result;
     } catch (error) {
       if (this.isCurrent(active) && !options.signal?.aborted) {
-        useDevicePreviewStore.getState().setTargetsError(active.scope, errorMessage(error));
+        this.device.getState().setTargetsError(active.scope, errorMessage(error));
       }
       throw error;
     }
@@ -579,7 +599,8 @@ export class PreviewController {
     options: PreviewQueryRequestOptions = {},
   ): Promise<ScopedDevicePreviewStreamAccess | null> {
     const active = this.requireActive(scope);
-    const signal = this.querySignal(active, options.signal);
+    if (this.storeScope && !this.storeScope.isForeground()) return null;
+    const signal = AbortSignal.any([this.streams.signal, this.querySignal(active, options.signal)]);
     const result = await active.relay.requestDevicePreviewStream(active.scope, previewId, profile, {
       timeoutMs: options.timeoutMs,
       signal,
@@ -866,7 +887,7 @@ export class PreviewController {
     if (!active) return;
     this.active = null;
     active.abortController.abort();
-    usePreviewOperationStore.getState().clearScope(active.scope);
+    this.operations.getState().clearScope(active.scope);
     this.resetTransientState();
   }
 
@@ -894,7 +915,7 @@ export class PreviewController {
     const existing = this.webSnapshotFlight;
     if (existing?.activation === active) return existing.promise;
 
-    usePreviewStore.getState().markListLoading(active.scope);
+    this.web.getState().markListLoading(active.scope);
     const sequence = ++this.webSnapshotSequence;
     const promise = active.relay
       .requestWebPreviewList(active.scope, {
@@ -904,7 +925,7 @@ export class PreviewController {
       .then((snapshot) => {
         active.abortController.signal.throwIfAborted();
         if (!this.isCurrent(active)) return null;
-        const store = usePreviewStore.getState();
+        const store = this.web.getState();
         const authoritative = store.authoritative;
         if (
           this.webResyncAfterSequence !== null &&
@@ -946,7 +967,7 @@ export class PreviewController {
     const existing = this.deviceSnapshotFlight;
     if (existing?.activation === active) return existing.promise;
 
-    useDevicePreviewStore.getState().markListLoading(active.scope);
+    this.device.getState().markListLoading(active.scope);
     const sequence = ++this.deviceSnapshotSequence;
     const promise = active.relay
       .requestDevicePreviewList(active.scope, {
@@ -956,7 +977,7 @@ export class PreviewController {
       .then((snapshot) => {
         active.abortController.signal.throwIfAborted();
         if (!this.isCurrent(active)) return null;
-        const store = useDevicePreviewStore.getState();
+        const store = this.device.getState();
         const authoritative = store.authoritative;
         if (
           this.deviceResyncAfterSequence !== null &&
@@ -1023,7 +1044,7 @@ export class PreviewController {
     const requiredAfterSequence = this.webResyncAfterSequence;
     const requiresPostEventSnapshot =
       requiredAfterSequence !== null && this.webSnapshotSequence <= requiredAfterSequence;
-    const syncStatus = usePreviewStore.getState().authoritative?.syncStatus;
+    const syncStatus = this.web.getState().authoritative?.syncStatus;
     if (
       syncStatus !== "needs-resync" &&
       syncStatus !== "awaiting-snapshot" &&
@@ -1106,7 +1127,7 @@ export class PreviewController {
     const requiredAfterSequence = this.deviceResyncAfterSequence;
     const requiresPostEventSnapshot =
       requiredAfterSequence !== null && this.deviceSnapshotSequence <= requiredAfterSequence;
-    const syncStatus = useDevicePreviewStore.getState().authoritative?.syncStatus;
+    const syncStatus = this.device.getState().authoritative?.syncStatus;
     if (
       syncStatus !== "needs-resync" &&
       syncStatus !== "awaiting-snapshot" &&
@@ -1265,7 +1286,7 @@ export class PreviewController {
       );
     }
 
-    const operationStore = usePreviewOperationStore.getState();
+    const operationStore = this.operations.getState();
     const pendingWithSameId = findPreviewPendingOperation(
       operationStore.registry,
       active.scope,
@@ -1330,13 +1351,13 @@ export class PreviewController {
       ack = await invoke(active);
       active.abortController.signal.throwIfAborted();
     } catch (operationError) {
-      usePreviewOperationStore.getState().finish(active.scope, operationId);
+      this.operations.getState().finish(active.scope, operationId);
       void this.reconcileAfterOperation(active, previewKind);
       throw operationError;
     }
 
     // An ACK only closes the local pending command. Snapshot/event state remains authoritative.
-    usePreviewOperationStore.getState().finish(active.scope, operationId);
+    this.operations.getState().finish(active.scope, operationId);
     void this.reconcileAfterOperation(active, previewKind);
     return ack;
   }
@@ -1353,13 +1374,13 @@ export class PreviewController {
       ack = await invoke(active);
       this.assertCurrentBinding(active);
     } catch (operationError) {
-      usePreviewOperationStore.getState().finish(active.scope, operationId);
+      this.operations.getState().finish(active.scope, operationId);
       void this.reconcileAfterOperation(active, previewKind, timeoutMs);
       throw operationError;
     }
 
     if (!ack.accepted) {
-      usePreviewOperationStore.getState().finish(active.scope, operationId);
+      this.operations.getState().finish(active.scope, operationId);
       return ack;
     }
 
@@ -1370,7 +1391,7 @@ export class PreviewController {
       void this.reconcileAfterOperation(active, previewKind, timeoutMs);
       throw confirmationError;
     } finally {
-      usePreviewOperationStore.getState().finish(active.scope, operationId);
+      this.operations.getState().finish(active.scope, operationId);
     }
   }
 
@@ -1415,8 +1436,8 @@ export class PreviewController {
   ): boolean {
     const authoritative =
       previewKind === "web"
-        ? usePreviewStore.getState().authoritative
-        : useDevicePreviewStore.getState().authoritative;
+        ? this.web.getState().authoritative
+        : this.device.getState().authoritative;
     return (
       authoritative !== null &&
       samePreviewScope(authoritative.scope, active.scope) &&
@@ -1485,4 +1506,10 @@ export class PreviewController {
 }
 
 /** Shared by Relay setup, preview dispatch, and every preview UI entry point. */
-export const previewController = new PreviewController();
+export let previewController = new PreviewController();
+
+export function setForegroundPreviewController(controller: PreviewController) {
+  if (previewController === controller) return;
+  previewController.stopStreams();
+  previewController = controller;
+}

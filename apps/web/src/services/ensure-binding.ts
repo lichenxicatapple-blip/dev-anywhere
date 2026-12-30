@@ -4,6 +4,7 @@ import type { RelayClient } from "./relay-client";
 interface BindingContext {
   proxyId?: string;
   sessionId?: string;
+  canSelect?: () => boolean;
 }
 
 interface BindingSuccess {
@@ -56,6 +57,12 @@ export async function ensureBinding(
 
   if (!targetProxyId) {
     return { error: "No proxy specified", code: ControlErrorCode.UNKNOWN };
+  }
+
+  // Looking up a session can take longer than a manual selection. Checking
+  // only the ACK would already have replaced the user's binding on the relay.
+  if (context.canSelect && !context.canSelect()) {
+    return { error: "Selection superseded", code: ControlErrorCode.UNKNOWN };
   }
 
   // 统一走 proxy_select

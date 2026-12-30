@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useLocation, useMatch, useNavigate } from "react-router";
 import { useAppStore } from "@/stores/app-store";
+import { chatRoute } from "@/lib/chat-route";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import {
   supportsVoiceAutoStart,
@@ -52,11 +53,13 @@ export function VoicePilotController({
   });
   const match = useMatch("/chat/:id");
   const { search } = useLocation();
+  const proxyId = useAppStore((state) => state.selectedProxyId);
+  const params = new URLSearchParams(search);
+  const target = params.get("proxy");
   const chatId =
-    (new URLSearchParams(search).get("mode") ?? "json") === "json"
+    (!target || target === proxyId) && (params.get("mode") ?? "json") === "json"
       ? (match?.params.id ?? null)
       : null;
-  const proxyId = useAppStore((state) => state.selectedProxyId);
   const chatKey = chatId && sessionPreferenceKey(proxyId, chatId);
   const previousChat = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -110,7 +113,8 @@ function FloatingRoute({ chatId }: { chatId: string | null }) {
   const pipOpen = useVoicePipOpen();
   const id = useVoicePilotStore((s) => s.activeSessionId);
   const mode = useVoicePilotStore((s) => (id ? s.bySessionId[id]?.viewMode : null));
-  const route = id ? "/chat/" + encodeURIComponent(id) : null;
+  const proxyId = useAppStore((state) => state.selectedProxyId);
+  const route = id ? chatRoute(id, "json", proxyId) : null;
   const atChat = id === chatId;
   if (!id || !route || pipOpen || mode !== "minimized") return null;
   return (

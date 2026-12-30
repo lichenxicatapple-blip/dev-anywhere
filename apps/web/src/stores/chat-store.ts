@@ -1,5 +1,5 @@
 // 聊天状态管理: 按 sessionId 切片, 每个 slice 含消息/审批/引用/输入草稿
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import { toolErrorOutput } from "@dev-anywhere/shared";
 import { devtools } from "zustand/middleware";
 import type {
@@ -420,9 +420,9 @@ function failRunningActivities(messages: ChatMessage[]): ChatMessage[] {
   );
 }
 
-export const useChatStore = create<ChatStoreState>()(
+export const useChatStore = createProxyStore<ChatStoreState>()(
   devtools(
-    (set) => ({
+    (set, get) => ({
       bySessionId: {},
 
       upsertAssistantSnapshot: (sessionId, snapshot) =>
@@ -464,10 +464,10 @@ export const useChatStore = create<ChatStoreState>()(
         ),
 
       appendAssistantText: (sessionId, text) => {
-        const slice = useChatStore.getState().bySessionId[sessionId];
+        const slice = get().bySessionId[sessionId];
         const last = lastTurnMessage(slice?.messages);
         if (last?.role === "assistant" && last.isPartial && last.revision !== undefined) {
-          useChatStore.getState().upsertAssistantSnapshot(sessionId, {
+          get().upsertAssistantSnapshot(sessionId, {
             turnId: last.id.slice(`${sessionId}-assistant-`.length),
             revision: last.revision + 1,
             text: last.text + text,
@@ -475,7 +475,7 @@ export const useChatStore = create<ChatStoreState>()(
           });
           return;
         }
-        useChatStore.getState().upsertAssistantSnapshot(sessionId, {
+        get().upsertAssistantSnapshot(sessionId, {
           turnId: liveMessageId(sessionId, "assistant"),
           revision: 1,
           text,

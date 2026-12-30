@@ -85,11 +85,16 @@ function AppShellContents() {
   const pendingToast = useAppStore((s) => s.pendingToast);
   const setPendingToast = useAppStore((s) => s.setPendingToast);
   const topLevelRoute = location.pathname === "/" ? "proxy-select" : "sessions";
-  const showRelayUnavailable = relayConnectionIssue !== null;
+  // The shared list is invalidated when the last registered client drops.
+  // While a peer keeps it live, leave both proxy switchers reachable.
+  const canSwitchProxy = useAppStore(
+    (s) => s.proxyListLoaded && s.proxies.some((p) => p.online && p.proxyId !== s.selectedProxyId),
+  );
+  const showRelayUnavailable = relayConnectionIssue !== null && !canSwitchProxy;
   const previewScope = usePreviewStore((s) => s.authoritative?.scope);
   const online = useAppStore((s) => s.connected && s.proxyOnline);
   const mediaScope =
-    online && !showRelayUnavailable && previewScope?.proxyId === selectedProxyId
+    online && !relayConnectionIssue && previewScope?.proxyId === selectedProxyId
       ? (previewScope ?? null)
       : null;
   const mobileSubtitle = getTopLevelSubtitle({

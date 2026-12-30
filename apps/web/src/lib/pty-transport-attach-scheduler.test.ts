@@ -46,10 +46,22 @@ describe("createPtyTransportAttachScheduler", () => {
 
     h.scheduler.enqueue("session", "background", background);
     h.scheduler.enqueue("session", "active", active);
+    expect(h.callbacks.size).toBe(0);
     h.flushFrame();
 
     expect(active).toHaveBeenCalledTimes(1);
     expect(background).not.toHaveBeenCalled();
+  });
+
+  it("releases the last pending frame on unmount so another binding can schedule a fresh one", () => {
+    const h = createHarness();
+    const detach = h.scheduler.enqueue("old", "background", vi.fn());
+    detach();
+    expect(h.callbacks.size).toBe(0);
+    const attach = vi.fn();
+    h.scheduler.enqueue("new", "background", attach);
+    h.flushFrame();
+    expect(attach).toHaveBeenCalledOnce();
   });
 
   it("cancels an individual queued attach and clears the queue on dispose", () => {

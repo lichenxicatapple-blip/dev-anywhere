@@ -29,6 +29,12 @@ export function createPtyTransportAttachScheduler(
   let frame: number | null = null;
   let disposed = false;
 
+  const cancelEmptyFrame = (): void => {
+    if (queue.size || frame === null) return;
+    cancel(frame);
+    frame = null;
+  };
+
   const scheduleNext = (): void => {
     if (disposed || frame !== null || queue.size === 0) return;
     frame = schedule(() => {
@@ -50,6 +56,7 @@ export function createPtyTransportAttachScheduler(
       queue.delete(key);
 
       if (priority === "active") {
+        cancelEmptyFrame();
         attach();
         return () => {};
       }
@@ -59,13 +66,13 @@ export function createPtyTransportAttachScheduler(
       return () => {
         const queued = queue.get(key);
         if (queued?.token === token) queue.delete(key);
+        cancelEmptyFrame();
       };
     },
     dispose() {
       disposed = true;
       queue.clear();
-      if (frame !== null) cancel(frame);
-      frame = null;
+      cancelEmptyFrame();
     },
   };
 }

@@ -41,6 +41,8 @@ interface WebSocketManagerOptions {
   probeConnectionAfterBackground?: boolean;
   // Return true when the owner takes over a retry (e.g. to renew a device session).
   onReconnect?: () => boolean;
+  // Validate the shared cookie before probing an apparently live mobile connection.
+  onResume?: () => Promise<boolean>;
 }
 
 export interface WebSocketStatusDetails {
@@ -135,6 +137,21 @@ export class WebSocketManager {
   private resumeFromBackground(): void {
     const backgroundedAt = this.backgroundedAt;
     this.backgroundedAt = null;
+    if (
+      this.probeConnectionLiveness &&
+      backgroundedAt !== null &&
+      this.protocolReady &&
+      this.options.onResume
+    ) {
+      const socket = this.ws;
+      void this.options.onResume().then((valid) => {
+        if (!valid || this.closed || socket !== this.ws || this.backgroundedAt !== null) return;
+        if (Date.now() - backgroundedAt >= BACKGROUND_RECONNECT_THRESHOLD_MS)
+          this.probeConnection();
+        else this.ensureForegroundWatchdog();
+      });
+      return;
+    }
     const wasBackgroundedLongEnough =
       backgroundedAt !== null && Date.now() - backgroundedAt >= BACKGROUND_RECONNECT_THRESHOLD_MS;
     if (this.probeConnectionLiveness && wasBackgroundedLongEnough) {
@@ -318,8 +335,9 @@ export class WebSocketManager {
     this.cancelForegroundWatchdog();
     this.cancelReadyTimeout();
     if (this.ws) {
-      this.ws.close();
+      const previous = this.ws;
       this.retireTransport();
+      previous.close();
     }
     this.cancelReconnectTimer();
     this.transportOpen = false;
@@ -452,8 +470,9 @@ export class WebSocketManager {
     this.cancelForegroundWatchdog();
     this.cancelReadyTimeout();
     this.cancelReconnectTimer();
-    this.ws?.close();
+    const socket = this.ws;
     this.retireTransport();
+    socket?.close();
     this.transportOpen = false;
     this.protocolReady = false;
     this.admissionSent = false;
@@ -461,6 +480,9 @@ export class WebSocketManager {
     this.previousPeer = undefined;
     this.backgroundedAt = null;
     this.detachWakeListeners();
+    // A local close also settles request-scoped Relay listeners. The browser's
+    // eventual close event is stale because the transport has been retired.
+    if (socket) this.statusHandlers.forEach((handler) => handler(false, { willReconnect: false }));
   }
 
   onMessage(handler: (data: string) => void): () => void {

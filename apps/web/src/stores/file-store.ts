@@ -1,7 +1,7 @@
 // 两套文件树缓存: 普通目录与包含隐藏项的目录互不覆盖 (key 一律是绝对路径)
 // cwd 由 file_tree_push 带来, FilePathPicker 的相对路径在发请求前拼成绝对路径
 // proxy 的 isPathSafe 只接受绝对路径, 相对路径会被直接拒绝
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import { devtools } from "zustand/middleware";
 import type { AgentCliStatus, DirEntry } from "@dev-anywhere/shared";
 import { normalizeRemoteAbsolutePath } from "@/lib/remote-path";
@@ -22,7 +22,7 @@ interface FileStoreState {
   prepareForProxySwitch: () => void;
 }
 
-export const useFileStore = create<FileStoreState>()(
+export const useFileStore = createProxyStore<FileStoreState>()(
   devtools(
     (set, get) => ({
       tree: new Map(),

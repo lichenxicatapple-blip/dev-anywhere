@@ -6,7 +6,8 @@ import { logoutRelayClient, relayClientRef } from "@/hooks/use-relay-setup";
 import { deviceJson } from "@/lib/device-api";
 import type { AuthorizedDevice, DeviceList, RevokedDevice } from "@/lib/device-auth";
 import { readDeviceResource } from "@/services/device-session";
-import { markPendingProxyRemoval } from "@/services/proxy-removal-state";
+import { applyExplicitProxyRemovalState } from "@/services/proxy-removal-state";
+import { isStandaloneLinkRoute } from "@/lib/route-restore";
 import { useAppStore } from "@/stores/app-store";
 import { formatRelativeTime } from "@/utils/relative-time";
 
@@ -127,7 +128,14 @@ export function AuthorizedDevicesPanel() {
         ...list,
         devices: list.devices.filter((item) => item.deviceId !== result.deviceId),
       });
-      if (device.role === "proxy" && device.proxyId) markPendingProxyRemoval(device.proxyId);
+      if (
+        device.role === "proxy" &&
+        device.proxyId &&
+        applyExplicitProxyRemovalState(device.proxyId)
+      ) {
+        const { router } = await import("@/lib/router");
+        if (!isStandaloneLinkRoute()) void router.navigate("/");
+      }
       relayClientRef?.listProxies();
       setRevision((value) => value + 1);
     } catch {

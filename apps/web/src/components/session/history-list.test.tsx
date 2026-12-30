@@ -345,7 +345,7 @@ describe("HistoryList", () => {
         await waitFor(() => {
           expect(navigateMock).toHaveBeenNthCalledWith(
             index + 1,
-            `/chat/restored-${history.id}?mode=json`,
+            `/chat/restored-${history.id}?mode=json&proxy=proxy-1`,
           );
         });
         expect(createSession).toHaveBeenNthCalledWith(
@@ -581,7 +581,7 @@ describe("HistoryList", () => {
         permissionMode: "default",
       });
     });
-    expect(navigateMock).toHaveBeenCalledWith("/chat/restored-session?mode=json");
+    expect(navigateMock).toHaveBeenCalledWith("/chat/restored-session?mode=json&proxy=proxy-1");
   });
 
   it("restores Codex JSON history with its supported approval policy by default", async () => {
@@ -628,7 +628,7 @@ describe("HistoryList", () => {
         permissionMode: "auto",
       });
     });
-    expect(navigateMock).toHaveBeenCalledWith("/chat/codex-json-session?mode=json");
+    expect(navigateMock).toHaveBeenCalledWith("/chat/codex-json-session?mode=json&proxy=proxy-1");
   });
 
   it("restores Kimi ACP history in chat mode with Kimi permission choices", async () => {
@@ -676,7 +676,7 @@ describe("HistoryList", () => {
         permissionMode: "plan",
       });
     });
-    expect(navigateMock).toHaveBeenCalledWith("/chat/kimi-json-session?mode=json");
+    expect(navigateMock).toHaveBeenCalledWith("/chat/kimi-json-session?mode=json&proxy=proxy-1");
   });
 
   it("shows a blocking PID-aware explanation when an external Codex writer owns the session", async () => {
@@ -737,7 +737,9 @@ describe("HistoryList", () => {
     fireEvent.click(screen.getByRole("button", { name: "恢复" }));
 
     await waitFor(() => {
-      expect(navigateMock).toHaveBeenCalledWith("/chat/managed-codex-session?mode=pty");
+      expect(navigateMock).toHaveBeenCalledWith(
+        "/chat/managed-codex-session?mode=pty&proxy=proxy-1",
+      );
     });
     expect(useSessionStore.getState().sessions).toContainEqual({
       sessionId: "managed-codex-session",

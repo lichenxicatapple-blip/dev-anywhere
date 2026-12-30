@@ -1,5 +1,5 @@
 // 应用级状态管理：连接状态、选中代理、客户端标识、AppPhase 状态机
-import { create } from "zustand";
+import { create, createStore, type StateCreator } from "zustand";
 import { devtools } from "zustand/middleware";
 import type { ProxyInfo, TerminalShellOption } from "@dev-anywhere/shared";
 import {
@@ -59,7 +59,7 @@ export function clampSidebarWidth(width: number, viewportWidth?: number): number
   return Math.max(MIN_SIDEBAR_WIDTH, Math.min(upper, value));
 }
 
-interface AppStoreState {
+interface ProxyConnectionState {
   phase: AppPhase;
   phaseBeforeDisconnect: AppPhase | null;
   connected: boolean;
@@ -68,6 +68,17 @@ interface AppStoreState {
   selectedProxyName: string | null;
   terminalShells: TerminalShellOption[] | null;
   terminalShellsLoaded: boolean;
+  relayConnectionIssue: RelayConnectionIssue | null;
+  setConnected: (connected: boolean) => void;
+  setProxy: (proxyId: string | null, proxyName: string | null) => void;
+  setTerminalShells: (shells: TerminalShellOption[] | undefined) => void;
+  setProxyOnline: (online: boolean) => void;
+  setRelayConnectionIssue: (issue: RelayConnectionIssue | null) => void;
+  setPhase: (phase: AppPhase) => void;
+  transitionToPhase: (next: AppPhase) => void;
+}
+
+interface AppStoreState extends ProxyConnectionState {
   // 用户主动切换开发机时的临时目标；重连不使用此状态，避免把两种流程混在一起。
   proxySwitchTarget: ProxySwitchTarget | null;
   proxies: ProxyInfo[];
@@ -76,7 +87,6 @@ interface AppStoreState {
   clientId: string;
   relayUrl: string;
   relayAuth: BrowserAuth | null;
-  relayConnectionIssue: RelayConnectionIssue | null;
   ptyFontSize: number;
   chatContentFontSize: number;
   sidebarCollapsed: boolean;
@@ -90,15 +100,9 @@ interface AppStoreState {
   // 启动早期产生的通知先进入队列，等通知容器就绪后再展示。
   pendingToast: PendingToast | null;
 
-  setConnected: (connected: boolean) => void;
   setClientId: (clientId: string) => void;
-  setProxy: (proxyId: string | null, proxyName: string | null) => void;
-  setTerminalShells: (shells: TerminalShellOption[] | undefined) => void;
   setProxySwitchTarget: (target: ProxySwitchTarget | null) => void;
-  setProxyOnline: (online: boolean) => void;
   setRelayUrl: (url: string) => void;
-  setRelayConnectionIssue: (issue: RelayConnectionIssue | null) => void;
-  setPhase: (phase: AppPhase) => void;
   setProxies: (proxies: ProxyInfo[]) => void;
   invalidateProxyList: () => void;
   setPtyFontSize: (fontSize: number) => void;
@@ -118,7 +122,6 @@ interface AppStoreState {
   setAdaptiveInputModality: (modality: AdaptiveInputModality) => void;
   setPtyScrollTraceEnabled: (enabled: boolean) => void;
   setPendingToast: (toast: PendingToast | null) => void;
-  transitionToPhase: (next: AppPhase) => void;
 }
 
 // clientId 必须 per-tab 独立，否则同 origin 多 tab 共享同 id 时，后连的
@@ -193,24 +196,66 @@ function loadPtyScrollTraceEnabled(): boolean {
   return readStorageValue("local", STORAGE_KEYS.ptyScrollTraceEnabled) === "1";
 }
 
+// Connection state is private to a WebSocket. Preferences, authentication,
+// the device list and navigation intent remain shared by the page.
+const connectionSlice: StateCreator<ProxyConnectionState> = (set, get) => ({
+  phase: "connecting",
+  phaseBeforeDisconnect: null,
+  connected: false,
+  proxyOnline: false,
+  selectedProxyId: null,
+  selectedProxyName: null,
+  terminalShells: null,
+  terminalShellsLoaded: false,
+  relayConnectionIssue: null,
+  setConnected: (connected) =>
+    set({
+      connected,
+      ...(!connected ? { terminalShells: null, terminalShellsLoaded: false } : {}),
+    }),
+  setProxy: (proxyId, proxyName) =>
+    set((state) => ({
+      selectedProxyId: proxyId,
+      selectedProxyName: proxyName,
+      ...(proxyId !== state.selectedProxyId || !proxyId
+        ? { terminalShells: null, terminalShellsLoaded: false }
+        : {}),
+    })),
+  setTerminalShells: (shells) =>
+    set({ terminalShells: shells?.length ? shells : null, terminalShellsLoaded: true }),
+  setProxyOnline: (online) =>
+    set({
+      proxyOnline: online,
+      ...(!online ? { terminalShells: null, terminalShellsLoaded: false } : {}),
+    }),
+  setRelayConnectionIssue: (issue) => set({ relayConnectionIssue: issue }),
+  setPhase: (phase) => {
+    const phaseBeforeDisconnect =
+      phase === "reconnecting" ? get().phase : get().phaseBeforeDisconnect;
+    set({ phase, phaseBeforeDisconnect });
+  },
+  transitionToPhase: (next) => {
+    const prev = get().phase;
+    cleanStorageForPhaseTransition(prev, next);
+    const phaseBeforeDisconnect = next === "reconnecting" ? prev : get().phaseBeforeDisconnect;
+    set({ phase: next, phaseBeforeDisconnect });
+  },
+});
+
+export function createProxyConnection() {
+  return createStore(connectionSlice);
+}
+
 export const useAppStore = create<AppStoreState>()(
   devtools(
-    (set, get) => ({
-      phase: "connecting",
-      phaseBeforeDisconnect: null,
-      connected: false,
-      proxyOnline: false,
-      selectedProxyId: null,
-      selectedProxyName: null,
-      terminalShells: null,
-      terminalShellsLoaded: false,
+    (set, get, api) => ({
+      ...connectionSlice(set, get, api),
       proxySwitchTarget: null,
       proxies: [],
       proxyListLoaded: false,
       clientId: loadClientId(),
       relayUrl: "",
       relayAuth: null,
-      relayConnectionIssue: null,
       ptyFontSize: loadPtyFontSize(),
       chatContentFontSize: loadChatContentFontSize(),
       sidebarCollapsed: loadSidebarCollapsed(),
@@ -223,34 +268,13 @@ export const useAppStore = create<AppStoreState>()(
       ptyScrollTraceEnabled: loadPtyScrollTraceEnabled(),
       pendingToast: null,
 
-      setConnected: (connected) =>
-        set({
-          connected,
-          ...(!connected ? { terminalShells: null, terminalShellsLoaded: false } : {}),
-        }),
       setClientId: (clientId) => {
         writeStorageValue("session", STORAGE_KEYS.clientId, clientId);
         set({ clientId });
       },
       setPendingToast: (toast) => set({ pendingToast: toast }),
-      setProxy: (proxyId, proxyName) =>
-        set((state) => ({
-          selectedProxyId: proxyId,
-          selectedProxyName: proxyName,
-          ...(proxyId !== state.selectedProxyId || !proxyId
-            ? { terminalShells: null, terminalShellsLoaded: false }
-            : {}),
-        })),
-      setTerminalShells: (shells) =>
-        set({ terminalShells: shells?.length ? shells : null, terminalShellsLoaded: true }),
       setProxySwitchTarget: (proxySwitchTarget) => set({ proxySwitchTarget }),
-      setProxyOnline: (online) =>
-        set({
-          proxyOnline: online,
-          ...(!online ? { terminalShells: null, terminalShellsLoaded: false } : {}),
-        }),
       setRelayUrl: (url) => set({ relayUrl: url }),
-      setRelayConnectionIssue: (issue) => set({ relayConnectionIssue: issue }),
       setPtyFontSize: (fontSize) => {
         const next = clampChatFontSize(fontSize);
         writeStorageValue("local", STORAGE_KEYS.ptyFontSize, String(next));
@@ -330,19 +354,8 @@ export const useAppStore = create<AppStoreState>()(
         writeStorageValue("local", STORAGE_KEYS.ptyScrollTraceEnabled, enabled ? "1" : "0");
         set({ ptyScrollTraceEnabled: enabled });
       },
-      setPhase: (phase) => {
-        const phaseBeforeDisconnect =
-          phase === "reconnecting" ? get().phase : get().phaseBeforeDisconnect;
-        set({ phase, phaseBeforeDisconnect });
-      },
       setProxies: (proxies) => set({ proxies, proxyListLoaded: true }),
       invalidateProxyList: () => set({ proxies: [], proxyListLoaded: false }),
-      transitionToPhase: (next) => {
-        const prev = get().phase;
-        cleanStorageForPhaseTransition(prev, next);
-        const phaseBeforeDisconnect = next === "reconnecting" ? prev : get().phaseBeforeDisconnect;
-        set({ phase: next, phaseBeforeDisconnect });
-      },
     }),
     { name: "app-store" },
   ),

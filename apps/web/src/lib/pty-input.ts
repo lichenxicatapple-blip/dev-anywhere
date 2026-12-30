@@ -28,6 +28,7 @@ interface RawInputTerminal {
 }
 
 interface XtermRawInputOptions {
+  sendInput?: (sessionId: string, data: string) => void;
   onRawInput?: (data: string) => void;
   plainEnterBehavior?: "submit" | "linefeed";
   getPlainEnterBehavior?: () => "submit" | "linefeed";
@@ -309,7 +310,7 @@ export function attachXtermRawInput(
       clearHelperTextareaSoon();
       return;
     }
-    sendRemoteInputRaw(sessionId, data);
+    (options.sendInput ?? sendRemoteInputRaw)(sessionId, data);
     options.onRawInput?.(data);
     clearHelperTextareaSoon();
   };
@@ -510,6 +511,7 @@ export function attachXtermRawInput(
   term.textarea?.addEventListener("compositionend", onCompositionEnd);
   term.textarea?.addEventListener("blur", onTextareaBlur);
   term.attachCustomKeyEventHandler?.((event) => {
+    if (options.isInputEnabled && !options.isInputEnabled()) return false;
     // Return before xterm encodes Ctrl+V as U+0016 and cancels the native paste event. Do not
     // preventDefault: the browser must deliver its actual clipboard data to the paste handler.
     // This also preserves Ctrl+Shift+V on non-Apple clients without reading a remote clipboard.

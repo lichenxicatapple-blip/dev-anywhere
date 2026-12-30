@@ -669,8 +669,8 @@ describe("chat-store per-session", () => {
         status: "done",
         details: [
           {
-            title: "工具参数",
-            content: '{\n  "command": "pnpm test"\n}',
+            title: "命令",
+            content: "pnpm test",
           },
         ],
         durable: true,

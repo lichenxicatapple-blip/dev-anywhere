@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import { devtools } from "zustand/middleware";
 import type {
   WebPreviewCapability,
@@ -100,7 +100,7 @@ const EMPTY_WEB_PREVIEWS: readonly WebPreviewSummary[] = Object.freeze([]);
 export const selectWebPreviews = (state: PreviewStoreState): readonly WebPreviewSummary[] =>
   state.authoritative?.previews ?? EMPTY_WEB_PREVIEWS;
 
-export const usePreviewStore = create<PreviewStoreState>()(
+export const usePreviewStore = createProxyStore<PreviewStoreState>()(
   devtools(
     (set, get) => ({
       ...emptyPreviewState,

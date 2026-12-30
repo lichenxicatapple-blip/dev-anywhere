@@ -1,6 +1,8 @@
 // e2e 测试专用入口: 在 dev build 下把 store/helper 挂到 window.__ccTest,
 // 避免 Playwright page.evaluate 通过 vite dev-server URL 动态 import 源码
 // production build 时 import.meta.env.DEV 为 false, 整个函数空跑, 不会污染线上
+import { ptyEntryKey } from "@/lib/pty-keepalive-cache";
+import { useAppStore } from "@/stores/app-store";
 import { useChatStore, type ChatMessage } from "@/stores/chat-store";
 import { useSessionStore } from "@/stores/session-store";
 import { DEFAULT_VOICE_PILOT_STATE, useVoicePilotStore } from "@/voice/voice-pilot-store";
@@ -65,7 +67,9 @@ export function installTestHooks(): void {
   const ptySerializers = new Map<string, () => string>();
   const ptyTerminals = new Map<string, Terminal>();
   const ptyLinkProviders = new Map<string, ILinkProvider>();
-  const linkKey = (sid: string, kind: PtyLinkKind): string => `${sid}/${kind}`;
+  const currentKey = (sid: string) =>
+    ptyEntryKey(useAppStore.getState().selectedProxyId ?? "", sid);
+  const linkKey = (sid: string, kind: PtyLinkKind): string => `${currentKey(sid)}/${kind}`;
   window.__ccTest = {
     chat: {
       addUserMessage: (sid, msg) => useChatStore.getState().addUserMessage(sid, msg),
@@ -89,9 +93,9 @@ export function installTestHooks(): void {
       },
     },
     pty: {
-      serialize: (sid) => ptySerializers.get(sid)?.() ?? "",
+      serialize: (sid) => ptySerializers.get(currentKey(sid))?.() ?? "",
       metrics: (sid) => {
-        const term = ptyTerminals.get(sid);
+        const term = ptyTerminals.get(currentKey(sid));
         const screen = term?.element?.querySelector<HTMLElement>(".xterm-screen");
         if (!term || !screen) return null;
         return {
@@ -104,10 +108,10 @@ export function installTestHooks(): void {
       },
       // SearchAddon still uses xterm's internal highlight/selection result. Managed pointer
       // selection is intentionally not exposed through this hook.
-      getSelection: (sid) => ptyTerminals.get(sid)?.getSelection() ?? "",
+      getSelection: (sid) => ptyTerminals.get(currentKey(sid))?.getSelection() ?? "",
       activateLink: (sid, kind, needle, modifier) => {
         const provider = ptyLinkProviders.get(linkKey(sid, kind));
-        const term = ptyTerminals.get(sid);
+        const term = ptyTerminals.get(currentKey(sid));
         if (!provider || !term) return { triggered: false };
         const buffer = term.buffer.active;
         for (let i = 0; i < buffer.length; i += 1) {
@@ -149,31 +153,31 @@ declare global {
   }
 }
 
-export function registerPtySerializer(sessionId: string, serialize: (() => string) | null): void {
+export function registerPtySerializer(entryKey: string, serialize: (() => string) | null): void {
   if (!import.meta.env.DEV) return;
   const serializers = window.__ccTestPtySerializers;
   if (!serializers) return;
-  if (serialize) serializers.set(sessionId, serialize);
-  else serializers.delete(sessionId);
+  if (serialize) serializers.set(entryKey, serialize);
+  else serializers.delete(entryKey);
 }
 
-export function registerPtyTerminal(sessionId: string, terminal: Terminal | null): void {
+export function registerPtyTerminal(entryKey: string, terminal: Terminal | null): void {
   if (!import.meta.env.DEV) return;
   const terminals = window.__ccTestPtyTerminals;
   if (!terminals) return;
-  if (terminal) terminals.set(sessionId, terminal);
-  else terminals.delete(sessionId);
+  if (terminal) terminals.set(entryKey, terminal);
+  else terminals.delete(entryKey);
 }
 
 export function registerPtyLinkProvider(
-  sessionId: string,
+  entryKey: string,
   kind: PtyLinkKind,
   provider: ILinkProvider | null,
 ): void {
   if (!import.meta.env.DEV) return;
   const providers = window.__ccTestPtyLinkProviders;
   if (!providers) return;
-  const key = `${sessionId}/${kind}`;
+  const key = `${entryKey}/${kind}`;
   if (provider) providers.set(key, provider);
   else providers.delete(key);
 }

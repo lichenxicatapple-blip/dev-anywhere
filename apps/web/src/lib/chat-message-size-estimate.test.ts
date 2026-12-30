@@ -56,4 +56,29 @@ describe("estimateChatMessageHeight", () => {
 
     expect(mobile).toBeGreaterThan(desktop);
   });
+
+  it("estimates compact one-line activity pills lower than regular chat bubbles", () => {
+    const pill = estimateChatMessageHeight(
+      makeMessage({
+        role: "activity",
+        text: "应用补丁：src/app.ts",
+        activity: {
+          id: "tool-1",
+          source: "claude-native",
+          kind: "tool",
+          status: "done",
+          text: "应用补丁：src/app.ts",
+          durable: true,
+        },
+      }),
+      { fontSize: 16, touchEditingSurface: true },
+    );
+    const bubble = estimateChatMessageHeight(makeMessage({ text: "收到" }), {
+      fontSize: 16,
+      touchEditingSurface: true,
+    });
+
+    expect(pill).toBeGreaterThanOrEqual(40);
+    expect(pill).toBeLessThan(bubble);
+  });
 });

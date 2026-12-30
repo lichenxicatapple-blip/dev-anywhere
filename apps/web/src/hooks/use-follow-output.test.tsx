@@ -134,4 +134,50 @@ describe("useFollowOutput", () => {
     });
     await waitFor(() => expect(scroll.getAttribute("data-at-bottom")).toBe("false"));
   });
+
+  it("does not yank scrollTop back to bottom when streaming grows content during an active touch drag upward", async () => {
+    let checkFollowing = () => true;
+    function TouchHarness() {
+      const [el, setEl] = useState<HTMLDivElement | null>(null);
+      const { isAtBottom, isFollowing } = useFollowOutput(el);
+      useEffect(() => {
+        checkFollowing = isFollowing;
+      }, [isFollowing]);
+      return (
+        <div
+          ref={(node) => {
+            if (!node || el === node) return;
+            setScrollMetrics(node, { scrollTop: 100, clientHeight: 100, scrollHeight: 200 });
+            setEl(node);
+          }}
+          data-at-bottom={isAtBottom}
+          data-testid="scroll"
+        />
+      );
+    }
+
+    const { getByTestId } = render(<TouchHarness />);
+    const scroll = getByTestId("scroll");
+    await waitFor(() => expect(scroll.getAttribute("data-at-bottom")).toBe("true"));
+    expect(checkFollowing()).toBe(true);
+
+    act(() => {
+      scroll.dispatchEvent(new Event("touchstart"));
+      // User drags 5px upward while streaming simultaneously grows scrollHeight by 30px
+      setScrollMetrics(scroll, { scrollTop: 95, clientHeight: 100, scrollHeight: 230 });
+      triggerResizeObservers();
+      scroll.dispatchEvent(new Event("scroll"));
+    });
+
+    expect(scroll.scrollTop).toBe(95);
+    expect(checkFollowing()).toBe(false);
+
+    act(() => {
+      setScrollMetrics(scroll, { scrollTop: 60, clientHeight: 100, scrollHeight: 230 });
+      scroll.dispatchEvent(new Event("touchend"));
+    });
+
+    await waitFor(() => expect(scroll.getAttribute("data-at-bottom")).toBe("false"));
+    expect(scroll.scrollTop).toBe(60);
+  });
 });

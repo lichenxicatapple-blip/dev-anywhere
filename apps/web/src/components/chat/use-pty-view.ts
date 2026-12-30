@@ -52,9 +52,10 @@ import { uploadFilesAndShowToast } from "@/lib/file-upload-payload";
 import { toast } from "@/components/toast";
 import { createRafScheduler } from "@/lib/raf-scheduler";
 import type { RafScheduler } from "@/lib/raf-scheduler";
-import { wsManagerRef, relayClientRef } from "@/hooks/use-relay-setup";
+import { useStore } from "zustand";
+import type { ProxyRuntime } from "@/services/proxy-runtime";
+import { ptyEntryKey } from "@/lib/pty-keepalive-cache";
 import { useAppStore, type InputModePreference } from "@/stores/app-store";
-import { useSessionStore } from "@/stores/session-store";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useVisualViewportInsets } from "@/hooks/use-visual-viewport";
 import { sendRemoteInputRaw } from "@/lib/ansi-keys";
@@ -84,6 +85,8 @@ import { usePtyScrollTraceEnabled } from "./use-pty-scroll-trace-enabled";
 import { useTerminalPaste } from "./use-terminal-paste";
 
 interface UsePtyViewOptions {
+  runtime: ProxyRuntime;
+  proxyId: string;
   sessionId: string;
   active?: boolean;
   containerEl: HTMLDivElement | null;
@@ -335,6 +338,8 @@ export function rawInputForPhysicalKeyboardEvent(
 export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   const {
     sessionId,
+    proxyId,
+    runtime,
     active = true,
     containerEl,
     spacerRef,
@@ -342,6 +347,13 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     selectionHandleLayerRef,
     mobileControlsHeight,
   } = options;
+  const { ws, relay, context } = runtime;
+  const sessionStore = context.session;
+  const entryKey = ptyEntryKey(proxyId, sessionId);
+  const sendInput = useCallback(
+    (id: string, data: string) => sendRemoteInputRaw(id, data, ws),
+    [ws],
+  );
 
   // === sub-hooks (各自管自己的 state，互不依赖) ===
   const connection = usePtyConnectionState();
@@ -404,9 +416,21 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   });
   const [hasSeenSoftKeyboard, setHasSeenSoftKeyboard] = useState(false);
   const [findReady, setFindReady] = useState(false);
+  const debugSnapshot = useRef<Parameters<typeof registerPtyDebugSnapshotProvider>[0] | null>(null);
+  useLayoutEffect(() => {
+    if (!active) return;
+    registerPtyTerminalWindowAccessor(() => terminalRef.current);
+    registerPtyDebugSnapshotProvider(() => debugSnapshot.current?.() ?? null);
+    return () => {
+      unregisterPtyTerminalWindowAccessor();
+      unregisterPtyDebugSnapshotProvider();
+    };
+  }, [active]);
   const [findResult, setFindResult] = useState({ resultIndex: -1, resultCount: 0 });
-  const connected = useAppStore((s) => s.connected);
-  const proxyOnline = useAppStore((s) => s.proxyOnline);
+  const connected = useStore(context.connection, (s) => s.connected);
+  const proxyOnline = useStore(context.connection, (s) => s.proxyOnline);
+  const bindingId = useStore(context.web, (s) => s.authoritative?.scope.bindingId);
+  const attachedBinding = useRef(bindingId);
   const ptyFontSize = useAppStore((s) => s.ptyFontSize);
   const inputModePreference = useAppStore((s) => s.inputModePreference);
   const adaptiveInputModality = useAppStore((s) => s.adaptiveInputModality);
@@ -438,18 +462,23 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   transportAvailableRef.current = connected && proxyOnline;
 
   const canAcceptInput = useCallback((): boolean => {
-    return activeRef.current && readyRef.current && transportAvailableRef.current;
-  }, []);
+    return (
+      activeRef.current &&
+      context.isForeground() &&
+      !useAppStore.getState().proxySwitchTarget &&
+      readyRef.current &&
+      transportAvailableRef.current
+    );
+  }, [context]);
 
   const resizeTerminal = useCallback(
     (action: PtyResizeAction): void => {
-      const session = useSessionStore
+      const session = sessionStore
         .getState()
         .sessions.find((entry) => entry.sessionId === sessionId);
       if (session?.mode !== "pty" || session.ptyOwner !== "proxy-hosted") return;
       const terminal = terminalRef.current;
       const host = xtermHostRef.current;
-      const relay = relayClientRef;
       if (!canAcceptInput() || !terminal || !host || !containerEl || !relay) {
         toast.error("终端尚未就绪");
         return;
@@ -472,16 +501,16 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         toast.error("终端尺寸调整失败，请检查连接");
       } else {
         pendingResizeRef.current.push(geometry);
-        useSessionStore.getState().setPtyGeometry(sessionId, geometry);
+        sessionStore.getState().setPtyGeometry(sessionId, geometry);
       }
     },
-    [canAcceptInput, containerEl, sessionId, xtermHostRef],
+    [canAcceptInput, containerEl, relay, sessionId, sessionStore, xtermHostRef],
   );
 
   useEffect(() => {
     if (!active || !connection.ready || !connected || !proxyOnline) pendingResizeRef.current = [];
     const current = pendingResizeRef.current.at(-1) ?? terminalRef.current;
-    useSessionStore
+    sessionStore
       .getState()
       .setPtyGeometry(
         sessionId,
@@ -489,7 +518,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           ? { cols: current.cols, rows: current.rows }
           : null,
       );
-  }, [active, connection.ready, connected, proxyOnline, sessionId]);
+  }, [active, connection.ready, connected, proxyOnline, sessionId, sessionStore]);
 
   // First connection boots the expensive xterm/view graph. Transient relay/proxy outages only
   // detach its transport; keeping this latch true avoids destroying and rebuilding every cached
@@ -604,7 +633,15 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     const wasActive = previousActiveRef.current;
     previousActiveRef.current = active;
     if (!active) {
-      if (wasActive) rememberHiddenPtyState();
+      if (wasActive) {
+        rememberHiddenPtyState();
+        if (
+          document.activeElement instanceof HTMLElement &&
+          containerEl?.contains(document.activeElement)
+        ) {
+          document.activeElement.blur();
+        }
+      }
       return;
     }
     // Activation and reconnect readiness are separate transitions. If the
@@ -613,7 +650,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     if ((!wasActive || pageResumePendingRef.current) && connection.ready) {
       scheduleResumeRestore();
     }
-  }, [active, connection.ready, rememberHiddenPtyState, scheduleResumeRestore]);
+  }, [active, connection.ready, containerEl, rememberHiddenPtyState, scheduleResumeRestore]);
 
   const scheduleRawInputFollow = useCallback(
     (source: string = "rawInput", opts?: { force?: boolean }): void => {
@@ -668,6 +705,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     };
 
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (!canAcceptInput()) return;
       if (
         !shouldTreatKeydownAsPhysicalKeyboardActivity({
           active: activeRef.current,
@@ -694,7 +732,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
       if (!raw || !canAcceptInput()) return;
       event.preventDefault();
       event.stopPropagation();
-      sendRemoteInputRaw(sessionId, raw);
+      sendInput(sessionId, raw);
       scheduleRawInputFollow("physicalKeyboard");
       followHorizontalScrollAfterInput(raw, "physicalKeyboardEnter");
     };
@@ -709,6 +747,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     followHorizontalScrollAfterInput,
     scheduleRawInputFollow,
     sessionId,
+    sendInput,
     setAdaptiveInputModality,
     touchEditingSurface,
     xtermHostRef,
@@ -716,7 +755,6 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
 
   const downloadPtyPath = useCallback(
     (path: string, fallbackPath?: string): void => {
-      const relay = relayClientRef;
       if (!relay) {
         toast.error("请先连接开发机");
         return;
@@ -732,7 +770,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           toast.error(err instanceof Error ? err.message : String(err), { id: toastId });
         });
     },
-    [sessionId],
+    [relay, sessionId],
   );
 
   const handlePtyTap = useCallback((point: XtermLinkActivationPoint): boolean => {
@@ -779,6 +817,8 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
 
   const handleTerminalPasteCapture = useTerminalPaste({
     sessionId,
+    runtime,
+    canAcceptInput,
     terminalRef,
     onAfterPaste: () => scheduleRawInputFollow("paste"),
   });
@@ -814,22 +854,21 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
       event.preventDefault();
       setIsPtyDragOver(false);
       if (!canAcceptInput()) return;
-      const relay = relayClientRef;
       if (!relay) {
         toast.error("请先连接开发机");
         return;
       }
       const targetTerminal = terminalRef.current;
       const uploaded = await uploadFilesAndShowToast({ relay, sessionId, files });
-      if (uploaded.length > 0) {
-        sendRemoteInputRaw(sessionId, uploaded.map(({ path }) => `@${path} `).join(""));
+      if (uploaded.length > 0 && canAcceptInput()) {
+        sendInput(sessionId, uploaded.map(({ path }) => `@${path} `).join(""));
         if (targetTerminal && terminalRef.current === targetTerminal) {
           scrollControllerRef.current?.resumeHorizontalCursorFollow("dropUpload");
           scheduleRawInputFollow("dropUpload");
         }
       }
     },
-    [canAcceptInput, scheduleRawInputFollow, sessionId],
+    [canAcceptInput, relay, scheduleRawInputFollow, sendInput, sessionId],
   );
 
   const handleTerminalContainerMouseDown = useCallback(
@@ -857,8 +896,6 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   useEffect(() => {
     if (!terminalRuntimeStarted) return;
     const host = xtermHostRef.current;
-    const ws = wsManagerRef;
-    const relay = relayClientRef;
     const container = containerEl;
     const spacer = spacerRef.current;
     if (!host || !ws || !relay || !container || !spacer) return;
@@ -907,7 +944,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         ? () => {}
         : (callback) => {
             requestAnimationFrame(() => {
-              if (shouldAutoFocusPtyInput(xtermHostRef.current)) callback();
+              if (canAcceptInput() && shouldAutoFocusPtyInput(xtermHostRef.current)) callback();
             });
           },
       createTerminal: async (terminalHost) => {
@@ -920,11 +957,12 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
       attachRawInput: (term, rawSessionId, rawOptions) =>
         attachXtermRawInput(term, rawSessionId, {
           ...rawOptions,
+          sendInput,
           getPlainEnterBehavior: getPtyPlainEnterBehavior,
           isPhysicalKeyboardMode: isPtyPhysicalKeyboardMode,
           physicalKeyboardMode: forceHardwareInput,
           isCodexSession: () =>
-            useSessionStore
+            sessionStore
               .getState()
               .sessions.some(
                 (session) =>
@@ -950,7 +988,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           // Retire acknowledged requests; a different size came from another viewer or a snapshot.
           pendingResizeRef.current = index >= 0 ? pending.slice(index + 1) : [];
           if (readyRef.current && transportAvailableRef.current) {
-            useSessionStore
+            sessionStore
               .getState()
               .setPtyGeometry(sessionId, pendingResizeRef.current.at(-1) ?? { cols, rows });
           }
@@ -965,20 +1003,19 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         setFindReady(true);
         const mediaLinkRegistration = registerMediaPreviewLinkProvider(xterm, openPtyMediaPreview);
         mediaLinkDispose = mediaLinkRegistration.dispose;
-        registerPtyLinkProvider(sessionId, "image-preview", mediaLinkRegistration.provider);
+        registerPtyLinkProvider(entryKey, "image-preview", mediaLinkRegistration.provider);
         const fileDownloadLinkRegistration = registerFileDownloadLinkProvider(
           xterm,
           downloadPtyPath,
         );
         fileDownloadLinkDispose = fileDownloadLinkRegistration.dispose;
-        registerPtyLinkProvider(sessionId, "file-download", fileDownloadLinkRegistration.provider);
+        registerPtyLinkProvider(entryKey, "file-download", fileDownloadLinkRegistration.provider);
         ptyTouchLinkProvidersRef.current = [
           mediaLinkRegistration.provider,
           fileDownloadLinkRegistration.provider,
         ];
-        registerPtySerializer(sessionId, () => serializeTerminalBuffer(xterm));
-        registerPtyTerminal(sessionId, xterm);
-        registerPtyTerminalWindowAccessor(() => terminalRef.current);
+        registerPtySerializer(entryKey, () => serializeTerminalBuffer(xterm));
+        registerPtyTerminal(entryKey, xterm);
         const bufferRowIdentity = attachPtyBufferRowIdentityTracker(xterm);
         const historyProjection = attachPtyHistoryProjection(host, {
           serializeRangeAsHtml: (startLine, endLine) =>
@@ -1067,7 +1104,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           scheduleResumeRestore();
         }
 
-        registerPtyDebugSnapshotProvider(() => {
+        debugSnapshot.current = () => {
           const rectOf = (el: Element | null) => {
             if (!el) return null;
             const rect = el.getBoundingClientRect();
@@ -1133,14 +1170,14 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
               pendingNewFrame: pendingNewFrameRef.current,
             },
           };
-        });
+        };
       },
       onFramePending,
       onFrameWritten,
       onRawInput,
       onError: (err) => {
         const message = err instanceof Error ? err.message : String(err);
-        toast.error(`终端初始化失败：${message}`);
+        if (activeRef.current && context.isForeground()) toast.error(`终端初始化失败：${message}`);
       },
       connectTransportInitially: connected && proxyOnline,
       ...connection.transport,
@@ -1148,7 +1185,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         pendingResizeRef.current = [];
         const terminal = terminalRef.current;
         if (terminal) {
-          useSessionStore.getState().setPtyGeometry(sessionId, {
+          sessionStore.getState().setPtyGeometry(sessionId, {
             cols: terminal.cols,
             rows: terminal.rows,
           });
@@ -1163,7 +1200,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
       searchSelectionRegistration?.dispose();
       resizeRegistration?.dispose();
       pendingResizeRef.current = [];
-      useSessionStore.getState().setPtyGeometry(sessionId, null);
+      sessionStore.getState().setPtyGeometry(sessionId, null);
       projectedSearchOverlay?.dispose();
       if (projectedSearchOverlayRef.current === projectedSearchOverlay) {
         projectedSearchOverlayRef.current = null;
@@ -1172,15 +1209,14 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
       scrollDispose?.();
       historyProjectionDispose?.();
       searchResultsRegistration?.dispose();
-      unregisterPtyDebugSnapshotProvider();
+      debugSnapshot.current = null;
       mediaLinkDispose?.();
       fileDownloadLinkDispose?.();
-      registerPtyLinkProvider(sessionId, "image-preview", null);
-      registerPtyLinkProvider(sessionId, "file-download", null);
+      registerPtyLinkProvider(entryKey, "image-preview", null);
+      registerPtyLinkProvider(entryKey, "file-download", null);
       ptyTouchLinkProvidersRef.current = [];
-      registerPtySerializer(sessionId, null);
-      registerPtyTerminal(sessionId, null);
-      unregisterPtyTerminalWindowAccessor();
+      registerPtySerializer(entryKey, null);
+      registerPtyTerminal(entryKey, null);
       searchAddonRef.current = null;
       setFindReady(false);
       setFindResult({ resultIndex: -1, resultCount: 0 });
@@ -1203,7 +1239,13 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     sessionId,
+    entryKey,
+    context,
     terminalRuntimeStarted,
+    ws,
+    relay,
+    sessionStore,
+    sendInput,
     containerEl,
     spacerRef,
     xtermHostRef,
@@ -1232,15 +1274,28 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     if (!terminalRuntimeStarted) return;
     const controller = terminalControllerRef.current;
     if (!controller) return;
-    if (!connected || !proxyOnline) {
+    // A proxy replacement may rotate the binding without closing the client
+    // WS. React may also coalesce the offline/online edges of a fast recovery.
+    // Preserve xterm and reset only the stream tied to the old binding.
+    const replaced = attachedBinding.current && attachedBinding.current !== bindingId;
+    attachedBinding.current = bindingId;
+    if (!connected || !proxyOnline || replaced) {
       markDisconnected();
       controller.setTransportActive(false);
-      return;
+      if (!connected || !proxyOnline || !bindingId) return;
     }
-    return schedulePtyTransportAttach(sessionId, active ? "active" : "background", () => {
+    return schedulePtyTransportAttach(entryKey, active ? "active" : "background", () => {
       terminalControllerRef.current?.setTransportActive(true);
     });
-  }, [active, connected, markDisconnected, proxyOnline, sessionId, terminalRuntimeStarted]);
+  }, [
+    active,
+    bindingId,
+    connected,
+    markDisconnected,
+    entryKey,
+    proxyOnline,
+    terminalRuntimeStarted,
+  ]);
 
   // === font-size effect：依赖 ptyFontSize 单独触发 ===
   useEffect(() => {
@@ -1253,10 +1308,11 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
   useEffect(() => {
     if (!active || !connection.ready || softKeyboardEditingSurface) return;
     const id = requestAnimationFrame(() => {
-      if (shouldAutoFocusPtyInput(xtermHostRef.current)) terminalRef.current?.focus();
+      if (canAcceptInput() && shouldAutoFocusPtyInput(xtermHostRef.current))
+        terminalRef.current?.focus();
     });
     return () => cancelAnimationFrame(id);
-  }, [active, connection.ready, softKeyboardEditingSurface, xtermHostRef]);
+  }, [active, canAcceptInput, connection.ready, softKeyboardEditingSurface, xtermHostRef]);
 
   // === 暴露给 JSX 的命令式句柄（稳定 useCallback，内部读 ref 拿当前 controller）===
   // reason 默认 "viewExternal" — 当 BackToBottom 按钮等明确入口外调时, caller 可传具体 label。
@@ -1347,12 +1403,18 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     (data: string): void => {
       if (!canAcceptInput()) return;
       const encoded = encodePtyInputForTerminalModes(data, terminalRef.current?.modes);
-      sendRemoteInputRaw(sessionId, encoded);
+      sendInput(sessionId, encoded);
       scheduleRawInputFollow("mobileControl", { force: true });
       followHorizontalScrollAfterInput(data, "mobileControlEnter");
       terminalRef.current?.focus();
     },
-    [canAcceptInput, followHorizontalScrollAfterInput, scheduleRawInputFollow, sessionId],
+    [
+      canAcceptInput,
+      followHorizontalScrollAfterInput,
+      scheduleRawInputFollow,
+      sendInput,
+      sessionId,
+    ],
   );
 
   const pasteMobileClipboard = useCallback((): void => {
@@ -1366,14 +1428,14 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
 
     void readText()
       .then((text) => {
-        if (!text) return;
+        if (!text || !canAcceptInput()) return;
         const term = terminalRef.current;
         if (term) {
           // Let xterm apply bracketed paste mode and newline normalization, matching desktop paste.
           term.paste(text);
           return;
         }
-        sendRemoteInputRaw(sessionId, text);
+        sendInput(sessionId, text);
         scheduleRawInputFollow("paste");
         followHorizontalScrollAfterInput(text, "pasteEnter");
       })
@@ -1381,8 +1443,16 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
         const message = err instanceof Error && err.message ? err.message : "无法读取剪贴板";
         toast.error(message);
       })
-      .finally(() => terminalRef.current?.focus());
-  }, [canAcceptInput, followHorizontalScrollAfterInput, scheduleRawInputFollow, sessionId]);
+      .finally(() => {
+        if (canAcceptInput()) terminalRef.current?.focus();
+      });
+  }, [
+    canAcceptInput,
+    followHorizontalScrollAfterInput,
+    scheduleRawInputFollow,
+    sendInput,
+    sessionId,
+  ]);
 
   // 控制条会随横竖屏在一行/两行之间切换，PTY 留白直接跟随实测高度。
   const containerPaddingBottom = resolvePtyContainerPaddingBottom({

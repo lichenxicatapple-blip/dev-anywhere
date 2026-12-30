@@ -1,6 +1,12 @@
 import type { PtyResizeRequest } from "@/lib/pty-fit-geometry";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAppStore } from "@/stores/app-store";
+import { useProxyRuntimes } from "@/services/proxy-runtime";
+import { createProxyContext } from "@/services/proxy-context";
+import { WebSocketManager } from "@/services/websocket";
+import { RelayClient } from "@/services/relay-client";
+import { ProxyStoreScope } from "@/stores/proxy-store";
 import { useSessionStore } from "@/stores/session-store";
 import { PtyKeepAliveProvider, PtyKeepAliveViewport } from "./pty-keepalive-provider";
 
@@ -43,6 +49,12 @@ describe("PtyKeepAliveProvider", () => {
         disconnect() {}
       },
     );
+    const ws = new WebSocketManager();
+    useAppStore.setState({ selectedProxyId: "a" });
+    useProxyRuntimes.setState(
+      new Map([["a", { ws, relay: new RelayClient(ws, "a"), context: createProxyContext() }]]),
+      true,
+    );
     useSessionStore.setState({
       sessions: [
         {
@@ -66,6 +78,7 @@ describe("PtyKeepAliveProvider", () => {
 
   afterEach(() => {
     cleanup();
+    useProxyRuntimes.setState(new Map(), true);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -183,7 +196,7 @@ describe("PtyKeepAliveProvider", () => {
     expect(first?.getAttribute("data-active")).toBe("false");
   });
 
-  it("keeps every visited live PTY mounted without a capacity limit", async () => {
+  it("keeps the visited live PTYs mounted within the per-machine budget", async () => {
     useSessionStore.setState({
       sessions: ["pty-1", "pty-2", "pty-3", "pty-4"].map((sessionId) => ({
         sessionId,
@@ -220,6 +233,58 @@ describe("PtyKeepAliveProvider", () => {
         "pty-4",
       ]);
     });
+  });
+
+  it("holds eight independent PTYs per owner and evicts just the oldest inactive sibling", () => {
+    const base = useSessionStore.getState().sessions[0]!;
+    const sessions = Array.from({ length: 9 }, (_, i) => ({ ...base, sessionId: String(i + 1) }));
+    useSessionStore.setState({ sessions });
+    const scope = new ProxyStoreScope();
+    const ws = new WebSocketManager();
+    const context = createProxyContext(scope);
+    context.session.setState({ sessions, sessionListLoaded: true });
+    useProxyRuntimes.setState(
+      new Map(useProxyRuntimes.getState()).set("b", {
+        ws,
+        relay: new RelayClient(ws, "b"),
+        context,
+      }),
+      true,
+    );
+
+    const view = (id: number) => (
+      <PtyKeepAliveProvider>
+        <PtyKeepAliveViewport sessionId={String(id)} />
+      </PtyKeepAliveProvider>
+    );
+    const { container, rerender, unmount } = render(view(1));
+    const entry = (owner: string, id: number) =>
+      container.querySelector(
+        `[data-slot="pty-keepalive-entry"][data-proxy-id="${owner}"][data-session-id="${id}"]`,
+      );
+    for (let i = 2; i <= 8; i++) rerender(view(i));
+    const first = entry("a", 1);
+    rerender(view(1));
+    act(() => useAppStore.setState({ selectedProxyId: "b" }));
+    for (let i = 2; i <= 8; i++) rerender(view(i));
+    expect(first).toHaveAttribute("inert");
+    const b = Array.from({ length: 8 }, (_, i) => entry("b", i + 1));
+    rerender(view(1));
+    act(() => useAppStore.setState({ selectedProxyId: "a" }));
+    rerender(view(9));
+    expect(container.querySelectorAll('[data-slot="pty-keepalive-entry"]')).toHaveLength(16);
+    expect(entry("a", 1)).toBe(first);
+    expect(entry("a", 2)).toBeNull();
+    expect(entry("a", 9)).toHaveAttribute("data-active", "true");
+    for (const [i, original] of b.entries()) {
+      expect(entry("b", i + 1)).toBe(original);
+      expect(original).toHaveAttribute("inert");
+    }
+    act(() => context.session.setState({ sessions: sessions.slice(1) }));
+    expect(entry("b", 1)).toBeNull();
+    expect(entry("a", 1)).toBe(first);
+    unmount();
+    scope.dispose();
   });
 
   it("does not prune the route PTY entry before the session list has loaded", async () => {

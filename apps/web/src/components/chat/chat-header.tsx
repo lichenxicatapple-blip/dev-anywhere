@@ -336,7 +336,11 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
       return;
     }
     const uploaded = await uploadFilesAndShowToast({ relay, sessionId, files });
-    if (uploaded.length > 0) {
+    if (
+      uploaded.length > 0 &&
+      relay === relayClientRef &&
+      selectedProxyId === useAppStore.getState().selectedProxyId
+    ) {
       sendRemoteInputRaw(sessionId, uploaded.map(({ path }) => `@${path} `).join(""));
     }
   }

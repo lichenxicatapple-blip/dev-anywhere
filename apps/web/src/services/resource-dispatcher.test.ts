@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { previewController } from "./preview-controller";
 import type { CommandEntry } from "@dev-anywhere/shared";
 import { useCommandStore } from "@/stores/command-store";
 import { useAppStore } from "@/stores/app-store";
@@ -20,6 +21,7 @@ function command(name: string): CommandEntry {
 }
 
 describe("resource-dispatcher", () => {
+  afterEach(() => vi.restoreAllMocks());
   beforeEach(() => {
     useSessionControlsStore.getState().clear();
     useCommandStore.setState(useCommandStore.getInitialState(), true);
@@ -28,7 +30,11 @@ describe("resource-dispatcher", () => {
   });
 
   it("updates machine info from a current proxy push and clears omitted shell capabilities", () => {
-    useAppStore.setState({ selectedProxyId: "windows", proxyOnline: true });
+    useAppStore.setState({ selectedProxyId: "windows", connected: true, proxyOnline: true });
+    vi.spyOn(previewController, "getActiveScope").mockReturnValue({
+      proxyId: "windows",
+      bindingId: "b1",
+    });
     dispatchResourceMessage({
       type: "proxy_info",
       homePath: "C:/Users/dev",
@@ -70,6 +76,7 @@ describe("resource-dispatcher", () => {
     { selectedProxyId: "linux", proxyOnline: false, proxySwitchTarget: null },
     {
       selectedProxyId: "linux",
+      connected: true,
       proxyOnline: true,
       proxySwitchTarget: { proxyId: "windows", name: "Windows" },
     },

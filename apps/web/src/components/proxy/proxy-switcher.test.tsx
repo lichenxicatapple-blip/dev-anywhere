@@ -285,10 +285,10 @@ describe("ProxySwitcher offline removal", () => {
     expect(navigateMock).not.toHaveBeenCalled();
     await first;
     expect(selectProxy).toHaveBeenCalledTimes(1);
-    expect(navigateMock).toHaveBeenCalledWith("/chat/child?mode=json");
+    expect(navigateMock).toHaveBeenCalledWith("/chat/child?mode=json&proxy=child-proxy");
     expect(sendControl).toHaveBeenCalledWith({ type: "session_list_request" });
     await openRelatedSession(navigateMock, "proxy-online", "parent", "pty");
-    expect(navigateMock).toHaveBeenLastCalledWith("/chat/parent?mode=pty");
+    expect(navigateMock).toHaveBeenLastCalledWith("/chat/parent?mode=pty&proxy=proxy-online");
     expect(navigateMock).toHaveBeenCalledTimes(2);
     expect(useAppStore.getState().proxySwitchTarget).toBeNull();
   });

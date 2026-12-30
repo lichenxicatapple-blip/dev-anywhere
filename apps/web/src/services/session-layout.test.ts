@@ -74,6 +74,26 @@ beforeEach(() => {
 });
 
 describe("optimistic session layout edits", () => {
+  it("blocks new edits while switching but finishes an already queued chain on its own binding", async () => {
+    const { first, second, relay, send } = setup();
+    send(create);
+    send(rename);
+    useAppStore.getState().setProxySwitchTarget({ proxyId: "other", name: "other" });
+    send(rename);
+    expect(error).toHaveBeenCalledOnce();
+    expect(state().pendingLayoutChanges).toEqual([create, rename]);
+    first.resolve({ success: true, layout: created, revision: 11 });
+    await first.promise;
+    expect(relay.updateSessionLayout).toHaveBeenLastCalledWith(scope, rename);
+    second.resolve({ success: true, layout: renamed, revision: 12 });
+    await second.promise;
+    expect(state()).toMatchObject({
+      pendingLayoutChanges: [],
+      sessionLayout: renamed,
+      layoutRevision: 12,
+    });
+  });
+
   it("serializes dependent operations without letting a delayed ack undo a newer broadcast", async () => {
     const { first, second, relay, send } = setup();
     send(create);

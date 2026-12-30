@@ -474,53 +474,74 @@ function SettingsSegmentedItem<TValue extends string>({
 }) {
   const labelId = useId();
   const detailId = useId();
+  const inline = !detail;
+
+  const radioGroup = (
+    <div
+      role="radiogroup"
+      aria-labelledby={labelId}
+      aria-describedby={detail ? detailId : undefined}
+      className={cn(
+        "rounded-md border border-border bg-muted/70",
+        inline
+          ? "inline-flex shrink-0 items-center gap-0.5 p-0.5"
+          : "mt-3 grid grid-cols-3 gap-1 p-1",
+      )}
+      data-slot="settings-segmented-choice"
+    >
+      {options.map((option) => {
+        const selected = option.value === value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            className={cn(
+              "min-w-0 whitespace-nowrap rounded text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              inline ? "px-2.5 py-1" : "px-2 py-1.5",
+              selected
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:bg-background/55 hover:text-foreground",
+            )}
+            onClick={() => onValueChange(option.value)}
+          >
+            {option.label}
+          </button>
+        );
+      })}
+    </div>
+  );
 
   return (
     <div
-      className="flex w-full items-start gap-3 px-3 py-3 text-left"
+      className={cn(
+        "flex w-full gap-3 px-3 text-left",
+        inline ? "items-center py-2.5" : "items-start py-3",
+      )}
       data-slot="settings-choice-item"
     >
       <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-background/55 text-muted-foreground">
         {icon}
       </div>
-      <div className="min-w-0 flex-1">
-        <div id={labelId} className="text-sm font-medium text-foreground">
-          {label}
-        </div>
-        {detail ? (
+      {inline ? (
+        <>
+          <div id={labelId} className="min-w-0 flex-1 text-sm font-medium text-foreground">
+            {label}
+          </div>
+          {radioGroup}
+        </>
+      ) : (
+        <div className="min-w-0 flex-1">
+          <div id={labelId} className="text-sm font-medium text-foreground">
+            {label}
+          </div>
           <div id={detailId} className="mt-1 text-xs text-muted-foreground">
             {detail}
           </div>
-        ) : null}
-        <div
-          role="radiogroup"
-          aria-labelledby={labelId}
-          aria-describedby={detail ? detailId : undefined}
-          className="mt-3 grid grid-cols-3 gap-1 rounded-md border border-border bg-muted/70 p-1"
-          data-slot="settings-segmented-choice"
-        >
-          {options.map((option) => {
-            const selected = option.value === value;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                className={cn(
-                  "min-w-0 whitespace-nowrap rounded px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  selected
-                    ? "bg-background text-foreground shadow-sm"
-                    : "text-muted-foreground hover:bg-background/55 hover:text-foreground",
-                )}
-                onClick={() => onValueChange(option.value)}
-              >
-                {option.label}
-              </button>
-            );
-          })}
+          {radioGroup}
         </div>
-      </div>
+      )}
     </div>
   );
 }

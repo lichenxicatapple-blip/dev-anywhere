@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import type { SessionControlsState } from "@dev-anywhere/shared";
 
 interface SessionControlsStore {
@@ -8,7 +8,7 @@ interface SessionControlsStore {
   clear: () => void;
 }
 
-export const useSessionControlsStore = create<SessionControlsStore>((set) => ({
+export const useSessionControlsStore = createProxyStore<SessionControlsStore>()((set) => ({
   bySessionId: {},
   setControls: (sessionId, controls) =>
     set((state) => {

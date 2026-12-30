@@ -287,6 +287,31 @@ describe("summarizeClaudeToolActivity", () => {
     ).toBe("读取网页：https://example.com/report");
   });
 
+  it("formats Bash commands and ToolScript snippets cleanly in the detail disclosure", () => {
+    expect(
+      getClaudeToolActivityDetails("Bash", {
+        command: "git status --short",
+        workdir: "/tmp/repo",
+      }),
+    ).toEqual([
+      { title: "命令", content: "git status --short" },
+      { title: "工作目录", content: "/tmp/repo" },
+    ]);
+
+    expect(
+      summarizeClaudeToolActivity("ToolScript", {
+        summary: "gather2(wiring2)",
+        script: 'await eval(load("gather2"))("wiring2")',
+      }),
+    ).toBe("执行工具编排：gather2(wiring2)");
+    expect(
+      getClaudeToolActivityDetails("ToolScript", {
+        summary: "gather2(wiring2)",
+        script: 'await eval(load("gather2"))("wiring2")',
+      }),
+    ).toEqual([{ title: "执行脚本", content: 'await eval(load("gather2"))("wiring2")' }]);
+  });
+
   it("keeps generic tool parameters available behind the shared detail disclosure", () => {
     expect(
       getClaudeToolActivityDetails("wait", {

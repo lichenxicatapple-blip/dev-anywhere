@@ -18,18 +18,11 @@ const setupMocks = vi.hoisted(() => {
     resetFileRoutes: vi.fn(),
     onMessage: vi.fn(() => vi.fn()),
   };
-  (
-    globalThis as typeof globalThis & {
-      __devAnywhereRelayRuntime?: { wsManagerRef: unknown; relayClientRef: unknown };
-    }
-  ).__devAnywhereRelayRuntime = { wsManagerRef: null, relayClientRef: null };
-
   return {
     ws,
     relay,
     checkRelayClientPreflight:
       vi.fn<typeof import("@/lib/relay-client-auth").checkRelayClientPreflight>(),
-    disposePreview: vi.fn(),
   };
 });
 
@@ -46,22 +39,7 @@ vi.mock("@/services/relay-client", () => ({
   },
 }));
 
-vi.mock("@/services/phase-machine", () => ({
-  createPhaseMachineTimers: () => ({}),
-  disposePhaseMachineTimers: vi.fn(),
-  handleWsStatusChange: vi.fn(),
-  handleRelayMessage: vi.fn(),
-}));
-
-vi.mock("@/services/chat-dispatcher", () => ({ registerChatDispatcher: () => vi.fn() }));
-vi.mock("@/services/session-dispatcher", () => ({ registerSessionDispatcher: () => vi.fn() }));
-vi.mock("@/services/resource-dispatcher", () => ({
-  registerResourceDispatcher: () => vi.fn(),
-}));
-vi.mock("@/services/preview-dispatcher", () => ({ registerPreviewDispatcher: () => vi.fn() }));
-vi.mock("@/services/preview-controller", () => ({
-  previewController: { dispose: setupMocks.disposePreview },
-}));
+vi.mock("@/lib/router", () => ({ router: { navigate: vi.fn() } }));
 vi.mock("@/lib/font-assets", () => ({ loadFontCSS: vi.fn() }));
 vi.mock("@/lib/relay-client-auth", () => ({
   checkRelayClientPreflight: setupMocks.checkRelayClientPreflight,
@@ -101,7 +79,6 @@ describe("useRelaySetup reconnect ownership", () => {
     setupMocks.ws.failPermanently.mockReset();
     setupMocks.ws.onStatusChange.mockClear();
     setupMocks.relay.onMessage.mockClear();
-    setupMocks.disposePreview.mockReset();
     clearRelayClientToken();
     useAppStore.setState({
       phase: "connecting",

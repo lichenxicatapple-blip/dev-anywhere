@@ -16,7 +16,8 @@ import {
   type ReactNode,
   type UIEvent,
 } from "react";
-import { useNavigate, useMatch } from "react-router";
+import { useNavigate, useMatch, useSearchParams } from "react-router";
+import { chatRoute } from "@/lib/chat-route";
 import {
   ArrowLeft,
   Bot,
@@ -66,6 +67,7 @@ import { CreateSessionDialog } from "./create-session-dialog";
 import { submitTerminalCreate } from "./create-session-submit";
 import { SessionRenameDialog } from "./session-rename-dialog";
 import { SessionTerminationDialog } from "./session-termination-dialog";
+import { proxyContext } from "@/services/proxy-context";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { toast } from "@/components/toast";
 import { resolveSessionRowState } from "@/lib/session-row-state";
@@ -88,9 +90,12 @@ export function SessionList({ layout }: SessionListProps) {
   const chatBySessionId = useChatStore((s) => s.bySessionId);
   // 选中态绑 URL: /chat/:id 命中当前行才高亮, 离开 chat 页 (/sessions, /) 自动全部无高亮
   const chatMatch = useMatch("/chat/:id");
-  const activeSessionId = chatMatch?.params.id ?? null;
+  const [params] = useSearchParams();
+  const owner = params.get("proxy");
   const voice = useVoicePilotControls();
   const selectedProxyId = useAppStore((s) => s.selectedProxyId);
+  const activeSessionId =
+    !owner || owner === selectedProxyId ? (chatMatch?.params.id ?? null) : null;
   const hasProxy = !!selectedProxyId;
   const proxyListLoaded = useAppStore((s) => s.proxyListLoaded);
   const proxySwitchTarget = useAppStore((s) => s.proxySwitchTarget);
@@ -108,6 +113,7 @@ export function SessionList({ layout }: SessionListProps) {
   const [pendingRename, setPendingRename] = useState<SessionInfo | null>(null);
   type Termination = SessionInfo | (RemoteSubagent & { bindingId: string });
   const [pendingTermination, setPendingTermination] = useState<Termination | null>(null);
+  useLayoutEffect(() => setPendingTermination(null), [selectedProxyId]);
   const { creatingTerminal, creatingShell, createTerminal } = useTerminalCreator();
   const {
     sections: { terminal: terminalExpanded },
@@ -158,7 +164,7 @@ export function SessionList({ layout }: SessionListProps) {
     }
     if (mode === "json" && sessionId !== activeSessionId) voice?.startOnEntry(sessionId, "gesture");
     // URL 更新但不触发页面级 transition；AppShell 是父路由，Outlet 内直接切换。
-    navigate(`/chat/${sessionId}?mode=${mode}`, { replace: false });
+    navigate(chatRoute(sessionId, mode, selectedProxyId), { replace: false });
   }
 
   function confirmTermination(session: SessionInfo | RemoteSubagent) {
@@ -507,12 +513,19 @@ function useTerminalCreator() {
     if (shell && !app.terminalShells?.some((option) => option.id === shell)) return;
     setCreatingShell(shell ?? "default");
     try {
-      const result = await submitTerminalCreate({ relay: relayClientRef, shell });
+      const relay = relayClientRef;
+      const sessions = useSessionStore.forScope();
+      const result = await submitTerminalCreate({ relay, shell, proxyId: app.selectedProxyId });
+      if (result.type === "success") sessions.getState().addSession(result.session);
+      if (
+        relay !== relayClientRef ||
+        app.selectedProxyId !== useAppStore.getState().selectedProxyId
+      )
+        return;
       if (result.type !== "success") {
         toast.error(result.message);
         return;
       }
-      useSessionStore.getState().addSession(result.session);
       onCreated?.();
       navigate(result.route);
     } finally {
@@ -560,7 +573,7 @@ function useTerminalShellChoices(open: boolean) {
           !samePreviewScope(scope, currentScope)
         )
           return;
-        app.setTerminalShells(info.terminalShells);
+        proxyContext(relay).connection.getState().setTerminalShells(info.terminalShells);
       },
       () => {
         if (!cancelled) setFailed(true);

@@ -11,7 +11,8 @@ import { createPortal } from "react-dom";
 import { formatPtyScrollTraceReport } from "@/lib/pty-scroll-trace";
 import { getMediaPreviewKind } from "@/lib/media-preview-path";
 import type { SessionProvider } from "@/lib/session-provider";
-import { useSessionStore } from "@/stores/session-store";
+import { useStore } from "zustand";
+import type { ProxyRuntime } from "@/services/proxy-runtime";
 import { BackToBottom } from "./back-to-bottom";
 import { ChatFindBar } from "./chat-find-bar";
 import { PtyConnectionOverlay } from "./pty-connection-overlay";
@@ -25,6 +26,8 @@ const SELECTION_TOOLBAR_BUTTON_CLASS =
   "min-w-14 whitespace-nowrap rounded px-3 py-1.5 text-center text-sm font-medium leading-none hover:bg-accent active:bg-accent/80";
 
 interface ChatPtyViewProps {
+  runtime: ProxyRuntime;
+  proxyId: string;
   sessionId: string;
   sessionKind?: "agent" | "terminal";
   provider?: SessionProvider;
@@ -34,6 +37,8 @@ interface ChatPtyViewProps {
 }
 
 export function ChatPtyView({
+  runtime,
+  proxyId,
   sessionId,
   sessionKind,
   provider,
@@ -41,7 +46,7 @@ export function ChatPtyView({
   findRequest,
   resizeRequest,
 }: ChatPtyViewProps) {
-  const shellFamily = useSessionStore((s) => {
+  const shellFamily = useStore(runtime.context.session, (s) => {
     const session = s.sessions.find((entry) => entry.sessionId === sessionId);
     return session?.kind === "terminal" ? session.shellFamily : undefined;
   });
@@ -55,6 +60,8 @@ export function ChatPtyView({
   const selectionHandleLayerRef = useRef<HTMLDivElement>(null);
 
   const view = usePtyView({
+    runtime,
+    proxyId,
     sessionId,
     active,
     containerEl,
@@ -109,7 +116,7 @@ export function ChatPtyView({
       data-connection-ready={view.connectionReady ? "true" : "false"}
       aria-busy={!view.connectionReady}
     >
-      {findOpen ? (
+      {active && findOpen ? (
         <ChatFindBar
           query={findQuery}
           resultIndex={findResultIndex}
@@ -198,7 +205,7 @@ export function ChatPtyView({
           view.clearNewFramesWhileAway();
         }}
       />
-      {view.showMobilePtyControls ? (
+      {active && view.showMobilePtyControls ? (
         <PtyMobileControls
           sessionKind={sessionKind}
           provider={provider}
@@ -281,16 +288,18 @@ export function ChatPtyView({
       />
       <PtyHorizontalScrollbar state={view.scrollState} onScrollRatio={view.scrollToXRatio} />
       <PtyConnectionOverlay {...view.connectionOverlay} />
-      <PtyInputDebugPanel
-        ptyInputFocused={view.ptyInputFocused}
-        touchEditingSurface={view.touchEditingSurface}
-        softKeyboardEditingSurface={view.softKeyboardEditingSurface}
-        physicalKeyboardMode={view.physicalKeyboardMode}
-        keyboardOffset={view.keyboardOffset}
-        showMobilePtyControls={view.showMobilePtyControls}
-        mobileControlsBottomInset={view.mobileControlsBottomInset}
-      />
-      {view.traceEnabled ? <PtyScrollTraceButton /> : null}
+      {active && (
+        <PtyInputDebugPanel
+          ptyInputFocused={view.ptyInputFocused}
+          touchEditingSurface={view.touchEditingSurface}
+          softKeyboardEditingSurface={view.softKeyboardEditingSurface}
+          physicalKeyboardMode={view.physicalKeyboardMode}
+          keyboardOffset={view.keyboardOffset}
+          showMobilePtyControls={view.showMobilePtyControls}
+          mobileControlsBottomInset={view.mobileControlsBottomInset}
+        />
+      )}
+      {active && view.traceEnabled ? <PtyScrollTraceButton /> : null}
     </div>
   );
 }

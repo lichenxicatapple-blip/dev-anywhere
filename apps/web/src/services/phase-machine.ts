@@ -1,4 +1,5 @@
-// 状态机事件处理，直接访问 zustand store 和 router，不再通过 PhaseNav 间接注入
+// One phase machine per transport. Only the foreground owner may navigate,
+// persist a selection or present connection state to the user.
 import { ControlErrorCode, type ProxyInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
 import { toast } from "@/components/toast";
@@ -7,12 +8,11 @@ import { isStandaloneLinkRoute } from "@/lib/route-restore";
 import { ensureBinding, isBindingError } from "@/services/ensure-binding";
 import type { RelayClient } from "@/services/relay-client";
 import type { WebSocketStatusDetails } from "@/services/websocket";
-import { useFileStore } from "@/stores/file-store";
-import { useSessionStore } from "@/stores/session-store";
-import { previewController } from "@/services/preview-controller";
+import { createProxyContext, type ProxyContext } from "./proxy-context";
 import type { PreviewScope } from "@/services/preview-scope";
 import { readStorageValue, STORAGE_KEYS, writeStorageValue } from "@/lib/storage-keys";
-import { loadSessionHistory } from "@/services/session-history-loader";
+import { invalidateDisconnectedProxyList, isAuthoritativeProxyListSource } from "./proxy-runtime";
+import { requestProxyState } from "./proxy-sync";
 import {
   applyExplicitProxyRemovalState,
   clearPendingProxyRemoval,
@@ -20,12 +20,12 @@ import {
 } from "@/services/proxy-removal-state";
 
 const RECONNECT_GRACE_PERIOD_MS = 30_000;
-// 本机 650+ 个历史文件约 2.2s 扫完；给移动弱网留充足余量，但不要让失败请求锁住刷新整整 30s。
-const SESSION_HISTORY_LOAD_TIMEOUT_MS = 15_000;
 const RECONNECT_BINDING_RETRY_INITIAL_MS = 500;
 const RECONNECT_BINDING_RETRY_MAX_MS = 2_000;
 
 export interface Timers {
+  readonly context: ProxyContext;
+  selecting: boolean;
   reconnect: ReturnType<typeof setTimeout> | null;
   bindingRetry: ReturnType<typeof setTimeout> | null;
   bindingRetryAttempt: number;
@@ -35,8 +35,10 @@ export interface Timers {
   disposed: boolean;
 }
 
-export function createPhaseMachineTimers(): Timers {
+export function createPhaseMachineTimers(context = createProxyContext()): Timers {
   return {
+    context,
+    selecting: false,
     reconnect: null,
     bindingRetry: null,
     bindingRetryAttempt: 0,
@@ -47,105 +49,64 @@ export function createPhaseMachineTimers(): Timers {
   };
 }
 
-// 从 hash router URL 提取 /chat/:id 的 sessionId
-// 格式: "#/chat/abc?mode=json" -> "abc"
-function extractSessionIdFromHash(): string | null {
-  const match = window.location.hash.match(/^#\/chat\/([^/?]+)/);
-  return match?.[1] ?? null;
+function chatLinkFromHash() {
+  const match = window.location.hash.match(/^#\/chat\/([^/?#]+)\/?(?:\?([^#]*))?/);
+  if (!match) return null;
+  try {
+    return {
+      sessionId: decodeURIComponent(match[1]),
+      proxyId: new URLSearchParams(match[2]).get("proxy"),
+    };
+  } catch {
+    return null;
+  }
 }
 
-function clearChildSummaries() {
-  useSessionStore.setState({ remoteSubagents: [], subagentRevision: -1 });
+function clearChildSummaries(ctx: ProxyContext) {
+  ctx.session.setState({ remoteSubagents: [], subagentRevision: -1 });
 }
 
-function activatePreviewBinding(relay: RelayClient, proxyId: string): PreviewScope | null {
+function activatePreviewBinding(
+  ctx: ProxyContext,
+  relay: RelayClient,
+  proxyId: string,
+): PreviewScope | null {
   const scope = relay.getPreviewScope();
   if (!scope || scope.proxyId !== proxyId) {
-    previewController.dispose();
+    ctx.previews.dispose();
     console.error("[phase-machine] Relay acknowledged a binding without a matching preview scope");
     return null;
   }
-  if (scope.bindingId !== useSessionStore.getState().layoutBindingId) clearChildSummaries();
-  previewController.activate(relay, scope);
+  if (scope.bindingId !== ctx.session.getState().layoutBindingId) clearChildSummaries(ctx);
+  ctx.previews.activate(relay, scope);
   return scope;
 }
 
-function previewBindingIsCurrent(relay: RelayClient, scope: PreviewScope): boolean {
-  return (
-    useAppStore.getState().selectedProxyId === scope.proxyId &&
-    previewController.isActive(relay, scope)
-  );
-}
-
-function requestProxyState(relay: RelayClient, scope: PreviewScope): void {
-  if (!previewBindingIsCurrent(relay, scope)) return;
-  relay.sendControl({ type: "session_list_request" });
-  void previewController.syncWebSnapshot(scope).catch((error: unknown) => {
-    if (error instanceof Error && error.name === "AbortError") return;
-    console.error("[phase-machine] requestWebPreviewList failed", error);
-  });
-  void previewController.syncDeviceSnapshot(scope).catch((error: unknown) => {
-    if (error instanceof Error && error.name === "AbortError") return;
-    console.error("[phase-machine] requestDevicePreviewList failed", error);
-  });
-  void relay
-    .requestProxyInfo()
-    .then((info) => {
-      if (!previewBindingIsCurrent(relay, scope)) return;
-      const fileStore = useFileStore.getState();
-      fileStore.setHomePath(info.homePath);
-      fileStore.setAgentCli(info.agentCli);
-      useAppStore.getState().setTerminalShells(info.terminalShells);
-    })
-    .catch((err: unknown) => {
-      if (!previewBindingIsCurrent(relay, scope)) return;
-      console.error("[phase-machine] requestProxyInfo failed", err);
-      toast.error("无法获取开发机信息");
-    });
-  void relay
-    .requestAgentStatuses()
-    .then((statuses) => {
-      if (!previewBindingIsCurrent(relay, scope)) return;
-      const store = useSessionStore.getState();
-      for (const status of statuses) {
-        store.setAgentStatus(status.sessionId, status.payload);
-      }
-    })
-    .catch((err: unknown) => {
-      if (!previewBindingIsCurrent(relay, scope)) return;
-      // 后台辅助数据，失败仅日志，不打扰用户（避免每次重连飞 toast）
-      console.error("[phase-machine] requestAgentStatuses failed", err);
-    });
-}
-
-function requestSessionHistory(relay: RelayClient): void {
-  void loadSessionHistory(relay, SESSION_HISTORY_LOAD_TIMEOUT_MS).then((result) => {
-    if (result.status === "failed") {
-      console.error("[phase-machine] requestSessionHistory failed", result.error);
-      const app = useAppStore.getState();
-      // 手机唤醒时，旧连接上的请求会随 socket 断开而失败；新连接随后会重新同步。
-      // 只有连接已经稳定后仍然失败，才向用户报告真正需要关注的问题。
-      if (!app.connected || !app.proxyOnline || app.phase === "reconnecting") return;
-      toast.warning("历史会话加载失败，可点击刷新重试");
-    }
-  });
-}
-
 async function restoreSelectedProxyBinding(
+  timers: Timers,
   relay: RelayClient,
   proxy: ProxyInfo,
   shouldCommit: () => boolean = () => true,
 ): Promise<boolean> {
+  const ctx = timers.context;
+  const generation = timers.recoveryGeneration;
   const result = await ensureBinding(relay, { proxyId: proxy.proxyId });
-  if (isBindingError(result) || !shouldCommit()) return false;
-  const scope = activatePreviewBinding(relay, result.proxyId);
+  if (
+    isBindingError(result) ||
+    timers.disposed ||
+    timers.selecting ||
+    timers.recoveryGeneration !== generation ||
+    ctx.connection.getState().selectedProxyId !== proxy.proxyId ||
+    !shouldCommit()
+  )
+    return false;
+  const scope = activatePreviewBinding(ctx, relay, result.proxyId);
   if (!scope) return false;
 
-  writeStorageValue("local", STORAGE_KEYS.proxyId, proxy.proxyId);
-  useAppStore.getState().setProxy(proxy.proxyId, proxy.name ?? null);
-  useAppStore.getState().setProxyOnline(true);
-  requestProxyState(relay, scope);
-  requestSessionHistory(relay);
+  if (ctx.isForeground()) writeStorageValue("local", STORAGE_KEYS.proxyId, proxy.proxyId);
+  ctx.connection.getState().setProxy(proxy.proxyId, proxy.name ?? null);
+  ctx.connection.getState().setProxyOnline(true);
+  requestProxyState(ctx, relay, scope);
   return true;
 }
 
@@ -169,36 +130,38 @@ function clearReconnectRecovery(timers: Timers): void {
   invalidateBindingRecovery(timers);
 }
 
-function navigateAfterProxyChange(target: "/" | "/sessions") {
-  if (!isStandaloneLinkRoute()) void router.navigate(target);
+function navigateAfterProxyChange(timers: Timers, target: "/" | "/sessions") {
+  if (timers.context.isForeground() && !isStandaloneLinkRoute()) void router.navigate(target);
 }
 
 function handleExplicitProxyRemoval(proxyId: string, timers: Timers, relay: RelayClient): void {
   // ACK 负责请求标签页、proxy_removed 负责其他标签页；两条消息都会走这里，因此清理必须幂等。
   const clearedSelection = applyExplicitProxyRemovalState(proxyId, relay);
   if (!clearedSelection) return;
-  clearReconnectRecovery(timers);
-  navigateAfterProxyChange("/");
+  if (timers.context.isForeground() || timers.disposed) clearReconnectRecovery(timers);
+  if (!isStandaloneLinkRoute()) void router.navigate("/");
 }
 
 function ensureReconnectFallback(timers: Timers): void {
-  if (timers.reconnect || timers.disposed) return;
+  if (timers.reconnect || timers.disposed || !timers.context.isForeground()) return;
   timers.reconnect = setTimeout(() => {
     timers.reconnect = null;
+    if (!timers.context.isForeground()) return;
     invalidateBindingRecovery(timers);
-    if (timers.disposed || useAppStore.getState().phase !== "reconnecting") return;
+    const app = timers.context.connection.getState();
+    if (timers.disposed || app.phase !== "reconnecting") return;
 
     timers.coldStartDone = false;
-    previewController.dispose();
-    useAppStore.getState().setProxyOnline(false);
-    useAppStore.getState().invalidateProxyList();
-    useAppStore.getState().transitionToPhase("connecting");
-    navigateAfterProxyChange("/");
+    timers.context.previews.dispose();
+    app.setProxyOnline(false);
+    invalidateDisconnectedProxyList();
+    app.transitionToPhase("connecting");
+    navigateAfterProxyChange(timers, "/");
   }, RECONNECT_GRACE_PERIOD_MS);
 }
 
 function reconnectBindingIsCurrent(timers: Timers, generation: number, proxyId: string): boolean {
-  const app = useAppStore.getState();
+  const app = timers.context.connection.getState();
   return (
     !timers.disposed &&
     timers.recoveryGeneration === generation &&
@@ -228,7 +191,7 @@ function scheduleReconnectBindingRetry(
     if (
       timers.disposed ||
       timers.recoveryGeneration !== generation ||
-      useAppStore.getState().phase !== "reconnecting"
+      timers.context.connection.getState().phase !== "reconnecting"
     ) {
       return;
     }
@@ -242,7 +205,7 @@ async function attemptReconnectBinding(
   proxy: ProxyInfo,
   generation = timers.recoveryGeneration,
 ): Promise<void> {
-  const app = useAppStore.getState();
+  const app = timers.context.connection.getState();
   if (
     timers.disposed ||
     timers.recoveryGeneration !== generation ||
@@ -259,7 +222,7 @@ async function attemptReconnectBinding(
     timers.bindingRetry = null;
   }
   timers.bindingAttemptGeneration = generation;
-  const restored = await restoreSelectedProxyBinding(relay, proxy, () =>
+  const restored = await restoreSelectedProxyBinding(timers, relay, proxy, () =>
     reconnectBindingIsCurrent(timers, generation, proxy.proxyId),
   );
 
@@ -267,20 +230,24 @@ async function attemptReconnectBinding(
   timers.bindingAttemptGeneration = null;
 
   if (restored) {
-    const phaseBeforeDisconnect = useAppStore.getState().phaseBeforeDisconnect;
     clearReconnectRecovery(timers);
-    useAppStore.getState().transitionToPhase(phaseBeforeDisconnect ?? "session_browsing");
+    app.transitionToPhase(app.phaseBeforeDisconnect ?? "session_browsing");
     return;
   }
 
-  useAppStore.getState().setProxyOnline(false);
+  app.setProxyOnline(false);
   scheduleReconnectBindingRetry(timers, relay, proxy, generation);
+}
+
+export function resetBindingRecovery(timers: Timers): void {
+  clearReconnectRecovery(timers);
+  timers.coldStartDone = true;
 }
 
 export function disposePhaseMachineTimers(timers: Timers): void {
   timers.disposed = true;
   clearReconnectRecovery(timers);
-  previewController.dispose();
+  timers.context.previews.dispose();
 }
 
 function bindingErrorMessage(code: string): string {
@@ -301,58 +268,56 @@ export function handleWsStatusChange(
   status?: WebSocketStatusDetails,
 ): void {
   if (timers.disposed) return;
+  const ctx = timers.context;
+  const s = ctx.connection.getState();
 
   // WebSocket open and Relay admission are separate phases. The raw transport may send exactly
   // one registration frame, but it must not make the application look connected or start proxy
   // restoration before a versioned client_register_response has been accepted.
-  if (!connected || !status?.protocolReady) clearChildSummaries();
+  if (!connected || !status?.protocolReady) clearChildSummaries(ctx);
   if (status?.transportOpen === true && status.protocolReady === false) {
-    useAppStore.getState().setConnected(false);
-    useAppStore.getState().setProxyOnline(false);
+    s.setConnected(false);
+    s.setProxyOnline(false);
     invalidateBindingRecovery(timers);
-    previewController.dispose();
+    ctx.previews.dispose();
     relay.register();
-    if (useAppStore.getState().phase === "connecting") {
-      // The same transport owner survives logout. A new login needs to restore
-      // the saved machine/deep link just as it would on a fresh page.
-      if (!useAppStore.getState().selectedProxyId) timers.coldStartDone = false;
-      useAppStore.getState().setPhase("registering");
+    if (s.phase === "connecting") {
+      // Only a fresh, unbound connection restores the last machine or deep link.
+      if (!s.selectedProxyId) timers.coldStartDone = false;
+      s.setPhase("registering");
     }
     return;
   }
 
   const protocolReady = connected && status?.protocolReady === true;
-  useAppStore.getState().setConnected(protocolReady);
-  const s = useAppStore.getState();
+  s.setConnected(protocolReady);
   if (protocolReady) {
-    useAppStore.getState().setRelayConnectionIssue(null);
-    if (s.phase === "reconnecting") {
-      useAppStore.getState().setProxyOnline(false);
+    s.setRelayConnectionIssue(null);
+    if (s.phase === "reconnecting" && !timers.selecting) {
+      s.setProxyOnline(false);
       ensureReconnectFallback(timers);
       relay.listProxies();
     }
   } else {
     const willReconnect = status?.willReconnect ?? true;
-    useAppStore
-      .getState()
-      .setRelayConnectionIssue(
-        willReconnect
-          ? "unreachable"
-          : status?.disconnectReason
-            ? status.disconnectReason
-            : "disconnected",
-      );
+    s.setRelayConnectionIssue(
+      willReconnect
+        ? "unreachable"
+        : status?.disconnectReason
+          ? status.disconnectReason
+          : "disconnected",
+    );
     invalidateBindingRecovery(timers);
-    previewController.dispose();
-    useAppStore.getState().setProxyOnline(false);
-    useAppStore.getState().invalidateProxyList();
+    ctx.previews.dispose();
+    s.setProxyOnline(false);
+    invalidateDisconnectedProxyList();
     if (!willReconnect) {
       clearReconnectFallback(timers);
       return;
     }
     if (s.phase !== "connecting") {
       if (s.phase !== "reconnecting") {
-        useAppStore.getState().setPhase("reconnecting");
+        s.setPhase("reconnecting");
       }
       ensureReconnectFallback(timers);
     }
@@ -365,7 +330,8 @@ export async function handleRelayMessage(
   relay: RelayClient,
 ): Promise<void> {
   if (timers.disposed) return;
-  const s = useAppStore.getState();
+  const ctx = timers.context;
+  const s = ctx.connection.getState();
 
   // client_register_response: 从 registering 转入 proxy_selecting
   if (msg.type === "client_register_response") {
@@ -373,21 +339,21 @@ export async function handleRelayMessage(
       (msg.status === "restored" || msg.status === "proxy_offline") &&
       typeof msg.proxyId === "string"
     ) {
-      activatePreviewBinding(relay, msg.proxyId);
+      activatePreviewBinding(ctx, relay, msg.proxyId);
     } else {
-      previewController.dispose();
+      ctx.previews.dispose();
     }
-    if (s.phase === "registering") {
+    if (s.phase === "registering" && !timers.selecting) {
       relay.listProxies();
-      useAppStore.getState().setPhase("proxy_selecting");
+      s.setPhase("proxy_selecting");
     }
     return;
   }
 
   if (msg.type === "relay_client_kicked") {
-    previewController.dispose();
+    ctx.previews.dispose();
     if (msg.reason !== "auth_revoked" && msg.reason !== "logged_out") {
-      toast.info("这个客户端已被断开");
+      if (ctx.isForeground()) toast.info("这个客户端已被断开");
     }
     return;
   }
@@ -414,11 +380,11 @@ export async function handleRelayMessage(
     relay.listProxies();
     if (msg.proxyId === s.selectedProxyId) {
       invalidateBindingRecovery(timers);
-      previewController.dispose();
-      clearChildSummaries();
+      ctx.previews.dispose();
+      clearChildSummaries(timers.context);
       relay.clearBoundProxy(typeof msg.proxyId === "string" ? msg.proxyId : undefined);
-      useAppStore.getState().setProxyOnline(false);
-      toast.warning("当前开发机已离线");
+      s.setProxyOnline(false);
+      if (ctx.isForeground()) toast.warning("当前开发机已离线");
     }
     return;
   }
@@ -427,26 +393,25 @@ export async function handleRelayMessage(
   if (msg.type === "proxy_online") {
     if (typeof msg.proxyId !== "string") return;
     relay.listProxies();
-    if (msg.proxyId === s.selectedProxyId) {
+    if (msg.proxyId === s.selectedProxyId && !timers.selecting) {
       const alreadyBound = relay.getBoundProxyId() === msg.proxyId;
       if (alreadyBound && s.phase !== "reconnecting") {
-        const scope = activatePreviewBinding(relay, msg.proxyId);
+        const scope = activatePreviewBinding(ctx, relay, msg.proxyId);
         if (!scope) return;
-        useAppStore.getState().setProxyOnline(true);
-        requestProxyState(relay, scope);
-        requestSessionHistory(relay);
-        toast.success("当前开发机已恢复连接");
+        s.setProxyOnline(true);
+        requestProxyState(ctx, relay, scope);
+        if (ctx.isForeground()) toast.success("当前开发机已恢复连接");
         return;
       }
 
-      useAppStore.getState().setProxyOnline(false);
+      s.setProxyOnline(false);
       const proxy = useAppStore.getState().proxies.find((p) => p.proxyId === msg.proxyId);
       if (proxy) {
         const onlineProxy = { ...proxy, online: true };
         if (s.phase === "reconnecting") {
           await attemptReconnectBinding(timers, relay, onlineProxy);
-        } else if (await restoreSelectedProxyBinding(relay, onlineProxy)) {
-          toast.success("当前开发机已恢复连接");
+        } else if (await restoreSelectedProxyBinding(timers, relay, onlineProxy)) {
+          if (ctx.isForeground()) toast.success("当前开发机已恢复连接");
         }
       }
     }
@@ -455,12 +420,16 @@ export async function handleRelayMessage(
 
   if (msg.type === "proxy_list_response") {
     const proxies = msg.proxies as ProxyInfo[];
-    useAppStore.getState().setProxies(proxies);
+    // Use one authoritative connected slot (foreground when connected, otherwise
+    // the first connected peer) so delayed peer broadcasts cannot overwrite a fresher list.
+    if (isAuthoritativeProxyListSource(relay)) {
+      useAppStore.getState().setProxies(proxies);
+    }
 
     // If a remove request lost every response during a socket drop, its session-scoped intent
     // survives the reconnect. The first authoritative list resolves the ambiguity without ever
     // treating an ordinary Relay restart as a deletion.
-    for (const pendingProxyId of getPendingProxyRemovals()) {
+    for (const pendingProxyId of ctx.isForeground() ? getPendingProxyRemovals() : []) {
       if (proxies.some((proxy) => proxy.proxyId === pendingProxyId)) {
         clearPendingProxyRemoval(pendingProxyId);
         continue;
@@ -468,39 +437,61 @@ export async function handleRelayMessage(
       const clearedSelection = applyExplicitProxyRemovalState(pendingProxyId, relay);
       if (clearedSelection) {
         clearReconnectRecovery(timers);
-        navigateAfterProxyChange("/");
+        if (!isStandaloneLinkRoute()) void router.navigate("/");
         return;
       }
     }
 
+    if (timers.selecting) return;
+
     // 冷启动：首次 proxy_list_response 时在 proxy_selecting 阶段执行
-    if (!timers.coldStartDone && s.phase === "proxy_selecting") {
+    if (
+      ctx.isForeground() &&
+      !timers.coldStartDone &&
+      s.phase === "proxy_selecting" &&
+      !s.selectedProxyId
+    ) {
+      const generation = timers.recoveryGeneration;
+      const stale = () =>
+        timers.disposed ||
+        timers.selecting ||
+        useAppStore.getState().proxySwitchTarget !== null ||
+        ctx.connection.getState().selectedProxyId !== null ||
+        !ctx.isForeground() ||
+        timers.recoveryGeneration !== generation;
       timers.coldStartDone = true;
+      const link = chatLinkFromHash();
+      // ChatPage owns an explicit proxy query on both first load and back/forward.
+      // Never start a competing saved-machine restore on the initial socket.
+      if (link?.proxyId || stale()) return;
       const savedProxyId = readStorageValue("local", STORAGE_KEYS.proxyId);
-      const urlSessionId = savedProxyId ? null : extractSessionIdFromHash();
+      const urlSessionId = link?.sessionId;
 
       if (!savedProxyId && urlSessionId) {
         // URL 粘贴场景: 无已保存 proxy 但 URL 里有 /chat/:id, 让 relay 按 sessionId 反查 proxy 自动绑
-        const result = await ensureBinding(relay, { sessionId: urlSessionId });
+        const result = await ensureBinding(relay, {
+          sessionId: urlSessionId,
+          canSelect: () => !stale(),
+        });
+        if (stale()) return;
         if (isBindingError(result)) {
           const errMsg = bindingErrorMessage(result.code);
           useAppStore.getState().setPendingToast({ kind: "error", message: errMsg });
-          navigateAfterProxyChange("/");
+          navigateAfterProxyChange(timers, "/");
           timers.coldStartDone = false;
           return;
         }
         const proxyInfo = proxies.find((p) => p.proxyId === result.proxyId);
-        const scope = activatePreviewBinding(relay, result.proxyId);
+        const scope = activatePreviewBinding(ctx, relay, result.proxyId);
         if (!scope) {
           timers.coldStartDone = false;
           return;
         }
-        useAppStore.getState().setProxy(result.proxyId, proxyInfo?.name || null);
-        useAppStore.getState().setProxyOnline(true);
+        s.setProxy(result.proxyId, proxyInfo?.name || null);
+        s.setProxyOnline(true);
         writeStorageValue("local", STORAGE_KEYS.proxyId, result.proxyId);
-        useAppStore.getState().setPhase("chatting");
-        requestProxyState(relay, scope);
-        requestSessionHistory(relay);
+        s.setPhase("chatting");
+        requestProxyState(ctx, relay, scope);
         return;
       }
 
@@ -508,20 +499,21 @@ export async function handleRelayMessage(
         // no-op, coldStartDone already true
       } else {
         const result = await ensureBinding(relay, { proxyId: savedProxyId });
+        if (stale()) return;
         if (!isBindingError(result)) {
-          const scope = activatePreviewBinding(relay, result.proxyId);
+          const scope = activatePreviewBinding(ctx, relay, result.proxyId);
           if (!scope) {
             timers.coldStartDone = false;
             return;
           }
           const proxyInfo = proxies.find((p) => p.proxyId === savedProxyId);
-          useAppStore.getState().setProxy(savedProxyId, proxyInfo?.name || null);
-          useAppStore.getState().setProxyOnline(true);
-          // 冷启动绑定成功后拉取 session 列表 + 历史; 路由由 route-restore (AppShell)
-          // 按 last-chat-route 决定, 这里只推进 phase 状态。
-          requestProxyState(relay, scope);
-          requestSessionHistory(relay);
-          useAppStore.getState().setPhase("session_browsing");
+          s.setProxy(savedProxyId, proxyInfo?.name || null);
+          // Relay can remember a binding while its proxy is asleep. Wait for
+          // proxy_online before mounting transports or requesting a snapshot.
+          const online = proxyInfo?.online !== false;
+          s.setProxyOnline(online);
+          if (online) requestProxyState(ctx, relay, scope);
+          s.setPhase("session_browsing");
           return;
         }
         timers.coldStartDone = false;
@@ -533,7 +525,7 @@ export async function handleRelayMessage(
       const selected = proxies.find((p) => p.proxyId === s.selectedProxyId);
       const hasConfirmedBinding =
         selected?.online === true && relay.getBoundProxyId() === selected.proxyId;
-      useAppStore.getState().setProxyOnline(hasConfirmedBinding);
+      s.setProxyOnline(hasConfirmedBinding);
       const needsBindingRestore = selected?.online === true && !hasConfirmedBinding;
 
       if (s.phase === "reconnecting") {
@@ -545,16 +537,16 @@ export async function handleRelayMessage(
 
       // relay 重启后 proxy 延迟上线：phase 已到 proxy_selecting 但 proxy 现在上线了，自动重新绑定
       if (s.phase === "proxy_selecting" && selected?.online) {
-        const restored = await restoreSelectedProxyBinding(relay, selected);
+        const restored = await restoreSelectedProxyBinding(timers, relay, selected);
         if (restored) {
-          useAppStore.getState().transitionToPhase("session_browsing");
-          navigateAfterProxyChange("/sessions");
+          s.transitionToPhase("session_browsing");
+          navigateAfterProxyChange(timers, "/sessions");
         }
         return;
       }
 
       if (needsBindingRestore) {
-        await restoreSelectedProxyBinding(relay, selected);
+        await restoreSelectedProxyBinding(timers, relay, selected);
       }
     }
   }

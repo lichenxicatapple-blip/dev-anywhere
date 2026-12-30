@@ -3,120 +3,177 @@
 //   Envelope: session_list / session_status
 //   Control:  agent_status / pty_state
 // request-scoped session_history_response 由发起请求的 loader 独占处理，dispatcher 只显式忽略。
-// 未选 proxy 时短路, 避免跨 proxy 残留. 去重: chat-dispatcher 不消费这些类型, 无 race.
-import type { MessageEnvelope, RelayControlMessage } from "@dev-anywhere/shared";
-import { usePreviewStore } from "@/stores/preview-store";
-import { useSessionStore } from "@/stores/session-store";
-import { useSessionControlsStore } from "@/stores/session-controls-store";
-import { useChatStore } from "@/stores/chat-store";
+// 返回 false 表示拒绝过期状态，chat-dispatcher 不应据此发出排队消息。
+import type { MessageEnvelope, RelayControlMessage, SessionInfo } from "@dev-anywhere/shared";
 import { useAppStore } from "@/stores/app-store";
-import { registerDispatcher } from "./dispatcher-registry";
+import { createProxyContext, type ProxyContext } from "./proxy-context";
 import { notifySessionIdleTransition } from "./session-idle-notification";
 
-const latestSessionListTimestampByProxy = new Map<string, number>();
+// The UI optimistically marks sent input working using the browser's clock.
+// Only compare authoritative times from the same Proxy binding.
+const serverTimes = new WeakMap<
+  ProxyContext["session"],
+  { list: number; lastActive: Map<string, number> }
+>();
 
-function handleSessionList(env: Extract<MessageEnvelope, { type: "session_list" }>): void {
-  const proxyId = useAppStore.getState().selectedProxyId;
-  if (!proxyId) return;
-  const sessionStore = useSessionStore.getState();
+function notifyIdle(
+  ctx: ProxyContext,
+  previous: SessionInfo,
+  priorTime: number | undefined,
+  time: number,
+) {
+  const prior =
+    priorTime === undefined || priorTime === previous.lastActive
+      ? previous
+      : { ...previous, lastActive: priorTime };
+  void notifySessionIdleTransition(prior, "idle", time, ctx);
+}
+
+function handleSessionList(
+  ctx: ProxyContext,
+  env: Extract<MessageEnvelope, { type: "session_list" }>,
+): boolean {
+  const proxyId = ctx.connection.getState().selectedProxyId;
+  if (!proxyId) return false;
+  const sessionStore = ctx.session.getState();
   // A restarted Proxy can first publish an empty list and then republish its reconnected local
   // terminals. Relay chaos may reorder those envelopes. Once a list has loaded for this binding,
   // never let an older snapshot erase newer session lifecycle state.
-  const bindingId = usePreviewStore.getState().authoritative?.scope.bindingId;
+  const bindingId = ctx.web.getState().authoritative?.scope.bindingId;
   const sameBinding = sessionStore.sessionListLoaded && sessionStore.layoutBindingId === bindingId;
-  if (!sameBinding) latestSessionListTimestampByProxy.delete(proxyId);
-  if (sameBinding && env.payload.layout && env.seq < sessionStore.layoutRevision) return;
+  if (sameBinding && env.payload.layout && env.seq < sessionStore.layoutRevision) return false;
   if (
     sameBinding &&
     env.payload.subagentRevision !== undefined &&
     env.payload.subagentRevision < sessionStore.subagentRevision
   )
-    return;
-  const latestTimestamp = latestSessionListTimestampByProxy.get(proxyId);
-  if (latestTimestamp !== undefined && env.timestamp < latestTimestamp) return;
-  latestSessionListTimestampByProxy.set(proxyId, env.timestamp);
-
-  const activeSessionIds = new Set(env.payload.sessions.map((session) => session.sessionId));
-  const chatStore = useChatStore.getState();
+    return false;
+  const latest = sameBinding ? serverTimes.get(ctx.session) : undefined;
+  if (latest && env.timestamp < latest.list) return false;
+  // A valid layout/list can still predate a single session_status. Keep that
+  // newer lifecycle state without discarding unrelated list changes.
+  const previous = new Map(sessionStore.sessions.map((s) => [s.sessionId, s]));
+  const activeSessionIds = new Set<string>();
+  const lastActive = new Map<string, number>();
+  const sessions = env.payload.sessions.map((session) => {
+    const id = session.sessionId;
+    if (session.state === "terminated") return session;
+    activeSessionIds.add(id);
+    const prior = previous.get(id);
+    const time = latest?.lastActive.get(id);
+    if (prior && time !== undefined && time > session.lastActive) {
+      lastActive.set(id, time);
+      return { ...session, state: prior.state, lastActive: time };
+    }
+    lastActive.set(id, session.lastActive);
+    return session;
+  });
+  serverTimes.set(ctx.session, { list: env.timestamp, lastActive });
+  const chatStore = ctx.chat.getState();
   for (const sessionId of Object.keys(chatStore.bySessionId)) {
     if (!activeSessionIds.has(sessionId)) chatStore.clearSession(sessionId);
   }
-  useSessionControlsStore.getState().retainSessions(activeSessionIds);
-  sessionStore.setSessions(env.payload.sessions, env.payload.recentExits ?? [], {
+  ctx.controls.getState().retainSessions(activeSessionIds);
+  ctx.commands.getState().retainSessions(activeSessionIds);
+  sessionStore.setSessions(sessions, env.payload.recentExits ?? [], {
     remoteSubagents: env.payload.remoteSubagents,
     subagentRevision: env.payload.subagentRevision,
     layout: env.payload.layout,
     revision: env.payload.layout ? env.seq : 0,
     bindingId,
   });
+  // A list after reconnect can be the only record of a completed turn.
+  if (sessionStore.sessionListLoaded && useAppStore.getState().sessionIdleNotificationsEnabled) {
+    for (const session of sessions) {
+      if (session.state !== "idle") continue;
+      const prior = previous.get(session.sessionId);
+      if (prior)
+        notifyIdle(ctx, prior, latest?.lastActive.get(session.sessionId), session.lastActive);
+    }
+  }
+  return true;
 }
 
-function handleSessionStatus(env: Extract<MessageEnvelope, { type: "session_status" }>): void {
-  const store = useSessionStore.getState();
-  const previous = store.sessions.find((session) => session.sessionId === env.payload.sessionId);
-  store.updateSessionState(env.payload.sessionId, env.payload.state, env.payload.lastActive);
-  if (env.payload.state === "error" && useChatStore.getState().bySessionId[env.payload.sessionId]) {
-    useChatStore.getState().markTurnFailed(env.payload.sessionId);
+function handleSessionStatus(
+  ctx: ProxyContext,
+  env: Extract<MessageEnvelope, { type: "session_status" }>,
+): boolean {
+  const store = ctx.session.getState();
+  const { sessionId, state, lastActive } = env.payload;
+  const previous = store.sessions.find((session) => session.sessionId === sessionId);
+  const times =
+    store.sessionListLoaded &&
+    store.layoutBindingId === ctx.web.getState().authoritative?.scope.bindingId
+      ? serverTimes.get(ctx.session)
+      : undefined;
+  const priorTime = times?.lastActive.get(sessionId);
+  if (state === "idle" && (!previous || previous.state === "terminated")) return false;
+  if (priorTime !== undefined && lastActive < priorTime) return false;
+  if (previous) times?.lastActive.set(sessionId, lastActive);
+  store.updateSessionState(sessionId, state, lastActive);
+  if (state === "error" && ctx.chat.getState().bySessionId[sessionId]) {
+    ctx.chat.getState().markTurnFailed(sessionId);
   }
-  if (previous) {
-    void notifySessionIdleTransition(previous, env.payload.state, env.payload.lastActive);
-  }
+  if (previous && state === "idle") notifyIdle(ctx, previous, priorTime, lastActive);
+  return true;
 }
 
-function handleAgentStatus(msg: Extract<RelayControlMessage, { type: "agent_status" }>): void {
-  useSessionStore.getState().setAgentStatus(msg.sessionId, msg.payload);
+function handleAgentStatus(
+  ctx: ProxyContext,
+  msg: Extract<RelayControlMessage, { type: "agent_status" }>,
+): void {
+  ctx.session.getState().setAgentStatus(msg.sessionId, msg.payload);
 }
 
 function handleAgentStatusResponse(
+  ctx: ProxyContext,
   msg: Extract<RelayControlMessage, { type: "agent_status_response" }>,
 ): void {
-  const store = useSessionStore.getState();
+  const store = ctx.session.getState();
   for (const status of msg.statuses) {
     store.setAgentStatus(status.sessionId, status.payload);
   }
 }
 
-function handlePtyState(msg: Extract<RelayControlMessage, { type: "pty_state" }>): void {
-  useSessionStore.getState().setPtyState(msg.sessionId, msg.payload);
+function handlePtyState(
+  ctx: ProxyContext,
+  msg: Extract<RelayControlMessage, { type: "pty_state" }>,
+): boolean {
+  ctx.session.getState().setPtyState(msg.sessionId, msg.payload);
+  return ctx.session.getState().ptyStateBySessionId[msg.sessionId] === msg.payload;
 }
 
 function handleSessionRuntimeError(
+  ctx: ProxyContext,
   msg: Extract<RelayControlMessage, { type: "session_runtime_error" }>,
 ): void {
   if (msg.errorCode !== "SESSION_ALREADY_ACTIVE") return;
-  useSessionStore.getState().setCodexActiveWriterConflict({
+  ctx.session.getState().setCodexActiveWriterConflict({
     ...(msg.activeWriterPid ? { activeWriterPid: msg.activeWriterPid } : {}),
   });
 }
 
-export function registerSessionDispatcher(): () => void {
-  return registerDispatcher("registerSessionDispatcher", () => createSessionMessageHandler());
-}
-
-export function createSessionMessageHandler(): (
-  msg: MessageEnvelope | RelayControlMessage,
-) => void {
+export function createSessionMessageHandler(
+  ctx = createProxyContext(),
+): (msg: MessageEnvelope | RelayControlMessage) => boolean {
   return (msg) => {
     switch (msg.type) {
       case "session_list":
         // Control 层的 session_list 是请求 (无 payload), 这里只处理 envelope 响应
-        if ("payload" in msg) handleSessionList(msg);
-        break;
+        return "payload" in msg && handleSessionList(ctx, msg);
       case "session_status":
-        if ("payload" in msg) handleSessionStatus(msg);
-        break;
+        return "payload" in msg && handleSessionStatus(ctx, msg);
       case "agent_status":
-        handleAgentStatus(msg);
+        handleAgentStatus(ctx, msg);
         break;
       case "agent_status_response":
         if (msg.requestId) break;
-        handleAgentStatusResponse(msg);
+        handleAgentStatusResponse(ctx, msg);
         break;
       case "pty_state":
-        handlePtyState(msg);
-        break;
+        return handlePtyState(ctx, msg);
       case "session_runtime_error":
-        handleSessionRuntimeError(msg);
+        handleSessionRuntimeError(ctx, msg);
         break;
       case "session_history_response":
         // 历史响应必须带 requestId，只能由发起请求的 loader 在校验目标开发机后写入。
@@ -124,5 +181,6 @@ export function createSessionMessageHandler(): (
       default:
         break;
     }
+    return true;
   };
 }

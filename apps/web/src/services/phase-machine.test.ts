@@ -756,6 +756,7 @@ describe("phase-machine cold-start history", () => {
     useAppStore.setState({
       phase: "proxy_selecting",
       selectedProxyId: null,
+      proxySwitchTarget: null,
       selectedProxyName: null,
       proxyOnline: false,
     });
@@ -764,8 +765,37 @@ describe("phase-machine cold-start history", () => {
 
   afterEach(() => {
     window.location.hash = "#/";
+    useAppStore.setState({ proxySwitchTarget: null });
     localStorage.clear();
   });
+
+  it.each(["switch target", "selecting", "selected"])(
+    "never sends a deep-link select after a manual choice (%s) during the lookup",
+    async (choice) => {
+      const timers = createPhaseMachineTimers();
+      const proxies = [{ proxyId: "auto", online: true, sessions: ["deep-session"] }];
+      let resolve!: (value: typeof proxies) => void;
+      const lookup = new Promise<typeof proxies>((done) => {
+        resolve = done;
+      });
+      const relay = {
+        requestProxyList: vi.fn(() => lookup),
+        selectProxy: vi.fn().mockResolvedValue({ success: true, proxyId: "auto" }),
+        getPreviewScope: vi.fn(() => null),
+      } as unknown as RelayClient;
+      const pending = handleRelayMessage({ type: "proxy_list_response", proxies }, timers, relay);
+      expect(relay.requestProxyList).toHaveBeenCalledOnce();
+      if (choice === "switch target")
+        useAppStore.getState().setProxySwitchTarget({ proxyId: "chosen", name: "Chosen" });
+      if (choice === "selecting") timers.selecting = true;
+      if (choice === "selected") useAppStore.getState().setProxy("chosen", "Chosen");
+      resolve(proxies);
+      await pending;
+      expect(relay.selectProxy).not.toHaveBeenCalled();
+      expect(useAppStore.getState().selectedProxyId).toBe(choice === "selected" ? "chosen" : null);
+      expect(useAppStore.getState().pendingToast).toBeNull();
+    },
+  );
 
   it("loads history after binding a pasted deep link without a saved proxy", async () => {
     const history = [

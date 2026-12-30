@@ -6,13 +6,22 @@ import { ChatJsonView } from "./chat-json-view";
 
 const rows = vi.hoisted(() => ({
   height: 1000,
+  shouldAdjustScrollPositionOnItemSizeChange: undefined as
+    | ((
+        item: { start: number },
+        delta: number,
+        instance: { scrollOffset: number | null },
+      ) => boolean)
+    | undefined,
   getTotalSize: () => rows.height,
   getVirtualItems: () => [{ index: 0, key: "row", start: 0 }],
   measureElement: vi.fn(),
   measure: vi.fn(),
   scrollToIndex: vi.fn(),
 }));
-vi.mock("@tanstack/react-virtual", () => ({ useVirtualizer: () => rows }));
+vi.mock("@tanstack/react-virtual", () => ({
+  useVirtualizer: () => rows,
+}));
 vi.mock("@/hooks/use-relay-setup", () => ({ relayClientRef: null }));
 vi.mock("./message-bubble", () => ({
   MessageBubble: ({
@@ -245,5 +254,62 @@ describe("ChatJsonView output following", () => {
     settle();
     pinned();
     expect(rows.scrollToIndex).not.toHaveBeenCalled();
+  });
+
+  it("disables browser overflow-anchor and never pulls scrollTop downward during an upward touch swipe while streaming", () => {
+    const { list, button, resize } = mount();
+    expect(list.style.overflowAnchor).toBe("none");
+
+    const shouldAdjust = () =>
+      rows.shouldAdjustScrollPositionOnItemSizeChange?.({ start: 40 }, -20, {
+        scrollOffset: list.scrollTop,
+      });
+
+    // While pinned at bottom, virtualizer must not make competing scrollTop adjustments.
+    expect(shouldAdjust()).toBe(false);
+
+    fireEvent.touchStart(list, { touches: [{ clientY: 300 }] });
+    // While user finger is on screen, virtualizer main-thread scrollTop adjustments are locked out.
+    expect(shouldAdjust()).toBe(false);
+
+    let previousTop = list.scrollTop;
+    for (let step = 1; step <= 10; step += 1) {
+      const nextTop = Math.max(0, previousTop - 18);
+      list.scrollTop = nextTop;
+      fireEvent.touchMove(list, { touches: [{ clientY: 300 + step * 12 }] });
+      fireEvent.scroll(list);
+
+      // Concurrent streaming output grows the bottom message and triggers ResizeObserver.
+      rows.height += 32;
+      act(() => chat().appendAssistantText(id, `流式片段-${step}`));
+      resize(76);
+      settle();
+
+      // Strictly monotonic upward motion: streaming must never pull scrollTop back down.
+      expect(list.scrollTop).toBe(nextTop);
+      expect(list.scrollTop).toBeLessThanOrEqual(previousTop);
+      expect(shouldAdjust()).toBe(false);
+      previousTop = list.scrollTop;
+    }
+
+    fireEvent.touchEnd(list, { touches: [] });
+    expect(button).not.toHaveAttribute("inert");
+    // Once finger lifts in reading mode, virtualizer can compensate offscreen items above viewport.
+    expect(shouldAdjust()).toBe(true);
+  });
+
+  it("disengages bottom following immediately on an upward wheel tick before scroll commits", () => {
+    const { list, button, resize } = mount();
+    const beforeWheelTop = list.scrollTop;
+
+    // Upward wheel arrives before compositor dispatches a scroll event with decreased scrollTop.
+    fireEvent.wheel(list, { deltaY: -40 });
+    rows.height += 48;
+    act(() => chat().appendAssistantText(id, "流式新行"));
+    resize(76);
+    settle();
+
+    expect(list.scrollTop).toBe(beforeWheelTop);
+    expect(button).not.toHaveAttribute("inert");
   });
 });

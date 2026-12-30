@@ -10,6 +10,8 @@ import {
 import { createPortal } from "react-dom";
 import { ArrowUpRight, PhoneOff } from "lucide-react";
 import { useNavigate } from "react-router";
+import { useAppStore } from "@/stores/app-store";
+import { chatRoute } from "@/lib/chat-route";
 import { Button } from "@/components/ui/button";
 import { describeCurrentClientDevice } from "@/lib/client-device";
 import { useVoicePilotControls } from "@/voice/voice-pilot-context";
@@ -130,7 +132,7 @@ export function VoicePipProvider({ children }: { children: ReactNode }) {
     close();
     window.focus();
     useVoicePilotStore.getState().patch(sessionId, { viewMode: "expanded" });
-    void navigate("/chat/" + encodeURIComponent(sessionId));
+    void navigate(chatRoute(sessionId, "json", useAppStore.getState().selectedProxyId));
   }
 
   async function requestFloat() {

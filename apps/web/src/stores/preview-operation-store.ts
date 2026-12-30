@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import { devtools } from "zustand/middleware";
 import {
   clearPreviewPendingOperationsForScope,
@@ -20,7 +20,7 @@ interface PreviewOperationStoreState {
   clear: () => void;
 }
 
-export const usePreviewOperationStore = create<PreviewOperationStoreState>()(
+export const usePreviewOperationStore = createProxyStore<PreviewOperationStoreState>()(
   devtools(
     (set, get) => ({
       registry: createPreviewPendingOperationRegistry(),

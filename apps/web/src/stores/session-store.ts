@@ -1,6 +1,6 @@
 // 会话状态管理：会话列表、历史会话
 // 选中态不在这里存, 由 URL (/chat/:id) 作为单一事实来源
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import { devtools } from "zustand/middleware";
 import type { PtyGeometry } from "@/lib/pty-fit-geometry";
 import type {
@@ -35,52 +35,85 @@ export function sessionPreferenceKey(
   return `${encodeURIComponent(proxyId)}:${encodeURIComponent(sessionId)}`;
 }
 
-function ptyAutoYesKeyBelongsToSession(key: string, sessionId: string): boolean {
-  return key.endsWith(`:${encodeURIComponent(sessionId)}`);
-}
-
-function readSessionFlags(kind: "session" | "local", key: string): Record<string, boolean> {
+function readSessionFlags(
+  kind: "session" | "local",
+  key: string,
+  owner?: string,
+): Record<string, boolean> {
   const raw = readStorageValue(kind, key);
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const prefix = owner ? encodeURIComponent(owner) + ":" : "";
     return Object.fromEntries(
-      Object.entries(parsed).filter((entry): entry is [string, true] => entry[1] === true),
+      Object.entries(parsed).filter(
+        (entry): entry is [string, true] => entry[1] === true && entry[0].startsWith(prefix),
+      ),
     );
   } catch {
     return {};
   }
 }
 
+function readSessionPreferences(owner?: string) {
+  return {
+    ptyAutoYesBySessionKey: readSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions, owner),
+    voiceAutoStartBySessionKey: readSessionFlags(
+      "local",
+      STORAGE_KEYS.voicePilotAutoStartSessions,
+      owner,
+    ),
+  };
+}
+
 function writeSessionFlags(
   kind: "session" | "local",
   key: string,
   value: Record<string, boolean>,
+  ownerProxyId: string | null,
 ): void {
+  // Another live slot may have changed its permissions since this bucket was
+  // created. Replace only the owner's keys in the shared storage record.
+  if (ownerProxyId) {
+    const prefix = encodeURIComponent(ownerProxyId) + ":";
+    const other = Object.entries(readSessionFlags(kind, key)).filter(
+      ([id]) => !id.startsWith(prefix),
+    );
+    const own = Object.entries(value).filter(([id]) => id.startsWith(prefix));
+    value = Object.fromEntries([...other, ...own]);
+  }
   if (Object.keys(value).length === 0) removeStorageValue(kind, key);
   else writeStorageValue(kind, key, JSON.stringify(value));
 }
 
-function writeVoicePreferences(voiceAutoStartBySessionKey: Record<string, boolean>) {
-  writeSessionFlags("local", STORAGE_KEYS.voicePilotAutoStartSessions, voiceAutoStartBySessionKey);
+function writeVoicePreferences(
+  voiceAutoStartBySessionKey: Record<string, boolean>,
+  ownerProxyId: string | null,
+) {
+  writeSessionFlags(
+    "local",
+    STORAGE_KEYS.voicePilotAutoStartSessions,
+    voiceAutoStartBySessionKey,
+    ownerProxyId,
+  );
   return { voiceAutoStartBySessionKey };
 }
 
 function forgetVoicePreferences(
   state: SessionStoreState,
   sessionIds: string[] | undefined,
-  proxyId = useAppStore.getState().selectedProxyId,
+  proxyId = state.ownerProxyId ?? useAppStore.getState().selectedProxyId,
 ) {
   if (!proxyId || sessionIds?.length === 0) return;
   const prefix = encodeURIComponent(proxyId) + ":";
   const keys = sessionIds
     ? sessionIds.map((id) => prefix + encodeURIComponent(id))
     : Object.keys(state.voiceAutoStartBySessionKey).filter((key) => key.startsWith(prefix));
-  if (!keys.some((key) => state.voiceAutoStartBySessionKey[key])) return;
+  if (sessionIds && !keys.some((key) => state.voiceAutoStartBySessionKey[key])) return;
   const next = { ...state.voiceAutoStartBySessionKey };
   for (const key of keys) delete next[key];
-  return writeVoicePreferences(next);
+  return writeVoicePreferences(next, state.ownerProxyId ? proxyId : null);
 }
 
 function revokeProxyPreferences(state: SessionStoreState, proxyId: string) {
@@ -88,7 +121,12 @@ function revokeProxyPreferences(state: SessionStoreState, proxyId: string) {
   const ptyAutoYesBySessionKey = Object.fromEntries(
     Object.entries(state.ptyAutoYesBySessionKey).filter(([key]) => !key.startsWith(prefix)),
   );
-  writeSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions, ptyAutoYesBySessionKey);
+  writeSessionFlags(
+    "session",
+    STORAGE_KEYS.ptyAutoYesSessions,
+    ptyAutoYesBySessionKey,
+    state.ownerProxyId ? proxyId : null,
+  );
   return { ptyAutoYesBySessionKey, ...forgetVoicePreferences(state, undefined, proxyId) };
 }
 
@@ -109,6 +147,8 @@ const emptyLayoutState = {
 };
 
 interface SessionStoreState extends Readonly<typeof emptyLayoutState> {
+  ownerProxyId: string | null;
+  bindOwner: (proxyId: string) => void;
   sessions: SessionInfo[];
   // 最近退出信息独立于活跃列表，由开发机随 session_list 提供，刷新后也可查看。
   recentExitsBySessionId: Record<string, SessionExitInfo>;
@@ -119,7 +159,7 @@ interface SessionStoreState extends Readonly<typeof emptyLayoutState> {
   historySessions: HistorySession[];
   // 历史扫描独立于活跃 session_list 异步进行。不要把“请求尚未返回”渲染成“确实为空”。
   historyLoadStatus: HistoryLoadStatus;
-  // 后发请求/切换开发机使旧请求失效，防止慢响应覆盖新开发机的数据或加载状态。
+  // 只在本机有更新的请求或作用域被回收时失效，后台请求仍然可以完成。
   historyLoadGeneration: number;
   // PTY 终端标题: Claude CLI 运行时会通过 OSC 0 改终端标题, proxy 抽取后转发 terminal_title
   // chat-header 为 PTY 模式优先展示这个字段, 空则回退到 cwd / sessionId
@@ -162,10 +202,11 @@ interface SessionStoreState extends Readonly<typeof emptyLayoutState> {
   setCodexActiveWriterConflict: (conflict: CodexActiveWriterConflict | null) => void;
 }
 
-export const useSessionStore = create<SessionStoreState>()(
+export const useSessionStore = createProxyStore<SessionStoreState>()(
   devtools(
     (set, get) => ({
       ...emptyLayoutState,
+      ownerProxyId: null,
       sessions: [],
       recentExitsBySessionId: {},
       sessionListLoaded: false,
@@ -177,11 +218,8 @@ export const useSessionStore = create<SessionStoreState>()(
       ptyGeometryBySessionId: {},
       ptyStateBySessionId: {},
       agentStatusBySessionId: {},
-      ptyAutoYesBySessionKey: readSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions),
-      voiceAutoStartBySessionKey: readSessionFlags(
-        "local",
-        STORAGE_KEYS.voicePilotAutoStartSessions,
-      ),
+      ...readSessionPreferences(),
+      bindOwner: (ownerProxyId) => set({ ownerProxyId, ...readSessionPreferences(ownerProxyId) }),
       codexActiveWriterConflict: null,
 
       setSessions: (sessions, recentExits, snapshot) =>
@@ -246,11 +284,18 @@ export const useSessionStore = create<SessionStoreState>()(
       removeSession: (sessionId) =>
         set((state) => {
           const ptyAutoYesBySessionKey = Object.fromEntries(
-            Object.entries(state.ptyAutoYesBySessionKey).filter(
-              ([key]) => !ptyAutoYesKeyBelongsToSession(key, sessionId),
+            Object.entries(state.ptyAutoYesBySessionKey).filter(([key]) =>
+              state.ownerProxyId
+                ? key !== sessionPreferenceKey(state.ownerProxyId, sessionId)
+                : !key.endsWith(`:${encodeURIComponent(sessionId)}`),
             ),
           );
-          writeSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions, ptyAutoYesBySessionKey);
+          writeSessionFlags(
+            "session",
+            STORAGE_KEYS.ptyAutoYesSessions,
+            ptyAutoYesBySessionKey,
+            state.ownerProxyId,
+          );
           return {
             ...forgetVoicePreferences(state, [sessionId]),
             sessions: state.sessions.filter((s) => s.sessionId !== sessionId),
@@ -340,14 +385,19 @@ export const useSessionStore = create<SessionStoreState>()(
           const next = { ...state.voiceAutoStartBySessionKey };
           if (enabled) next[sessionKey] = true;
           else delete next[sessionKey];
-          return writeVoicePreferences(next);
+          return writeVoicePreferences(next, state.ownerProxyId);
         }),
       setPtyAutoYes: (sessionKey, enabled) =>
         set((state) => {
           const ptyAutoYesBySessionKey = { ...state.ptyAutoYesBySessionKey };
           if (enabled) ptyAutoYesBySessionKey[sessionKey] = true;
           else delete ptyAutoYesBySessionKey[sessionKey];
-          writeSessionFlags("session", STORAGE_KEYS.ptyAutoYesSessions, ptyAutoYesBySessionKey);
+          writeSessionFlags(
+            "session",
+            STORAGE_KEYS.ptyAutoYesSessions,
+            ptyAutoYesBySessionKey,
+            state.ownerProxyId,
+          );
           return { ptyAutoYesBySessionKey };
         }),
       setHistorySessions: (sessions) =>

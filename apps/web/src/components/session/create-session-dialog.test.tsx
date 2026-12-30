@@ -369,7 +369,9 @@ describe("CreateSessionDialog", () => {
       const dialog = renderCodexDraft();
       if (bypass) openBypassConfirmation();
       fireEvent.click(screen.getByRole("button", { name: bypass ? "确认" : "创建" }));
-      await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/chat/created?mode=pty"));
+      await waitFor(() =>
+        expect(navigateMock).toHaveBeenCalledWith("/chat/created?mode=pty&proxy=proxy-1"),
+      );
 
       expect(dialog).toBeInTheDocument();
       expect(dialog).toHaveAttribute("data-state", "closed");

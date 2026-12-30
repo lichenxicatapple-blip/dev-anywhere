@@ -1,22 +1,15 @@
+import { cleanup, renderHook } from "@testing-library/react";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 const relaySetupMocks = vi.hoisted(() => {
   const wsManager = {
     close: vi.fn(),
+    onStatusChange: vi.fn(() => vi.fn()),
+    onMessage: vi.fn(() => vi.fn()),
     connect: vi.fn<(url: string) => void>(),
     failPermanently:
       vi.fn<(reason: "page_outdated" | "service_outdated" | "protocol_mismatch") => void>(),
   };
-  const runtime = {
-    wsManagerRef: wsManager,
-    relayClientRef: null,
-  };
-  (
-    globalThis as typeof globalThis & {
-      __devAnywhereRelayRuntime?: typeof runtime;
-    }
-  ).__devAnywhereRelayRuntime = runtime;
-
   return {
     checkRelayClientPreflight:
       vi.fn<typeof import("@/lib/relay-client-auth").checkRelayClientPreflight>(),
@@ -28,7 +21,15 @@ vi.mock("@/lib/relay-client-auth", () => ({
   checkRelayClientPreflight: relaySetupMocks.checkRelayClientPreflight,
 }));
 
-import { reconnectRelayClient, logoutRelayClient } from "./use-relay-setup";
+vi.mock("@/services/websocket", () => ({
+  WebSocketManager: function WebSocketManager() {
+    return relaySetupMocks.wsManager;
+  },
+}));
+vi.mock("@/lib/router", () => ({ router: { navigate: vi.fn() } }));
+vi.mock("@/lib/font-assets", () => ({ loadFontCSS: vi.fn() }));
+
+import { reconnectRelayClient, logoutRelayClient, useRelaySetup } from "./use-relay-setup";
 import { RelayReconnectAttemptTimeoutError } from "@/services/relay-reconnect-loop";
 import { clearRelayClientToken } from "@/lib/relay-client-token";
 import { useAppStore } from "@/stores/app-store";
@@ -56,6 +57,10 @@ function deferred<T>(): {
 
 describe("reconnectRelayClient", () => {
   beforeEach(() => {
+    // A manual reconnect owns a live runtime. Leave startup pending so that
+    // the first user action supersedes it, just as it does in the app.
+    relaySetupMocks.checkRelayClientPreflight.mockImplementationOnce(() => new Promise(() => {}));
+    renderHook(() => useRelaySetup());
     relaySetupMocks.checkRelayClientPreflight.mockReset();
     relaySetupMocks.wsManager.connect.mockReset();
     relaySetupMocks.wsManager.failPermanently.mockReset();
@@ -75,6 +80,7 @@ describe("reconnectRelayClient", () => {
   });
 
   afterEach(() => {
+    cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     clearRelayClientToken();
@@ -99,6 +105,34 @@ describe("reconnectRelayClient", () => {
     });
     expect(relaySetupMocks.checkRelayClientPreflight).not.toHaveBeenCalled();
     expect(relaySetupMocks.wsManager.connect).not.toHaveBeenCalled();
+  });
+
+  it("keeps the registered browser identity through a pending and failed POST, then forgets it on 401", async () => {
+    installIdentityStorage();
+    const identity = await getOrCreateBrowserIdentity();
+    await registerBrowserIdentity(identity, browserSession.deviceId, browserSession.networkId);
+    useAppStore.setState({ relayAuth: browserSession });
+    relaySetupMocks.checkRelayClientPreflight.mockResolvedValueOnce(browserSession);
+    const pending = deferred<Response>();
+    const fetchMock = vi
+      .fn()
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(jsonResponse({}, 401));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const request = logoutRelayClient();
+    expect(logoutRelayClient()).toBe(request);
+    await reconnectRelayClient();
+    expect(relaySetupMocks.checkRelayClientPreflight).not.toHaveBeenCalled();
+    expect((await readBrowserIdentity())?.deviceId).toBe(browserSession.deviceId);
+    pending.resolve(jsonResponse({}, 503));
+    await expect(request).rejects.toMatchObject({ status: 503 });
+    expect((await readBrowserIdentity())?.ed25519PublicKey).toBe(identity.ed25519PublicKey);
+    expect(useAppStore.getState().relayAuth).toEqual(browserSession);
+    await logoutRelayClient();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await readBrowserIdentity()).toBeNull();
+    expect(useAppStore.getState().relayAuth).toMatchObject({ authMode: "login", revoked: false });
   });
 
   it("ignores an old invalid-token result after a newer token has connected", async () => {

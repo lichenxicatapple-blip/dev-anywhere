@@ -163,6 +163,7 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
     let cancelled = false;
     setLoadFailure((failure) => (failure?.path === absolutePath ? null : failure));
 
+    const files = useFileStore.forScope();
     let request = pendingDirRequestsRef.current.get(requestKey);
     if (!request) {
       request = relay.requestDirectoryList(absolutePath, { includeHidden });
@@ -182,7 +183,7 @@ export const FilePathPicker = forwardRef<PickerHandle, FilePathPickerProps>(func
           setLoadFailure({ path: absolutePath, message: result.error || "读取失败" });
           return;
         }
-        useFileStore.getState().setDirEntries(result.path, result.entries, result.includeHidden);
+        files.getState().setDirEntries(result.path, result.entries, result.includeHidden);
       },
       (error: unknown) => {
         if (cancelled) return;

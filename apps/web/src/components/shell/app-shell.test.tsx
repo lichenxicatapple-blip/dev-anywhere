@@ -320,6 +320,27 @@ describe("AppShell PTY Always yes controller", () => {
     expect(document.querySelector('[data-slot="app-shell"]')).not.toHaveAttribute("inert");
   });
 
+  it("keeps the switcher accessible while a surviving connection lists another online machine", () => {
+    useAppStore.setState({
+      connected: false,
+      proxyOnline: false,
+      relayConnectionIssue: "unreachable",
+      proxies: [{ proxyId: "peer", name: "Peer", version: "1", online: true, sessions: [] }],
+    });
+    renderAppShell("/sessions");
+    const shell = document.querySelector('[data-slot="app-shell"]');
+    expect(shell).not.toHaveAttribute("inert");
+    expect(screen.getByTestId("sidebar")).toBeVisible();
+    expect(document.querySelector('[data-slot="relay-connection-state"]')).toBeNull();
+    act(() => useAppStore.getState().setProxySwitchTarget({ proxyId: "peer", name: "Peer" }));
+    expect(shell).toHaveAttribute("inert");
+    act(() => {
+      useAppStore.getState().setProxySwitchTarget(null);
+      useAppStore.getState().invalidateProxyList();
+    });
+    expect(shell).toHaveAttribute("inert");
+  });
+
   it("does not claim to retry after the relay permanently disconnects this client", () => {
     useAppStore.setState({ connected: false, relayConnectionIssue: "disconnected" });
     renderAppShell("/sessions");

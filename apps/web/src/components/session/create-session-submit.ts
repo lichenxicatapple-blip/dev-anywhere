@@ -9,6 +9,7 @@ import {
   type TerminalShell,
 } from "@dev-anywhere/shared";
 import { PROVIDER_LABEL } from "@/lib/session-provider";
+import { chatRoute } from "@/lib/chat-route";
 
 export type SessionMode = "pty" | "json";
 export type { ProviderId } from "@dev-anywhere/shared";
@@ -178,11 +179,13 @@ export function normalizePermissionModeForProvider(
 
 export async function submitSessionCreate({
   relay,
+  proxyId,
   agentCli,
   form,
   timeoutMs = SESSION_CREATE_CLIENT_TIMEOUT_MS,
 }: {
   relay: CreateSessionRelay | null | undefined;
+  proxyId?: string | null;
   agentCli: AgentCliStatus | null;
   form: CreateSessionFormSnapshot;
   timeoutMs?: number;
@@ -252,7 +255,7 @@ export async function submitSessionCreate({
     return {
       type: "success",
       session,
-      route: `/chat/${response.sessionId}?mode=${response.mode}`,
+      route: chatRoute(response.sessionId, response.mode, proxyId),
     };
   } catch (err) {
     return { type: "exception", message: err instanceof Error ? err.message : String(err) };
@@ -261,10 +264,12 @@ export async function submitSessionCreate({
 
 export async function submitTerminalCreate({
   relay,
+  proxyId,
   shell,
   timeoutMs = SESSION_CREATE_CLIENT_TIMEOUT_MS,
 }: {
   relay: CreateTerminalRelay | null | undefined;
+  proxyId?: string | null;
   shell?: TerminalShell;
   timeoutMs?: number;
 }): Promise<CreateTerminalSubmitResult> {
@@ -302,7 +307,7 @@ export async function submitTerminalCreate({
       provider: response.provider,
       ptyOwner: response.ptyOwner,
     };
-    return { type: "success", session, route: `/chat/${response.sessionId}?mode=pty` };
+    return { type: "success", session, route: chatRoute(response.sessionId, "pty", proxyId) };
   } catch (err) {
     return { type: "exception", message: err instanceof Error ? err.message : String(err) };
   }

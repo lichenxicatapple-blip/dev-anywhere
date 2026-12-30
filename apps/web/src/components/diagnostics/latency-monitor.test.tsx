@@ -80,4 +80,64 @@ describe("LatencyMonitor", () => {
     expect(trigger.style.left).toBe("144px");
     expect(trigger.style.top).toBe("88px");
   });
+
+  it("renders the popover header without redundant explanatory subtitle", () => {
+    render(<LatencyMonitor />);
+
+    fireEvent.click(screen.getByRole("button", { name: /延迟监控/ }));
+    expect(screen.getByText("连接延迟")).not.toBeNull();
+    expect(screen.queryByText(/数值越低/)).toBeNull();
+  });
+
+  it("ignores stale latency responses from a previous proxy after switching", async () => {
+    const deferred: { resolve?: (value: { success: boolean; rttMs: number }) => void } = {};
+    const relayA = {
+      measureWebRelayLatency: vi.fn(
+        () =>
+          new Promise<{ success: boolean; rttMs: number }>((resolve) => {
+            deferred.resolve = resolve;
+          }),
+      ),
+      measureRelayProxyLatency: vi.fn(() => Promise.resolve({ success: true, rttMs: 888 })),
+      measureWebProxyLatency: vi.fn(() => Promise.resolve({ success: true, rttMs: 888 })),
+    };
+    const relayB = {
+      measureWebRelayLatency: vi.fn(() => Promise.resolve({ success: true, rttMs: 12 })),
+      measureRelayProxyLatency: vi.fn(() => Promise.resolve({ success: true, rttMs: 14 })),
+      measureWebProxyLatency: vi.fn(() => Promise.resolve({ success: true, rttMs: 15 })),
+    };
+
+    const relaySetup = await import("@/hooks/use-relay-setup");
+    const originalRelay = relaySetup.relayClientRef;
+    try {
+      Object.defineProperty(relaySetup, "relayClientRef", {
+        value: relayA,
+        configurable: true,
+        writable: true,
+      });
+      useAppStore.setState({ connected: true, proxyOnline: true, selectedProxyId: "proxy-a" });
+      render(<LatencyMonitor />);
+
+      Object.defineProperty(relaySetup, "relayClientRef", {
+        value: relayB,
+        configurable: true,
+        writable: true,
+      });
+      useAppStore.setState({ selectedProxyId: "proxy-b" });
+      await vi.waitFor(() => {
+        expect(screen.getByRole("button", { name: /15\s*ms/ })).not.toBeNull();
+      });
+
+      deferred.resolve?.({ success: true, rttMs: 888 });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.getByRole("button", { name: /15\s*ms/ })).not.toBeNull();
+      expect(screen.queryByRole("button", { name: /888\s*ms/ })).toBeNull();
+    } finally {
+      Object.defineProperty(relaySetup, "relayClientRef", {
+        value: originalRelay,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

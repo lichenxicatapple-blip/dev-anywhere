@@ -1,8 +1,9 @@
 import type { SessionInfo } from "@dev-anywhere/shared";
 import { showBrowserNotification } from "@/lib/browser-notifications";
+import { chatRoute } from "@/lib/chat-route";
 import { formatSessionName, formatUnlockedTerminalPathName } from "@/lib/format-session-name";
 import { useAppStore } from "@/stores/app-store";
-import { useFileStore } from "@/stores/file-store";
+import { createProxyContext } from "./proxy-context";
 
 const BUSY_SESSION_STATES = new Set<SessionInfo["state"]>(["working", "compacting"]);
 
@@ -15,8 +16,7 @@ export function isBusyToIdleTransition(
   return previous.lastActive === undefined || nextLastActive >= previous.lastActive;
 }
 
-function sessionNotificationLabel(session: SessionInfo): string {
-  const homePath = useFileStore.getState().homePath;
+function sessionNotificationLabel(session: SessionInfo, homePath: string): string {
   const terminalPath = formatUnlockedTerminalPathName(session, homePath);
   if (terminalPath) return terminalPath;
   const formatted = formatSessionName(session.name ?? session.cwd, homePath);
@@ -27,23 +27,22 @@ export async function notifySessionIdleTransition(
   previous: SessionInfo,
   nextState: SessionInfo["state"],
   nextLastActive: number,
+  ctx = createProxyContext(),
 ): Promise<boolean> {
   if (!isBusyToIdleTransition(previous, nextState, nextLastActive)) return false;
 
-  const app = useAppStore.getState();
-  if (!app.sessionIdleNotificationsEnabled) return false;
+  if (!useAppStore.getState().sessionIdleNotificationsEnabled) return false;
 
-  const url = new URL(
-    `/#/chat/${encodeURIComponent(previous.sessionId)}?mode=${previous.mode}`,
-    window.location.origin,
-  ).toString();
-  const label = sessionNotificationLabel(previous);
-  const body = app.selectedProxyName ? `${label} · ${app.selectedProxyName}` : label;
+  const { selectedProxyId, selectedProxyName } = ctx.connection.getState();
+  const path = chatRoute(previous.sessionId, previous.mode, selectedProxyId);
+  const url = new URL(`/#${path}`, window.location.origin).toString();
+  const label = sessionNotificationLabel(previous, ctx.file.getState().homePath);
+  const body = selectedProxyName ? `${label} · ${selectedProxyName}` : label;
 
   return showBrowserNotification({
     title: "会话已空闲",
     body,
-    tag: `dev-anywhere-session-idle:${app.selectedProxyId ?? "unknown"}:${previous.sessionId}:${nextLastActive}`,
+    tag: `dev-anywhere-session-idle:${selectedProxyId ?? "unknown"}:${previous.sessionId}:${nextLastActive}`,
     url,
   });
 }

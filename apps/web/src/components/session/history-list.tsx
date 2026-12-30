@@ -6,6 +6,7 @@
 // group 顺序沿用 historySessions 的 updatedAt 降序 (proxy 保证), 最近活跃的 project 在最上
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
+import { chatRoute } from "@/lib/chat-route";
 import {
   Check,
   ChevronRight,
@@ -159,6 +160,9 @@ export function HistoryList({ now }: HistoryListProps) {
       toast.error("请先连接开发机");
       return;
     }
+    const sessions = useSessionStore.forScope();
+    const current = () =>
+      relay === relayClientRef && proxyId === useAppStore.getState().selectedProxyId;
     setResumingId(h.id);
     const provider = historySessionProvider(h);
     try {
@@ -171,6 +175,7 @@ export function HistoryList({ now }: HistoryListProps) {
         ...(permissionMode ? { permissionMode } : {}),
       });
       if (!ctrl.success) {
+        if (!current()) return;
         if (ctrl.errorCode === ControlErrorCode.SESSION_ALREADY_ACTIVE) {
           useSessionStore.getState().setCodexActiveWriterConflict({
             ...(ctrl.activeWriterPid ? { activeWriterPid: ctrl.activeWriterPid } : {}),
@@ -199,11 +204,12 @@ export function HistoryList({ now }: HistoryListProps) {
         ctrl.mode === "pty"
           ? { ...common, mode: "pty", ptyOwner: ctrl.ptyOwner }
           : { ...common, mode: "json" };
-      useSessionStore.getState().addSession(newSession);
-      navigate(`/chat/${ctrl.sessionId}?mode=${ctrl.mode}`);
+      sessions.getState().addSession(newSession);
+      if (!current()) return;
+      navigate(chatRoute(ctrl.sessionId, ctrl.mode, proxyId));
       setRestoreTarget(null);
     } catch (err) {
-      toast.error(`恢复失败：${err instanceof Error ? err.message : String(err)}`);
+      if (current()) toast.error(`恢复失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setResumingId(null);
     }
@@ -214,7 +220,7 @@ export function HistoryList({ now }: HistoryListProps) {
     // 两套响应式列表会同时挂载；以 store 的同步值做最后一道门禁，避免快速双击/跨布局重复扫描。
     if (!relay || useSessionStore.getState().historyLoadStatus === "loading") return;
     void loadSessionHistory(relay).then((result) => {
-      if (result.status === "failed") {
+      if (relay === relayClientRef && result.status === "failed") {
         toast.error(result.error instanceof Error ? result.error.message : String(result.error));
       }
     });

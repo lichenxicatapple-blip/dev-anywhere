@@ -4,6 +4,7 @@ import type { Terminal } from "@xterm/xterm";
 import { sendRemoteInputRaw } from "@/lib/ansi-keys";
 import { clipboardImagePathMention, getClipboardFiles } from "@/lib/clipboard-image";
 import { uploadFilesAndShowToast } from "@/lib/file-upload-payload";
+import type { ProxyRuntime } from "@/services/proxy-runtime";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { toast } from "@/components/toast";
 
@@ -12,6 +13,8 @@ import { toast } from "@/components/toast";
 //   - 纯文本 / 无 file: 不拦截, 由 xterm 默认 paste 流程接管 (含 bracketed paste)
 
 interface UseTerminalPasteOptions {
+  runtime?: ProxyRuntime;
+  canAcceptInput?: () => boolean;
   sessionId: string;
   terminalRef: RefObject<Terminal | null>;
   // 上传完成后调度一次跟随到底部,避免新输入卡在已离屏区域
@@ -19,6 +22,8 @@ interface UseTerminalPasteOptions {
 }
 
 export function useTerminalPaste({
+  runtime,
+  canAcceptInput,
   sessionId,
   terminalRef,
   onAfterPaste,
@@ -38,7 +43,7 @@ export function useTerminalPaste({
       event.preventDefault();
       event.stopPropagation();
 
-      const relay = relayClientRef;
+      const relay = runtime?.relay ?? relayClientRef;
       if (!relay) {
         toast.error("请先连接开发机");
         return;
@@ -46,11 +51,10 @@ export function useTerminalPaste({
 
       const terminal = terminalRef.current;
       const uploaded = await uploadFilesAndShowToast({ relay, sessionId, files, clipboard: true });
-      if (uploaded.length === 0) return;
-      sendRemoteInputRaw(
-        sessionId,
-        uploaded.map(({ path }) => clipboardImagePathMention(path)).join(""),
-      );
+      if (uploaded.length === 0 || (canAcceptInput && !canAcceptInput())) return;
+      const text = uploaded.map(({ path }) => clipboardImagePathMention(path)).join("");
+      if (runtime) sendRemoteInputRaw(sessionId, text, runtime.ws);
+      else sendRemoteInputRaw(sessionId, text);
 
       // 文件仍写入发起粘贴的会话, 但切换会话或重建终端后不能抢焦点/滚动新画面。
       const activeTarget = activeTargetRef.current;
@@ -63,6 +67,6 @@ export function useTerminalPaste({
         terminal.focus();
       }
     },
-    [sessionId, terminalRef],
+    [canAcceptInput, runtime, sessionId, terminalRef],
   );
 }

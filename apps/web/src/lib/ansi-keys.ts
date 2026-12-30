@@ -3,10 +3,9 @@
 import { wsManagerRef } from "@/hooks/use-relay-setup";
 import { beginPtyInputLatencyTrace, finishPtyInputLatencySend } from "./pty-input-latency-trace";
 
-export function sendRemoteInputRaw(sessionId: string, data: string): void {
+export function sendRemoteInputRaw(sessionId: string, data: string, ws = wsManagerRef): void {
   if (!sessionId || !data) return;
   const trace = beginPtyInputLatencyTrace(sessionId, data);
-  const ws = wsManagerRef;
   if (!ws) {
     finishPtyInputLatencySend(trace, {
       sent: false,

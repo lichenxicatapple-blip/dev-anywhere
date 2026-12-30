@@ -8,6 +8,8 @@ interface ChatMessageSizeEstimateOptions {
 const ARTICLE_PADDING_Y = 16;
 const BUBBLE_PADDING_Y = 16;
 const MIN_HEIGHT = 56;
+const ACTIVITY_CHROME_Y = 22;
+const ACTIVITY_MIN_ROW_HEIGHT = 20;
 
 export function estimateChatMessageHeight(
   message: ChatMessage | undefined,
@@ -17,6 +19,20 @@ export function estimateChatMessageHeight(
 
   const fontSize = Math.max(12, options.fontSize || 16);
   const text = message?.text ?? "";
+
+  if (message?.role === "activity") {
+    const activityFontSize = Math.max(12, Math.min(fontSize, 15));
+    const hasDetails = (message.activity?.details?.length ?? 0) > 0;
+    const pillWidth = options.touchEditingSurface ? 270 : 760;
+    const visualLineWidth = Math.max(12, pillWidth / activityFontSize);
+    const visualLines = estimateVisualLines(text, visualLineWidth);
+    const rowHeight = Math.max(
+      hasDetails ? 24 : ACTIVITY_MIN_ROW_HEIGHT,
+      Math.round(visualLines * activityFontSize * 1.35),
+    );
+    return ACTIVITY_CHROME_Y + rowHeight;
+  }
+
   const bubbleWidth = estimateBubbleWidth(
     message?.role ?? "assistant",
     options.touchEditingSurface,

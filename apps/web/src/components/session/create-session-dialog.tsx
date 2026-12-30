@@ -197,6 +197,7 @@ function CreateSessionForm({
     try {
       const result = await submitSessionCreate({
         relay: relayClientRef,
+        proxyId,
         agentCli,
         form: {
           cwd: cwdOverride ?? cwd,

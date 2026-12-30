@@ -274,6 +274,27 @@ export function getClaudeToolActivityDetails(
       if (historicalDetails.length > 0) return historicalDetails;
       return compactDetails([detail("补丁内容", content)]);
     }
+    case "ToolScript":
+      return compactDetails([detail("执行脚本", input.script)]);
+    case "Bash":
+    case "exec_command":
+    case "run_command":
+    case "shell_command": {
+      const command = asString(input.command) || asString(input.CommandLine);
+      if (!command) {
+        const entries = Object.entries(input);
+        return entries.length === 0 ? [] : compactDetails([detail("工具参数", input)]);
+      }
+      const cwd = asString(input.cwd) || asString(input.workdir);
+      return compactDetails([detail("命令", command), cwd ? detail("工作目录", cwd) : null]);
+    }
+    case "BashBatch": {
+      const commands = Array.isArray(input.commands)
+        ? input.commands.filter((item): item is string => typeof item === "string")
+        : [];
+      if (commands.length > 0) return compactDetails([detail("命令列表", commands.join("\n"))]);
+      return compactDetails([detail("工具参数", input)]);
+    }
     default: {
       const entries = Object.entries(input);
       if (entries.length === 0) return [];

@@ -1,3 +1,4 @@
+import { proxyPool } from "./proxy-runtime";
 import type { RelayClient } from "@/services/relay-client";
 import { useAppStore } from "@/stores/app-store";
 import { useChatStore } from "@/stores/chat-store";
@@ -59,7 +60,7 @@ export function getPendingProxyRemovals(): string[] {
  * PROXY_NOT_FOUND, and a post-disconnect list reconciliation all share this idempotent path.
  * Returns true when the removed ID was the current or cold-start-pending selection.
  */
-export function applyExplicitProxyRemovalState(proxyId: string, relay: RelayClient): boolean {
+export function applyExplicitProxyRemovalState(proxyId: string, relay?: RelayClient): boolean {
   const app = useAppStore.getState();
   const savedProxyId = readStorageValue("local", STORAGE_KEYS.proxyId);
   const removesCurrentSelection = app.selectedProxyId === proxyId;
@@ -69,7 +70,7 @@ export function applyExplicitProxyRemovalState(proxyId: string, relay: RelayClie
   if (removesCurrentSelection || removesPendingColdStartSelection) {
     previewController.dispose();
   }
-  relay.clearBoundProxy(proxyId);
+  relay?.clearBoundProxy(proxyId);
   forgetSidebarSections(proxyId);
   forgetSessionListViewState(proxyId);
   useSessionStore.getState().revokeProxyAuthorizations(proxyId);
@@ -81,7 +82,10 @@ export function applyExplicitProxyRemovalState(proxyId: string, relay: RelayClie
     clearLastChatRoute();
   }
 
-  if (!removesCurrentSelection && !removesPendingColdStartSelection) return false;
+  if (!removesCurrentSelection && !removesPendingColdStartSelection) {
+    proxyPool?.remove(proxyId);
+    return false;
+  }
 
   useSessionStore.getState().clearForProxyRemoval(proxyId);
   useFileStore.getState().prepareForProxySwitch();
@@ -95,5 +99,6 @@ export function applyExplicitProxyRemovalState(proxyId: string, relay: RelayClie
   latestApp.setProxy(null, null);
   latestApp.setProxyOnline(false);
   latestApp.transitionToPhase("proxy_selecting");
+  proxyPool?.remove(proxyId, removesPendingColdStartSelection);
   return true;
 }

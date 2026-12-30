@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { createProxyStore } from "./proxy-store";
 import { devtools } from "zustand/middleware";
 import type {
   DevicePreviewCapability,
@@ -111,7 +111,7 @@ export const selectDevicePreviews = (
   state: DevicePreviewStoreState,
 ): readonly DevicePreviewSummary[] => state.authoritative?.previews ?? EMPTY_DEVICE_PREVIEWS;
 
-export const useDevicePreviewStore = create<DevicePreviewStoreState>()(
+export const useDevicePreviewStore = createProxyStore<DevicePreviewStoreState>()(
   devtools(
     (set, get) => ({
       ...emptyState,
