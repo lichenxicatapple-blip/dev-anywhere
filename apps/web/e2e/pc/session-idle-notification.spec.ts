@@ -108,9 +108,10 @@ test.describe("会话空闲浏览器通知", () => {
       ),
     ).toBeNull();
 
-    await emitSessionStatus(page, "working", 1_000);
+    const baseTime = Date.now();
+    await emitSessionStatus(page, "working", baseTime + 1_000);
     await expect(sessionRow.getByRole("status")).toHaveAttribute("aria-label", "会话状态：工作中");
-    await emitSessionStatus(page, "idle", 1_001);
+    await emitSessionStatus(page, "idle", baseTime + 1_001);
     await expect(sessionRow.getByRole("status")).toHaveAttribute("aria-label", "会话状态：空闲");
     await expect.poll(notificationCount).toBe(0);
 
@@ -129,31 +130,31 @@ test.describe("会话空闲浏览器通知", () => {
     ).toBe("1");
     await page.keyboard.press("Escape");
 
-    await emitSessionStatus(page, "working", 2_000);
+    await emitSessionStatus(page, "working", baseTime + 2_000);
     await expect(sessionRow.getByRole("status")).toHaveAttribute("aria-label", "会话状态：工作中");
-    await emitSessionStatus(page, "idle", 2_001);
+    await emitSessionStatus(page, "idle", baseTime + 2_001);
     await expect.poll(notificationCount).toBe(1);
 
     const record = await page.evaluate(() => window.__devAnywhereNotificationE2E?.records[0]);
     const expectedUrl = await page.evaluate(
-      () => `${window.location.origin}/#/chat/json-sess?mode=json`,
+      () => `${window.location.origin}/#/chat/json-sess?mode=json&proxy=proxy-1`,
     );
     expect(record).toMatchObject({
       title: "会话已空闲",
       options: {
         body: "json-sess · Local Mac",
-        tag: "dev-anywhere-session-idle:proxy-1:json-sess:2001",
+        tag: `dev-anywhere-session-idle:proxy-1:json-sess:${baseTime + 2_001}`,
         data: {
           url: expectedUrl,
         },
       },
     });
 
-    await emitSessionStatus(page, "idle", 2_001);
+    await emitSessionStatus(page, "idle", baseTime + 2_001);
     await expect.poll(notificationCount).toBe(1);
 
     await page.evaluate(() => window.__devAnywhereNotificationE2E?.click(0));
-    await expect(page).toHaveURL(/\/#\/chat\/json-sess\?mode=json$/);
+    await expect(page).toHaveURL(/\/#\/chat\/json-sess\?mode=json&proxy=proxy-1$/);
   });
 
   test("通过 Chromium 原生 Service Worker 发送可回读的系统通知", async ({ context, page }) => {
@@ -185,8 +186,9 @@ test.describe("会话空闲浏览器通知", () => {
     await page.getByRole("switch", { name: "会话空闲通知" }).click();
     await page.keyboard.press("Escape");
 
-    await emitSessionStatus(page, "working", 3_000);
-    await emitSessionStatus(page, "idle", 3_001);
+    const baseTime = Date.now();
+    await emitSessionStatus(page, "working", baseTime + 3_000);
+    await emitSessionStatus(page, "idle", baseTime + 3_001);
 
     const readNotifications = () =>
       page.evaluate(async () => {
@@ -204,9 +206,9 @@ test.describe("会话空闲浏览器通知", () => {
       {
         title: "会话已空闲",
         body: "json-sess · Local Mac",
-        tag: "dev-anywhere-session-idle:proxy-1:json-sess:3001",
+        tag: `dev-anywhere-session-idle:proxy-1:json-sess:${baseTime + 3_001}`,
         data: {
-          url: `${origin}/#/chat/json-sess?mode=json`,
+          url: `${origin}/#/chat/json-sess?mode=json&proxy=proxy-1`,
         },
       },
     ]);

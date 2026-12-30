@@ -148,7 +148,7 @@ test("fits on the first click after leaving and returning to a cached PTY", asyn
   await expect(entry).toHaveAttribute("data-active", "false");
 
   await page.goBack();
-  await expect(page).toHaveURL(new RegExp(`#/chat/${sessionId}\\?mode=pty$`));
+  await expect(page).toHaveURL(new RegExp(`#/chat/${sessionId}\\?mode=pty(?:&|$)`));
   await expect(entry).toHaveAttribute("data-active", "true");
   expect(await terminal.evaluate((node) => node.isConnected)).toBe(true);
   await page.setViewportSize({ width: 1280, height: 900 });

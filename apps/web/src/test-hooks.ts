@@ -62,14 +62,31 @@ declare global {
   }
 }
 
+class ScopedTestMap<V> extends Map<string, V> {
+  constructor(private readonly resolveKey: (key: string) => string) {
+    super();
+  }
+
+  override get(key: string): V | undefined {
+    return super.get(key) ?? super.get(this.resolveKey(key));
+  }
+
+  override has(key: string): boolean {
+    return super.has(key) || super.has(this.resolveKey(key));
+  }
+}
+
 export function installTestHooks(): void {
   if (!import.meta.env.DEV) return;
-  const ptySerializers = new Map<string, () => string>();
-  const ptyTerminals = new Map<string, Terminal>();
-  const ptyLinkProviders = new Map<string, ILinkProvider>();
   const currentKey = (sid: string) =>
     ptyEntryKey(useAppStore.getState().selectedProxyId ?? "", sid);
   const linkKey = (sid: string, kind: PtyLinkKind): string => `${currentKey(sid)}/${kind}`;
+  const ptySerializers = new ScopedTestMap<() => string>(currentKey);
+  const ptyTerminals = new ScopedTestMap<Terminal>(currentKey);
+  const ptyLinkProviders = new ScopedTestMap<ILinkProvider>((key) => {
+    const slash = key.lastIndexOf("/");
+    return slash < 0 ? currentKey(key) : `${currentKey(key.slice(0, slash))}${key.slice(slash)}`;
+  });
   window.__ccTest = {
     chat: {
       addUserMessage: (sid, msg) => useChatStore.getState().addUserMessage(sid, msg),

@@ -148,7 +148,7 @@ export async function checkVoiceAcrossSessions(page: Page) {
   await page.goBack();
   await expect(page).toHaveURL(/#\/sessions$/);
   await expand.click();
-  await expect(page).toHaveURL(/#\/chat\/voice-input-sess$/);
+  await expect.poll(() => new URL(page.url()).hash.split("?")[0]).toBe("#/chat/voice-input-sess");
   await expect(page.locator('[data-slot="voice-pilot-stage"]')).toBeVisible();
   expect(
     await page.evaluate(() =>

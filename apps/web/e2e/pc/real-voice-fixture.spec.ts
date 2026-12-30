@@ -97,7 +97,7 @@ test.describe("real Voice Pilot fixture", () => {
       await page.goBack();
       await expect(page).toHaveURL(/#\/sessions$/);
       await capsule.locator('[data-slot="voice-pilot-expand"]').click();
-      await expect.poll(() => new URL(page.url()).hash).toBe("#/chat/" + sessionId);
+      await expect.poll(() => new URL(page.url()).hash.split("?")[0]).toBe("#/chat/" + sessionId);
       await expect(stage).toHaveAttribute("data-phase", "listening");
       const events = await page.evaluate(() =>
         window.__devAnywhereVoicePilotDiagnostics!.snapshot(),

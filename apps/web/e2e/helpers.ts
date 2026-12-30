@@ -257,6 +257,7 @@ export async function installFakeRelay(
 
     const now = Date.now();
     let createCount = 0;
+    let customProxies: Array<Record<string, unknown>> | null = null;
     const sessionStorageKey = "__dev_anywhere_e2e_sessions";
     const directoryStorageKey = "__dev_anywhere_e2e_dirs";
     const initializedKey = "__dev_anywhere_e2e_initialized";
@@ -1302,6 +1303,22 @@ export async function installFakeRelay(
           );
           return;
         }
+        if (
+          payload.type === "proxy_list_response" &&
+          !payload.requestId &&
+          !(payload as { __fromFixture?: boolean }).__fromFixture &&
+          Array.isArray(payload.proxies)
+        ) {
+          customProxies = payload.proxies as Array<Record<string, unknown>>;
+        }
+        const dispatchPayload =
+          payload.type === "proxy_list_response"
+            ? (() => {
+                const clone = { ...payload };
+                delete (clone as { __fromFixture?: boolean }).__fromFixture;
+                return clone;
+              })()
+            : payload;
         const statusEchoes: FakeRelayMessage[] = [];
         if (payload.type === "pty_state") {
           const session = sessions.find((s) => s.sessionId === payload.sessionId);
@@ -1354,7 +1371,9 @@ export async function installFakeRelay(
           for (const statusEcho of statusEchoes) {
             this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(statusEcho) }));
           }
-          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+          this.dispatchEvent(
+            new MessageEvent("message", { data: JSON.stringify(dispatchPayload) }),
+          );
         }, 0);
       }
 
@@ -1364,11 +1383,12 @@ export async function installFakeRelay(
       }
 
       private emitProxyList(requestId?: string): void {
-        this.emitJson({
-          type: "proxy_list_response",
-          requestId,
-          proxies: proxyRemovedState
-            ? []
+        const list = proxyRemovedState
+          ? []
+          : customProxies
+            ? customProxies.map((entry) =>
+                entry.proxyId === "proxy-1" ? { ...entry, online: proxyOnlineState } : entry,
+              )
             : [
                 {
                   proxyId: "proxy-1",
@@ -1377,7 +1397,12 @@ export async function installFakeRelay(
                   online: proxyOnlineState,
                   sessions: sessions.map((s) => s.sessionId),
                 },
-              ],
+              ];
+        this.emitJson({
+          type: "proxy_list_response",
+          requestId,
+          proxies: list,
+          __fromFixture: true,
         });
       }
 
