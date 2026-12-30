@@ -52,6 +52,7 @@ const serviceInfoSchema = z.object({
     z.object({
       id: z.string(),
       mode: z.enum(["pty", "json"]),
+      terminalConnected: z.boolean().optional(),
       state: z.string(),
       createdAt: z.string(),
       name: z.string().optional(),

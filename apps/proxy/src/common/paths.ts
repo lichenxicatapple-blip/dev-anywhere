@@ -23,6 +23,7 @@ interface ProxyProfilePaths {
   configPath: string;
   runDir: string;
   sockPath: string;
+  attachPath: string;
   pidPath: string;
   serviceControlPath: string;
   serviceRuntimeLockPath: string;
@@ -140,6 +141,7 @@ export function buildProxyProfilePaths(
     configPath: `${appDir}/config.json`,
     runDir,
     sockPath: localIpcEndpointPath(`${runDir}/dev-anywhere.sock`, platform),
+    attachPath: localIpcEndpointPath(`${runDir}/attach.sock`, platform),
     pidPath: `${runDir}/dev-anywhere.pid`,
     serviceControlPath: localIpcEndpointPath(`${runDir}/service-control.sock`, platform),
     serviceRuntimeLockPath: `${runDir}/service-runtime.lock`,
@@ -197,6 +199,7 @@ export const CONFIG_PATH = PROFILE_PATHS.configPath;
 // 运行时文件
 export const RUN_DIR = PROFILE_PATHS.runDir;
 export const SOCK_PATH = PROFILE_PATHS.sockPath;
+export const ATTACH_SOCK_PATH = PROFILE_PATHS.attachPath;
 export const PID_PATH = PROFILE_PATHS.pidPath;
 export const SERVICE_CONTROL_PATH = PROFILE_PATHS.serviceControlPath;
 export const SERVICE_RUNTIME_LOCK_PATH = PROFILE_PATHS.serviceRuntimeLockPath;

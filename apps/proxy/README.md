@@ -54,6 +54,9 @@ dev-anywhere serve autostart enable --system --now # install and start before-lo
 dev-anywhere serve autostart status --system       # show system startup and service state
 dev-anywhere serve autostart disable --system      # disable future boot startup; keep Proxy running
 dev-anywhere init             # create default config at ~/.dev-anywhere/config.json
+dev-anywhere attach           # choose a running PTY on this machine
+dev-anywhere attach <target>  # session ID, unique ID prefix or case-insensitive name
+dev-anywhere attach --list    # add --json for machine-readable session details
 dev-anywhere tunnel           # temporary account-free Cloudflare Quick Tunnel
 dev-anywhere claude [...args] # start/attach a Claude Code terminal session
 dev-anywhere codex [...args]  # start/attach a Codex terminal session
@@ -64,6 +67,13 @@ dev-anywhere --help
 ```
 
 The daemon connects to the relay server over WebSocket and manages local AI CLI sessions. A mobile/web client connected to the same relay can then see and drive those sessions.
+
+Run `dev-anywhere --profile <name> attach` from an interactive local or SSH terminal
+outside a managed session. It uses local IPC even while the Relay is offline.
+`--list` and `--json` also work inside sessions and in scripts. Press **Ctrl+]** to
+detach and leave the session running. **Ctrl+C** goes to the attached program.
+Web-created PTYs follow your window size. A local terminal keeps its original
+size. JSON chat sessions appear in the list with no terminal to attach to.
 
 Login autostart is optional and applies to the selected profile. Enabling or disabling it does not start, restart, or stop the current Proxy. It is available on macOS, Linux with systemd user services, and Windows for the current user.
 

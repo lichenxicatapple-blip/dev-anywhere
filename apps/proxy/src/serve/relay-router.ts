@@ -82,7 +82,7 @@ interface RelayRouterDeps {
 export class RelayRouter {
   private readonly historyHandlers: RelayHistoryHandlers;
   private readonly historyOperations = new Set<string>();
-  private readonly inputHandlers: RelayInputHandlers;
+  readonly inputHandlers: RelayInputHandlers;
   private readonly permissionHandlers: RelayPermissionHandlers;
   private readonly resourceHandlers: RelayResourceHandlers;
   readonly sessionCreateHandler: RelaySessionCreateHandler;

@@ -18,6 +18,7 @@ export interface ServeShutdownDeps {
   relayConnectionClose: () => void;
   workerRegistryDestroyAll: () => void;
   terminalAdmissionDestroyAll?: () => void;
+  attachServerClose?: () => void;
   ipcServerClose: () => void;
   sockPath: string;
   pidPath: string;
@@ -35,6 +36,7 @@ export function createServeShutdown(deps: ServeShutdownDeps): () => Promise<void
     if (shuttingDown) return;
     shuttingDown = true;
     deps.logger.info("Shutting down service");
+    deps.attachServerClose?.();
     deps.desktopDispose?.();
     deps.keepAwakeDispose?.();
     deps.autoUpdaterDispose?.();

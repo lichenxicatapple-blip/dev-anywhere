@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { rm } from "node:fs/promises";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -44,6 +44,9 @@ import { enrollBrowser } from "./e2ee-fixture.js";
 import { buildProxyProfilePaths } from "#src/common/paths.js";
 import { requestServiceControl, type ServiceStatus } from "#src/common/service-control.js";
 import { requestServiceHost } from "#src/common/service-host-control.js";
+import { serializeIpc, TERMINAL_IPC_PROTOCOL_VERSION } from "#src/ipc/ipc-protocol.js";
+import { requestTerminalAdmission } from "#src/terminal/admission-client.js";
+import { waitForMessage as waitForTerminalMessage } from "#src/terminal/serve-bootstrap.js";
 
 const PROCESS_TIMEOUT_MS = 45_000;
 const OUTPUT_LIMIT_BYTES = 128 * 1024;
@@ -70,6 +73,37 @@ interface ProcessResult {
 const fixtures = new Set<Fixture>();
 const commandChildren = new Map<ChildProcess, Promise<void>>();
 const terminalPtys = new Set<IPty>();
+
+function interactiveCli(fixture: Fixture, args: string[], cols = 94, rows = 27) {
+  const pty = spawnPty(
+    process.execPath,
+    ["--import", "tsx", CLI_PATH, "--profile", fixture.profile, ...args],
+    {
+      cwd: REPO_ROOT,
+      env: fixture.env as Record<string, string>,
+      name: "xterm-256color",
+      cols,
+      rows,
+    },
+  );
+  terminalPtys.add(pty);
+  let output = "";
+  let exitCode: number | undefined;
+  pty.onData((text) => {
+    output += text;
+    if (Buffer.byteLength(output) > OUTPUT_LIMIT_BYTES) pty.kill();
+  });
+  pty.onExit((event) => {
+    terminalPtys.delete(pty);
+    exitCode = event.exitCode;
+  });
+  return {
+    pty,
+    output: () => output,
+    wait: (pattern: RegExp) => expect.poll(() => output, { timeout: 10_000 }).toMatch(pattern),
+    exited: (code = 0) => expect.poll(() => exitCode, { timeout: 10_000 }).toBe(code),
+  };
+}
 
 async function reservePort(): Promise<number> {
   const server = createServer();
@@ -393,6 +427,246 @@ afterEach(async () => {
 });
 
 describe.sequential("daemon CLI lifecycle process boundary", () => {
+  it("waits for pty_register before reporting restart handover complete", async () => {
+    const fixture = await createFixture("attach-wait");
+    expectSuccess(await runCli(fixture, ["serve", "start"]));
+    const claim = async (sessionId?: string) => {
+      const socket = connect(fixture.paths.sockPath);
+      await requestTerminalAdmission(socket, {
+        clientKind: "local-terminal",
+        terminalProtocolVersion: TERMINAL_IPC_PROTOCOL_VERSION,
+        sessionId,
+      });
+      const created = waitForTerminalMessage(socket, "session_create_response");
+      socket.write(
+        serializeIpc({
+          type: "session_create_request",
+          protocolVersion: TERMINAL_IPC_PROTOCOL_VERSION,
+          sessionId,
+          kind: "agent",
+          provider: "kimi",
+          mode: "pty",
+          cwd: fixture.root,
+          pid: process.pid,
+        }),
+      );
+      const response = await created;
+      if (!response.success) throw new Error(response.error);
+      return { socket, id: response.sessionId };
+    };
+    const { socket, id } = await claim();
+    const register = serializeIpc({ type: "pty_register", sessionId: id, pid: process.pid });
+    socket.write(register);
+    await expect
+      .poll(async () => (await readyService(fixture)).info?.sessions[0]?.terminalConnected)
+      .toBe(true);
+    const disconnected = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    const restart = startNode(
+      [CLI_PATH, "--profile", fixture.profile, "serve", "restart", "--json"],
+      fixture.env,
+    );
+    const done = collectProcess(restart);
+    await disconnected;
+    await waitForReady(fixture);
+    const reconnected = await claim(id);
+    try {
+      expect((await readyService(fixture)).info?.sessions[0]).toMatchObject({
+        id,
+        terminalConnected: false,
+      });
+      // Hold this exact handshake boundary beyond two handover polls.
+      await sleep(600);
+      expect(restart.exitCode).toBeNull();
+      reconnected.socket.write(register);
+      const result = await done;
+      expectSuccess(result);
+      expect(JSON.parse(result.stdout).missingSessionIds).toEqual([]);
+      expect((await readyService(fixture)).info?.sessions[0]).toMatchObject({
+        id,
+        terminalConnected: true,
+      });
+      expect(JSON.parse((await runCli(fixture, ["attach", "--json"])).stdout)[0]).toMatchObject({
+        id,
+        attachable: true,
+      });
+    } finally {
+      reconnected.socket.end(serializeIpc({ type: "pty_deregister", sessionId: id, exitCode: 0 }));
+    }
+  }, 30_000);
+
+  it.skipIf(process.platform === "win32")(
+    "attaches to a real offline hosted shell across detach and Serve handover",
+    async () => {
+      const fixture = await createFixture("attach");
+      const { root, env, profile, paths } = fixture;
+      const id = "-test-shell-attach";
+      const name = "Hosted Shell";
+      const kind = "terminal";
+      const provider = "claude";
+      const workerPath = fileURLToPath(new URL("../../terminal-worker.ts", import.meta.url));
+      const worker = startNode(
+        [workerPath, "--profile", profile, "--session", id, "--kind", kind, "--provider", provider],
+        { ...env, PS1: "ATTACH_READY> ", ENV: "" },
+        true,
+      );
+      // Seed the normal persisted ownership record so no Relay is needed to create a shell.
+      // The worker still has to complete admission, registration and the real PTY handshake.
+      const record = {
+        id,
+        name,
+        kind,
+        provider,
+        mode: "pty",
+        ptyOwner: "proxy-hosted",
+        pid: worker.pid,
+        cwd: root,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      mkdirSync(paths.stateDir, { recursive: true });
+      writeFileSync(paths.sessionsPath, JSON.stringify([record]));
+      writeFileSync(paths.sessionRuntimeIpcVersionPath, JSON.stringify({ terminal: 2, worker: 1 }));
+      expectSuccess(await runCli(fixture, ["serve", "start", "--json"]));
+      worker.stdin!.end(
+        JSON.stringify({
+          name,
+          kind,
+          provider,
+          cwd: root,
+          shell: "/bin/sh",
+          cols: 80,
+          rows: 24,
+        }),
+      );
+      await expect
+        .poll(async () => (await readyService(fixture)).info?.sessions[0], { timeout: 10_000 })
+        .toMatchObject({ id, terminalConnected: true });
+      expect((await readyService(fixture)).info?.relay?.connected).toBe(false);
+      expect(statSync(paths.attachPath).mode & 0o777).toBe(0o600);
+      const listed = await runCli(fixture, ["attach", "--list", "--json"]);
+      expectSuccess(listed);
+      expect(JSON.parse(listed.stdout)).toEqual([
+        expect.objectContaining({
+          id,
+          name,
+          kind,
+          provider,
+          mode: "pty",
+          ptyOwner: "proxy-hosted",
+          attachable: true,
+        }),
+      ]);
+      expect(listed.stdout).not.toContain('"pid"');
+      const first = interactiveCli(fixture, ["attach", "hosted shell"]);
+      await first.wait(/ATTACH_READY>/);
+      first.pty.write("stty size\r");
+      await first.wait(/\n27 94\r*\n/);
+      first.pty.resize(115, 36);
+      first.pty.write(
+        "printf 'LIVE_%s\\n' output; until [ \"$(stty size)\" = '36 115' ]; do sleep 0.05; done; stty size\r",
+      );
+      await first.wait(/LIVE_output/);
+      await first.wait(/\n36 115\r*\n/);
+      first.pty.write("printf 'BLOCK_%s\\n' start; sleep 30\r");
+      await first.wait(/BLOCK_start/);
+      first.pty.write("\x03");
+      await first.wait(/BLOCK_start[\s\S]*ATTACH_READY>/);
+      const paste = Buffer.from("\x1b[200~a\x1db\x1b[201~");
+      first.pty.write(
+        `stty raw -echo; printf 'PASTE_%s\\n' ready; dd bs=1 count=${paste.length} 2>/dev/null | od -An -tx1 | tr -d ' \\n'; stty sane; echo\r`,
+      );
+      await first.wait(/PASTE_ready/);
+      first.pty.write(paste.toString());
+      await first.wait(new RegExp(paste.toString("hex") + "[\\s\\S]*ATTACH_READY>"));
+      first.pty.write(
+        "while [ ! -f release ]; do sleep 0.05; done; printf 'OFFLINE_%s\\n' done; touch finished\r\x1d",
+      );
+      await first.exited();
+      expect(first.output()).toContain("已脱离会话 Hosted Shell (-test-sh)，后台继续运行");
+      expect(first.output()).not.toContain("OFFLINE_done");
+      expect(processIsAlive(worker.pid!)).toBe(true);
+      writeFileSync(join(root, "release"), "ok");
+      await expect.poll(() => existsSync(join(root, "finished")), { timeout: 5_000 }).toBe(true);
+
+      const second = interactiveCli(fixture, ["attach"]);
+      await second.wait(/Enter 挂载/);
+      second.pty.write("\r");
+      await second.wait(/OFFLINE_done/);
+      const restarted = await runCli(fixture, ["serve", "restart", "--json"]);
+      expectSuccess(restarted);
+      expect(JSON.parse(restarted.stdout)).toMatchObject({
+        status: "ready",
+        missingSessionIds: [],
+      });
+      await second.exited(1);
+      expect(second.output()).toContain("Proxy 正在停止");
+      expect(JSON.parse(readFileSync(paths.sessionsPath, "utf8"))[0].pid).toBe(worker.pid);
+      expect(processIsAlive(worker.pid!)).toBe(true);
+
+      const last = interactiveCli(fixture, ["attach", id.slice(0, 8)]);
+      await last.wait(/OFFLINE_done/);
+      last.pty.write("printf 'OSC_\\033]10;?\\007\\033]11;?\\033\\\\ok\\n'; exit 7\r");
+      await last.exited();
+      expect(last.output()).toContain("OSC_ok");
+      expect(last.output()).toContain("会话已结束（退出码 7）");
+      await expect.poll(() => worker.exitCode).toBe(7);
+      expect((await readyService(fixture)).info?.sessions).toEqual([]);
+      expectSuccess(await runCli(fixture, ["serve", "stop"]));
+      expect(existsSync(paths.attachPath)).toBe(false);
+    },
+    60_000,
+  );
+
+  it("attaches to a local terminal after restart and preserves its physical PTY", async () => {
+    const fixture = await createFixture("attach-local");
+    const agentPath = join(fixture.root, "fake-agent.mjs");
+    copyFileSync(FAKE_AGENT_SOURCE, agentPath);
+    fixture.env.KIMI_BIN = process.execPath;
+    fixture.env.DEV_ANYWHERE_CWD = fixture.root;
+    const original = interactiveCli(fixture, ["kimi", agentPath], 100, 30);
+    await original.wait(/FAKE_AGENT_READY:\d+/);
+    const agentPid = original.output().match(/FAKE_AGENT_READY:(\d+)/)![1];
+    const id = (await readyService(fixture)).info!.sessions[0].id;
+    expectSuccess(await runCli(fixture, ["serve", "restart", "--json"]));
+    const listed = await runCli(fixture, ["attach", "--list"], {
+      DEV_ANYWHERE_DELEGATE_SESSION: id,
+    });
+    expectSuccess(listed);
+    expect(listed.stdout).toContain("local");
+    expect(listed.stdout).toContain(id.slice(0, 8));
+    const nested = { DEV_ANYWHERE_ATTACH_SESSION: "another-session" };
+    const json = await runCli(fixture, ["attach", "--json"], nested);
+    expectSuccess(json);
+    expect(JSON.parse(json.stdout)[0]).toMatchObject({ id, attachable: true });
+    for (const [marker, args] of [
+      [{ DEV_ANYWHERE_DELEGATE_SESSION: id }, ["attach", "--", id]],
+      [nested, ["attach", "--", id]],
+      [nested, ["attach"]],
+    ] as const) {
+      const blocked = interactiveCli({ ...fixture, env: { ...fixture.env, ...marker } }, [...args]);
+      await blocked.exited(1);
+      expect(blocked.output()).toContain("请在外层本地终端执行 attach");
+      expect(blocked.output()).not.toContain("Enter 挂载");
+    }
+    const piped = await runCli(fixture, ["attach", "--", id]);
+    expect(piped.code).toBe(1);
+    expect(piped.stderr).toContain("交互式终端");
+    expect(piped.stderr).not.toContain("已脱离");
+    const attached = interactiveCli(fixture, ["attach", "--", id]);
+    await attached.wait(/FAKE_AGENT_READY:\d+/);
+    expect(attached.output()).toContain(`FAKE_AGENT_READY:${agentPid}`);
+    attached.pty.write("ping\r");
+    await attached.wait(/FAKE_AGENT_PONG:\d+/);
+    await original.wait(/FAKE_AGENT_PONG:\d+/);
+    if (process.platform === "win32") attached.pty.write("\x1d");
+    else process.kill(attached.pty.pid, "SIGTERM");
+    await attached.exited();
+    expect(attached.output()).toContain("后台继续运行");
+    expect(processIsAlive(original.pty.pid)).toBe(true);
+    original.pty.write("exit\r");
+    await original.exited();
+  }, 45_000);
+
   it("keeps starts, restarts and updater recovery in the system host's environment", async () => {
     const fixture = await createFixture();
     const config = JSON.parse(readFileSync(fixture.paths.configPath, "utf8"));
@@ -596,6 +870,16 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
     expectSuccess(await runCli(first, ["serve", "stop"]));
     expect(await waitForProcessToExit(firstService.pid)).toBe(true);
     expect((await readyService(second)).instanceId).toBe(secondService.instanceId);
+    const stopped = await runCli(first, ["attach", "--json"]);
+    expect(stopped.code).toBe(1);
+    expect(stopped.stderr).toContain("one");
+    const active = await runCli(second, ["attach", "--json"]);
+    expectSuccess(active);
+    expect(JSON.parse(active.stdout)).toEqual([]);
+    const noTty = await runCli(second, ["attach"]);
+    expect(noTty.code).toBe(1);
+    expect(noTty.stderr).toContain("<session-id>");
+    expect(noTty.stderr).toContain("--list");
     expect(runtimeIsFree(second)).toBe(false);
   }, 30_000);
 
@@ -1078,6 +1362,21 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
       expect(workerPid).not.toBe(agentPid);
       expect(workerPid).not.toBe(original.pid);
       const initialSnapshot = await snapshot();
+
+      phase = "local attach alongside a Web subscriber";
+      const attached = interactiveCli(fixture, ["attach", "--", sessionId], 100, 30);
+      await attached.wait(/FAKE_AGENT_READY:\d+/);
+      attached.pty.write("ping\r");
+      await attached.wait(/FAKE_AGENT_PONG:\d+/);
+      await expect
+        .poll(() => output.map((frame) => frame.text).join(""))
+        .toContain(`FAKE_AGENT_PONG:${agentPid}`);
+      expect((await snapshot()).data).toContain(`FAKE_AGENT_PONG:${agentPid}`);
+      expect(messages.filter((msg) => msg.type === "session_snapshot")).toHaveLength(2);
+      attached.pty.write("\x1b[93;");
+      attached.pty.write("5u");
+      await attached.exited();
+      expect(processIsAlive(workerPid!)).toBe(true);
 
       phase = "pair with live PTY";
       const origin = fixture.env.RELAY_URL.replace("ws:", "http:");

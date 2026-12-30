@@ -15,6 +15,7 @@ import {
 } from "../ipc/ipc-protocol.js";
 import type { TerminalAdmissionContext } from "../ipc/terminal-admission.js";
 import type { ProviderHookContext } from "../providers/index.js";
+import type { AttachHub } from "./attach-server.js";
 import type { HookEventRouter } from "./hook-event-router.js";
 import { findCodexActiveWriter } from "../common/codex-active-writer.js";
 import { codexActiveWriterMessage } from "../common/codex-session-conflict.js";
@@ -34,6 +35,7 @@ import { isProcessAlive } from "./service-files.js";
 import type { TerminalSubscriptionBacklog } from "./terminal-subscription-backlog.js";
 
 interface TerminalConnectionDeps {
+  attachHub?: AttachHub;
   sessionManager: SessionManager;
   terminalSockets: Map<string, Socket>;
   ptyDelegations?: Pick<PtyDelegationQueue, "onTerminalRegistered">;
@@ -323,6 +325,9 @@ export function handleTerminalConnection(
             msg.sessionId,
             msg.permissionSummary ?? "unresolved",
           );
+          if (terminalSockets.has(msg.sessionId)) {
+            deps.attachHub?.closeSession(msg.sessionId, "terminal_disconnected");
+          }
           terminalSockets.set(msg.sessionId, socket);
           terminalClaims.delete(msg.sessionId);
           registeredSessionId = msg.sessionId;
@@ -423,6 +428,7 @@ export function handleTerminalConnection(
           if (!ownsRegisteredSession(msg.sessionId) || !sessionManager.getSession(msg.sessionId)) {
             break;
           }
+          if (deps.attachHub?.consumeSnapshot(msg)) break;
           relayConnection.sendRaw(
             serializeControl({
               type: "session_snapshot",
@@ -464,6 +470,7 @@ export function handleTerminalConnection(
       // Local-terminal lifecycle is owned by pty_semantic_event. Codex and Claude can emit
       // redraw/cursor output while waiting for input; promoting every byte frame to working
       // would reopen an already completed turn without a matching future turn_complete event.
+      deps.attachHub?.onPtyOutput(sessionId, data, outputSeq);
       relayConnection.sendBinary(encodeBinaryFrame(sessionId, outputSeq, data));
     },
     (err, line) => {
@@ -490,6 +497,7 @@ export function handleTerminalConnection(
     discardUnregisteredClaim(true);
     for (const [sessionId, terminalSocket] of terminalSockets) {
       if (terminalSocket === socket) {
+        deps.attachHub?.closeSession(sessionId, "terminal_disconnected");
         terminalSockets.delete(sessionId);
         terminalSubscriptionBacklog.delete(sessionId);
         const session = sessionManager.getSession(sessionId);

@@ -100,11 +100,17 @@ describe("createServeShutdown reentry guard", () => {
   it("invokes each cleanup step exactly once when called twice concurrently", async () => {
     const keepAwakeDispose = vi.fn();
     const desktopDispose = vi.fn();
-    const { deps, spies, releaseHookClose } = buildDeps({ keepAwakeDispose, desktopDispose });
+    const attachServerClose = vi.fn();
+    const { deps, spies, releaseHookClose } = buildDeps({
+      keepAwakeDispose,
+      desktopDispose,
+      attachServerClose,
+    });
     const shutdown = createServeShutdown(deps);
 
     // 第一路触发并卡在 hookServerClose 的 pending promise 上
     const first = shutdown();
+    expect(attachServerClose).toHaveBeenCalledBefore(spies.relayRouterDestroy);
     expect(desktopDispose).toHaveBeenCalledBefore(spies.relayRouterDestroy);
     expect(keepAwakeDispose).toHaveBeenCalledBefore(spies.hookServerClose);
     expect(spies.relayFileChannelDispose).toHaveBeenCalledBefore(spies.relayConnectionClose);
@@ -122,6 +128,7 @@ describe("createServeShutdown reentry guard", () => {
     await Promise.all([first, second]);
 
     expect(desktopDispose).toHaveBeenCalledOnce();
+    expect(attachServerClose).toHaveBeenCalledOnce();
     expect(keepAwakeDispose).toHaveBeenCalledTimes(1);
     expect(spies.stopReaper).toHaveBeenCalledTimes(1);
     expect(spies.relayRouterDestroy).toHaveBeenCalledTimes(1);

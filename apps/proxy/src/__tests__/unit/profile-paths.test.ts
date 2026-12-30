@@ -13,6 +13,7 @@ describe("proxy profile paths", () => {
 
     expect(paths.profileName).toBe("default");
     expect(paths.sockPath).toBe("/home/dev/.dev-anywhere/run/dev-anywhere.sock");
+    expect(paths.attachPath).toBe("/home/dev/.dev-anywhere/run/attach.sock");
     expect(paths.pidPath).toBe("/home/dev/.dev-anywhere/run/dev-anywhere.pid");
     expect(paths.serviceControlPath).toBe("/home/dev/.dev-anywhere/run/service-control.sock");
     expect(paths.serviceRuntimeLockPath).toBe("/home/dev/.dev-anywhere/run/service-runtime.lock");
@@ -37,6 +38,7 @@ describe("proxy profile paths", () => {
 
     expect(paths.profileName).toBe("local");
     expect(paths.sockPath).toBe("/home/dev/.dev-anywhere/profiles/local/run/dev-anywhere.sock");
+    expect(paths.attachPath).toBe("/home/dev/.dev-anywhere/profiles/local/run/attach.sock");
     expect(paths.pidPath).toBe("/home/dev/.dev-anywhere/profiles/local/run/dev-anywhere.pid");
     expect(paths.serviceControlPath).toBe(
       "/home/dev/.dev-anywhere/profiles/local/run/service-control.sock",
@@ -83,6 +85,9 @@ describe("proxy profile paths", () => {
     const otherUser = buildProxyProfilePaths("C:\\Users\\Bob", "default", "win32");
     const endpoints = [
       user.sockPath,
+      user.attachPath,
+      profile.attachPath,
+      otherUser.attachPath,
       user.serviceControlPath,
       profile.sockPath,
       otherUser.sockPath,

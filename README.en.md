@@ -135,6 +135,8 @@ Select a development machine, click New, choose a coding agent or Shell, and set
 
 If a coding agent is installed but reported as not found, enter or browse for its executable path on the development machine under **CLI 路径** (CLI path) in the new-session dialog, then click **保存** (Save).
 
+When you are back at the development machine or working over a weak/offline network, run `dev-anywhere attach` in a local terminal to attach directly to a running terminal session, and press `Ctrl+]` to detach while keeping it running in the background.
+
 > **macOS folder permissions:** Accessing Desktop, Documents, Downloads, and other protected folders may require approval on the Mac. Grant access before working remotely; see [folder access settings](./docs/SYSTEM-SERVICE.md#macos-文件夹访问) (Chinese).
 
 #### Start from a terminal on the development machine

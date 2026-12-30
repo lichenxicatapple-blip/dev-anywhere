@@ -2,6 +2,7 @@ import { execSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import {
+  ATTACH_SOCK_PATH,
   DEFAULT_PROXY_PROFILE,
   PID_PATH,
   PROFILE_NAME,
@@ -28,7 +29,8 @@ export async function claimServiceRuntime(): Promise<void> {
   const release = () => lock.release();
   try {
     if (existsSync(STOPPED_PATH)) throw new Error("Service was explicitly stopped");
-    for (const path of [SOCK_PATH, SERVICE_CONTROL_PATH]) {
+    const endpoints = [SOCK_PATH, SERVICE_CONTROL_PATH, ATTACH_SOCK_PATH];
+    for (const path of endpoints) {
       const existing = await tryConnectSocket(path);
       if (existing) {
         existing.destroy();
@@ -37,8 +39,7 @@ export async function claimServiceRuntime(): Promise<void> {
         );
       }
     }
-    removeLocalIpcEndpoint(SOCK_PATH);
-    removeLocalIpcEndpoint(SERVICE_CONTROL_PATH);
+    for (const path of endpoints) removeLocalIpcEndpoint(path);
     unlinkIfPresent(PID_PATH);
     process.once("exit", release);
   } catch (error) {

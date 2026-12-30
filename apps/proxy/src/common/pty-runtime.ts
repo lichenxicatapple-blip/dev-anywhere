@@ -92,13 +92,7 @@ export interface PtyRuntimeEvents {
   exit: (event: PtyRuntimeExit) => void;
 }
 
-export function buildHostedPtyArgs(provider: ProviderId, resumeSessionId?: string): string[] {
-  if (!resumeSessionId) return [];
-  if (provider === "codex") return ["resume", resumeSessionId];
-  if (provider === "kimi") return ["--session", resumeSessionId];
-  if (provider === "antigravity") return ["--conversation", resumeSessionId];
-  return ["--resume", resumeSessionId];
-}
+export { buildHostedPtyArgs } from "../cli-args.js";
 
 export function normalizePtyEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const result: Record<string, string> = {};
@@ -194,6 +188,7 @@ export class PtyRuntime {
     const env = {
       ...options.env,
       ...delegationEnvironment(options.kind === "agent" ? options.sessionId : undefined),
+      DEV_ANYWHERE_ATTACH_SESSION: options.sessionId,
     };
     const command =
       options.kind === "terminal"

@@ -13,6 +13,7 @@ import { terminateSessionByOwnership } from "./serve/session-termination.js";
 import { SessionManager } from "./serve/session-manager.js";
 import { RelayConnection } from "./serve/relay-connection.js";
 import {
+  ATTACH_SOCK_PATH,
   SOCK_PATH,
   PID_PATH,
   SERVICE_CONTROL_PATH,
@@ -51,6 +52,7 @@ import { TerminalWorkerSpawner } from "./serve/terminal-worker-spawner.js";
 import { broadcastSessionList, broadcastSessionSync } from "./serve/session-broadcast.js";
 import { createEventBridge } from "./serve/event-bridge.js";
 import { claimServiceRuntime, getProxyName } from "./serve/service-files.js";
+import { AttachHub, startAttachServer } from "./serve/attach-server.js";
 import { handleTerminalConnection } from "./serve/terminal-ipc.js";
 import { createTerminalIpcAdmissionController } from "./serve/terminal-ipc-admission.js";
 import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
@@ -174,7 +176,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
   // SessionManager 在构造期会清理磁盘中的失效记录；此时 relay/control runtime 尚未建立。
   // runtime 就绪后再接入统一清理出口，让手动终止、worker 退出、reaper 和 PTY 关闭
   // 都通过同一条 onSessionRemoved 生命周期完成资源回收与 session_list 广播。
-  let cleanupRemovedSessionRuntime: (sessionId: string) => void = () => {};
+  let cleanupRemovedSessionRuntime: (sessionId: string, exitCode?: number) => void = () => {};
   const currentSessionRuntimeIpcVersions = {
     terminal: TERMINAL_IPC_PROTOCOL_VERSION,
     worker: WORKER_IPC_PROTOCOL_VERSION,
@@ -211,7 +213,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
       } catch {
         // 会话目录清理失败不影响主流程
       }
-      cleanupRemovedSessionRuntime(id);
+      cleanupRemovedSessionRuntime(id, context?.exit?.exitCode);
     },
   });
   // Publish the current generation only after SessionManager has finished validating persisted
@@ -332,15 +334,6 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     controlHandlers,
     permissionBroker,
   });
-  cleanupRemovedSessionRuntime = (sessionId) => {
-    terminalClaims.delete(sessionId);
-    try {
-      ptyDelegations.removeSession(sessionId);
-    } catch {
-      serviceLogger.warn({ sessionId }, "Could not clear pending PTY delegations");
-    }
-    eventBridge.cleanupSessionResources(sessionId);
-  };
   const jsonObserver = new JsonObserver({
     changeSessionState: eventBridge.changeSessionState,
     emitAgentStatus: eventBridge.emitAgentStatus,
@@ -429,6 +422,17 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     agentDelegation,
     previewRuntime,
   });
+  const attachHub = new AttachHub(sessionManager, terminalSockets, relayRouter.inputHandlers);
+  cleanupRemovedSessionRuntime = (sessionId, exitCode) => {
+    attachHub.closeSession(sessionId, "session_exited", exitCode);
+    terminalClaims.delete(sessionId);
+    try {
+      ptyDelegations.removeSession(sessionId);
+    } catch {
+      serviceLogger.warn({ sessionId }, "Could not clear pending PTY delegations");
+    }
+    eventBridge.cleanupSessionResources(sessionId);
+  };
 
   try {
     const proxyId = relayConnection.getProxyId();
@@ -519,6 +523,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     logger: serviceLogger,
   });
   const terminalConnectionDeps = {
+    attachHub,
     sessionManager,
     terminalSockets,
     ptyDelegations,
@@ -568,6 +573,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     });
   });
 
+  const attachServer = await startAttachServer(ATTACH_SOCK_PATH, attachHub);
   let control: Awaited<ReturnType<typeof startServiceControl>> | undefined = undefined;
   let keepAwake: ReturnType<typeof startMacKeepAwake> = undefined;
   let stopping = false;
@@ -588,11 +594,13 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relayConnectionClose: () => relayConnection.close(),
     workerRegistryDestroyAll: () => workerRegistry.destroyAll(),
     terminalAdmissionDestroyAll: () => terminalAdmission.destroyAll(),
+    attachServerClose: () => attachServer.close(),
     ipcServerClose: () => server.close(),
     sockPath: SOCK_PATH,
     pidPath: PID_PATH,
     runtimeStateCleanup: () => {
       control?.close();
+      removeLocalIpcEndpoint(ATTACH_SOCK_PATH);
       removeLocalIpcEndpoint(SERVICE_CONTROL_PATH);
       removeLocalIpcEndpoint(SOCK_PATH);
       rmSync(PID_PATH, { force: true });
@@ -627,6 +635,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
         sessions: sessionManager.listSessions().map((s) => ({
           id: s.id,
           mode: s.mode,
+          ...(s.mode === "pty" ? { terminalConnected: terminalSockets.has(s.id) } : {}),
           state: s.state,
           createdAt: new Date(s.createdAt).toISOString(),
           ...(s.name !== undefined ? { name: s.name } : {}),

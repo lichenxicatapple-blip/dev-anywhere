@@ -110,7 +110,9 @@ async function runServiceCommand(
       const missingSessionIds = await waitForSessionHandover({
         expectedSessionIds,
         loadActiveSessionIds: async () =>
-          (await lifecycle.status())?.info?.sessions.map((s) => s.id) ?? null,
+          (await lifecycle.status())?.info?.sessions
+            .filter((s) => s.mode !== "pty" || s.terminalConnected !== false)
+            .map((s) => s.id) ?? null,
         timeoutMs: 10_000,
       });
       result = {
@@ -253,6 +255,22 @@ serve
   .action(async (opts) => runServiceCommand("restart", opts));
 
 program.addCommand(serve);
+
+program
+  .command("attach [target]")
+  .description("Attach to a local PTY by session ID, prefix or name (Ctrl+] to detach)")
+  .option("--list", "List active sessions for this profile")
+  .option("--json", "List active sessions as JSON")
+  .allowUnknownOption() // A nanoid or its prefix can start with "-".
+  .action(async (target, options) => {
+    try {
+      const { runAttach } = await import("./attach.js");
+      await runAttach(target, options);
+    } catch (error) {
+      console.error(getErrorMessage(error));
+      process.exitCode = 1;
+    }
+  });
 
 const autostart = serve
   .command("autostart")

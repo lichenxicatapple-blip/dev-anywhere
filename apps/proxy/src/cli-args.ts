@@ -22,6 +22,14 @@ export function isAgentCliInvocationName(name: string | undefined): boolean {
   return typeof name === "string" && AGENT_CLI_INVOCATION_NAMES.has(name);
 }
 
+export function buildHostedPtyArgs(provider: ProviderId, resumeSessionId?: string): string[] {
+  if (!resumeSessionId) return [];
+  if (provider === "codex") return ["resume", resumeSessionId];
+  if (provider === "kimi") return ["--session", resumeSessionId];
+  if (provider === "antigravity") return ["--conversation", resumeSessionId];
+  return ["--resume", resumeSessionId];
+}
+
 export function normalizeCliArgs(args: string[]): string[] {
   const normalized = [...args];
   while (normalized[0] === "--") {

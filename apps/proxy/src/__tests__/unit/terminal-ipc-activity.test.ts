@@ -66,6 +66,11 @@ describe("terminal IPC activity timestamps", () => {
       },
     }) as unknown as Socket;
     const terminalSockets = new Map<string, Socket>();
+    const attachHub = {
+      consumeSnapshot: vi.fn((msg: { requestId: string }) => msg.requestId === "local-only"),
+      onPtyOutput: vi.fn(),
+      closeSession: vi.fn(),
+    };
     const relay = {
       sendRaw: vi.fn(),
       sendBinary: vi.fn(),
@@ -81,6 +86,7 @@ describe("terminal IPC activity timestamps", () => {
     handleTerminalConnection(
       socket,
       {
+        attachHub,
         sessionManager: manager,
         terminalSockets,
         terminalClaims: new Map(),
@@ -121,6 +127,8 @@ describe("terminal IPC activity timestamps", () => {
     return {
       session,
       manager,
+      attachHub,
+      socket,
       relay,
       persistedUpdatedAt: () =>
         JSON.parse(readFileSync(persistPath, "utf8"))[0].updatedAt as number,
@@ -144,6 +152,36 @@ describe("terminal IPC activity timestamps", () => {
       },
     };
   }
+
+  it("keeps local snapshots off the Relay while sharing output and Web subscriptions", async () => {
+    const h = await connect({ kind: "terminal", provider: "claude", ptyOwner: "proxy-hosted" });
+    for (const requestId of ["local-only", "from-web"]) {
+      h.socket.push(
+        serializeIpc({
+          type: "pty_snapshot",
+          sessionId: h.session.id,
+          cols: 90,
+          rows: 25,
+          requestId,
+          outputSeq: 0,
+          data: requestId,
+        }),
+      );
+    }
+    await tick();
+    expect(h.attachHub.consumeSnapshot).toHaveBeenCalledTimes(2);
+    expect(h.relay.sendRaw).toHaveBeenCalledOnce();
+    expect(JSON.parse(h.relay.sendRaw.mock.calls[0][0])).toMatchObject({
+      type: "session_snapshot",
+      requestId: "from-web",
+      data: "from-web",
+    });
+    await h.output(QUOTA_REDRAW);
+    expect(h.attachHub.onPtyOutput).toHaveBeenCalledWith(h.session.id, QUOTA_REDRAW, 1);
+    h.socket.destroy();
+    await tick();
+    expect(h.attachHub.closeSession).toHaveBeenCalledWith(h.session.id, "terminal_disconnected");
+  });
 
   it.each(agentCases)(
     "preserves idle lastActive while forwarding quota redraws ($provider, $ptyOwner)",
