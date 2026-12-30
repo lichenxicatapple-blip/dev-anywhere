@@ -2587,6 +2587,77 @@ describe("macOS desktop helper", { skip: process.platform !== "darwin" }, () => 
     ctx.child.stdin.end();
     assert.equal((await ctx.exit)[0], 0);
   });
+  it("disarms ScreensharingAgent restore-relock on .889 disconnect only when unlocked and no lock was requested", async (t) => {
+    // Case 1: Started locked, unlocked remotely, resumed capture, held a key, then disconnected.
+    {
+      const ctx = consoleFixture(t, { CGSSessionScreenIsLocked: true });
+      const { ready, read, socket, command } = await handshake(
+        ctx,
+        0,
+        dimensions(640, 480),
+        appleRfb,
+      );
+      assert.equal(ready.locked, true);
+      ctx.set({});
+      const unlocked = (await ctx.record("lock")).header;
+      assert.equal(unlocked.locked, false);
+      command({ type: "capture", generation: 1, edge: unlocked.edge, maxHeight: 1080 });
+      await ctx.record("size");
+      assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480));
+      socket.write(fullImage());
+      await ctx.record("configuration");
+      await ctx.record("frame");
+      assert.deepEqual(await read(10), updateRequest(0, 0, 640, 480, true));
+      command({
+        type: "input",
+        serial: 1,
+        edge: unlocked.edge,
+        input: { kind: "key", keysym: 97, down: true },
+      });
+      assert.equal((await ctx.record("ack")).header.ok, true);
+      assert.deepEqual(await read(8), Buffer.from([4, 1, 0, 0, 0, 0, 0, 97]));
+
+      const start = Date.now();
+      ctx.child.stdin.end();
+      // Key release precedes primaryCodec=0x3f2 + AutoFrameBufferUpdate(-1) + TCP FIN.
+      assert.deepEqual(await read(8), Buffer.from([4, 0, 0, 0, 0, 0, 0, 97]));
+      assert.deepEqual(await read(8), Buffer.from("02000001000003f2", "hex"));
+      assert.deepEqual(await read(16), autoUpdate(0, 0, 640, 480, -1));
+      await assert.rejects(read(1), /unexpected EOF/);
+      socket.end();
+      assert.deepEqual(await ctx.exit, [0, null]);
+      assert(Date.now() - start < 1000);
+      assert.equal(ctx.child.stdout.readableLength, 0);
+    }
+
+    // Case 2: Started locked and remained locked on disconnect -> do not disarm.
+    {
+      const ctx = consoleFixture(t, { CGSSessionScreenIsLocked: true });
+      const { ready, read } = await handshake(ctx, 0, dimensions(640, 480), appleRfb);
+      assert.equal(ready.locked, true);
+      ctx.child.stdin.end();
+      await assert.rejects(read(1), /unexpected EOF/);
+      assert.deepEqual(await ctx.exit, [0, null]);
+    }
+
+    // Case 3: Unlocked console, user triggered Ctrl+Cmd+Q lock shortcut immediately before disconnect -> do not disarm.
+    {
+      const ctx = await startDesktop(t, [], appleRfb);
+      const { ready, read, command } = ctx;
+      assert.equal(ready.locked, false);
+      command({
+        type: "input",
+        serial: 1,
+        edge: 0,
+        input: { kind: "shortcut", keys: [0xffe3, 0xffeb, 0x71] },
+      });
+      await ctx.record("fixtureLock");
+      assert.equal((await ctx.record("ack")).header.ok, true);
+      ctx.child.stdin.end();
+      await assert.rejects(read(1), /unexpected EOF/);
+      assert.deepEqual(await ctx.exit, [0, null]);
+    }
+  });
   it("rejects a different session UUID during authentication before sending the response", async (t) => {
     const ctx = consoleFixture(t);
     const socket = ctx.child.stdio[4];

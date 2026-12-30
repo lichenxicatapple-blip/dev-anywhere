@@ -208,13 +208,18 @@ private let aqua = AquaChannel.openIfRequested()
 private let maxPacket = 2 * 1024 * 1024
 private let outputLock = NSLock()
 private let commandLock = NSLock()
+private let stoppingLock = NSLock()
+private var stoppingProcess = false
+private func isStoppingProcess() -> Bool { stoppingLock.withLock { stoppingProcess } }
 private func emit(_ metadata: [String: Any], _ data: Data = Data()) {
+    if isStoppingProcess() { return }
     var header = metadata
     header["bytes"] = data.count
     guard var line = try? JSONSerialization.data(withJSONObject: header) else { _exit(1) }
     line.append(10)
     outputLock.lock()
     defer { outputLock.unlock() }
+    if isStoppingProcess() { return }
     if let aqua {
         aqua.write(line)
         if !data.isEmpty { aqua.write(data) }
@@ -232,6 +237,7 @@ private enum EncoderStage: String {
 }
 
 private func fail(_ reason: String, stage: EncoderStage? = nil, osStatus: OSStatus? = nil) -> Never {
+    if isStoppingProcess() { _exit(0) }
     var header: [String: Any] = ["type": "error", "code": reason]
     if let stage { header["stage"] = stage.rawValue }
     if let osStatus { header["osStatus"] = osStatus }
@@ -906,6 +912,9 @@ private final class Screen {
     private var edge = 0
     private var ready = false
     private var locked: Bool
+    private var requestedLock = false
+    private var stopping = false
+    private var wireClosed = false
     private let clipboard = LocalClipboard()
     private var monitor: DispatchSourceTimer?
     private var keys = Set<Int>()
@@ -997,6 +1006,7 @@ private final class Screen {
     // even if pause and resume both arrived during a single blocked read.
     private func checkConsole() {
         guard let current = consoleState(), current.uuid == initialUUID else { fail("locked") }
+        if current.locked { requestedLock = false }
         guard locked != current.locked else { return }
         locked = current.locked
         if ready {
@@ -1025,6 +1035,7 @@ private final class Screen {
             guard let self else { return }
             autoreleasepool {
                 commandLock.withLock {
+                    if self.stopping { return }
                     self.checkConsole()
                     if !self.paused && now() >= self.nextLayoutCheck {
                         self.refreshLayout()
@@ -1048,7 +1059,11 @@ private final class Screen {
     }
 
     private func send(_ bytes: [UInt8]) {
-        guard bytes.withUnsafeBytes({ writeExact(fd, $0) }) else { fail("disconnected") }
+        if wireClosed { return }
+        guard bytes.withUnsafeBytes({ writeExact(fd, $0) }) else {
+            if stopping { _exit(0) }
+            fail("disconnected")
+        }
 #if RFB_SOCKETPAIR_TEST
         if (bytes.first == 5 || bytes.first == 0x17) && CommandLine.arguments.contains("--trace-pointer") {
             emit(["type": "fixturePointerWrite", "length": bytes.count])
@@ -1284,11 +1299,44 @@ private final class Screen {
     // Never wait on a stalled framebuffer read, output pipe or RFB server
     // during termination. TCP closure is the final release barrier.
     func stop() -> Never {
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) { _exit(0) }
+        stoppingLock.withLock { stoppingProcess = true }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(250)) { _exit(0) }
         commandLock.lock()
+        if stopping {
+            commandLock.unlock()
+            while true { Thread.sleep(forTimeInterval: 10) }
+        }
+        stopping = true
         pendingPaste = nil
+        let disarmRelock: Bool
+        if ready {
+            if let current = consoleState(), current.uuid == initialUUID {
+                if current.locked { requestedLock = false }
+                locked = current.locked
+            } else {
+                locked = true
+            }
+            disarmRelock = !locked && !requestedLock && appleRFB && supportsAutoUpdate
+        } else {
+            disarmRelock = false
+        }
         suspend()
+        if disarmRelock {
+            // Switch primaryCodec to 0x3f2 and issue AutoFrameBufferUpdate(-1) so
+            // screensharingd calls SSAgent_MonitorScreenChanges(1, 0), forcing
+            // ScreensharingAgent's ScreenState_Save() to record the unlocked state
+            // before EOF triggers ScreenState_Restore().
+            send([2, 0, 0, 1] + long(0x3f2))
+            sendAutoUpdate(layout.full, interval: -1)
+        }
+        wireClosed = true
+        if disarmRelock {
+            _ = Darwin.shutdown(fd, SHUT_WR)
+        }
         commandLock.unlock()
+        if disarmRelock {
+            Thread.sleep(forTimeInterval: 0.12)
+        }
         _exit(0)
     }
 
@@ -1343,6 +1391,7 @@ private final class Screen {
         guard flags != 0 else { return }
         commandLock.lock()
         defer { commandLock.unlock() }
+        if stopping { return }
         checkConsole()
         if flags & 0x01000000 != 0 {
             canNotify = flags & 0x08000000 != 0
@@ -1411,6 +1460,7 @@ private final class Screen {
     func command(_ command: [String: Any]) {
         commandLock.lock()
         defer { commandLock.unlock() }
+        if stopping { return }
         checkConsole()
         if ready && (command["type"] as? String == "select_display" ||
                      (paused && command["type"] as? String == "capture")) {
@@ -1516,6 +1566,7 @@ private final class Screen {
                 guard let chordKeys = input["keys"] as? [Int] else { ack(serial, false); return }
                 if isLockShortcut(chordKeys) {
                     if locked { ack(serial, true); return }
+                    requestedLock = true
                     release()
                     if let lockScreen = Self.lockScreen {
                         lockScreen()
