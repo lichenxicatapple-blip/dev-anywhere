@@ -56,6 +56,19 @@ export function ChatPage() {
   // Router commits its next entry, and the old URL must not switch it back.
   const owner = useRef<{ location: typeof location; proxyId: string } | null>(null);
   const [failed, setFailed] = useState<typeof location | null>(null);
+  // Consume RESTORED_TARGET outside ChatPageInner (which remounts when key={proxyId}
+  // transitions from null to the bound proxyId on cold start).
+  const currentPath = `${location.pathname}${location.search}`;
+  const [autoRestoredPath, setAutoRestoredPath] = useState<string | null>(null);
+  useEffect(() => {
+    const restored = consumeRestoredTarget();
+    if (restored && restored === currentPath) {
+      setAutoRestoredPath(currentPath);
+    } else if (autoRestoredPath !== null && autoRestoredPath !== currentPath) {
+      setAutoRestoredPath(null);
+    }
+  }, [autoRestoredPath, currentPath]);
+  const wasAutoRestored = autoRestoredPath === currentPath;
   useLayoutEffect(() => {
     if (!id || owner.current?.location === location) return;
     if (switching) return;
@@ -80,10 +93,18 @@ export function ChatPage() {
     ) : null;
   }
   if (owner.current?.location === location && owner.current.proxyId !== proxyId) return null;
-  return <ChatPageInner key={proxyId} id={id} mode={mode} />;
+  return <ChatPageInner key={proxyId} id={id} mode={mode} wasAutoRestored={wasAutoRestored} />;
 }
 
-function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
+function ChatPageInner({
+  id,
+  mode,
+  wasAutoRestored,
+}: {
+  id: string;
+  mode: "json" | "pty";
+  wasAutoRestored: boolean;
+}) {
   useChatCommandSession(id);
   const voice = useVoicePilotControls();
   const voiceExpanded = useVoicePilotStore((s) => {
@@ -125,7 +146,6 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
     sessionState: session?.state,
   });
   const navigate = useNavigate();
-  const location = useLocation();
   // keyboardOffset 表示键盘是否打开/大概高度；layoutKbInset 才是当前 layout viewport 仍被
   // 键盘覆盖的物理 inset。Android Chrome 常会直接压缩 layout viewport，此时再 padding
   // 会二次避让，在 PTY controls 和键盘之间制造一条黑带。
@@ -193,18 +213,6 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
     });
   }, [effectiveKbOffset, isIpadClient, isLandscape, mode]);
 
-  // 区分 "用户主动敲 chat URL / refresh" vs "AppShell auto-restore 把我拽来"。
-  // 仅当当前 URL 等于 RESTORED_TARGET 时算后者, 一次性消费, 避免后续手动回访被重定向。
-  const wasAutoRestoredRef = useRef(false);
-  useEffect(() => {
-    const target = consumeRestoredTarget();
-    if (target && target === `${location.pathname}${location.search}`) {
-      wasAutoRestoredRef.current = true;
-    }
-    // 只在挂载时读一次, 不依赖 location 变化
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // 会话资源按 session 做 request-scoped snapshot，避免会话切换时沿用旧命令或旧文件树。
   useEffect(() => {
     if (isTerminalSession) return;
@@ -224,11 +232,11 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
   // 自动恢复到已结束会话时，保留被动退出说明；无诊断或主动终止的旧会话返回列表。
   // 用户直接打开会话链接或刷新时，始终留在当前页面。
   useEffect(() => {
-    if (!wasAutoRestoredRef.current) return;
+    if (!wasAutoRestored) return;
     if (!routeSessionEnded || (sessionExit && sessionExit.reason !== "user-terminated")) return;
     toast.info("上次会话已结束");
     navigate("/sessions", { replace: true });
-  }, [routeSessionEnded, sessionExit, navigate]);
+  }, [wasAutoRestored, routeSessionEnded, sessionExit, navigate]);
 
   // 生命周期由 session.state / 活跃列表负责；provider 语义阶段优先读 agent_status，不再从 PTY 字节推断。
   // 当前路由 session 从活跃列表消失时，本页进入 terminated，避免残留审批/working 状态压过退出态。
@@ -324,7 +332,7 @@ function ChatPageInner({ id, mode }: { id: string; mode: "json" | "pty" }) {
             <div className="flex-1 min-h-0 relative">
               {presentation === "session-ended" ? (
                 // 保留被动退出原因；只有无诊断或主动终止的旧会话才自动返回列表。
-                wasAutoRestoredRef.current &&
+                wasAutoRestored &&
                 (!sessionExit || sessionExit.reason === "user-terminated") ? null : (
                   <SessionExitPanel
                     exit={sessionExit}

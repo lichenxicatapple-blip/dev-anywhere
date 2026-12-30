@@ -1386,9 +1386,11 @@ export async function installFakeRelay(
         const list = proxyRemovedState
           ? []
           : customProxies
-            ? customProxies.map((entry) =>
-                entry.proxyId === "proxy-1" ? { ...entry, online: proxyOnlineState } : entry,
-              )
+            ? customProxies.map((entry) => ({
+                version: typeof entry.version === "string" ? entry.version : "0.9.0",
+                ...entry,
+                ...(entry.proxyId === "proxy-1" ? { online: proxyOnlineState } : {}),
+              }))
             : [
                 {
                   proxyId: "proxy-1",

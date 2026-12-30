@@ -26,10 +26,15 @@ test.describe("New session drafts belong to the selected machine", () => {
     await expect(page.locator('[data-slot="proxy-switcher-trigger"]')).toBeVisible();
     await page.evaluate(() => {
       const socket = window.__devAnywhereE2E!.socket!;
-      const emit = socket.emitJson.bind(socket);
-      let selected = "windows";
-      socket.emitJson = (payload) => {
-        if (payload.type === "proxy_select_response") selected = String(payload.proxyId);
+      const proto = Object.getPrototypeOf(socket) as {
+        emitJson: (payload: Record<string, unknown>) => void;
+      };
+      const emit = proto.emitJson;
+      const selectedBySocket = new WeakMap<object, string>();
+      proto.emitJson = function (this: object, payload: Record<string, unknown>) {
+        if (payload.type === "proxy_select_response") {
+          selectedBySocket.set(this, String(payload.proxyId));
+        }
         if (payload.type === "proxy_list_response") {
           payload = {
             ...payload,
@@ -54,6 +59,7 @@ test.describe("New session drafts belong to the selected machine", () => {
           };
         }
         if (payload.type === "proxy_info") {
+          const selected = selectedBySocket.get(this) ?? "windows";
           const homePath = selected === "windows" ? "C:/Users/windows" : "/Users/mac";
           payload = {
             ...payload,
@@ -64,7 +70,7 @@ test.describe("New session drafts belong to the selected machine", () => {
             },
           };
         }
-        emit(payload);
+        emit.call(this, payload);
       };
       socket.emitJson({ type: "proxy_list_response", proxies: [] });
     });
