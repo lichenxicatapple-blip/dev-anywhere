@@ -477,8 +477,16 @@ function expectViewportNeverPulledTowardBottom(samples: ReviewScrollSample[]): v
     .map((sample, index) => sample.scrollTop - samples[index].scrollTop);
   expect(Math.max(...domMoves)).toBeLessThanOrEqual(0);
 
+  const lastFollowingScrollTop = samples.findLast(
+    (sample) => sample.intentMode === "following",
+  )?.scrollTop;
+  // Passive touchmove flips intentMode to "reviewing" before the compositor's next scroll event
+  // transitions from pre-threshold floor mapping to live-backfill ceil mapping.
   const settledReviewSamples = samples.filter(
-    (sample) => sample.intentMode === "reviewing" && !sample.viewportBridgeActive,
+    (sample) =>
+      sample.intentMode === "reviewing" &&
+      !sample.viewportBridgeActive &&
+      !(sample.touchActive && sample.scrollTop === lastFollowingScrollTop),
   );
   expect(settledReviewSamples.length).toBeGreaterThan(1);
   const settledViewportMoves = settledReviewSamples

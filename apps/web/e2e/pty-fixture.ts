@@ -3,7 +3,7 @@
 import type { Page } from "@playwright/test";
 import { expect } from "@playwright/test";
 import { MESSAGE_ENVELOPE_VERSION, RELAY_CONTROL_PROTOCOL_VERSION } from "@dev-anywhere/shared";
-import { BASE_URL, installFakeDeviceAuth, resetLocalState } from "./helpers";
+import { BASE_URL } from "./helpers";
 import { installVisualViewportMock } from "./mobile-helpers";
 
 type PtyFakeRelayOptionsBase = {
@@ -31,8 +31,6 @@ export async function installPtyFakeRelay(page: Page, options: PtyFakeRelayOptio
   const { sessionKind, provider, ptyOwner } = options;
   const sessionCwd = "/tmp";
 
-  await installFakeDeviceAuth(page);
-
   await page
     .evaluate(
       ({ key, sessionId, provider }) => {
@@ -59,6 +57,82 @@ export async function installPtyFakeRelay(page: Page, options: PtyFakeRelayOptio
       envelopeVersion,
       sessionCwd,
     }) => {
+      const authInstalledKey = "__dev_anywhere_pty_fake_device_auth";
+      if (!(window as unknown as Record<string, unknown>)[authInstalledKey]) {
+        (window as unknown as Record<string, unknown>)[authInstalledKey] = true;
+        const nativeFetch = window.fetch.bind(window);
+        const networkId = "fake-relay";
+        const currentDeviceId = "browser-current";
+        const now = Date.now();
+        const common = { createdAt: now, lastSeenAt: now, online: true, current: false };
+        const devices = [
+          {
+            ...common,
+            deviceId: currentDeviceId,
+            name: "macOS Safari",
+            role: "client",
+            current: true,
+          },
+          { ...common, deviceId: "browser-ipad", name: "iPad Safari", role: "client" },
+          {
+            ...common,
+            deviceId: "machine-mac",
+            name: "Local Mac",
+            role: "proxy",
+            proxyId: "proxy-1",
+          },
+        ];
+        let authenticated = true;
+        const jsonResponse = (body: unknown, status = 200) =>
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { "content-type": "application/json" },
+          });
+        window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const rawUrl =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const pathname = new URL(rawUrl, window.location.href).pathname;
+          if (pathname === "/health") {
+            return jsonResponse({
+              status: "ok",
+              networkId,
+              controlProtocolVersion,
+              auth: {
+                deviceAuthEnabled: true,
+                deviceAuthRequired: !authenticated,
+                clientTokenRequired: !authenticated,
+              },
+            });
+          }
+          if (pathname === "/api/auth/client") {
+            return jsonResponse(
+              {
+                authenticated,
+                authMode: "device",
+                deviceId: currentDeviceId,
+                canApprovePairing: true,
+              },
+              authenticated ? 200 : 401,
+            );
+          }
+          if (pathname === "/api/auth/client/logout") {
+            authenticated = false;
+            return new Response(null, { status: 204 });
+          }
+          if (pathname === "/api/devices") {
+            return jsonResponse({ networkId, currentDeviceId, devices });
+          }
+          if (pathname.startsWith("/api/devices/") && pathname.endsWith("/revoke")) {
+            const id = pathname.split("/").at(-2);
+            const index = devices.findIndex((item) => item.deviceId === id && !item.current);
+            if (index === -1) return new Response(null, { status: 403 });
+            devices.splice(index, 1);
+            return jsonResponse({ deviceId: id, status: "revoked", revoked: true });
+          }
+          return nativeFetch(input, init);
+        };
+      }
+
       const active = (() => {
         try {
           return JSON.parse(sessionStorage.getItem(activeKey) ?? "null") as {
@@ -77,6 +151,13 @@ export async function installPtyFakeRelay(page: Page, options: PtyFakeRelayOptio
       }
       if (!active?.sessionId && !urlMatches) {
         return;
+      }
+      if (!active?.sessionId && urlMatches) {
+        try {
+          sessionStorage.setItem(activeKey, JSON.stringify({ sessionId, provider }));
+        } catch {
+          // Ignore storage quota/security errors on transient documents.
+        }
       }
       const installedKey = `__dev_anywhere_pty_fake_relay_${sessionId}`;
       const alreadyInstalled = (window as unknown as Record<string, unknown>)[installedKey];
@@ -451,14 +532,16 @@ export async function setupPtyChat(page: Page, options: SetupPtyChatOptions): Pr
   }
   const query = options.query ?? "";
   const baseUrl = options.baseUrl ?? BASE_URL;
-  let navNonce = 0;
-  const url = () => {
-    navNonce += 1;
-    return `${baseUrl}/?ptyFakeRelay=${Date.now()}-${navNonce}#/chat/${options.sessionId}?mode=pty${query}`;
-  };
+  const targetOrigin = new URL(baseUrl).origin;
+  if (page.url().startsWith(targetOrigin)) {
+    await page
+      .evaluate(() => {
+        const keys = Object.keys(localStorage).filter((k) => k.startsWith("dev_anywhere_"));
+        keys.forEach((k) => localStorage.removeItem(k));
+      })
+      .catch(() => {});
+  }
   await installPtyFakeRelay(page, options);
-  await page.goto(url());
-  await resetLocalState(page);
-  await installPtyFakeRelay(page, options);
-  await page.goto(url());
+  const targetUrl = `${baseUrl}/?ptyFakeRelay=${Date.now()}#/chat/${options.sessionId}?mode=pty${query}`;
+  await page.goto(targetUrl);
 }

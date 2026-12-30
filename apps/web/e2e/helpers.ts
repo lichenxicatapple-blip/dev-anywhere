@@ -109,17 +109,33 @@ type FakeSessionResources = Record<
   }
 >;
 
+const deviceAuthStates = new WeakMap<Page, { reset(): void }>();
+
 export async function installFakeDeviceAuth(page: Page): Promise<void> {
+  const existing = deviceAuthStates.get(page);
+  if (existing) {
+    existing.reset();
+    return;
+  }
   const networkId = "fake-relay";
   const currentDeviceId = "browser-current";
-  const now = Date.now();
-  const common = { createdAt: now, lastSeenAt: now, online: true, current: false };
-  const devices = [
-    { ...common, deviceId: currentDeviceId, name: "macOS Safari", role: "client", current: true },
-    { ...common, deviceId: "browser-ipad", name: "iPad Safari", role: "client" },
-    { ...common, deviceId: "machine-mac", name: "Local Mac", role: "proxy", proxyId: "proxy-1" },
-  ];
+  const createDevices = () => {
+    const now = Date.now();
+    const common = { createdAt: now, lastSeenAt: now, online: true, current: false };
+    return [
+      { ...common, deviceId: currentDeviceId, name: "macOS Safari", role: "client", current: true },
+      { ...common, deviceId: "browser-ipad", name: "iPad Safari", role: "client" },
+      { ...common, deviceId: "machine-mac", name: "Local Mac", role: "proxy", proxyId: "proxy-1" },
+    ];
+  };
+  let devices = createDevices();
   let authenticated = true;
+  deviceAuthStates.set(page, {
+    reset() {
+      devices = createDevices();
+      authenticated = true;
+    },
+  });
   await page.route("**/health", (route) =>
     route.fulfill({
       json: {

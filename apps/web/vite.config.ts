@@ -236,22 +236,30 @@ export default defineConfig({
         ],
       },
       workbox: {
+        cleanupOutdatedCaches: true,
+        clientsClaim: true,
+        skipWaiting: true,
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
         globIgnores: ["**/heic-preview.worker-*.js"],
         importScripts: ["notification-sw.js", "direct-download-sw.js"],
-        navigateFallback: "/index.html",
-        // relay 接口不进 SPA 兜底, 避免 SW 把 WS 握手/API 错导到 index.html
-        navigateFallbackDenylist: [
-          /^\/proxy(\/|$|\?)/,
-          /^\/client(\/|$|\?)/,
-          /^\/voice(\/|$|\?)/,
-          /^\/fonts\//,
-          /^\/health/,
-          /^\/status/,
-          /^\/api\//,
-        ],
-        // 字体走 runtime cache: 体积大, 变更少, 不预缓存免占包
+        // Prefer fresh index.html from Relay when online so newly added routes
+        // (such as #/pair/... or #/preview/...) never hit a stale precached app shell.
+        navigateFallback: null,
         runtimeCaching: [
+          {
+            urlPattern: ({ request, url, sameOrigin }) =>
+              sameOrigin &&
+              request.mode === "navigate" &&
+              !/^\/(?:proxy|client|voice)(?:\/|$|\?)/.test(url.pathname) &&
+              !/^\/(?:fonts|api)\//.test(url.pathname) &&
+              !/^\/(?:health|status)/.test(url.pathname),
+            handler: "NetworkFirst",
+            options: {
+              cacheName: "dev-anywhere-pages",
+              networkTimeoutSeconds: 3,
+            },
+          },
+          // 字体走 runtime cache: 体积大, 变更少, 不预缓存免占包
           {
             urlPattern: ({ url, sameOrigin }) =>
               sameOrigin &&
