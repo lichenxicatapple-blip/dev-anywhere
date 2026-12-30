@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+  redactToolText,
   summarizeToolActivity,
   validToolCallId,
   type ProviderId,
@@ -223,14 +224,24 @@ interface NormalizedHistoryToolCall {
   parameters: Record<string, unknown>;
 }
 
-function decodeJavascriptStringLiteral(source: string): string | null {
+function decodeJavascriptStringLiteral(
+  source: string,
+  options?: { allowInterpolation?: boolean },
+): string | null {
   const quote = source[0];
   if ((quote !== '"' && quote !== "'" && quote !== "`") || source.at(-1) !== quote) return null;
-  if (quote === "`" && source.includes("${")) return null;
 
   let result = "";
   for (let index = 1; index < source.length - 1; index += 1) {
     const character = source[index];
+    if (
+      quote === "`" &&
+      !options?.allowInterpolation &&
+      character === "$" &&
+      source[index + 1] === "{"
+    ) {
+      return null;
+    }
     if (character !== "\\") {
       result += character;
       continue;
@@ -506,6 +517,10 @@ function decodeCodexExecInput(input: string): NormalizedHistoryToolCall | null {
 
   if (nestedToolName === "apply_patch") {
     let content = typeof parameters?.content === "string" ? parameters.content : "";
+    if (!content) {
+      const direct = decodeJavascriptStringLiteral(argument, { allowInterpolation: true });
+      if (typeof direct === "string") content = direct;
+    }
     if (!content && /^[$A-Z_a-z][$\w]*$/u.test(argument)) {
       const assignment = new RegExp(`\\b(?:const|let|var)\\s+${argument}\\s*=\\s*`, "u").exec(
         input,
@@ -524,7 +539,13 @@ function decodeCodexExecInput(input: string): NormalizedHistoryToolCall | null {
       content.matchAll(/^\*\*\* (?:Add|Delete|Update) File: (.+)$/gmu),
       (match) => match[1],
     );
-    return { toolName: "Patch", parameters: { content, ...(paths.length ? { paths } : {}) } };
+    return {
+      toolName: "Patch",
+      parameters: {
+        content,
+        ...(paths.length ? { file_path: paths[0], paths } : {}),
+      },
+    };
   }
 
   if (nestedToolName === "exec_command" && !parameters) {
@@ -600,13 +621,112 @@ function normalizeHistoryToolParameters(
   return parameters;
 }
 
+function decodeCodexReplScript(input: string): NormalizedHistoryToolCall | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      JSON.parse(trimmed);
+      return null;
+    } catch {
+      // Not JSON — fall through to JS REPL decoding.
+    }
+  }
+
+  // 1) Stored REPL helper invocations: `await eval(load("cmd2"))(\`git status ...\`)` or `load("run")("arg")`
+  const helperPattern = /(?:\beval\s*\(\s*)?\bload\s*\(\s*(["'`])([^"'`]+)\1\s*\)\s*\)?\s*\(/gu;
+  const helperCalls: Array<{ helper: string; arg?: string }> = [];
+  for (const match of trimmed.matchAll(helperPattern)) {
+    const helper = match[2]?.trim();
+    if (!helper || match.index === undefined) continue;
+    const argStart = match.index + match[0].length;
+    const argEnd = findJavascriptValueEnd(trimmed, argStart);
+    const rawArg = trimmed.slice(argStart, argEnd).trim();
+    const decodedArg = decodeJavascriptStringLiteral(rawArg);
+    helperCalls.push({
+      helper,
+      ...(typeof decodedArg === "string" && decodedArg.trim() ? { arg: decodedArg.trim() } : {}),
+    });
+  }
+  if (
+    helperCalls.length === 1 &&
+    helperCalls[0]?.arg &&
+    /^(?:cmd|sh|shell|bash|exec)/iu.test(helperCalls[0].helper)
+  ) {
+    return { toolName: "Bash", parameters: { command: helperCalls[0].arg } };
+  }
+  if (helperCalls.length > 0) {
+    const labels = helperCalls.map(({ helper, arg }) => {
+      if (!arg) return helper;
+      const singleLine = arg.replace(/\s+/gu, " ").trim();
+      const preview = singleLine.length <= 48 ? singleLine : `${singleLine.slice(0, 47)}…`;
+      return `${helper}(${preview})`;
+    });
+    const summary =
+      labels.length > 2
+        ? `${labels.slice(0, 2).join(", ")} 等 ${labels.length} 项`
+        : labels.join(", ");
+    return {
+      toolName: "ToolScript",
+      parameters: { summary, script: redactToolText(trimmed) },
+    };
+  }
+
+  // 2) Top-level `store("name", ...)` state definition in Codex JS REPL
+  const storeMatch = /^\s*store\s*\(\s*(["'`])([^"'`]+)\1/u.exec(trimmed);
+  if (storeMatch?.[2]) {
+    return {
+      toolName: "ToolScript",
+      parameters: { summary: `暂存 ${storeMatch[2].trim()}`, script: redactToolText(trimmed) },
+    };
+  }
+
+  // 3) Reading stored REPL results: `text([load('a'), load('b')])`
+  const loadedKeys = Array.from(
+    new Set(
+      Array.from(trimmed.matchAll(/\bload\s*\(\s*(["'`])([^"'`]+)\1\s*\)/gu), (m) =>
+        m[2]?.trim(),
+      ).filter((item): item is string => Boolean(item)),
+    ),
+  );
+  if (loadedKeys.length > 0) {
+    const summary =
+      loadedKeys.length > 2
+        ? `读取 ${loadedKeys.slice(0, 2).join(", ")} 等 ${loadedKeys.length} 项`
+        : `读取 ${loadedKeys.join(", ")}`;
+    return {
+      toolName: "ToolScript",
+      parameters: { summary, script: redactToolText(trimmed) },
+    };
+  }
+
+  if (/\btools\./u.test(trimmed)) {
+    return { toolName: "ToolScript", parameters: { script: redactToolText(trimmed) } };
+  }
+
+  // 4) Any other non-JSON JS REPL expression in `exec`
+  if (
+    /\b(?:await|const|let|var|for|while|return|text|image|store|load|eval|Promise)\b|=>/u.test(
+      trimmed,
+    )
+  ) {
+    const firstLine = trimmed.split(/[\r\n]+/u)[0]?.trim() ?? "";
+    const summary = firstLine.length <= 72 ? firstLine : `${firstLine.slice(0, 71)}…`;
+    return {
+      toolName: "ToolScript",
+      parameters: { ...(summary ? { summary } : {}), script: redactToolText(trimmed) },
+    };
+  }
+
+  return null;
+}
+
 function normalizeHistoryToolCall(rawToolName: string, input: unknown): NormalizedHistoryToolCall {
   if (rawToolName === "exec" && typeof input === "string") {
     const decoded = decodeCodexExecInput(input);
     if (decoded) return decoded;
-    if (/\btools\./u.test(input)) {
-      return { toolName: "ToolScript", parameters: {} };
-    }
+    const repl = decodeCodexReplScript(input);
+    if (repl) return repl;
   }
   const toolName = normalizeHistoryToolName(rawToolName);
   return { toolName, parameters: normalizeHistoryToolParameters(rawToolName, input) };

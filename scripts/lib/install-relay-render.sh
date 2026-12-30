@@ -80,10 +80,19 @@ dev_anywhere_preview_resolves_here() {
       public_ips+=("$ip")
     fi
   done
-  ip="$(curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
-  if dev_anywhere_is_ipv4_address "$ip"; then
-    public_ips+=("$ip")
-  fi
+  local probe_url
+  for probe_url in \
+    "https://api.ipify.org" \
+    "http://100.100.100.200/latest/meta-data/eipv4" \
+    "https://icanhazip.com" \
+    "https://checkip.amazonaws.com" \
+    "https://ifconfig.me/ip"; do
+    ip="$(curl -4fsS --max-time 3 "$probe_url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if dev_anywhere_is_ipv4_address "$ip"; then
+      public_ips+=("$ip")
+      break
+    fi
+  done
   [ "${#public_ips[@]}" -gt 0 ] || return 1
   for candidate in "${public_ips[@]}"; do
     local all_ok=1

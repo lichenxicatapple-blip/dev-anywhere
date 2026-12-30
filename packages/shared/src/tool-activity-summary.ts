@@ -199,7 +199,7 @@ export function describeToolActivity(toolName: string, input: Record<string, unk
     case "Think":
       return action("tool", "深度思考");
     case "ToolScript":
-      return action("tool", "执行工具编排");
+      return action("tool", "执行工具编排", compact(redact(asString(input.summary) || title), 96));
     case "TodoWrite":
       return action("tool", "更新任务列表");
     case "update_steps":

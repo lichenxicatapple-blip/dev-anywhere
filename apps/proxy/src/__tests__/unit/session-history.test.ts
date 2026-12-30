@@ -2592,6 +2592,96 @@ describe("readSessionMessages", () => {
     ]);
   });
 
+  it("decodes direct apply_patch template literals and stateful JS REPL exec helpers with summaries and script details", async () => {
+    writeCodexConversation("codex-repl-helpers-history", [
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          name: "exec",
+          input:
+            "text(await tools.apply_patch(`*** Begin Patch\n*** Update File: creation/agent/tool_dispatcher.py\n@@\n-old\n+const msg = \\`${prefix}\\`;\n*** End Patch`))",
+          call_id: "call-direct-patch",
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          name: "exec",
+          input: 'await eval(load("cmd2"))(`git status --short; git diff --stat`)\n',
+          call_id: "call-stored-cmd",
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          name: "exec",
+          input:
+            'await eval(load("gather2"))("wiring2")\nawait eval(load("runresults2"))("lint2")\nawait eval(load("runresults2"))("ruff2")\n',
+          call_id: "call-stored-helpers",
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          name: "exec",
+          input: 'store("report2", `实现完成`)\n',
+          call_id: "call-store",
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "custom_tool_call",
+          name: "exec",
+          input: "text([load('iso2'),load('othertests2'),load('ruff2')])\n",
+          call_id: "call-load-summary",
+        },
+      }),
+    ]);
+
+    const page = await readSessionMessagesPage(
+      "codex-repl-helpers-history",
+      { limit: 10 },
+      "codex",
+    );
+    expect(page.messages).toMatchObject([
+      {
+        text: "应用补丁：creation/agent/tool_dispatcher.py",
+        toolName: "Patch",
+        parameters: {
+          file_path: "creation/agent/tool_dispatcher.py",
+          paths: ["creation/agent/tool_dispatcher.py"],
+        },
+      },
+      {
+        text: "运行命令：git status --short; git diff --stat",
+        toolName: "Bash",
+        parameters: { command: "git status --short; git diff --stat" },
+      },
+      {
+        text: "执行工具编排：gather2(wiring2), runresults2(lint2) 等 3 项",
+        toolName: "ToolScript",
+      },
+      {
+        text: "执行工具编排：暂存 report2",
+        toolName: "ToolScript",
+      },
+      {
+        text: "执行工具编排：读取 iso2, othertests2 等 3 项",
+        toolName: "ToolScript",
+      },
+    ]);
+    for (const msg of page.messages.slice(2)) {
+      if (msg.role === "activity") {
+        expect(typeof msg.parameters?.script).toBe("string");
+      }
+    }
+  });
+
   it("rejects path-unsafe session ids", async () => {
     for (const badId of ["../etc/passwd", "..", "foo/bar", "foo\0bar", "foo bar", "", "with.dot"]) {
       const messages = await readSessionMessages(badId);

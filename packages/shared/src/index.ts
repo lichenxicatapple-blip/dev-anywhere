@@ -248,7 +248,7 @@ export {
   summarizeToolActivity,
   describeToolActivity,
 } from "./tool-activity-summary.js";
-export { toolErrorOutput } from "./tool-output.js";
+export { redactToolText, toolErrorOutput } from "./tool-output.js";
 
 // relay control
 export {

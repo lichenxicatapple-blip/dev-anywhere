@@ -230,8 +230,12 @@ assert_not_contains "$ip_certbot" $'\n-d\n'
   nic_address=10.0.0.1
   dns_answer=203.0.113.11
   dig() { return 1; }
+  curl() {
+    [[ "$*" == *"api.ipify.org"* ]] && return 7
+    printf '203.0.113.11\n'
+  }
   dev_anywhere_configure_preview "$host" "$env_file"
-  [ "$PREVIEW_MODE" = subdomain ] || fail "getent or NAT detection failed"
+  [ "$PREVIEW_MODE" = subdomain ] || fail "getent or NAT fallback IP detection failed"
   dns_answer=203.0.113.12
   dev_anywhere_configure_preview "$host" "$env_file"
   [ "$PREVIEW_ORIGINS" = "https://$host:8443" ] || fail "wrong DNS must fall back"
