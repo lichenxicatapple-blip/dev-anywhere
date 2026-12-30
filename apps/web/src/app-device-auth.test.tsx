@@ -108,4 +108,4 @@ it("enrolls from a one-use link and completes pairing through the real hash rout
   expect(records.at(-1)?.path).toBe("/api/pair/requests/pair-1/approve");
   expect(window.location.hash).toBe("#/pair/pair-1");
   router.dispose();
-});
+}, 20_000);

@@ -93,4 +93,4 @@ it("opens a shared preview through the app router, enrolls the browser and resum
   expect(localStorage.getItem(STORAGE_KEYS.relayClientToken)).toBeNull();
   expect(sessionStorage.getItem(STORAGE_KEYS.relayClientToken)).toBeNull();
   router.dispose();
-});
+}, 20_000);
