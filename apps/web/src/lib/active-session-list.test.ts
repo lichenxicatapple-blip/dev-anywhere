@@ -83,12 +83,22 @@ describe("active session projection", () => {
     expect(layout.groups[0]?.sessionIds).toEqual(["b", "a", "c"]);
   });
 
-  it("gives approvals the highest attention and uses matching POSIX/Windows directory names only on creation", () => {
+  it("gives approvals the highest attention and derives group names uniformly from shared POSIX/Windows directory names", () => {
     const a = agent("a");
     const b = agent("b");
     expect(newSessionGroupName(layout, a, { ...b, cwd: "C:\\dev\\demo" })).toBe("demo");
+    expect(newSessionGroupName(layout, a)).toBe("demo");
+    expect(
+      newSessionGroupName(
+        {
+          ...layout,
+          groups: [...layout.groups, { groupId: "g2", name: "demo", sessionIds: ["d"] }],
+        },
+        a,
+      ),
+    ).toBe("demo 2");
     expect(newSessionGroupName(layout, a, { ...b, cwd: "/other" })).toBe("分组 2");
-    expect(newSessionGroupName(layout, a)).toBe("分组 2");
+    expect(newSessionGroupName(layout, { ...a, cwd: "/" })).toBe("分组 2");
     const long = { ...a, cwd: "/" + "x".repeat(63) + "🌏" };
     expect(newSessionGroupName(layout, long, long)).toBe("x".repeat(63));
     const members = [a];

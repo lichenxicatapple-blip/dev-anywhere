@@ -13,6 +13,7 @@ import {
   providerValues,
   ptySemanticStateValues,
 } from "@dev-anywhere/shared";
+import { hookProviderIds } from "../providers/types.js";
 import { LineBuffer } from "./line-buffer.js";
 
 // IPC binary 帧标记字节，0x00 不可能是 JSON 行的首字节（JSON 以 '{' 开头）
@@ -37,7 +38,7 @@ export function encodeBinaryIpcFrame(sessionId: string, data: Buffer, outputSeq:
 
 const ProviderHookContextSchema = z
   .object({
-    provider: z.enum(["claude", "codex"]),
+    provider: z.enum(hookProviderIds),
     sessionId: z.string(),
     hookUrl: z.string(),
     marker: z.string(),
@@ -182,6 +183,8 @@ export const IpcMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("pty_semantic_event"),
     sessionId: z.string(),
     state: z.enum(ptySemanticStateValues),
+    // A v2 terminal predating this field cannot distinguish silence from a real turn end.
+    source: z.enum(["authoritative", "idle_timeout"]).optional(),
     seq: z.number().int().nonnegative(),
     title: z.string().optional(),
     tool: z.string().optional(),

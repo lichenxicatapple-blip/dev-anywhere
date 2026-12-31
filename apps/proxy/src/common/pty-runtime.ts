@@ -11,14 +11,8 @@ import {
   classifyCodexActiveWriterError,
   sanitizeProviderErrorTail,
 } from "./codex-session-conflict.js";
-import {
-  appendPtySemanticTextTail,
-  extractOscSignals,
-  OscWorkingDirectoryTracker,
-  extractTextSignals,
-} from "./osc-extractor.js";
-import { shouldReleaseTextApprovalOnInput } from "./pty-approval-state.js";
-import { decidePtySemanticTransition, shouldStartPtyTurnOnInput } from "./pty-semantic-machine.js";
+import { extractOscSignals, OscWorkingDirectoryTracker } from "./osc-extractor.js";
+import { PtySemanticTracker, type PtySemanticMeta } from "./pty-semantic-tracker.js";
 import { PtyRenderSequencer, type PtySnapshot } from "./pty-render-sequencer.js";
 import {
   createCodexXtermHistoryCompat,
@@ -27,7 +21,6 @@ import {
 import { PtySynchronizedOutputCoalescer } from "./pty-synchronized-output-coalescer.js";
 import { createPtyInputCompat } from "./pty-input-compat.js";
 import { withPtyLocaleFallback } from "./pty-locale.js";
-import { createIdleChecker, type IdleChecker } from "./pty-idle-checker.js";
 import {
   ANTIGRAVITY_PROVIDER,
   CLAUDE_PROVIDER,
@@ -84,21 +77,43 @@ export interface PtyRuntimeEvents {
   resize: (cols: number, rows: number, outputSeq: number) => void;
   title: (title: string) => void;
   cwd: (cwd: string) => void;
-  semantic: (
-    state: PtySemanticState,
-    seq: number,
-    meta?: { title?: string; tool?: string },
-  ) => void;
+  semantic: (state: PtySemanticState, seq: number, meta?: PtySemanticMeta) => void;
   exit: (event: PtyRuntimeExit) => void;
 }
 
 export { buildHostedPtyArgs } from "../cli-args.js";
+
+// Hosted children see our headless xterm. A borrowed host identity can disable native
+// program status reports (notably inside tmux or when launched from an IDE).
+const HOST_TERMINAL_ENV = new Set([
+  "TERM_PROGRAM",
+  "TERM_PROGRAM_VERSION",
+  "ITERM_SESSION_ID",
+  "ITERM_PROFILE",
+  "TMUX",
+  "TMUX_PANE",
+  "STY",
+  "ZELLIJ",
+  "ZELLIJ_SESSION_NAME",
+  "WEZTERM_PANE",
+  "WEZTERM_EXECUTABLE",
+  "GHOSTTY_RESOURCES_DIR",
+  "KITTY_WINDOW_ID",
+  "VTE_VERSION",
+  "KONSOLE_VERSION",
+  "TERMINAL_EMULATOR",
+  "WT_SESSION",
+  "REX_SESSION",
+  "REX_BLOCK",
+  "HC_TERMINAL_ID",
+]);
 
 export function normalizePtyEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(
     withPtyLocaleFallback(normalizeProcessEnvironment(env)),
   )) {
+    if (HOST_TERMINAL_ENV.has(process.platform === "win32" ? key.toUpperCase() : key)) continue;
     if (value !== undefined) result[key] = value;
   }
   delete result.NO_COLOR;
@@ -117,17 +132,12 @@ export class PtyRuntime {
   private readonly renderSequencer: PtyRenderSequencer;
   private readonly synchronizedOutput: PtySynchronizedOutputCoalescer;
   private readonly xtermHistoryCompat: CodexXtermHistoryCompat | null;
-  private readonly idleChecker: IdleChecker;
+  private readonly semantics?: PtySemanticTracker;
   private readonly inputCompat: ReturnType<typeof createPtyInputCompat>;
   private closed = false;
   private started = false;
-  private lastOutputTime = 0;
-  private currentState: PtySemanticState = "turn_complete";
   private stateSeq = 0;
-  private semanticTextTail = "";
   private outputTail = "";
-  private textApprovalWaitActive = false;
-  private approvalWaiting = false;
   private compatReported = false;
   private readonly workingDirectoryTracker = new OscWorkingDirectoryTracker();
 
@@ -139,14 +149,23 @@ export class PtyRuntime {
       options.kind === "agent" ? options.provider : undefined,
     );
     const directory = options.kind === "agent" ? options.codexDirectory : undefined;
+    if (options.kind === "agent") {
+      this.semantics = new PtySemanticTracker(
+        options.provider,
+        (state, meta) => this.events.semantic(state, ++this.stateSeq, meta),
+        (title) => this.events.title(title),
+      );
+    }
+    const respond = (data: string) => {
+      if (!this.closed) this.child?.write(data);
+    };
     this.renderSequencer = new PtyRenderSequencer({
       ...options,
       onTitleChange: directory
         ? (title) => directory.observeTitle(title, this.events.cwd)
         : undefined,
-      onDefaultColorResponse: (data) => {
-        if (!this.closed) this.child?.write(data);
-      },
+      onDefaultColorResponse: respond,
+      programStatus: this.semantics?.programStatus(respond) ?? { onQueryResponse: respond },
     });
     this.xtermHistoryCompat = createCodexXtermHistoryCompat(
       options.kind === "agent" ? options.provider : null,
@@ -163,20 +182,6 @@ export class PtyRuntime {
           { sessionId: options.sessionId, ...event },
           "PTY synchronized-output transaction exceeded buffer limit; streaming remainder",
         ),
-    });
-    this.idleChecker = createIdleChecker({
-      intervalMs: 3_000,
-      thresholdMs: 3_000,
-      getLastOutputTime: () => this.lastOutputTime,
-      setLastOutputTime: (value) => {
-        this.lastOutputTime = value;
-      },
-      getCurrentState: () => this.currentState,
-      onIdle: () => {
-        if (this.approvalWaiting) return;
-        this.currentState = "turn_complete";
-        this.emitSemantic();
-      },
     });
   }
 
@@ -260,12 +265,12 @@ export class PtyRuntime {
           : {}),
       };
       this.flushPendingOutput();
-      this.currentState = "turn_complete";
-      if (options.kind === "agent") this.emitSemantic();
+      if (this.semantics) {
+        this.events.semantic("turn_complete", ++this.stateSeq, { source: "authoritative" });
+      }
       this.dispose();
       this.events.exit(event);
     });
-    if (options.kind === "agent") this.idleChecker.start();
     log.info(
       {
         sessionId: options.sessionId,
@@ -283,20 +288,7 @@ export class PtyRuntime {
 
   write(data: string): void {
     if (!this.child || this.closed) return;
-    if (this.options.kind === "agent") {
-      if (
-        this.textApprovalWaitActive &&
-        this.currentState === "approval_wait" &&
-        shouldReleaseTextApprovalOnInput(data)
-      ) {
-        this.textApprovalWaitActive = false;
-        this.currentState = "working";
-        this.emitSemantic();
-      } else if (shouldStartPtyTurnOnInput(this.currentState, data)) {
-        this.currentState = "working";
-        this.emitSemantic();
-      }
-    }
+    this.semantics?.onInput(data);
     this.child.write(this.inputCompat.encodeRemote(data));
   }
 
@@ -315,11 +307,11 @@ export class PtyRuntime {
   }
 
   setApprovalWaiting(waiting: boolean): void {
-    this.approvalWaiting = waiting;
+    if (this.semantics) this.semantics.approvalWaiting = waiting;
   }
 
   replaySemanticState(): void {
-    if (!this.closed && this.options.kind === "agent") this.emitSemantic();
+    if (!this.closed) this.semantics?.replay();
   }
 
   terminate(): Promise<void> {
@@ -336,7 +328,6 @@ export class PtyRuntime {
 
   private handleData(data: string): void {
     if (this.closed) return;
-    this.lastOutputTime = Date.now();
     this.outputTail = `${this.outputTail}${data}`.slice(-8_192);
     const previousRewrites = this.xtermHistoryCompat?.stats.rewrittenTransactions ?? 0;
     this.synchronizedOutput.push(this.xtermHistoryCompat?.push(data) ?? data);
@@ -354,30 +345,10 @@ export class PtyRuntime {
       provider,
       this.options.kind === "agent" && !!this.options.codexDirectory,
     );
-    if (oscSignal?.title) this.events.title(oscSignal.title);
+    if (this.semantics) this.semantics.onOutput(data, oscSignal);
+    else if (oscSignal?.title) this.events.title(oscSignal.title);
     const cwd = this.workingDirectoryTracker.push(data);
     if (cwd) this.events.cwd(cwd);
-    if (this.options.kind === "terminal") return;
-    this.semanticTextTail = appendPtySemanticTextTail(this.semanticTextTail, data);
-    const textSignal = oscSignal ? null : extractTextSignals(this.semanticTextTail, provider);
-    if (textSignal?.state === "approval_wait") {
-      this.textApprovalWaitActive = true;
-      this.semanticTextTail = "";
-    }
-    if (textSignal?.title) this.events.title(textSignal.title);
-    const decision = decidePtySemanticTransition({
-      currentState: this.currentState,
-      signal: oscSignal ?? textSignal,
-      sessionStateIsWaitingApproval: this.approvalWaiting,
-      allowTitleOnlyApprovalRelease: !this.textApprovalWaitActive && !this.approvalWaiting,
-    });
-    this.currentState = decision.nextState;
-    if (decision.nextState !== "approval_wait") this.textApprovalWaitActive = false;
-    if (decision.emit) this.emitSemantic(decision.meta);
-  }
-
-  private emitSemantic(meta?: { title?: string; tool?: string }): void {
-    this.events.semantic(this.currentState, ++this.stateSeq, meta);
   }
 
   private flushPendingOutput(): void {
@@ -389,7 +360,7 @@ export class PtyRuntime {
     if (this.closed) return;
     this.closed = true;
     if (this.options.kind === "agent") this.options.codexDirectory?.dispose();
-    this.idleChecker.stop();
+    this.semantics?.stop();
     this.synchronizedOutput.push(this.xtermHistoryCompat?.flush() ?? "");
     this.synchronizedOutput.dispose();
     this.renderSequencer.dispose();

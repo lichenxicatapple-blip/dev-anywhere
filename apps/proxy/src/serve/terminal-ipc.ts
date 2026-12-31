@@ -5,7 +5,9 @@ import {
   encodeBinaryFrame,
   serializeControl,
   type AgentStatusPayload,
+  type PtyStatePayload,
 } from "@dev-anywhere/shared";
+import { getSeqCounterFor } from "../common/seq-counter.js";
 import { serviceLogger } from "../common/logger.js";
 import {
   createIpcReader,
@@ -16,6 +18,7 @@ import {
 import type { TerminalAdmissionContext } from "../ipc/terminal-admission.js";
 import type { ProviderHookContext } from "../providers/index.js";
 import type { AttachHub } from "./attach-server.js";
+import type { HookRegistry } from "./hook-registry.js";
 import type { HookEventRouter } from "./hook-event-router.js";
 import { findCodexActiveWriter } from "../common/codex-active-writer.js";
 import { codexActiveWriterMessage } from "../common/codex-session-conflict.js";
@@ -43,7 +46,8 @@ interface TerminalConnectionDeps {
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
   relayConnection: RelayConnection;
   permissionBroker: PermissionBroker;
-  hookEventRouter: HookEventRouter;
+  hookEventRouter: Pick<HookEventRouter, "isHookTurnActive" | "clearSession">;
+  hookRegistry: Pick<HookRegistry, "getSession">;
   createHookContext: (
     sessionId: string,
     provider: ProviderHookContext["provider"],
@@ -79,6 +83,21 @@ export function handleTerminalConnection(
     getPendingApprovalCount: (sessionId) => permissionBroker.listSession(sessionId).length,
     resolveInterruptedApprovals,
     emitAgentStatus,
+  };
+  const publishPtyState = (
+    sessionId: string,
+    { state, seq, title, tool }: PtyStatePayload,
+  ): void => {
+    applyPtyStateToSession(bridgeDeps, sessionId, state);
+    // Hooks and terminal events share one Web sequence. Preserve the lower
+    // bound from a live terminal which may predate this daemon.
+    relayConnection.sendRaw(
+      serializeControl({
+        type: "pty_state",
+        sessionId,
+        payload: { state, seq: getSeqCounterFor(sessionId).next(seq), title, tool },
+      }),
+    );
   };
   // A PTY socket must first complete the version-gated create handshake.  Keeping the
   // accepted identity on the socket prevents an old or unrelated process from skipping
@@ -201,8 +220,14 @@ export function handleTerminalConnection(
                     provider,
                   });
             const { session } = claim;
+            // 0.22.2 accepted only Claude/Codex hook contexts. A reconnecting Cursor
+            // process without an existing binding must keep its original response shape.
+            const cursorHooks =
+              provider === "cursor" &&
+              (claim.source === "created" ||
+                deps.hookRegistry.getSession(session.id)?.provider === "cursor");
             const hook =
-              msg.kind === "agent" && (provider === "claude" || provider === "codex")
+              msg.kind === "agent" && (provider === "claude" || provider === "codex" || cursorHooks)
                 ? createHookContext(session.id, provider)
                 : undefined;
             acceptedRegistration = { sessionId: session.id, pid: msg.pid };
@@ -257,10 +282,17 @@ export function handleTerminalConnection(
           if (!ownsRegisteredSession(msg.sessionId) || !sessionManager.getSession(msg.sessionId)) {
             break;
           }
+          if (msg.state === "turn_complete") {
+            // An interrupt may never fire Stop. Trust explicit completion, but keep
+            // protecting active turns from timeouts and untagged legacy guesses.
+            if (msg.source === "authoritative") deps.hookEventRouter.clearSession(msg.sessionId);
+            else if (deps.hookEventRouter.isHookTurnActive(msg.sessionId)) break;
+          }
           const logPayload = {
             sessionId: msg.sessionId,
             state: msg.state,
             seq: msg.seq,
+            source: msg.source,
             ...(msg.title !== undefined ? { title: msg.title } : {}),
             ...(msg.tool !== undefined ? { tool: msg.tool } : {}),
           };
@@ -269,19 +301,7 @@ export function handleTerminalConnection(
           } else {
             serviceLogger.debug(logPayload, "PTY semantic event received");
           }
-          applyPtyStateToSession(bridgeDeps, msg.sessionId, msg.state);
-          relayConnection.sendRaw(
-            serializeControl({
-              type: "pty_state",
-              sessionId: msg.sessionId,
-              payload: {
-                state: msg.state,
-                seq: msg.seq,
-                ...(msg.title !== undefined ? { title: msg.title } : {}),
-                ...(msg.tool !== undefined ? { tool: msg.tool } : {}),
-              },
-            }),
-          );
+          publishPtyState(msg.sessionId, msg);
           break;
         }
 
@@ -314,7 +334,8 @@ export function handleTerminalConnection(
             );
             break;
           }
-          if (!sessionManager.getSession(msg.sessionId)) {
+          const session = sessionManager.getSession(msg.sessionId);
+          if (!session) {
             serviceLogger.warn(
               { sessionId: msg.sessionId },
               "PTY register ignored: session missing",
@@ -333,11 +354,21 @@ export function handleTerminalConnection(
           registeredSessionId = msg.sessionId;
           acceptedRegistration = null;
           sessionManager.clearSessionConnectionLoss(msg.sessionId);
+          const waiting = permissionBroker.listSession(msg.sessionId).length > 0;
+          // A re-claimed session starts idle. Its surviving CLI may have already gone
+          // quiet and only replay a guessed turn_complete after the socket rebinds.
+          if (
+            !waiting &&
+            session.state === SessionState.IDLE &&
+            deps.hookEventRouter.isHookTurnActive(msg.sessionId)
+          ) {
+            publishPtyState(msg.sessionId, { state: "working", seq: 0 });
+          }
           socket.write(
             serializeIpc({
               type: "pty_approval_context",
               sessionId: msg.sessionId,
-              waiting: permissionBroker.listSession(msg.sessionId).length > 0,
+              waiting,
             }),
           );
           socket.write(

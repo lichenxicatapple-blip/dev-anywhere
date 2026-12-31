@@ -11,7 +11,7 @@ import {
   tryConnect,
   waitForMessage,
 } from "./terminal/serve-bootstrap.js";
-import { createIdleChecker, type IdleChecker } from "./common/pty-idle-checker.js";
+import { PtySemanticTracker, type PtySemanticMeta } from "./common/pty-semantic-tracker.js";
 import { terminalPermission } from "./common/subagent-permissions.js";
 import { ReconnectSupervisor } from "./common/reconnect-supervisor.js";
 import {
@@ -20,18 +20,11 @@ import {
 } from "./terminal/admission-client.js";
 import { swapServeSocket } from "./terminal/serve-socket-swap.js";
 import {
-  appendPtySemanticTextTail,
   extractOscSequences,
   OscWorkingDirectoryTracker,
   extractOscSignals,
-  extractTextSignals,
 } from "./common/osc-extractor.js";
 import { createFSM, type PtySemanticState } from "@dev-anywhere/shared";
-import { shouldReleaseTextApprovalOnInput } from "./common/pty-approval-state.js";
-import {
-  decidePtySemanticTransition,
-  shouldStartPtyTurnOnInput,
-} from "./common/pty-semantic-machine.js";
 import { PtyRenderSequencer } from "./common/pty-render-sequencer.js";
 import {
   createCodexXtermHistoryCompat,
@@ -61,10 +54,6 @@ import {
   type ProviderHookContext,
   type ProviderId,
 } from "./providers/index.js";
-
-// idle 检测：超过 IDLE_THRESHOLD_MS 无输出则翻转 working -> turn_complete
-const IDLE_CHECK_INTERVAL_MS = 3_000;
-const IDLE_THRESHOLD_MS = 3_000;
 
 // serve 连接断开后的重连重试参数
 const RECONNECT_INITIAL_DELAY_MS = 1_000;
@@ -98,11 +87,7 @@ class TerminalSession {
   private sessionId: string | null = null;
   private hookContext: ProviderHookContext | null = null;
   private ptyManager: PtyManager | null = null;
-  private lastOutputTime = 0;
-  private idleChecker: IdleChecker | null = null;
-  private currentPtyState: PtySemanticState = "turn_complete";
-  private semanticTextTail = "";
-  private textApprovalWaitActive = false;
+  private readonly semantics: PtySemanticTracker;
   private renderSequencer: PtyRenderSequencer | null = null;
   private xtermHistoryCompat: CodexXtermHistoryCompat | null = null;
   private xtermHistoryCompatReported = false;
@@ -124,6 +109,11 @@ class TerminalSession {
     private readonly provider: ProviderAdapter,
     private readonly providerArgs: string[],
   ) {
+    this.semantics = new PtySemanticTracker(
+      provider.id,
+      (state, meta) => this.sendPtyState(state, meta),
+      (title) => this.sendTerminalTitle(title),
+    );
     this.synchronizedOutput = new PtySynchronizedOutputCoalescer({
       emit: (data) => this.emitRenderData(data),
       onOverflow: (event) => {
@@ -157,7 +147,7 @@ class TerminalSession {
       fsm: this.fsm,
       getSocket: () => this.socket,
       getSessionId: () => this.sessionId,
-      stopIdleChecker: () => this.idleChecker?.stop(),
+      stopIdleChecker: () => this.semantics.stop(),
       disposeRenderResources: () => {
         this.codexDirectory?.dispose();
         this.disposePendingRenderData();
@@ -180,9 +170,8 @@ class TerminalSession {
     );
     this.registeredSocket = this.socket;
     this.flushCwd();
-    this.replayCurrentPtyState();
+    this.semantics.replay(false);
     this.fsm.transitionTo(TerminalState.RUNNING);
-    this.setupIdleCheck();
 
     process.on("SIGTERM", () => {
       log.info({ sessionId: this.sessionId }, "SIGTERM received, shutting down");
@@ -223,6 +212,7 @@ class TerminalSession {
     this.renderSequencer = new PtyRenderSequencer({
       cols,
       rows,
+      programStatus: this.semantics.programStatus((data) => this.ptyManager?.writeRaw(data)),
       onTitleChange: (title) =>
         this.codexDirectory?.observeTitle(title, (cwd) => this.reportCwd(cwd)),
     });
@@ -239,7 +229,7 @@ class TerminalSession {
       initialSize,
       hook: this.hookContext ?? undefined,
       tap: (data) => this.handlePtyData(data),
-      onInput: (data) => this.updateSemanticStateOnInput(data),
+      onInput: (data) => this.semantics.onInput(data),
       stdin: process.stdin,
       stdout: process.stdout,
       onResize: (newCols, newRows) => {
@@ -275,7 +265,6 @@ class TerminalSession {
 
   // PTY 的每一帧输出都要：追到 headless terminal 状态、推 binary IPC、提取 provider 语义事件
   private handlePtyData(data: string): void {
-    this.lastOutputTime = Date.now();
     this.providerOutputTail = `${this.providerOutputTail}${data}`.slice(-8_192);
     const previousRewriteCount = this.xtermHistoryCompat?.stats.rewrittenTransactions ?? 0;
     const renderData = this.xtermHistoryCompat?.push(data) ?? data;
@@ -284,44 +273,14 @@ class TerminalSession {
 
     const cwd = this.cwdTracker.push(data);
     if (cwd) this.reportCwd(cwd);
-    const oscSequences = extractOscSequences(data);
     const oscSignal = extractOscSignals(data, this.provider.id, !!this.codexDirectory);
-    this.semanticTextTail = appendPtySemanticTextTail(this.semanticTextTail, data);
-    const textSignal = oscSignal
-      ? null
-      : extractTextSignals(this.semanticTextTail, this.provider.id);
-    const signal = oscSignal ?? textSignal;
-    if (textSignal?.state === "approval_wait") {
-      this.textApprovalWaitActive = true;
-      this.semanticTextTail = "";
-    }
+    this.semantics.onOutput(data, oscSignal);
+    const oscSequences = extractOscSequences(data).filter(({ code }) => code !== 7501);
     if (oscSequences.length > 0) {
       log.debug(
-        {
-          sessionId: this.sessionId,
-          oscSequences,
-          signal,
-        },
+        { sessionId: this.sessionId, oscSequences, signal: oscSignal },
         "PTY OSC sequences parsed",
       );
-    }
-    if (signal?.title) {
-      this.sendTerminalTitle(signal.title);
-    }
-
-    // 语义状态机决策（六条规则）抽到 common/pty-semantic-machine：terminal 进程仅 emit 事件，
-    // session FSM 副作用由 serve 端在收到 pty_state IPC 后驱动。
-    const decision = decidePtySemanticTransition({
-      currentState: this.currentPtyState,
-      signal: signal ?? null,
-      allowTitleOnlyApprovalRelease: !this.textApprovalWaitActive,
-    });
-    this.currentPtyState = decision.nextState;
-    if (decision.nextState !== "approval_wait") {
-      this.textApprovalWaitActive = false;
-    }
-    if (decision.emit) {
-      this.sendPtyState(decision.nextState, decision.meta);
     }
   }
 
@@ -399,7 +358,7 @@ class TerminalSession {
     );
   }
 
-  private sendPtyState(state: PtySemanticState, meta?: { title?: string; tool?: string }): void {
+  private sendPtyState(state: PtySemanticState, meta?: PtySemanticMeta): void {
     if (this.remoteDetached || !this.socket.writable || !this.sessionId) return;
     this.socket.write(
       serializeIpc({
@@ -407,8 +366,7 @@ class TerminalSession {
         sessionId: this.sessionId,
         state,
         seq: ++this.ptyStateSeq,
-        ...(meta?.title !== undefined ? { title: meta.title } : {}),
-        ...(meta?.tool !== undefined ? { tool: meta.tool } : {}),
+        ...meta,
       }),
     );
     log.info(
@@ -416,33 +374,10 @@ class TerminalSession {
         sessionId: this.sessionId,
         state,
         seq: this.ptyStateSeq,
-        title: meta?.title,
-        tool: meta?.tool,
+        ...meta,
       },
       "PTY semantic event pushed",
     );
-  }
-
-  private updateSemanticStateOnInput(data: string): void {
-    if (
-      this.textApprovalWaitActive &&
-      this.currentPtyState === "approval_wait" &&
-      shouldReleaseTextApprovalOnInput(data)
-    ) {
-      this.textApprovalWaitActive = false;
-      this.currentPtyState = "working";
-      this.sendPtyState("working");
-      return;
-    }
-
-    if (!shouldStartPtyTurnOnInput(this.currentPtyState, data)) return;
-    this.currentPtyState = "working";
-    this.sendPtyState("working");
-  }
-
-  private replayCurrentPtyState(): void {
-    if (this.currentPtyState === "turn_complete") return;
-    this.sendPtyState(this.currentPtyState);
   }
 
   private handleBridgeStatus(connected: boolean): void {
@@ -521,25 +456,6 @@ class TerminalSession {
     });
   }
 
-  // 超过 IDLE_THRESHOLD_MS 无 PTY 输出则从 working 翻回 turn_complete
-  private setupIdleCheck(): void {
-    this.idleChecker?.stop();
-    this.idleChecker = createIdleChecker({
-      intervalMs: IDLE_CHECK_INTERVAL_MS,
-      thresholdMs: IDLE_THRESHOLD_MS,
-      getLastOutputTime: () => this.lastOutputTime,
-      setLastOutputTime: (value) => {
-        this.lastOutputTime = value;
-      },
-      getCurrentState: () => this.currentPtyState,
-      onIdle: () => {
-        this.currentPtyState = "turn_complete";
-        this.sendPtyState("turn_complete");
-      },
-    });
-    this.idleChecker.start();
-  }
-
   private reconnectToServe(): void {
     // 两条路径都不该再继续 spawn daemon：
     //   - STOPPED=true：用户主动 dev-anywhere stop，不要对抗用户意图。
@@ -602,7 +518,7 @@ class TerminalSession {
               );
               this.registeredSocket = this.socket;
               this.flushCwd();
-              this.replayCurrentPtyState();
+              this.semantics.replay(false);
               this.fsm.transitionTo(TerminalState.RUNNING);
               log.info({ sessionId: this.sessionId }, "Session re-registered after reconnect");
             } else {
@@ -677,7 +593,7 @@ class TerminalSession {
     this.remoteDetached = true;
     this.sessionId = null;
     this.hookContext = null;
-    this.currentPtyState = "turn_complete";
+    this.semantics.stop();
     log.info({ sessionId }, "Remote view detached; local PTY keeps running");
     notifyUser("remote viewing detached");
     if (this.socket.writable) this.socket.end();
@@ -688,7 +604,7 @@ class TerminalSession {
     this.remoteDetached = true;
     this.sessionId = null;
     this.hookContext = null;
-    this.currentPtyState = "turn_complete";
+    this.semantics.stop();
     log.error({ sessionId, reason }, "Remote view retired by terminal admission");
     notifyUser(`remote viewing stopped — ${reason}`);
     if (this.socket.writable) this.socket.end();

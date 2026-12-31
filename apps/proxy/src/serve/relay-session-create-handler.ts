@@ -134,7 +134,7 @@ function normalizeSessionName(name: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-function supportsProviderHooks(provider: ProviderId): provider is ProviderHookContext["provider"] {
+function supportsJsonHooks(provider: ProviderId): provider is "claude" | "codex" {
   return provider === "claude" || provider === "codex";
 }
 
@@ -434,7 +434,7 @@ export class RelaySessionCreateHandler {
     const deadlineAt = Date.now() + SESSION_CREATE_SERVER_DEADLINE_MS;
     const controller = new AbortController();
     this.pendingJsonCreates.set(pendingId, { controller });
-    const hook = supportsProviderHooks(provider)
+    const hook = supportsJsonHooks(provider)
       ? this.deps.createHookContext(pendingId, provider)
       : undefined;
     const workerPid = this.deps.workerRegistry.spawn(pendingId, {
@@ -725,9 +725,10 @@ export class RelaySessionCreateHandler {
     let session: SessionInfo;
     let startup: TerminalWorkerHandle | undefined;
     try {
-      const hook = supportsProviderHooks(provider)
-        ? this.deps.createHookContext(pendingId, provider)
-        : undefined;
+      const hook =
+        supportsJsonHooks(provider) || provider === "cursor"
+          ? this.deps.createHookContext(pendingId, provider)
+          : undefined;
       const started = this.deps.terminalWorkerSpawner.start({
         sessionId: pendingId,
         kind: "agent",

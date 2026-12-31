@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildXtermTerminalOptions, createXtermTerminal } from "./create-xterm";
+import { Terminal } from "@xterm/xterm";
+import {
+  buildXtermTerminalOptions,
+  createXtermTerminal,
+  registerMirrorQueryHandlers,
+} from "./create-xterm";
 import { xtermFixedDarkTheme } from "./xterm-theme";
 
 describe("buildXtermTerminalOptions", () => {
@@ -28,6 +33,29 @@ describe("buildXtermTerminalOptions", () => {
   it("leaves vertical follow ownership to the PTY scroll controller", () => {
     expect(buildXtermTerminalOptions().scrollOnUserInput).toBe(false);
   });
+});
+
+it("suppresses only mirror probes and leaves color settings and program records to xterm", async () => {
+  const terminal = new Terminal({ allowProposedApi: true });
+  const forwarded: string[] = [];
+  const write = (data: string) => new Promise<void>((done) => terminal.write(data, done));
+  try {
+    for (const code of [10, 11, 7501]) {
+      terminal.parser.registerOscHandler(code, (data) => {
+        forwarded.push(code + ";" + data);
+        return true;
+      });
+    }
+    const handlers = registerMirrorQueryHandlers(terminal);
+    await write("\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]7501;");
+    await write("?\x07\x1b]7501;?\x1b\\\x1b]10;#abc\x07\x1b]7501;state=working\x07");
+    expect(forwarded).toEqual(["10;#abc", "7501;state=working"]);
+    for (const handler of handlers) handler.dispose();
+    await write("\x1b]7501;?\x07");
+    expect(forwarded.at(-1)).toBe("7501;?");
+  } finally {
+    terminal.dispose();
+  }
 });
 
 describe("createXtermTerminal font invalidation", () => {

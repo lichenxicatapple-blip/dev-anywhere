@@ -80,26 +80,54 @@ function failure(message: Extract<AttachResponse, { type: "error" }>): string {
   }[message.code];
 }
 
+const ATTACH_SPLASH_MS = 700;
+const SPLASH_BUFFER_LIMIT = 4 * 1024 * 1024;
+
 export function attachTerminal(
   socket: Socket,
   session: AttachSession,
   stdin: NodeJS.ReadStream,
   stdout: NodeJS.WriteStream,
+  splashMs = ATTACH_SPLASH_MS,
 ): Promise<string> {
   const size = () => ({ cols: stdout.columns ?? 0, rows: stdout.rows ?? 0 });
   const label = `${sessionTitle(session)} (${session.id.slice(0, 8)})`;
   const decoder = new StringDecoder("utf8");
   return new Promise<string>((resolve, reject) => {
     let finished = false;
-    let screenStarted = false;
+    let snapshotReceived = false;
+    let screenRevealed = false;
+    let splashShown = false;
     let ready = false;
     let restore = () => {};
+    let splashTimer: NodeJS.Timeout | undefined;
+    let pendingOutput: Buffer[] = [];
+    let pendingBytes = 0;
     const filterOutput = createAttachOutputFilter();
     const timer = setTimeout(() => finish("等待终端画面超时。", true), 7_000);
+    function revealScreen() {
+      if (screenRevealed || finished) return;
+      screenRevealed = true;
+      clearTimeout(splashTimer);
+      splashTimer = undefined;
+      const chunks = pendingOutput;
+      pendingOutput = [];
+      pendingBytes = 0;
+      let canContinue = true;
+      if (stdout.isTTY && !stdout.write("\x1b[H\x1b[2J")) canContinue = false;
+      for (const chunk of chunks) {
+        if (!stdout.write(chunk)) canContinue = false;
+      }
+      if (!canContinue) socket.pause();
+      else if (socket.isPaused()) socket.resume();
+    }
     function finish(message: string, failed = false) {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      clearTimeout(splashTimer);
+      pendingOutput = [];
+      pendingBytes = 0;
       keys.close();
       stdin.off("data", input);
       socket.off("drain", resumeInput);
@@ -107,7 +135,10 @@ export function attachTerminal(
       stdout.off("drain", drain);
       stdout.off("error", invalid);
       restore();
-      if (screenStarted && !stdout.destroyed) restoreHostTerminalModes(stdout, true);
+      if (!stdout.destroyed) {
+        if (screenRevealed) restoreHostTerminalModes(stdout, true);
+        else if (splashShown && stdout.isTTY) stdout.write("\r\x1b[K");
+      }
       // Flush input preceding Ctrl+] in the same read. Never signal the remote process.
       if (failed) socket.destroy();
       else socket.destroySoon();
@@ -115,9 +146,11 @@ export function attachTerminal(
       else resolve(message);
     }
     const invalid = () => finish("本地挂载连接异常中断。", true);
-    const detach = () => (ready ? finish(`已脱离会话 ${label}，后台继续运行`) : invalid());
+    const detach = () => (ready ? finish(`已退出 ${label}，后台继续运行`) : invalid());
     const keys = createAttachInput((data) => {
-      if (data && !socket.write(attachLine({ type: "input", data }))) stdin.pause();
+      if (!data) return;
+      revealScreen();
+      if (!socket.write(attachLine({ type: "input", data }))) stdin.pause();
     }, detach);
     function input(chunk: Buffer) {
       // Keep escaped JSON below the request limit even for a large UTF-8 paste.
@@ -133,12 +166,19 @@ export function attachTerminal(
       ready = true;
       stdin.on("data", input);
       if (!socket.writableNeedDrain) resumeInput();
+      if (splashMs > 0 && stdout.isTTY) {
+        splashShown = true;
+        stdout.write("\r\x1b[K按 Ctrl+] 退出");
+        splashTimer = setTimeout(revealScreen, splashMs);
+      } else {
+        revealScreen();
+      }
     }
     function resize() {
       socket.write(attachLine({ type: "resize", ...size() }));
     }
     function drain() {
-      socket.resume();
+      if (screenRevealed || pendingBytes < SPLASH_BUFFER_LIMIT) socket.resume();
     }
     socket.on("error", invalid);
     socket.once("close", invalid);
@@ -162,15 +202,15 @@ export function attachTerminal(
             if (message.reason === "service_stopping") return finish("本机 Proxy 正在停止。", true);
             if (message.reason === "terminal_disconnected")
               return finish("会话的终端连接已断开。", true);
+            if (ready) revealScreen();
             return finish(
               "会话已结束" +
                 (message.exitCode === undefined ? "" : `（退出码 ${message.exitCode}）`),
               !ready,
             );
           case "snapshot":
-            if (screenStarted) return invalid();
-            screenStarted = true;
-            if (stdout.isTTY) stdout.write("\x1b[H\x1b[2J");
+            if (snapshotReceived) return invalid();
+            snapshotReceived = true;
             if (message.bytes === 0) startInput();
             break;
           case "output":
@@ -183,7 +223,15 @@ export function attachTerminal(
       invalid,
       (data, remaining) => {
         const output = filterOutput(data);
-        if (output.length && !stdout.write(output)) socket.pause();
+        if (output.length) {
+          if (screenRevealed) {
+            if (!stdout.write(output)) socket.pause();
+          } else {
+            pendingOutput.push(output);
+            pendingBytes += output.length;
+            if (pendingBytes >= SPLASH_BUFFER_LIMIT) socket.pause();
+          }
+        }
         if (!ready && !remaining) startInput();
       },
     );

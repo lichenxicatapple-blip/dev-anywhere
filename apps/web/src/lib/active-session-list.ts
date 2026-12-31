@@ -18,20 +18,34 @@ function directoryName(cwd: string) {
   return name && !/^(?:[a-z]:|\.{1,2}|~)$/i.test(name) ? name : "";
 }
 
+function trimGroupName(value: string) {
+  // Keep the same UTF-16 limit as the form and schema without a dangling surrogate.
+  return value
+    .slice(0, 64)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .trim();
+}
+
 export function newSessionGroupName(
   layout: ActiveSessionLayout,
   first: SessionInfo,
   other?: SessionInfo,
 ) {
-  const directory = directoryName(first.cwd);
-  if (directory && other && directory === directoryName(other.cwd)) {
-    // Keep the same UTF-16 limit as the form and schema without a dangling surrogate.
-    return directory
-      .slice(0, 64)
-      .replace(/[\uD800-\uDBFF]$/, "")
-      .trim();
-  }
   const used = new Set(layout.groups.map((group) => group.name));
+  const directory = directoryName(first.cwd);
+  if (directory && (!other || directory === directoryName(other.cwd))) {
+    const base = trimGroupName(directory);
+    if (base) {
+      if (!used.has(base)) return base;
+      let n = 2;
+      for (;;) {
+        const suffix = ` ${n}`;
+        const candidate = `${trimGroupName(base.slice(0, Math.max(1, 64 - suffix.length)))}${suffix}`;
+        if (!used.has(candidate)) return candidate;
+        n++;
+      }
+    }
+  }
   let n = 1;
   while (used.has(`分组 ${n}`)) n++;
   return `分组 ${n}`;

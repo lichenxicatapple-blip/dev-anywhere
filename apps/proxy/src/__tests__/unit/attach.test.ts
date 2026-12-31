@@ -114,7 +114,7 @@ describe("attach selector", () => {
       expect(display).toContain("❯ abcdefgh  codex  working  web");
       expect(display).toContain("waiting_approval  local");
       expect(display.indexOf("Blue")).toBeLessThan(display.indexOf("对话模式"));
-      expect(display).toContain("↑/↓ 选择 · Enter 挂载 · Ctrl+] 脱离 · Esc 取消");
+      expect(display).toContain("↑/↓ 选择  Enter 挂载  Ctrl+] 退出  Esc 取消");
       t.input.write(key + "\r");
       await expect(selected).resolves.toBe(b);
       expect(t.raw.mock.calls).toEqual([[true], [false]]);
@@ -141,7 +141,7 @@ describe("attach selector", () => {
 });
 
 describe("attached terminal", () => {
-  function open(screen: string | null = "\x1b[?1049h\x1b[?25l\x1b[?1003h") {
+  function open(screen: string | null = "\x1b[?1049h\x1b[?25l\x1b[?1003h", splashMs = 0) {
     const t = tty();
     const sent: { type: string; data?: string }[] = [];
     const transport = new Duplex({
@@ -154,7 +154,7 @@ describe("attached terminal", () => {
     const socket = Object.assign(transport, {
       destroySoon: () => transport.end(),
     }) as unknown as Socket;
-    const status = attachTerminal(socket, a, t.stdin, t.stdout);
+    const status = attachTerminal(socket, a, t.stdin, t.stdout, splashMs);
     const receive = (part: string | Buffer) => socket.emit("data", Buffer.from(part));
     function frame(type: "snapshot" | "output", data: string | Buffer) {
       receive(attachLine({ type, bytes: Buffer.byteLength(data) }));
@@ -371,5 +371,44 @@ describe("attached terminal", () => {
       expect(Buffer.byteLength(JSON.stringify(part))).toBeLessThan(256 * 1024);
     expect(parts.map((part) => part.data).join("")).toBe(text);
     expectReset(t);
+  });
+
+  it("shows the exit hint briefly before revealing the snapshot and skips immediately on input", async () => {
+    vi.useFakeTimers();
+    try {
+      const delayed = open("hello", 700);
+      delayed.frame("output", " world");
+      expect(delayed.text()).toBe("\r\x1b[K按 Ctrl+] 退出");
+      vi.advanceTimersByTime(699);
+      expect(delayed.text()).toBe("\r\x1b[K按 Ctrl+] 退出");
+      vi.advanceTimersByTime(1);
+      expect(delayed.text()).toBe("\r\x1b[K按 Ctrl+] 退出\x1b[H\x1b[2Jhello world");
+      delayed.input.write("\x1d");
+      await expect(delayed.status).resolves.toBe("已退出 Red (abcdefgh)，后台继续运行");
+
+      const skipped = open("prompt> ", 700);
+      expect(skipped.text()).toBe("\r\x1b[K按 Ctrl+] 退出");
+      skipped.input.write("ls\r");
+      expect(skipped.text()).toBe("\r\x1b[K按 Ctrl+] 退出\x1b[H\x1b[2Jprompt> ");
+      expect(skipped.typed()).toBe("ls\r");
+      skipped.input.write("\x1d");
+      await skipped.status;
+
+      const earlyExit = open("secret", 700);
+      expect(earlyExit.text()).toBe("\r\x1b[K按 Ctrl+] 退出");
+      earlyExit.input.write("\x1d");
+      await expect(earlyExit.status).resolves.toBe("已退出 Red (abcdefgh)，后台继续运行");
+      expect(earlyExit.text()).toBe("\r\x1b[K按 Ctrl+] 退出\r\x1b[K");
+      expect(earlyExit.raw.mock.calls).toEqual([[true], [false]]);
+
+      const closedDuringSplash = open("final line", 700);
+      closedDuringSplash.receive(
+        attachLine({ type: "closed", reason: "session_exited", exitCode: 0 }),
+      );
+      await expect(closedDuringSplash.status).resolves.toBe("会话已结束（退出码 0）");
+      expect(closedDuringSplash.text()).toContain("\x1b[H\x1b[2Jfinal line");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

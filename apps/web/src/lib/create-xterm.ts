@@ -66,6 +66,14 @@ export function buildXtermTerminalOptions(options: CreateXtermOptions = {}): ITe
   };
 }
 
+// The owning headless parser answers OSC 7501. Color queries are answered by the
+// hosted parser or the original physical terminal. A late mirror reply can become input.
+export function registerMirrorQueryHandlers(terminal: Terminal) {
+  return [10, 11, 7501].map((identifier) =>
+    terminal.parser.registerOscHandler(identifier, (data) => data === "?"),
+  );
+}
+
 // 创建 xterm 实例并挂载到 container
 export async function createXtermTerminal(
   container: HTMLDivElement,
@@ -87,13 +95,7 @@ export async function createXtermTerminal(
   }
 
   const terminal = new Terminal(buildXtermTerminalOptions(options));
-  // The owning terminal answers default-color queries: the Proxy does so locally for hosted
-  // sessions, and the physical terminal handles CLI-owned sessions. A mirrored browser response
-  // can arrive after the application's startup probe expires and become literal user input.
-  // Keep color setters and all other terminal queries on xterm's normal path.
-  const colorQueryHandlers = [10, 11].map((identifier) =>
-    terminal.parser.registerOscHandler(identifier, (data) => data === "?"),
-  );
+  const queryHandlers = registerMirrorQueryHandlers(terminal);
 
   const serializeAddon = new SerializeAddon();
   const webLinksAddon = new WebLinksAddon();
@@ -135,7 +137,7 @@ export async function createXtermTerminal(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pageshow", onPageShow);
       window.removeEventListener("focus", onWindowFocus);
-      for (const handler of colorQueryHandlers) handler.dispose();
+      for (const handler of queryHandlers) handler.dispose();
       terminal.dispose();
     },
   };

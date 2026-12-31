@@ -1,6 +1,7 @@
 import * as pty from "node-pty";
 import type { IPty } from "node-pty";
 import type { ProviderAdapter, ProviderHookContext } from "../providers/index.js";
+import { createHostOutputFilter } from "./attach-streams.js";
 import { readTtySize, restoreHostTerminalModes } from "./tty.js";
 import { prepareCommandLaunch } from "../common/command-launch.js";
 import { createPtyInputCompat } from "../common/pty-input-compat.js";
@@ -25,6 +26,7 @@ interface PtyManagerOptions {
 
 export class PtyManager {
   private child: IPty | null = null;
+  private readonly filterHostOutput = createHostOutputFilter();
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly provider: ProviderAdapter;
   private readonly inputCompat: ReturnType<typeof createPtyInputCompat>;
@@ -159,8 +161,14 @@ export class PtyManager {
       /\x1b\]9;([\s\S]*?)\x07/g,
       (_, content: string) => `\x1b]9;${content.replace(/\r\n/g, "\n")}\x07`,
     );
-    this.stdout.write(fixed);
+    const output = this.filterHostOutput(fixed);
+    if (output) this.stdout.write(output);
     this.tap(data);
+  }
+
+  // Terminal protocol replies are not keyboard input.
+  writeRaw(data: string): void {
+    this.child?.write(data);
   }
 
   // 向 PTY 子进程写入数据，用于远程输入注入

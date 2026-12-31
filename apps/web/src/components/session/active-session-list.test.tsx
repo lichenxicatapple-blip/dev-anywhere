@@ -297,8 +297,9 @@ describe("active agent list", () => {
     mount(grouped, [agent("a", "idle", now - 12 * 60 * 60 * 1000), agent("b"), agent("c")]);
     menu("a");
     await choose("新建分组");
-    const editor = await screen.findByRole("textbox", { name: "分组名称" });
+    const editor = (await screen.findByRole("textbox", { name: "分组名称" })) as HTMLInputElement;
     expect(document.activeElement).toBe(editor);
+    expect(editor.value).toBe("project");
     fireEvent.change(editor, { target: { value: "其他" } });
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(await screen.findByText("其他")).toBeTruthy();

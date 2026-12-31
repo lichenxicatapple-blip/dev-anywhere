@@ -157,3 +157,68 @@ it("answers hosted startup color probes inside the CLI deadline without a Web vi
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+it("negotiates OSC 7501 in a real hosted PTY and tracks a silent turn and background wakeup", async () => {
+  const root = mkdtempSync(join(tmpdir(), "dev-anywhere-pty-status-"));
+  const fixture = join(root, "status-probe.mjs");
+  writeFileSync(
+    fixture,
+    String.raw`
+    if (process.env.TERM_PROGRAM || process.env.TMUX) process.exit(2);
+    process.stdin.setRawMode(true);
+    let input = "";
+    process.stdin.on("data", chunk => {
+      input += chunk;
+      const expected = "\x1b]7501;?\x1b\\";
+      if (!expected.startsWith(input)) process.exit(3);
+      if (input !== expected) return;
+      process.stdout.write("\x1b]7501;state=working\x1b\\");
+      setTimeout(() => {
+        process.stdout.write("\x1b]7501;state=done:id=child\x07\x1b]7501;state=blocked:kind=auth\x07");
+        process.stdout.write("\x1b]7501;state=idle\x07");
+        setTimeout(() => process.stdout.write("\x1b]7501;state=working\x07\x1b]7501;state=done\x07"), 20);
+      }, 3300);
+    });
+    process.stdout.write("\x1b]7501;?\x07");
+  `,
+  );
+  const states: string[] = [];
+  let exit: number | undefined;
+  const runtime = new PtyRuntime(
+    {
+      kind: "agent",
+      sessionId: "native-program-probe",
+      provider: "antigravity",
+      args: [fixture],
+      cwd: root,
+      cols: 80,
+      rows: 24,
+      env: {
+        ...process.env,
+        NODE_OPTIONS: "",
+        AGY_BIN: process.execPath,
+        TERM_PROGRAM: "vscode",
+        TMUX: "host",
+      },
+    },
+    {
+      output() {},
+      resize() {},
+      title() {},
+      cwd() {},
+      semantic: (state) => states.push(state),
+      exit: (event) => {
+        exit = event.exitCode;
+      },
+    },
+  );
+  try {
+    runtime.start();
+    await expect
+      .poll(() => exit ?? states, { timeout: 8_000 })
+      .toEqual(["working", "approval_wait", "turn_complete", "working", "turn_complete"]);
+  } finally {
+    await runtime.terminate();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 12_000);

@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import type {
   ProviderAdapter,
   ProviderCommand,
@@ -5,6 +6,9 @@ import type {
   ProviderTerminalOptions,
 } from "./types.js";
 import { findExecutableCandidates, resolveExecutable } from "./path-resolver.js";
+import { findGrokCandidates } from "./grok.js";
+import { withProviderHookEnv } from "./hook-env.js";
+import { writeCursorPtyPlugin } from "./cursor-pty-plugin.js";
 import { environmentValue } from "../common/executable.js";
 
 export class CursorPermissionModeUnsupportedError extends Error {
@@ -71,14 +75,36 @@ function insertBeforePromptSeparator(args: string[], extra: string[]): string[] 
   return next;
 }
 
-function buildCursorTerminalArgs(args: string[], permissionMode?: string): string[] {
-  // Hosted PTY always sends a permissionMode (including "default"). Local wrap
-  // leaves it unset so user argv stays untouched — including no `--trust`.
-  if (permissionMode === undefined) return [...args];
-  return insertBeforePromptSeparator(args, [
-    "--trust",
-    ...resolveCursorPermissionFlags(permissionMode),
-  ]);
+function realPath(path: string): string | undefined {
+  try {
+    const target = realpathSync(path);
+    return process.platform === "win32" ? target.toLowerCase() : target;
+  } catch {
+    // A binary can be replaced between discovery and resolution.
+    return undefined;
+  }
+}
+
+// Grok also installs a PATH entry named "agent". Check the final target of the
+// complete symlink chain, including installations outside the usual .grok tree.
+export function findCursorCandidates(
+  env: NodeJS.ProcessEnv,
+  cwd?: string,
+  saved: string[] = [],
+): string[] {
+  const candidates = [
+    ...findExecutableCandidates("agent", env, { cwd }),
+    ...findExecutableCandidates("cursor-agent", env, { cwd }),
+    ...saved,
+  ];
+  if (!candidates.length) return [];
+  const grok = new Set(findGrokCandidates(env, cwd).map(realPath));
+  return candidates.filter((path) => {
+    const target = realPath(path);
+    // Keep previously saved missing paths selectable, as for other providers.
+    if (!target) return saved.includes(path);
+    return !/[\\/]\.grok[\\/]/i.test(target) && !grok.has(target);
+  });
 }
 
 export function resolveCursorCommand(env: NodeJS.ProcessEnv, cwd?: string): string {
@@ -86,10 +112,8 @@ export function resolveCursorCommand(env: NodeJS.ProcessEnv, cwd?: string): stri
   if (custom) {
     return resolveExecutable("agent", env, "CURSOR_BIN", CURSOR_NOT_FOUND_MESSAGE, cwd);
   }
-  const agent = findExecutableCandidates("agent", env, { cwd })[0];
-  if (agent) return agent;
-  const cursorAgent = findExecutableCandidates("cursor-agent", env, { cwd })[0];
-  if (cursorAgent) return cursorAgent;
+  const [command] = findCursorCandidates(env, cwd);
+  if (command) return command;
   throw new Error(CURSOR_NOT_FOUND_MESSAGE);
 }
 
@@ -97,7 +121,7 @@ export const CURSOR_PROVIDER: ProviderAdapter = {
   id: "cursor",
   displayName: "Cursor CLI",
   capabilities: {
-    supportsHooks: false,
+    supportsHooks: true,
     supportsSessionScopedConfig: true,
     supportsProjectScopedConfig: true,
     supportsGlobalSetup: true,
@@ -110,10 +134,17 @@ export const CURSOR_PROVIDER: ProviderAdapter = {
     };
   },
   buildTerminalCommand(options: ProviderTerminalOptions, env: NodeJS.ProcessEnv): ProviderCommand {
+    const command = resolveCursorCommand(env, options.cwd);
+    // Local wraps retain the user's trust and permission policy.
+    const extra =
+      options.permissionMode === undefined
+        ? []
+        : ["--trust", ...resolveCursorPermissionFlags(options.permissionMode)];
+    if (options.hook) extra.push("--plugin-dir", writeCursorPtyPlugin(options.hook));
     return {
-      command: resolveCursorCommand(env, options.cwd),
-      args: buildCursorTerminalArgs(options.args, options.permissionMode),
-      env,
+      command,
+      args: insertBeforePromptSeparator(options.args, extra),
+      env: withProviderHookEnv(env, options.hook),
     };
   },
 };

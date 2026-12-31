@@ -108,6 +108,279 @@ describe("PTY runtime", () => {
     expect(child.write).toHaveBeenLastCalledWith("normal input");
   });
 
+  it("answers a program in a hosted shell without assigning agent semantics to the shell", async () => {
+    const { runtime, data, events, child } = createRuntime();
+    data("\x1b]7501;?\x07\x1b]7501;state=working\x07");
+    await snapshot(runtime);
+    expect(child.write.mock.calls).toEqual([["\x1b]7501;?\x1b\\"]]);
+    expect(events.semantic).not.toHaveBeenCalled();
+  });
+
+  it("negotiates program status once and follows silent and self-waking turns without input", async () => {
+    vi.useFakeTimers();
+    const { runtime, data, child, events } = createRuntime({
+      kind: "agent",
+      provider: "codex",
+      args: [],
+    });
+    data("\x1b]750");
+    data("1;?\x07\x1b]7501;state=working\x1b");
+    data("\\");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(child.write.mock.calls).toEqual([["\x1b]7501;?\x1b\\"]]);
+    expect(events.semantic.mock.calls).toEqual([["working", 1, undefined]]);
+    data("\x1b]9;waiting for your input\x07\x1b]7501;state=done:id=sub\x07");
+    data("\x1b]7501;state=clear:id=sub\x07");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(events.semantic).toHaveBeenCalledOnce();
+
+    data("\x1b]7501;state=done\x07");
+    await vi.advanceTimersByTimeAsync(12_000);
+    data("\x1b]7501;state=working:id=background\x07");
+    await vi.advanceTimersByTimeAsync(12_000);
+    data("\x1b]7501;state=done:id=background\x07");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.semantic.mock.calls.map(([state]) => state)).toEqual([
+      "working",
+      "turn_complete",
+      "working",
+      "turn_complete",
+    ]);
+    expect(child.write).toHaveBeenCalledOnce();
+    runtime.terminate();
+  });
+
+  it("rolls back unconfirmed input at three seconds or on an explicit idle, even with redraws", async () => {
+    vi.useFakeTimers();
+    const { runtime, data, events } = createRuntime({ kind: "agent", provider: "codex", args: [] });
+    data("\x1b]7501;state=idle\x07");
+    await vi.advanceTimersByTimeAsync(9_000);
+    runtime.write("\r");
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(events.semantic.mock.calls).toEqual([["working", 1, undefined]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.semantic.mock.calls.at(-1)?.[0]).toBe("turn_complete");
+    runtime.write("/help\r");
+    await vi.advanceTimersByTimeAsync(2_500);
+    data("local TUI redraw");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(events.semantic.mock.calls.at(-1)?.[0]).toBe("turn_complete");
+    runtime.write("\r");
+    data("\x1b]7501;state=idle\x07");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.semantic.mock.calls.at(-1)?.[0]).toBe("turn_complete");
+    runtime.write("actual prompt\r");
+    data("\x1b]7501;state=working\x07");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(events.semantic.mock.calls.map(([state]) => state)).toEqual([
+      "working",
+      "turn_complete",
+      "working",
+      "turn_complete",
+      "working",
+      "turn_complete",
+      "working",
+    ]);
+  });
+
+  it("releases a program approval only on a status frame and retains its metadata on replay", async () => {
+    const { runtime, data, events, child } = createRuntime({
+      kind: "agent",
+      provider: "claude",
+      args: [],
+    });
+    const blocked = "\x1b]7501;state=blocked:kind=permission:msg=QmFzaD8=\x07";
+    data(blocked);
+    await snapshot(runtime);
+    data("\x1b]0;spinner\x07\x1b]9;waiting for your input\x07");
+    data("Do you want to run pwd?\n1. Yes\n3. No");
+    const inputs = ["\x1b[A", "\x1b[B", "\t", "\r", "y", "\x1b"];
+    for (const input of inputs) runtime.write(input);
+    expect(child.write.mock.calls.flat()).toEqual(inputs);
+    expect(events.semantic.mock.calls).toEqual([
+      ["approval_wait", 1, { title: "Bash?", tool: "permission" }],
+    ]);
+    runtime.replaySemanticState();
+    expect(events.semantic).toHaveBeenLastCalledWith("approval_wait", 2, {
+      title: "Bash?",
+      tool: "permission",
+    });
+    data("\x1b]7501;state=working\x07" + blocked + "\x1b]7501;state=idle\x07");
+    await snapshot(runtime);
+    expect(events.semantic.mock.calls.map(([state]) => state)).toEqual([
+      "approval_wait",
+      "approval_wait",
+      "working",
+      "approval_wait",
+      "turn_complete",
+    ]);
+  });
+
+  it("replaces text approval metadata when an unlabeled native block takes over", async () => {
+    const { runtime, data, events } = createRuntime({
+      kind: "agent",
+      provider: "claude",
+      args: [],
+    });
+    data("Do you want to run pwd?\n1. Yes\n3. No");
+    expect(events.semantic).toHaveBeenLastCalledWith(
+      "approval_wait",
+      1,
+      expect.objectContaining({ tool: "Bash" }),
+    );
+    data("\x1b]7501;state=blocked\x07");
+    await snapshot(runtime);
+    runtime.write("\r");
+    runtime.replaySemanticState();
+    expect(events.semantic.mock.calls.slice(1)).toEqual([
+      ["approval_wait", 2, {}],
+      ["approval_wait", 3, {}],
+    ]);
+  });
+
+  it("retains the legacy idle fallback after only a query and an invalid status", async () => {
+    vi.useFakeTimers();
+    const { runtime, data, events } = createRuntime({
+      kind: "agent",
+      provider: "claude",
+      args: [],
+    });
+    data("\x1b]7501;?\x07\x1b]7501;state=unknown\x07");
+    runtime.write("prompt\r");
+    await vi.advanceTimersByTimeAsync(2_000);
+    data("answer");
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(events.semantic).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.semantic.mock.calls.map(([state]) => state)).toEqual([
+      "working",
+      "turn_complete",
+    ]);
+    expect(events.semantic).toHaveBeenLastCalledWith("turn_complete", 2, {
+      source: "idle_timeout",
+    });
+    runtime.replaySemanticState();
+    expect(events.semantic).toHaveBeenLastCalledWith("turn_complete", 3, {
+      source: "idle_timeout",
+    });
+  });
+
+  it.each(["idle", "done", "error", "clear"])(
+    "marks native %s completion authoritative even after an unconfirmed timeout",
+    async (state) => {
+      vi.useFakeTimers();
+      const { runtime, data, events } = createRuntime({
+        kind: "agent",
+        provider: "claude",
+        args: [],
+      });
+      runtime.write("prompt\r");
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(events.semantic).toHaveBeenLastCalledWith("turn_complete", 2, {
+        source: "idle_timeout",
+      });
+      data("\x1b]7501;state=" + state + "\x07");
+      data("\x1b]7501;state=idle\x07");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events.semantic).toHaveBeenLastCalledWith("turn_complete", 3, {
+        source: "authoritative",
+      });
+      data("\x1b]7501;state=working\x07");
+      await vi.advanceTimersByTimeAsync(1);
+      runtime.write("\x1b");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(events.semantic).toHaveBeenLastCalledWith("working", 4, undefined);
+      data("\x1b]7501;state=" + state + "\x07");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events.semantic).toHaveBeenLastCalledWith("turn_complete", 5, {
+        source: "authoritative",
+      });
+    },
+  );
+
+  it.each(["waiting for your input", "4;0;"])(
+    "marks OSC 9 %s completion authoritative and preserves title metadata",
+    (notification) => {
+      const { runtime, data, events } = createRuntime({
+        kind: "agent",
+        provider: "claude",
+        args: [],
+      });
+      runtime.write("prompt\r");
+      data("\x1b]0;Claude\x07\x1b]9;" + notification + "\x07");
+      expect(events.semantic).toHaveBeenLastCalledWith("turn_complete", 2, {
+        title: "Claude",
+        source: "authoritative",
+      });
+    },
+  );
+
+  it.each(["\x1b", "\x03", "batch\x03"])(
+    "re-arms legacy idle recovery on interrupt %j after the Proxy ignored an earlier timeout",
+    async (interrupt) => {
+      vi.useFakeTimers();
+      const { runtime, data, events } = createRuntime({
+        kind: "agent",
+        provider: "claude",
+        args: [],
+      });
+      runtime.write("prompt\r");
+      await vi.advanceTimersByTimeAsync(3_000);
+      runtime.write("\x1b[A");
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(events.semantic).toHaveBeenCalledTimes(2);
+      runtime.write(interrupt);
+      await vi.advanceTimersByTimeAsync(1_000);
+      data("interrupted");
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(events.semantic).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events.semantic).toHaveBeenLastCalledWith("turn_complete", 3, {
+        source: "idle_timeout",
+      });
+      data("redraw");
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(events.semantic).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("drops inherited host and multiplexer identities only from the managed environment", () => {
+    const names = [
+      "TERM_PROGRAM",
+      "TERM_PROGRAM_VERSION",
+      "ITERM_SESSION_ID",
+      "ITERM_PROFILE",
+      "TMUX",
+      "TMUX_PANE",
+      "STY",
+      "ZELLIJ",
+      "ZELLIJ_SESSION_NAME",
+      "WEZTERM_PANE",
+      "WEZTERM_EXECUTABLE",
+      "GHOSTTY_RESOURCES_DIR",
+      "KITTY_WINDOW_ID",
+      "VTE_VERSION",
+      "KONSOLE_VERSION",
+      "TERMINAL_EMULATOR",
+      "WT_SESSION",
+      "REX_SESSION",
+      "REX_BLOCK",
+      "HC_TERMINAL_ID",
+    ];
+    const inherited = Object.freeze(Object.fromEntries(names.map((name) => [name, "host"])));
+    const env = normalizePtyEnv({
+      ...inherited,
+      SSH_TTY: "/dev/pts/0",
+      DEV_ANYWHERE_HOOK_TOKEN: "keep",
+    });
+    for (const name of names) expect(env).not.toHaveProperty(name);
+    expect(env).toMatchObject({
+      TERM: "xterm-256color",
+      SSH_TTY: "/dev/pts/0",
+      DEV_ANYWHERE_HOOK_TOKEN: "keep",
+    });
+  });
+
   it("builds provider-specific resume args", () => {
     expect(buildHostedPtyArgs("claude", "native")).toEqual(["--resume", "native"]);
     expect(buildHostedPtyArgs("codex", "native")).toEqual(["resume", "native"]);
@@ -389,6 +662,7 @@ describe("PTY runtime", () => {
     data("\x1b[?2026hfinal response");
     exit({ exitCode: 0, signal: 0 });
     expect(events.output).toHaveBeenCalledWith("\x1b[?2026hfinal response", 1);
+    expect(events.semantic).toHaveBeenCalledWith("turn_complete", 1, { source: "authoritative" });
     expect(events.output.mock.invocationCallOrder[0]).toBeLessThan(
       events.semantic.mock.invocationCallOrder[0],
     );

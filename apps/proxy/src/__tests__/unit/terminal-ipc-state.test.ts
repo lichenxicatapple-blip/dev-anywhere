@@ -7,12 +7,18 @@ import { describe, expect, it, vi } from "vitest";
 import { SessionState } from "@dev-anywhere/shared";
 import {
   encodeBinaryIpcFrame,
+  IpcMessageSchema,
+  WORKER_IPC_PROTOCOL_VERSION,
   serializeIpc,
   TERMINAL_IPC_PROTOCOL_VERSION,
 } from "#src/ipc/ipc-protocol.js";
+import { disposeSeqCounter, getSeqCounterFor } from "#src/common/seq-counter.js";
+import { HookRegistry } from "#src/serve/hook-registry.js";
 import { handleTerminalConnection } from "#src/serve/terminal-ipc.js";
 import { SessionLayout } from "#src/serve/session-layout.js";
 import { SessionManager, type SessionInfo } from "#src/serve/session-manager.js";
+
+const inactiveHooks = { isHookTurnActive: () => false, clearSession: vi.fn() };
 
 describe("local terminal IPC state ownership", () => {
   it("retains a provider exit code and diagnostic after a registered PTY ends", async () => {
@@ -50,7 +56,7 @@ describe("local terminal IPC state ownership", () => {
           getStatus: () => ({ connected: true }),
         },
         permissionBroker: { listSession: () => [] },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: () => undefined,
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: () => false,
@@ -146,7 +152,7 @@ describe("local terminal IPC state ownership", () => {
           getStatus: () => ({ connected: true }),
         },
         permissionBroker: { listSession: () => [] },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: () => undefined,
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: () => false,
@@ -299,7 +305,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: {},
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: {},
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -329,6 +335,88 @@ describe("local terminal IPC state ownership", () => {
     expect(claimPtySession).not.toHaveBeenCalled();
     socket.destroy();
   });
+
+  it.each([
+    ["created", "local-terminal", false],
+    ["pending", "local-terminal", false],
+    ["pending", "terminal-worker", false],
+    ["active", "terminal-worker", false],
+    ["pending", "local-terminal", true],
+    ["active", "terminal-worker", true],
+  ] as const)(
+    "gates Cursor hooks for %s %s (registered=%s) without changing 0.22.2 IPC",
+    async (source, clientKind, registered) => {
+      const sessionId = "cursor-pty";
+      const hookRegistry = new HookRegistry();
+      const register = () => ({
+        ...hookRegistry.registerSession(sessionId, "cursor"),
+        hookUrl: "http://127.0.0.1:1/hook",
+      });
+      const original = registered ? register() : undefined;
+      const createHookContext = vi.fn(() => (original ? undefined : register()));
+      const writes: string[] = [];
+      const socket = new Duplex({
+        read() {},
+        write(chunk, _encoding, done) {
+          writes.push(chunk.toString());
+          done();
+        },
+      }) as unknown as Socket;
+      const identity = source === "created" ? {} : { sessionId };
+      handleTerminalConnection(
+        socket,
+        {
+          sessionManager: {
+            claimPtySession: () => ({ session: { id: sessionId }, source }),
+            recordSessionExit: vi.fn(),
+            releasePtyBinding: vi.fn(),
+            listSessions: () => [],
+            listRecentExits: () => [],
+            sessionLayout: new SessionLayout(),
+          },
+          terminalSockets: new Map(),
+          terminalClaims: new Map(),
+          relayConnection: { sendRaw: vi.fn(), sendEnvelope: vi.fn() },
+          hookRegistry,
+          createHookContext,
+        } as never,
+        { clientKind, ...identity },
+      );
+      socket.push(
+        serializeIpc({
+          type: "session_create_request",
+          protocolVersion: 2,
+          mode: "pty",
+          kind: "agent",
+          provider: "cursor",
+          pid: process.pid,
+          cwd: "/tmp",
+          ...identity,
+        }),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      socket.destroy();
+      expect(TERMINAL_IPC_PROTOCOL_VERSION).toBe(2);
+      expect(WORKER_IPC_PROTOCOL_VERSION).toBe(1);
+      const response = JSON.parse(writes[0]);
+      expect(IpcMessageSchema.parse(response)).toMatchObject({
+        type: "session_create_response",
+        success: true,
+        sessionId,
+        protocolVersion: 2,
+      });
+      if (source === "created") {
+        expect(response.hook).toEqual(createHookContext.mock.results[0].value);
+        expect(response.hook.provider).toBe("cursor");
+      } else {
+        // The old reader rejects provider: "cursor" even on a successful response.
+        expect(response).not.toHaveProperty("hook");
+        if (original) expect(hookRegistry.verify(original)).not.toBeNull();
+        else expect(hookRegistry.getSession(sessionId)).toBeNull();
+      }
+      expect(createHookContext).toHaveBeenCalledTimes(source === "created" || registered ? 1 : 0);
+    },
+  );
 
   it("registers Kimi local PTY sessions without creating a provider hook", async () => {
     const socket = new PassThrough() as unknown as Socket;
@@ -369,7 +457,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: {},
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext,
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -395,7 +483,9 @@ describe("local terminal IPC state ownership", () => {
     socket.destroy();
   });
 
-  it("keeps a completed turn idle when the terminal emits a redraw frame", async () => {
+  it("keeps a completed turn idle when the terminal emits a redraw frame", async ({
+    onTestFinished,
+  }) => {
     const session: SessionInfo = {
       id: "session-1",
       kind: "agent",
@@ -408,6 +498,12 @@ describe("local terminal IPC state ownership", () => {
       cwd: "/tmp",
       pid: process.pid,
     };
+    const dir = mkdtempSync(join(tmpdir(), "terminal-redraw-test-"));
+    getSeqCounterFor(session.id, dir);
+    onTestFinished(() => {
+      disposeSeqCounter(session.id);
+      rmSync(dir, { recursive: true, force: true });
+    });
     const updateState = vi.fn((_sessionId: string, next: SessionState) => {
       session.state = next;
       return true;
@@ -442,7 +538,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection,
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -535,7 +631,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection,
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -606,7 +702,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -668,7 +764,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -717,7 +813,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -777,7 +873,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(() => {
           throw new Error("hook setup failed");
         }),
@@ -835,7 +931,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -903,7 +999,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),
@@ -954,7 +1050,7 @@ describe("local terminal IPC state ownership", () => {
         terminalSubscriptionBacklog: { take: vi.fn(() => []), delete: vi.fn() },
         relayConnection: { sendRaw: vi.fn(), sendBinary: vi.fn(), sendEnvelope: vi.fn() },
         permissionBroker: { listSession: vi.fn(() => []) },
-        hookEventRouter: {},
+        hookEventRouter: inactiveHooks,
         createHookContext: vi.fn(),
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: vi.fn(),

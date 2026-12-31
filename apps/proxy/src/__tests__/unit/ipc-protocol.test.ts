@@ -330,6 +330,18 @@ describe("IPC Protocol", () => {
       ).toBe(true);
     });
 
+    it("preserves optional PTY completion sources on protocol v2 and rejects unknown sources", async () => {
+      const { IpcMessageSchema, TERMINAL_IPC_PROTOCOL_VERSION } = await importIpc();
+      expect(TERMINAL_IPC_PROTOCOL_VERSION).toBe(2);
+      const legacy = { type: "pty_semantic_event", sessionId: "s", state: "turn_complete", seq: 1 };
+      expect(IpcMessageSchema.parse(legacy)).toEqual(legacy);
+      for (const source of ["authoritative", "idle_timeout"]) {
+        const message = { ...legacy, source };
+        expect(IpcMessageSchema.parse(message)).toEqual(message);
+      }
+      expect(IpcMessageSchema.safeParse({ ...legacy, source: "unknown" }).success).toBe(false);
+    });
+
     it("requires a PTY semantic event sequence number", async () => {
       const { IpcMessageSchema } = await importIpc();
 

@@ -9,6 +9,7 @@ import { createScopedApprovalRequestIdFactory } from "../common/approval-request
 import { getSeqCounterFor } from "../common/seq-counter.js";
 import { serviceLogger } from "../common/logger.js";
 import type { RelayConnection } from "./relay-connection.js";
+import { toolInputFromPayload, toolNameFromPayload } from "./hook-payload-helpers.js";
 import type { AuthenticatedHookEvent } from "./hook-server.js";
 import type { AgentStatusRegistry } from "./agent-status-registry.js";
 
@@ -18,18 +19,60 @@ interface HookEventRouterDeps {
   relayConnection: RelayConnection;
   agentStatusRegistry: AgentStatusRegistry;
   changeSessionState: (sessionId: string, next: SessionState) => boolean;
-  // Retained for callers that also use the router for PTY hook providers.
   getSessionMode?: (sessionId: string) => "json" | "pty" | undefined;
+  hasPendingApprovals?: (sessionId: string) => boolean;
   updateSessionCwd?: (sessionId: string, cwd: string) => boolean;
   nextSeq?: (sessionId: string) => number;
 }
 
-import { toolInputFromPayload, toolNameFromPayload } from "./hook-payload-helpers.js";
-
 export class HookEventRouter {
+  private readonly activeHookTurns = new Set<string>();
   private readonly nextFallbackRequestId = createScopedApprovalRequestIdFactory();
 
   constructor(private readonly deps: HookEventRouterDeps) {}
+
+  isHookTurnActive(sessionId: string): boolean {
+    return this.activeHookTurns.has(sessionId);
+  }
+
+  clearSession(sessionId: string): void {
+    this.activeHookTurns.delete(sessionId);
+  }
+
+  private forwardTurnStatus(
+    event: AuthenticatedHookEvent,
+    phase: "idle" | "thinking" | "tool_use" | "outputting",
+  ): void {
+    const { sessionId } = event;
+    const active = phase !== "idle";
+    if (active) {
+      this.activeHookTurns.add(sessionId);
+      // Concurrent tools confirm a live turn, but a pending permission still owns the UI.
+      if (this.deps.hasPendingApprovals?.(sessionId)) return;
+    } else {
+      this.clearSession(sessionId);
+    }
+    this.deps.changeSessionState(sessionId, active ? SessionState.WORKING : SessionState.IDLE);
+    if (this.deps.getSessionMode?.(sessionId) === "pty") {
+      this.deps.relayConnection.sendRaw(
+        serializeControl({
+          type: "pty_state",
+          sessionId,
+          payload: { state: active ? "working" : "turn_complete", seq: this.nextSeq(sessionId) },
+        }),
+      );
+    }
+    this.forwardAgentStatus(
+      event,
+      phase,
+      phase === "tool_use"
+        ? {
+            toolName: toolNameFromPayload(event.payload),
+            toolInput: toolInputFromPayload(event.payload),
+          }
+        : undefined,
+    );
+  }
 
   handle(event: AuthenticatedHookEvent): void {
     switch (event.event) {
@@ -39,27 +82,21 @@ export class HookEventRouter {
         }
         break;
       case "SessionStart":
-        this.deps.changeSessionState(event.sessionId, SessionState.IDLE);
-        this.forwardAgentStatus(event, "idle");
+      case "Stop":
+        this.forwardTurnStatus(event, "idle");
         break;
       case "UserPromptSubmit":
-        this.deps.changeSessionState(event.sessionId, SessionState.WORKING);
-        this.forwardAgentStatus(event, "thinking");
+        this.forwardTurnStatus(event, "thinking");
         break;
       case "PostToolUse":
       case "PostToolUseFailure":
-        this.deps.changeSessionState(event.sessionId, SessionState.WORKING);
-        this.forwardAgentStatus(event, "outputting");
-        break;
-      case "Stop":
-        this.deps.changeSessionState(event.sessionId, SessionState.IDLE);
-        this.forwardAgentStatus(event, "idle");
+        this.forwardTurnStatus(event, "outputting");
         break;
       case "PermissionRequest":
         this.forwardPermissionRequest(event);
         break;
       case "PreToolUse":
-        this.forwardToolUse(event);
+        this.forwardTurnStatus(event, "tool_use");
         break;
       default:
         serviceLogger.debug(
@@ -149,15 +186,6 @@ export class HookEventRouter {
       "proxy",
     );
     this.deps.relayConnection.sendEnvelope(envelope);
-  }
-
-  private forwardToolUse(event: AuthenticatedHookEvent): void {
-    const toolName = toolNameFromPayload(event.payload);
-    const input = toolInputFromPayload(event.payload);
-    this.forwardAgentStatus(event, "tool_use", {
-      toolName,
-      toolInput: input,
-    });
   }
 
   private forwardAgentStatus(

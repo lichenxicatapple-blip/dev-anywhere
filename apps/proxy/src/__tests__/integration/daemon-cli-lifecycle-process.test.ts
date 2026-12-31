@@ -558,6 +558,7 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
       ]);
       expect(listed.stdout).not.toContain('"pid"');
       const first = interactiveCli(fixture, ["attach", "hosted shell"]);
+      await first.wait(/按 Ctrl\+\] 退出/);
       await first.wait(/ATTACH_READY>/);
       first.pty.write("stty size\r");
       await first.wait(/\n27 94\r*\n/);
@@ -582,7 +583,7 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
         "while [ ! -f release ]; do sleep 0.05; done; printf 'OFFLINE_%s\\n' done; touch finished\r\x1d",
       );
       await first.exited();
-      expect(first.output()).toContain("已脱离会话 Hosted Shell (-test-sh)，后台继续运行");
+      expect(first.output()).toContain("已退出 Hosted Shell (-test-sh)，后台继续运行");
       expect(first.output()).not.toContain("OFFLINE_done");
       expect(processIsAlive(worker.pid!)).toBe(true);
       writeFileSync(join(root, "release"), "ok");
@@ -651,7 +652,7 @@ describe.sequential("daemon CLI lifecycle process boundary", () => {
     const piped = await runCli(fixture, ["attach", "--", id]);
     expect(piped.code).toBe(1);
     expect(piped.stderr).toContain("交互式终端");
-    expect(piped.stderr).not.toContain("已脱离");
+    expect(piped.stderr).not.toContain("已退出");
     const attached = interactiveCli(fixture, ["attach", "--", id]);
     await attached.wait(/FAKE_AGENT_READY:\d+/);
     expect(attached.output()).toContain(`FAKE_AGENT_READY:${agentPid}`);

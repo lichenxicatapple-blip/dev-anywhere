@@ -8,6 +8,8 @@ import {
 } from "@dev-anywhere/shared";
 import { getSeqCounterFor } from "../common/seq-counter.js";
 import { serviceLogger } from "../common/logger.js";
+import { isPtyInterruptInput } from "../common/pty-semantic-machine.js";
+import type { HookEventRouter } from "./hook-event-router.js";
 import { serializeRawPtyInput } from "./pty-input.js";
 import { PtyDelegationQueue, type PtyDelegationSubmission } from "./pty-delegation-queue.js";
 import type { PermissionBroker } from "./permission-broker.js";
@@ -22,6 +24,7 @@ interface RelayInputHandlersDeps {
   workerRegistry: WorkerRegistry;
   relayConnection: RelayConnection;
   terminalSockets: Map<string, Socket>;
+  hookEventRouter?: Pick<HookEventRouter, "clearSession">;
   ptyDelegations?: PtyDelegationQueue;
   permissionBroker?: PermissionBroker;
   jsonObserver: JsonObserver;
@@ -141,6 +144,9 @@ export class RelayInputHandlers {
     const socket = this.deps.terminalSockets.get(sessionId);
     if (!socket?.writable || socket.destroyed || socket.writableEnded) return false;
     socket.write(serializeRawPtyInput(sessionId, data, traceId));
+    // An interrupted Claude turn can end without Stop. Allow the next quiet period
+    // to finish it unless a later hook confirms that work continued.
+    if (isPtyInterruptInput(data)) this.deps.hookEventRouter?.clearSession(sessionId);
     this.ptyDelegations.recordInput(sessionId, data);
     return true;
   }

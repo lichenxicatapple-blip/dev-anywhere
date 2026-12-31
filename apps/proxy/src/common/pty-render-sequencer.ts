@@ -2,6 +2,10 @@ import pkg from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
 import { attachPtyDefaultColorResponder } from "./pty-default-color-responder.js";
+import {
+  attachPtyProgramStatusHandler,
+  type PtyProgramStatusOptions,
+} from "./pty-program-status.js";
 
 const { Terminal: HeadlessTerminal } = pkg;
 
@@ -33,6 +37,7 @@ interface PtyRenderSequencerOptions {
   rows: number;
   scrollback?: number;
   onDefaultColorResponse?: (data: string) => void;
+  programStatus?: PtyProgramStatusOptions;
   onTitleChange?: (title: string) => void;
 }
 
@@ -62,6 +67,9 @@ export class PtyRenderSequencer {
     if (options.onTitleChange) this.terminal.onTitleChange(options.onTitleChange);
     if (options.onDefaultColorResponse) {
       attachPtyDefaultColorResponder(this.terminal, options.onDefaultColorResponse);
+    }
+    if (options.programStatus) {
+      attachPtyProgramStatusHandler(this.terminal, options.programStatus);
     }
   }
 

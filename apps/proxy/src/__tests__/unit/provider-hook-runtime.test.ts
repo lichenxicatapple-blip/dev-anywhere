@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { disposeSeqCounter } from "#src/common/seq-counter.js";
 import { AgentStatusRegistry } from "#src/serve/agent-status-registry.js";
 import { PermissionBroker } from "#src/serve/permission-broker.js";
 import { createProviderHookRuntime } from "#src/serve/provider-hook-runtime.js";
@@ -13,21 +14,54 @@ const paths = await vi.hoisted(async () => {
   return { root, registryPath: join(root, "hooks.json") };
 });
 
-vi.mock("#src/common/paths.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("#src/common/paths.js")>()),
-  HOOK_REGISTRY_PATH: paths.registryPath,
-}));
+vi.mock("#src/common/paths.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("#src/common/paths.js")>();
+  return {
+    ...actual,
+    HOOK_REGISTRY_PATH: paths.registryPath,
+    sessionPaths: (id: string) => actual.buildSessionPaths(paths.root, id),
+  };
+});
 
 const runtimes: Array<Awaited<ReturnType<typeof createProviderHookRuntime>>> = [];
 
 beforeEach(() => mkdirSync(paths.root, { recursive: true }));
 afterEach(async () => {
   await Promise.all(runtimes.splice(0).map((runtime) => runtime.hookServer.close()));
+  disposeSeqCounter("hosted-agent");
   rmSync(paths.root, { recursive: true, force: true });
 });
 
+it("consults the live PermissionBroker before publishing concurrent tool progress", async () => {
+  const broker = new PermissionBroker();
+  const sessionManager = createSessionManagerFake();
+  sessionManager.getRuntimeSession = sessionManager.getSession;
+  const changeSessionState = vi.fn(() => true);
+  const relay = createRelayConnectionFake();
+  const runtime = await createProviderHookRuntime({
+    hookPort: 0,
+    permissionBroker: broker,
+    sessionManager,
+    relayConnection: relay.relayConnection,
+    agentStatusRegistry: new AgentStatusRegistry(),
+    changeSessionState,
+  });
+  runtimes.push(runtime);
+  const session = { sessionId: "hosted-agent", provider: "claude" } as const;
+  const approval = broker.request({ ...session, requestId: "a", toolName: "Bash", input: {} });
+  const tool = { ...session, event: "PreToolUse", payload: { tool_name: "Read" } };
+  runtime.hookEventRouter.handle(tool);
+  expect(runtime.hookEventRouter.isHookTurnActive(session.sessionId)).toBe(true);
+  expect(changeSessionState).not.toHaveBeenCalled();
+  expect(relay.raw).toEqual([]);
+  expect(broker.resolve("a", { behavior: "allow" })).toBe(true);
+  await approval;
+  runtime.hookEventRouter.handle(tool);
+  expect(changeSessionState).toHaveBeenCalledWith(session.sessionId, "working");
+});
+
 describe("terminal hook credentials across Proxy reconnects", () => {
-  it.each(["claude", "codex"] as const)(
+  it.each(["claude", "codex", "cursor"] as const)(
     "keeps a live %s CLI's original credentials valid after restoring the HookRegistry",
     async (provider) => {
       const sessionManager = createSessionManagerFake([
@@ -86,6 +120,26 @@ describe("terminal hook credentials across Proxy reconnects", () => {
       expect(response.status).toBe(200);
       await response.text();
       expect(agentStatusRegistry.get("hosted-agent")).toMatchObject({ provider, phase: "idle" });
+      const { hookEventRouter, cleanupHookContext, hookRegistry } = replacement;
+      hookEventRouter.handle({
+        provider,
+        sessionId: "hosted-agent",
+        event: "PreToolUse",
+        payload: {},
+      });
+      expect(hookEventRouter.isHookTurnActive("hosted-agent")).toBe(true);
+      cleanupHookContext("hosted-agent", true);
+      expect(hookEventRouter.isHookTurnActive("hosted-agent")).toBe(false);
+      expect(hookRegistry.verify(credentials)).not.toBeNull();
+      hookEventRouter.handle({
+        provider,
+        sessionId: "hosted-agent",
+        event: "UserPromptSubmit",
+        payload: {},
+      });
+      cleanupHookContext("hosted-agent");
+      expect(hookEventRouter.isHookTurnActive("hosted-agent")).toBe(false);
+      expect(hookRegistry.verify(credentials)).toBeNull();
     },
   );
 });

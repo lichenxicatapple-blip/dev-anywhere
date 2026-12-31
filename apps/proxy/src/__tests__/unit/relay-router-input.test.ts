@@ -42,6 +42,7 @@ function createRouter(options: {
   mode: "json" | "pty";
   workerSend?: ReturnType<typeof vi.fn>;
   terminalWrite?: ReturnType<typeof vi.fn>;
+  clearHookTurn?: (sessionId: string) => void;
   jsonTurnStart?: ReturnType<typeof vi.fn>;
   relaySend?: (data: string) => void;
   relayConnection?: ReturnType<typeof createRelayConnectionFake>;
@@ -159,7 +160,7 @@ function createRouter(options: {
       })),
     cleanupHookContext: options.cleanupHookContext ?? vi.fn(),
     permissionBroker: options.permissionBroker ?? new PermissionBroker(),
-    hookEventRouter: {} as never,
+    hookEventRouter: { clearSession: options.clearHookTurn ?? vi.fn() } as never,
     agentStatusRegistry: options.agentStatusRegistry ?? new AgentStatusRegistry(),
     getProviderEnv: () => ({}),
     getAgentCliSuggestions: () => ({}),
@@ -2174,6 +2175,28 @@ describe("RelayRouter input routing", () => {
       activity.mockRestore();
       router.destroy();
       offline.destroy();
+    }
+  });
+
+  it("clears a hook turn only for delivered Ctrl+C or standalone Esc, including abort shortcuts", () => {
+    const clearHookTurn = vi.fn();
+    const terminalWrite = vi.fn(() => false); // accepted with backpressure
+    const router = createRouter({ mode: "pty", terminalWrite, clearHookTurn });
+    const send = (data: string, sessionId = "s1") =>
+      router.handle({ type: "remote_input_raw", sessionId, data });
+    try {
+      send("\x03", "offline");
+      for (const input of ["\x1b[A", "\x1b[Z", "\x1bx", "\t", "\r"]) send(input);
+      expect(clearHookTurn).not.toHaveBeenCalled();
+      send("\x1b");
+      send("before\x03after");
+      router.handle({ type: "session_worker_abort", sessionId: "s1" });
+      expect(clearHookTurn.mock.calls).toEqual([["s1"], ["s1"], ["s1"]]);
+      expect(clearHookTurn.mock.invocationCallOrder[0]).toBeGreaterThan(
+        terminalWrite.mock.invocationCallOrder[5],
+      );
+    } finally {
+      router.destroy();
     }
   });
 

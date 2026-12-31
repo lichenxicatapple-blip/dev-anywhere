@@ -109,3 +109,8 @@ export function decidePtySemanticTransition(input: PtyTransitionInput): PtyTrans
 export function shouldStartPtyTurnOnInput(currentState: PtySemanticState, data: string): boolean {
   return currentState === "turn_complete" && (data.includes("\r") || data.includes("\n"));
 }
+
+export function isPtyInterruptInput(data: string): boolean {
+  // Escape-prefixed sequences include arrow keys, Shift+Tab and terminal reports.
+  return data === "\x1b" || data.includes("\x03");
+}

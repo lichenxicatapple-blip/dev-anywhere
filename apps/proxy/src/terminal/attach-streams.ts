@@ -1,5 +1,5 @@
 // Keep only a possible escape prefix across reads. ST itself starts with ESC, so
-// a color query split before its final backslash can contain two ESC bytes.
+// an OSC query split before its final backslash can contain two ESC bytes.
 function escapeTail(sequences: string[]) {
   const longest = Math.max(...sequences.map((seq) => seq.length));
   return (text: string) => {
@@ -12,21 +12,43 @@ function escapeTail(sequences: string[]) {
   };
 }
 
-const colorQueries = ["\x1b]10;?\x07", "\x1b]11;?\x07", "\x1b]10;?\x1b\\", "\x1b]11;?\x1b\\"];
-const queryTail = escapeTail(colorQueries);
+const programQueries = ["\x1b]7501;?\x07", "\x1b]7501;?\x1b\\"];
+const mirrorQueries = [
+  ...programQueries,
+  "\x1b]10;?\x07",
+  "\x1b]11;?\x07",
+  "\x1b]10;?\x1b\\",
+  "\x1b]11;?\x1b\\",
+];
 
-// The worker or original terminal already answers OSC 10/11. Latin-1 gives a
-// reversible byte-to-character mapping, including for split UTF-8 and binary data.
-export function createAttachOutputFilter() {
+// The owning headless parser handles OSC 7501. Only the original physical terminal
+// may answer local color probes. Keep the unfiltered stream for the headless parser.
+function createQueryFilter(queries: string[]) {
+  const queryTail = escapeTail(queries);
   let pending = "";
-  return (chunk: Buffer) => {
-    if (!pending && chunk.at(-1) !== 0x1b && !chunk.includes("\x1b]")) return chunk;
-    const text = pending + chunk.toString("latin1");
+  function filter(chunk: string): string;
+  function filter(chunk: Buffer): Buffer;
+  function filter(chunk: string | Buffer): string | Buffer {
+    if (!pending && !chunk.includes("\x1b]")) {
+      const last = chunk.at(-1);
+      if (last !== "\x1b" && last !== 0x1b) return chunk;
+    }
+    // Latin-1 is a reversible byte mapping for attach, including split UTF-8 and binary data.
+    const text = pending + (typeof chunk === "string" ? chunk : chunk.toString("latin1"));
     pending = queryTail(text);
     let output = text.slice(0, text.length - pending.length);
-    for (const query of colorQueries) output = output.replaceAll(query, "");
-    return Buffer.from(output, "latin1");
-  };
+    for (const query of queries) output = output.replaceAll(query, "");
+    return typeof chunk === "string" ? output : Buffer.from(output, "latin1");
+  }
+  return filter;
+}
+
+export function createHostOutputFilter(): (chunk: string) => string {
+  return createQueryFilter(programQueries);
+}
+
+export function createAttachOutputFilter(): (chunk: Buffer) => Buffer {
+  return createQueryFilter(mirrorQueries);
 }
 
 const kittyTail = escapeTail(["\x1b[93;5u", "\x1b[29;5u"]);

@@ -67,6 +67,27 @@ describe("terminal worker args", () => {
     });
   });
 
+  it("accepts the matching Cursor PTY hook in the stdin bootstrap", () => {
+    const cursor = { ...identity, provider: "cursor" } as const;
+    const hook = {
+      provider: "cursor",
+      sessionId: cursor.sessionId,
+      token: "secret",
+      marker: "marker",
+      hookUrl: "http://127.0.0.1:1/hook",
+    };
+    const bootstrap = {
+      kind: "agent",
+      provider: "cursor",
+      cwd: "/repo",
+      name: "repo",
+      cols: 80,
+      rows: 24,
+      hook,
+    };
+    expect(parseTerminalWorkerBootstrap(JSON.stringify(bootstrap), cursor).hook).toEqual(hook);
+  });
+
   it("rejects bootstrap identity changes and out-of-range geometry", () => {
     const bootstrap = {
       kind: "agent",

@@ -29,6 +29,7 @@ interface ProviderHookRuntime {
     sessionId: string,
     provider: ProviderHookContext["provider"],
   ) => ProviderHookContext;
+  cleanupHookContext: (sessionId: string, preserveCredentials?: boolean) => void;
   createTerminalHookContext: (
     sessionId: string,
     provider: ProviderHookContext["provider"],
@@ -43,9 +44,10 @@ export async function createProviderHookRuntime(
     relayConnection: options.relayConnection,
     agentStatusRegistry: options.agentStatusRegistry,
     changeSessionState: options.changeSessionState,
+    hasPendingApprovals: (id) => options.permissionBroker.listSession(id).length > 0,
     updateSessionCwd: (id, cwd) =>
       changeSessionCwd(options.sessionManager, options.relayConnection, id, cwd),
-    getSessionMode: (sessionId) => options.sessionManager.getSession(sessionId)?.mode,
+    getSessionMode: (sessionId) => options.sessionManager.getRuntimeSession(sessionId)?.mode,
   });
   const port = options.hookPort ?? 17654;
   const hookServer = new HookServer({
@@ -94,6 +96,10 @@ export async function createProviderHookRuntime(
     hookEventRouter,
     hookServer,
     createHookContext,
+    cleanupHookContext: (sessionId, preserveCredentials) => {
+      hookEventRouter.clearSession(sessionId);
+      if (!preserveCredentials) hookRegistry.unregisterSession(sessionId);
+    },
     // A live CLI retains its hook credentials in argv/env. Rebinding its IPC socket
     // must not invalidate those credentials, including after a daemon restart.
     createTerminalHookContext: (sessionId, provider) =>

@@ -16,8 +16,19 @@ import {
   serializeIpc,
   TERMINAL_IPC_PROTOCOL_VERSION,
 } from "#src/ipc/ipc-protocol.js";
+import { getSeqCounterFor, disposeSeqCounter } from "#src/common/seq-counter.js";
+import { PtySemanticTracker } from "#src/common/pty-semantic-tracker.js";
+import { AgentStatusRegistry } from "#src/serve/agent-status-registry.js";
+import { HookEventRouter } from "#src/serve/hook-event-router.js";
+import { HookRegistry } from "#src/serve/hook-registry.js";
+import { RelayInputHandlers } from "#src/serve/relay-input-handlers.js";
 import { handleTerminalConnection } from "#src/serve/terminal-ipc.js";
 import { SessionManager } from "#src/serve/session-manager.js";
+import {
+  createJsonObserverFake,
+  createWorkerRegistryFake,
+  createWritableSocketFake,
+} from "./test-fakes.js";
 
 // Captured Codex quota-footer repaint (weekly remaining changed from 80 to 79).
 // This fixture contains only terminal controls and the displayed quota number.
@@ -46,7 +57,7 @@ describe("terminal IPC activity timestamps", () => {
     vi.restoreAllMocks();
   });
 
-  async function connect(identity: HarnessIdentity) {
+  async function connect(identity: HarnessIdentity, reconnectDuringHook = false) {
     const dir = mkdtempSync(join(tmpdir(), "terminal-ipc-activity-"));
     const persistPath = join(dir, "sessions.json");
     const manager = new SessionManager({
@@ -77,12 +88,30 @@ describe("terminal IPC activity timestamps", () => {
       sendEnvelope: vi.fn(),
       getStatus: () => ({ connected: true }),
     };
+    getSeqCounterFor(session.id, dir);
+    const hookEventRouter = new HookEventRouter({
+      relayConnection: relay as never,
+      agentStatusRegistry: new AgentStatusRegistry(),
+      changeSessionState: (id, next) => manager.updateState(id, next),
+      getSessionMode: () => "pty",
+    });
     cleanups.push(async () => {
+      disposeSeqCounter(session.id);
       socket.destroy();
       await tick();
       manager.stopReaper();
       rmSync(dir, { recursive: true, force: true });
     });
+    if (reconnectDuringHook) {
+      hookEventRouter.handle({
+        sessionId: session.id,
+        provider: "cursor",
+        event: "PreToolUse",
+        payload: {},
+      });
+      manager.releasePtyBinding(session.id, session.pid);
+      relay.sendRaw.mockClear();
+    }
     handleTerminalConnection(
       socket,
       {
@@ -93,7 +122,8 @@ describe("terminal IPC activity timestamps", () => {
         terminalSubscriptionBacklog: { take: () => [], delete: vi.fn() },
         relayConnection: relay,
         permissionBroker: { listSession: () => [] },
-        hookEventRouter: {},
+        hookEventRouter,
+        hookRegistry: new HookRegistry(),
         createHookContext: () => undefined,
         emitAgentStatus: vi.fn(),
         updateTerminalCwd: () => false,
@@ -120,16 +150,19 @@ describe("terminal IPC activity timestamps", () => {
     socket.push(serializeIpc({ type: "pty_register", sessionId: session.id, pid: session.pid }));
     await tick();
     expect(terminalSockets.get(session.id)).toBe(socket);
+    const registration = relay.sendRaw.mock.calls.map(([raw]) => JSON.parse(raw));
     relay.sendEnvelope.mockClear();
     relay.sendRaw.mockClear();
 
     let sequence = 0;
     return {
-      session,
+      session: manager.getSession(session.id)!,
+      registration,
       manager,
       attachHub,
       socket,
       relay,
+      hookEventRouter,
       persistedUpdatedAt: () =>
         JSON.parse(readFileSync(persistPath, "utf8"))[0].updatedAt as number,
       async output(data: Buffer) {
@@ -139,19 +172,200 @@ describe("terminal IPC activity timestamps", () => {
         const forwarded = decodeBinaryFrame(relay.sendBinary.mock.lastCall![0]);
         expect(forwarded).toEqual({ sessionId: session.id, outputSeq, data: new Uint8Array(data) });
       },
-      async semantic(state: PtySemanticState) {
+      async semantic(
+        state: PtySemanticState,
+        seq = ++sequence,
+        source?: "authoritative" | "idle_timeout",
+      ) {
         socket.push(
           serializeIpc({
             type: "pty_semantic_event",
             sessionId: session.id,
             state,
-            seq: ++sequence,
+            seq,
+            source,
           }),
         );
         await tick();
       },
     };
   }
+
+  it.each(ptyOwnerValues)(
+    "honors explicit completion without Stop but filters legacy and timed-out guesses (%s)",
+    async (ptyOwner) => {
+      const h = await connect({ kind: "agent", provider: "claude", ptyOwner });
+      const sessionId = h.session.id;
+      const start = () =>
+        h.hookEventRouter.handle({
+          sessionId,
+          provider: "claude",
+          event: "PreToolUse",
+          payload: {},
+        });
+      start();
+      h.relay.sendRaw.mockClear();
+      await h.semantic("turn_complete");
+      await h.semantic("turn_complete", 2, "idle_timeout");
+      expect(h.session.state).toBe(SessionState.WORKING);
+      expect(h.hookEventRouter.isHookTurnActive(sessionId)).toBe(true);
+      expect(h.relay.sendRaw).not.toHaveBeenCalled();
+
+      await h.semantic("turn_complete", 3, "authoritative");
+      expect(h.session.state).toBe(SessionState.IDLE);
+      expect(h.hookEventRouter.isHookTurnActive(sessionId)).toBe(false);
+      const states = h.relay.sendRaw.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .filter((msg) => msg.type === "pty_state");
+      expect(states).toEqual([
+        {
+          type: "pty_state",
+          sessionId,
+          payload: { state: "turn_complete", seq: expect.any(Number) },
+        },
+      ]);
+      await h.semantic("working", 4);
+      await h.semantic("turn_complete", 5, "idle_timeout");
+      expect(h.session.state).toBe(SessionState.IDLE);
+      start();
+      await h.semantic("turn_complete", 6, "idle_timeout");
+      expect(h.session.state).toBe(SessionState.WORKING);
+    },
+  );
+
+  it("recovers a silent Claude turn after Esc, unless another hook confirms continued work", async () => {
+    const h = await connect({ kind: "agent", provider: "claude", ptyOwner: "proxy-hosted" });
+    const sessionId = h.session.id;
+    const hook = (event: string) =>
+      h.hookEventRouter.handle({ sessionId, provider: "claude", event, payload: {} });
+    let seq = 0;
+    const tracker = new PtySemanticTracker(
+      "claude",
+      (state, meta) => {
+        h.socket.push(
+          serializeIpc({ type: "pty_semantic_event", sessionId, state, seq: ++seq, ...meta }),
+        );
+      },
+      vi.fn(),
+    );
+    const terminal = createWritableSocketFake((raw: string) =>
+      tracker.onInput(JSON.parse(raw).data),
+    );
+    const input = new RelayInputHandlers({
+      sessionManager: h.manager,
+      terminalSockets: new Map([[sessionId, terminal.socket]]),
+      hookEventRouter: h.hookEventRouter,
+      relayConnection: h.relay as never,
+      workerRegistry: createWorkerRegistryFake(),
+      jsonObserver: createJsonObserverFake(),
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // A tool hook can open a turn without a local Enter, even on a legacy CLI.
+      hook("PreToolUse");
+      input.sendPtyInput(sessionId, "\x1b");
+      expect(h.hookEventRouter.isHookTurnActive(sessionId)).toBe(false);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await tick();
+      expect(h.session.state).toBe(SessionState.IDLE);
+
+      input.sendPtyInput(sessionId, "next\r");
+      hook("UserPromptSubmit");
+      await vi.advanceTimersByTimeAsync(3_000);
+      await tick();
+      expect(h.session.state).toBe(SessionState.WORKING);
+      input.sendPtyInput(sessionId, "\x03");
+      hook("PostToolUse");
+      await vi.advanceTimersByTimeAsync(3_000);
+      await tick();
+      expect(h.session.state).toBe(SessionState.WORKING);
+      input.sendPtyInput(sessionId, "\x1b");
+      await vi.advanceTimersByTimeAsync(3_000);
+      await tick();
+      expect(h.session.state).toBe(SessionState.IDLE);
+    } finally {
+      tracker.stop();
+      input.ptyDelegations.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reclaims an active hook turn across a dropped terminal socket before accepting an idle replay", async () => {
+    const h = await connect(
+      { kind: "agent", provider: "cursor", ptyOwner: "local-terminal" },
+      true,
+    );
+    expect(h.session.state).toBe(SessionState.WORKING);
+    expect(h.registration).toContainEqual(
+      expect.objectContaining({
+        type: "pty_state",
+        sessionId: h.session.id,
+        payload: expect.objectContaining({ state: "working" }),
+      }),
+    );
+    await h.semantic("turn_complete");
+    expect(h.session.state).toBe(SessionState.WORKING);
+    h.hookEventRouter.handle({
+      sessionId: h.session.id,
+      provider: "cursor",
+      event: "Stop",
+      payload: {},
+    });
+    expect(h.session.state).toBe(SessionState.IDLE);
+  });
+
+  it.each(["cursor", "claude"] as const)(
+    "protects an active %s hook turn and sequences approvals and Stop after terminal events",
+    async (provider) => {
+      const h = await connect({ kind: "agent", provider, ptyOwner: "proxy-hosted" });
+      const hook = (event: string) =>
+        h.hookEventRouter.handle({
+          sessionId: h.session.id,
+          provider,
+          event,
+          payload: {},
+        });
+      // A live 0.22.2 terminal may already be ahead of the Proxy's persisted sequence.
+      await h.semantic("working", 20_000);
+      hook("PreToolUse");
+      const first = h.relay.sendRaw.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .filter((msg) => msg.type === "pty_state");
+      expect(first.map((msg) => msg.payload.seq)).toEqual([20_000, 20_001]);
+      now += 6_000;
+      h.relay.sendRaw.mockClear();
+      h.relay.sendEnvelope.mockClear();
+      await h.semantic("turn_complete");
+      expect(h.session.state).toBe(SessionState.WORKING);
+      expect(h.relay.sendEnvelope).not.toHaveBeenCalled();
+      expect(h.relay.sendRaw).not.toHaveBeenCalled();
+      await h.semantic("approval_wait");
+      expect(h.session.state).toBe(SessionState.WAITING_APPROVAL);
+      hook("PostToolUseFailure");
+      expect(h.session.state).toBe(SessionState.WORKING);
+      await h.semantic("turn_complete");
+      expect(h.session.state).toBe(SessionState.WORKING);
+      hook("Stop");
+      expect(h.session.state).toBe(SessionState.IDLE);
+      await h.semantic("working");
+      await h.semantic("turn_complete");
+      expect(h.session.state).toBe(SessionState.IDLE);
+      const statuses = h.relay.sendRaw.mock.calls
+        .map(([raw]) => JSON.parse(raw))
+        .filter((msg) => msg.type === "pty_state")
+        .map((msg) => msg.payload);
+      expect(statuses[0].seq).toBeGreaterThan(20_001);
+      expect(statuses.map((msg) => msg.state)).toEqual([
+        "approval_wait",
+        "working",
+        "turn_complete",
+        "working",
+        "turn_complete",
+      ]);
+      for (let i = 1; i < statuses.length; i++)
+        expect(statuses[i].seq).toBeGreaterThan(statuses[i - 1].seq);
+    },
+  );
 
   it("keeps local snapshots off the Relay while sharing output and Web subscriptions", async () => {
     const h = await connect({ kind: "terminal", provider: "claude", ptyOwner: "proxy-hosted" });

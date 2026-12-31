@@ -101,7 +101,7 @@ export function selectAttachSession(
         if (start + i === selected) return `\x1b[1;36m❯ ${row}\x1b[0m`;
         return session.attachable ? `  ${row}` : `\x1b[2m  ${row}\x1b[0m`;
       });
-      const hint = clip("↑/↓ 选择 · Enter 挂载 · Ctrl+] 脱离 · Esc 取消", stdout.columns - 1);
+      const hint = clip("↑/↓ 选择  Enter 挂载  Ctrl+] 退出  Esc 取消", stdout.columns - 1);
       stdout.write(clear() + rows.join("\r\n") + "\r\n" + hint);
       lines = rows.length;
     }

@@ -7,7 +7,7 @@ import {
   PTY_INITIAL_MIN_COLS,
   PTY_INITIAL_MIN_ROWS,
 } from "@dev-anywhere/shared";
-import type { ProviderHookContext, ProviderId } from "./providers/types.js";
+import { hookProviderIds, type ProviderHookContext, type ProviderId } from "./providers/types.js";
 
 export interface TerminalWorkerCliArgs {
   sessionId: string;
@@ -65,7 +65,7 @@ const BootstrapSchema = z
     shell: z.string().optional(),
     hook: z
       .object({
-        provider: z.enum(["claude", "codex"]),
+        provider: z.enum(hookProviderIds),
         sessionId: z.string(),
         hookUrl: z.string(),
         marker: z.string(),

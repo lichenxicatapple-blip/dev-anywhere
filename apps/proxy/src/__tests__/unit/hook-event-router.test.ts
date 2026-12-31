@@ -12,6 +12,7 @@ describe("HookEventRouter", () => {
       agentStatusRegistry: new AgentStatusRegistry(),
       changeSessionState: () => false,
       updateSessionCwd,
+      nextSeq: () => 1,
     });
     router.handle({
       sessionId: "s1",
@@ -60,6 +61,90 @@ describe("HookEventRouter", () => {
     ]);
     expect(agentStatusRegistry.get("s1")?.phase).toBe("idle");
   });
+
+  it.each(["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure"])(
+    "projects %s to both PTY and agent state and clears the turn on Stop, SessionStart or cleanup",
+    (event) => {
+      const relay = createRelayConnectionFake();
+      const changeSessionState = vi.fn(() => true);
+      let seq = 0;
+      const router = new HookEventRouter({
+        relayConnection: relay.relayConnection,
+        agentStatusRegistry: new AgentStatusRegistry(),
+        changeSessionState,
+        getSessionMode: () => "pty",
+        nextSeq: () => ++seq,
+      });
+      const handle = (event: string) =>
+        router.handle({ sessionId: "pty", provider: "cursor", event, payload: {} });
+      for (const end of ["SessionStart", "Stop"]) {
+        handle(event);
+        expect(router.isHookTurnActive("pty")).toBe(true);
+        expect(router.isHookTurnActive("other")).toBe(false);
+        expect(changeSessionState).toHaveBeenLastCalledWith("pty", SessionState.WORKING);
+        handle(end);
+        expect(router.isHookTurnActive("pty")).toBe(false);
+        expect(changeSessionState).toHaveBeenLastCalledWith("pty", SessionState.IDLE);
+      }
+      const messages = relay.raw.map((raw) => RelayControlSchema.parse(JSON.parse(raw)));
+      expect(
+        messages.filter((msg) => msg.type === "pty_state").map((msg) => msg.payload.state),
+      ).toEqual(["working", "turn_complete", "working", "turn_complete"]);
+      expect(messages.filter((msg) => msg.type === "agent_status").at(-1)?.payload.phase).toBe(
+        "idle",
+      );
+      handle(event);
+      router.clearSession("pty");
+      expect(router.isHookTurnActive("pty")).toBe(false);
+    },
+  );
+
+  it.each(["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure"])(
+    "records %s without overwriting a concurrent tool's pending permission",
+    (event) => {
+      const relay = createRelayConnectionFake();
+      const changeSessionState = vi.fn(() => true);
+      const registry = new AgentStatusRegistry();
+      const pending = new Set(["pty"]);
+      let seq = 0;
+      const router = new HookEventRouter({
+        relayConnection: relay.relayConnection,
+        changeSessionState,
+        agentStatusRegistry: registry,
+        getSessionMode: () => "pty",
+        hasPendingApprovals: (id) => pending.has(id),
+        nextSeq: () => ++seq,
+      });
+      const session = { sessionId: "pty", provider: "claude" } as const;
+      router.handle({
+        ...session,
+        event: "PermissionRequest",
+        requestId: "tool-a",
+        payload: { tool_name: "Bash", tool_input: { command: "pwd" } },
+      });
+      const waiting = registry.get("pty");
+      expect(waiting).toMatchObject({
+        phase: "waiting_permission",
+        permissionRequest: { requestId: "tool-a" },
+      });
+      const otherTool = { ...session, event, payload: { tool_name: "Read" } };
+      router.handle(otherTool);
+      expect(router.isHookTurnActive("pty")).toBe(true);
+      expect(changeSessionState.mock.calls).toEqual([["pty", SessionState.WAITING_APPROVAL]]);
+      expect(registry.get("pty")).toBe(waiting);
+      expect(relay.raw).toHaveLength(1);
+      expect(relay.envelopes).toHaveLength(1);
+
+      pending.delete("pty");
+      router.handle(otherTool);
+      expect(changeSessionState).toHaveBeenLastCalledWith("pty", SessionState.WORKING);
+      expect(JSON.parse(relay.raw[1])).toMatchObject({
+        type: "pty_state",
+        payload: { state: "working" },
+      });
+      expect(registry.get("pty")?.phase).not.toBe("waiting_permission");
+    },
+  );
 
   it("emits MessageEnvelope-valid tool_use_request for hook PermissionRequest", () => {
     const relay = createRelayConnectionFake();
@@ -144,7 +229,7 @@ describe("HookEventRouter", () => {
       },
     });
 
-    expect(states).toEqual([]);
+    expect(states).toEqual([["s1", SessionState.WORKING]]);
     expect(relay.raw).toHaveLength(1);
     const status = RelayControlSchema.parse(JSON.parse(relay.raw[0]));
     expect(status.type).toBe("agent_status");
@@ -342,6 +427,7 @@ describe("HookEventRouter", () => {
       relayConnection: relay.relayConnection,
       agentStatusRegistry,
       changeSessionState,
+      nextSeq: () => 1,
     });
     const cursorPrompt = {
       type: "ask_question" as const,

@@ -114,7 +114,7 @@ describe("Cursor provider", () => {
     });
   });
 
-  it("does not advertise hook support", () => {
-    expect(CURSOR_PROVIDER.capabilities.supportsHooks).toBe(false);
+  it("advertises PTY hook support", () => {
+    expect(CURSOR_PROVIDER.capabilities.supportsHooks).toBe(true);
   });
 });

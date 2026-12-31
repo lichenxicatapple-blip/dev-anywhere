@@ -2,7 +2,7 @@ import type { AgentCliAvailability, AgentCliStatus } from "@dev-anywhere/shared"
 import { findAntigravityCandidates, resolveAntigravityCommand } from "./antigravity.js";
 import { resolveClaudePtyCommand } from "./claude.js";
 import { resolveCodexCommand } from "./codex.js";
-import { resolveCursorCommand } from "./cursor.js";
+import { findCursorCandidates, resolveCursorCommand } from "./cursor.js";
 import { findGrokCandidates, resolveGrokCommand } from "./grok.js";
 import { resolveKimiCommand } from "./kimi.js";
 import { findExecutableCandidates } from "./path-resolver.js";
@@ -15,14 +15,6 @@ interface AgentCliStatusOptions {
 
 type DetectedAgentCliStatus = AgentCliStatus;
 
-const PROVIDER_BIN_NAMES: Record<ProviderId, readonly string[]> = {
-  claude: ["claude"],
-  codex: ["codex"],
-  kimi: ["kimi"],
-  cursor: ["agent", "cursor-agent"],
-  antigravity: ["agy"],
-  grok: ["grok"],
-};
 const PROVIDER_ENV_NAME: Record<
   ProviderId,
   "CLAUDE_BIN" | "CODEX_BIN" | "KIMI_BIN" | "CURSOR_BIN" | "AGY_BIN" | "GROK_BIN"
@@ -51,14 +43,26 @@ function uniqueSuggestions(paths: Array<string | undefined>): string[] {
   return result;
 }
 
-function discoverProviderCandidates(provider: ProviderId, env: NodeJS.ProcessEnv): string[] {
+function discoverProviderCandidates(
+  provider: ProviderId,
+  env: NodeJS.ProcessEnv,
+  saved: string[] = [],
+): string[] {
   const envPath = environmentValue(env, PROVIDER_ENV_NAME[provider]);
-  const candidates =
-    provider === "antigravity"
-      ? findAntigravityCandidates(env)
-      : provider === "grok"
-        ? findGrokCandidates(env)
-        : PROVIDER_BIN_NAMES[provider].flatMap((name) => findExecutableCandidates(name, env));
+  let candidates: string[];
+  switch (provider) {
+    case "cursor":
+      candidates = findCursorCandidates(env, undefined, saved);
+      break;
+    case "antigravity":
+      candidates = findAntigravityCandidates(env);
+      break;
+    case "grok":
+      candidates = findGrokCandidates(env);
+      break;
+    default:
+      candidates = findExecutableCandidates(provider, env);
+  }
   return uniqueSuggestions([envPath, ...candidates]);
 }
 
@@ -110,7 +114,7 @@ export function detectAgentCliStatus(
     ),
     cursor: detect(
       () => resolveCursorCommand(env),
-      [...discoverProviderCandidates("cursor", env), ...(options.suggestions?.cursor ?? [])],
+      discoverProviderCandidates("cursor", env, options.suggestions?.cursor),
     ),
     grok: detect(
       () => resolveGrokCommand(env),

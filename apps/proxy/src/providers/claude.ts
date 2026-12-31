@@ -1,3 +1,5 @@
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type {
   ProviderAdapter,
   ProviderCommand,
@@ -7,6 +9,7 @@ import type {
 } from "./types.js";
 import { resolveExecutable } from "./path-resolver.js";
 import { environmentValue } from "../common/executable.js";
+import { withProviderHookEnv } from "./hook-env.js";
 import { sessionPaths } from "../common/paths.js";
 
 export type ClaudePermissionMode =
@@ -167,21 +170,6 @@ function withClaudeTerminalPermissionArgs(args: string[], permissionMode?: strin
   return ["--permission-mode", permissionMode, ...args];
 }
 
-function withClaudeHookEnv(
-  env: NodeJS.ProcessEnv,
-  context: ProviderHookContext | undefined,
-): NodeJS.ProcessEnv {
-  if (!context) return env;
-  return {
-    ...env,
-    DEV_ANYWHERE_PROVIDER: context.provider,
-    DEV_ANYWHERE_SESSION_ID: context.sessionId,
-    DEV_ANYWHERE_HOOK_URL: context.hookUrl,
-    DEV_ANYWHERE_HOOK_MARKER: context.marker,
-    DEV_ANYWHERE_HOOK_TOKEN: context.token,
-  };
-}
-
 export const CLAUDE_PROVIDER: ProviderAdapter = {
   id: "claude",
   displayName: "Claude Code",
@@ -206,7 +194,7 @@ export const CLAUDE_PROVIDER: ProviderAdapter = {
     return {
       command: resolveClaudeJsonCommand(env),
       args: [...withClaudeHookArgs(baseArgs, options.hook, "json"), ...(options.extraArgs ?? [])],
-      env: withClaudeHookEnv(filterClaudeEnvVars(env), options.hook),
+      env: withProviderHookEnv(filterClaudeEnvVars(env), options.hook),
     };
   },
   buildTerminalCommand(options: ProviderTerminalOptions, env: NodeJS.ProcessEnv): ProviderCommand {
@@ -214,9 +202,7 @@ export const CLAUDE_PROVIDER: ProviderAdapter = {
     return {
       command: resolveClaudePtyCommand(env, options.cwd),
       args: withClaudeHookArgs(args, options.hook, "pty"),
-      env: withClaudeHookEnv(env, options.hook),
+      env: withProviderHookEnv(env, options.hook),
     };
   },
 };
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";

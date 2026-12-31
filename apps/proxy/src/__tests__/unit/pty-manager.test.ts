@@ -119,7 +119,13 @@ describe("PtyManager", () => {
 
   it("supplies a UTF-8 locale to a local macOS PTY without changing terminal preferences", async () => {
     const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
-    const env = Object.freeze({ TERM: "screen", NO_COLOR: "1", CLICOLOR: "0" });
+    const env = Object.freeze({
+      TERM: "screen",
+      NO_COLOR: "1",
+      CLICOLOR: "0",
+      TERM_PROGRAM: "iTerm.app",
+      TMUX: "/tmp/tmux",
+    });
     const { manager, pty } = await createManager({ providerEnv: env });
     try {
       Object.defineProperty(process, "platform", { value: "darwin" });
@@ -352,6 +358,27 @@ describe("PtyManager", () => {
 
     expect(stdout.write).toHaveBeenCalledWith("test output");
     expect(tap).toHaveBeenCalledWith("test output");
+  });
+
+  it("removes only fragmented program probes from the host and keeps raw replies off the input path", async () => {
+    const tap = vi.fn();
+    const onInput = vi.fn();
+    const { manager, stdout } = await createManager({ tap, onInput });
+    manager.start();
+    const keep = "你好\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]7501;state=working\x07";
+    const input = "\x1b]7501;?\x07" + keep + "\x1b]7501;?\x1b\\";
+    for (const char of input) onDataCallback!(char);
+    expect(
+      vi
+        .mocked(stdout.write)
+        .mock.calls.map(([data]) => data)
+        .join(""),
+    ).toBe(keep);
+    expect(tap.mock.calls.map(([data]) => data).join("")).toBe(input);
+    manager.writeRaw("\x1b]7501;?\x1b\\");
+    expect(mockPty.write.mock.calls).toEqual([["\x1b]7501;?\x1b\\"]]);
+    expect(onInput).not.toHaveBeenCalled();
+    manager.cleanup(0);
   });
 
   it("debounces resize events", async () => {

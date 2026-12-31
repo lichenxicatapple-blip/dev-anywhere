@@ -1,7 +1,8 @@
 import type { ProviderId } from "@dev-anywhere/shared";
 
 export type { ProviderId } from "@dev-anywhere/shared";
-export type HookProviderId = "claude" | "codex";
+export const hookProviderIds = ["claude", "codex", "cursor"] as const;
+export type HookProviderId = (typeof hookProviderIds)[number];
 
 export interface ProviderCapabilities {
   readonly supportsHooks: boolean;

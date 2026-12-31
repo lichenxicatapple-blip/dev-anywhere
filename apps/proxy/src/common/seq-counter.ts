@@ -27,8 +27,8 @@ export class SeqCounter {
     this.load();
   }
 
-  next(): number {
-    this.seq++;
+  next(minimum = 0): number {
+    this.seq = Math.max(this.seq + 1, minimum);
     if (this.seq > this.reservedUpTo) {
       this.reservedUpTo = this.seq + RESERVATION_BATCH - 1;
       this.save();

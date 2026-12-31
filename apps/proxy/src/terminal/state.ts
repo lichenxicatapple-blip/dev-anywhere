@@ -24,14 +24,11 @@ export const TERMINAL_TRANSITIONS: Record<TerminalState, readonly TerminalState[
   exited: [],
 };
 
-// 下面几个依赖是 getter 而非值：因为它们在 terminal.ts 里是 let 变量，在 handler 创建之后还会变——
-// socket 在 reconnect 时被重新赋值为新实例，sessionId 在 session_create 成功后才有值，
-// idleChecker 在 setupIdleCheck 跑完才赋值。直接传值只会记录 handler 构造那一刻的旧值。
+// 重连会替换 socket，远程分离会清空 sessionId。退出时读取两者的最新值。
 interface ExitHandlerDeps {
   fsm: ReturnType<typeof createFSM<TerminalState>>;
   getSocket: () => Socket;
   getSessionId: () => string | null;
-  // 退出时要停掉的 idle checker；handler 创建时尚未实例化，故传 getter
   stopIdleChecker: () => void;
   // 释放 xterm headless 渲染资源（HeadlessTerminal、SerializeAddon、UnicodeGraphemesAddon
   // 等）。process 退出后 OS 会回收文件描述符等系统资源，但 wasm 模块状态、addon listener

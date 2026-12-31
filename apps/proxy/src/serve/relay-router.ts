@@ -99,6 +99,7 @@ export class RelayRouter {
     this.inputHandlers = new RelayInputHandlers({
       sessionManager: deps.sessionManager,
       workerRegistry: deps.workerRegistry,
+      hookEventRouter: deps.hookEventRouter,
       relayConnection: deps.relayConnection,
       terminalSockets: deps.terminalSockets,
       ptyDelegations: deps.ptyDelegations,

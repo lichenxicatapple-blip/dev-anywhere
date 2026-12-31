@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
+import { resolveCursorCommand } from "#src/providers/cursor.js";
 import { detectAgentCliStatus } from "#src/providers/index.js";
 
 describe("provider availability", () => {
@@ -62,6 +63,51 @@ describe("provider availability", () => {
     expect(status.cursor.available).toBe(false);
     expect(status.cursor.error).toContain("Cursor CLI not found");
   });
+
+  it.each([".Grok", "shared-bin"])(
+    "excludes Grok's agent symlink from Cursor discovery and saved suggestions (%s)",
+    (folder) => {
+      const home = mkdtempSync(join(tmpdir(), "dev-anywhere-agents-"));
+      const bin = join(home, ".local", "bin");
+      const downloads = join(home, folder, "downloads");
+      const target = join(downloads, "agent-host");
+      const alias = join(bin, "agent");
+      const cursor = join(bin, "cursor-agent");
+      const env = { HOME: home, PATH: bin };
+      try {
+        mkdirSync(bin, { recursive: true });
+        mkdirSync(downloads, { recursive: true });
+        writeFileSync(target, "#!/bin/sh\n", { mode: 0o755 });
+        symlinkSync(target, join(home, folder, "agent"));
+        symlinkSync(join(home, folder, "agent"), alias);
+        // Exercise the path-only check separately from the shared-realpath check.
+        if (folder === "shared-bin") symlinkSync(target, join(bin, "grok"));
+        const empty = detectAgentCliStatus(env, { suggestions: { cursor: [alias] } });
+        expect(empty.cursor.available).toBe(false);
+        expect(empty.cursor.suggestions).toBeUndefined();
+        expect(() => resolveCursorCommand(env)).toThrow("Cursor CLI not found");
+        writeFileSync(cursor, "#!/bin/sh\n", { mode: 0o755 });
+        expect(detectAgentCliStatus(env).cursor).toEqual({
+          available: true,
+          command: cursor,
+          suggestions: [cursor],
+        });
+        expect(resolveCursorCommand(env)).toBe(cursor);
+        const other = join(home, "other");
+        mkdirSync(other);
+        const normal = join(other, "agent");
+        writeFileSync(normal, "#!/bin/sh\n", { mode: 0o755 });
+        const path = [bin, other].join(delimiter);
+        expect(resolveCursorCommand({ ...env, PATH: path })).toBe(normal);
+        expect(resolveCursorCommand({ ...env, PATH: path, CURSOR_BIN: cursor })).toBe(cursor);
+        expect(resolveCursorCommand({ ...env, PATH: [bin, "other"].join(delimiter) }, home)).toBe(
+          normal,
+        );
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("does not treat the Cursor IDE binary name as Cursor CLI", () => {
     const root = mkdtempSync(join(tmpdir(), "dev-anywhere-cursor-ide-"));

@@ -172,7 +172,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     }
   });
   const agentStatusRegistry = new AgentStatusRegistry();
-  let unregisterHookSession: (sessionId: string) => void = () => {};
+  let cleanupHookContext: (sessionId: string, preserveCredentials?: boolean) => void = () => {};
   // SessionManager 在构造期会清理磁盘中的失效记录；此时 relay/control runtime 尚未建立。
   // runtime 就绪后再接入统一清理出口，让手动终止、worker 退出、reaper 和 PTY 关闭
   // 都通过同一条 onSessionRemoved 生命周期完成资源回收与 session_list 广播。
@@ -204,9 +204,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     onPtyApprovalReleased: (id) => ptyDelegations.onApprovalChange(id),
     onSessionRemoved: (id, context) => {
       permissionBroker.forgetDecisions(id);
-      if (!context?.preserveProviderHooks) {
-        unregisterHookSession(id);
-      }
+      cleanupHookContext(id, context?.preserveProviderHooks);
       const paths = sessionPaths(id);
       try {
         rmSync(paths.dir, { recursive: true, force: true });
@@ -346,7 +344,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     agentStatusRegistry,
     changeSessionState: eventBridge.changeSessionState,
   });
-  unregisterHookSession = (sessionId) => hookRuntime.hookRegistry.unregisterSession(sessionId);
+  cleanupHookContext = hookRuntime.cleanupHookContext;
 
   const agentDelegation = new AgentDelegation(
     delegationKey,
@@ -408,7 +406,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     broadcastSessionSync: () => broadcastSessionSync(relayConnection, sessionManager),
     jsonObserver,
     createHookContext: hookRuntime.createHookContext,
-    cleanupHookContext: (sessionId) => hookRuntime.hookRegistry.unregisterSession(sessionId),
+    cleanupHookContext,
     permissionBroker,
     hookEventRouter: hookRuntime.hookEventRouter,
     agentStatusRegistry,
@@ -532,6 +530,7 @@ export async function startService(options?: ServiceOptions): Promise<void> {
     relayConnection,
     permissionBroker,
     hookEventRouter: hookRuntime.hookEventRouter,
+    hookRegistry: hookRuntime.hookRegistry,
     createHookContext: hookRuntime.createTerminalHookContext,
     getProviderEnv,
     emitAgentStatus: eventBridge.emitAgentStatus,

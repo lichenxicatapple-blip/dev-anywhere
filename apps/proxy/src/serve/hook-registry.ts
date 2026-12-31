@@ -3,8 +3,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import { z } from "zod";
 import { serviceLogger } from "../common/logger.js";
+import { hookProviderIds, type HookProviderId } from "../providers/types.js";
 
-export type HookProviderId = "claude" | "codex";
+export type { HookProviderId } from "../providers/types.js";
 
 interface HookSessionBinding {
   sessionId: string;
@@ -36,7 +37,7 @@ interface HookRegistryOptions {
 
 const PersistedHookSessionBindingSchema = z.object({
   sessionId: z.string(),
-  provider: z.enum(["claude", "codex"]),
+  provider: z.enum(hookProviderIds),
   marker: z.string(),
   tokenHash: z.string(),
   createdAt: z.number(),

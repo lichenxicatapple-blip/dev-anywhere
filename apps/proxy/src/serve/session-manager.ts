@@ -125,7 +125,7 @@ const RECENT_EXIT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // 两个观察通道的合法转换表分离：PTY 看 OSC 信号、JSON 看 stream-json 事件，各自的状态空间和规则不同。
 // terminated 是终态，不允许任何转出。
 
-// PTY 观察通道：从终端 OSC 0/9 信号 + idle timer 推导状态。
+// PTY 优先采用 OSC 7501 与生命周期 Hook，旧版 CLI 仍可用 OSC 9、文本和静默检测。
 // ERROR 在 PTY 观察通道不可达：PTY 错误体现为终端 ANSI 内容，proxy 不建模观察器失联。
 const PTY_TRANSITIONS: Record<SessionState, readonly SessionState[]> = {
   [SessionState.IDLE]: [
@@ -139,9 +139,9 @@ const PTY_TRANSITIONS: Record<SessionState, readonly SessionState[]> = {
   ],
   [SessionState.COMPACTING]: [SessionState.TERMINATED],
   [SessionState.WORKING]: [
-    // 5s 静默且 currentPtyState === "working" → idle timer 推 turn_complete
+    // 原生状态完成、Hook Stop 或尚未确认的输入超时都可以结束本轮。
     SessionState.IDLE,
-    // claude 发 OSC 9 "needs your permission: <tool>" → handlePtyData 推 approval_wait
+    // OSC 7501 blocked、旧版 OSC 9 或文本审批提示均可进入等待。
     SessionState.WAITING_APPROVAL,
     // 终态兜底
     SessionState.TERMINATED,
