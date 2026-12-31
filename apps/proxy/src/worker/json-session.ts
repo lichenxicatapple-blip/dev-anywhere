@@ -129,6 +129,7 @@ export class JsonSession {
   private readonly onControlsChange?: () => void;
   private readonly interactions = new InteractiveRequests();
   private turnActive = false;
+  private compactingTurn = false;
   private child: ChildProcess | null = null;
   private readonly interruptedChildren = new WeakSet<ChildProcess>();
   private readonly interruptedExitResolvers = new WeakMap<ChildProcess, () => void>();
@@ -213,6 +214,11 @@ export class JsonSession {
     };
   }
 
+  getActiveTurnKind(): "chat" | "compact" | undefined {
+    if (!this.turnActive || this.interruptPending) return undefined;
+    return this.compactingTurn ? "compact" : "chat";
+  }
+
   async setModel(modelId: string, reasoningEffort?: string): Promise<void> {
     if (this.turnActive || this.interruptPending)
       throw new SessionControlError("请在会话空闲时切换模型");
@@ -231,6 +237,7 @@ export class JsonSession {
 
   sendMessage(content: string): Promise<void> {
     this.turnActive = true;
+    this.compactingTurn = content.trim() === "/compact";
     const message = {
       type: "user",
       message: { role: "user", content },
@@ -292,6 +299,7 @@ export class JsonSession {
       this.selectedModel = modelId;
       this.resolvedModelLabel = undefined;
       this.turnActive = false;
+      this.compactingTurn = false;
       this.startChild(this.claudeSessionId ?? this.resumeSessionId ?? undefined);
       return true;
     } finally {
@@ -358,6 +366,7 @@ export class JsonSession {
       ) {
         this.interactions.cancelAll();
         this.turnActive = false;
+        this.compactingTurn = false;
       }
 
       if (event.type === "control_cancel_request") {
@@ -523,6 +532,7 @@ export class JsonSession {
     );
     this.writeQueue = write.catch((err) => {
       this.turnActive = false;
+      this.compactingTurn = false;
       console.error("[json-session] writeToStdin failed", err instanceof Error ? err.message : err);
     });
     return write;

@@ -194,19 +194,36 @@ function reportReady(message: Extract<WorkerMessage, { type: "worker_ready" }>):
   replayServeState(serveSocket);
 }
 
+function currentActiveTurn(): "chat" | "compact" | undefined {
+  if (session instanceof CodexAppServerSession || session instanceof JsonSession) {
+    return session.getActiveTurnKind();
+  }
+  return acpTurn;
+}
+
 function replayServeState(socket: Socket | null): void {
   if (!socket?.writable || serveSocket !== socket) return;
   if (!providerReady || !readyMessage) return;
 
   socket.write(serializeWorkerMsg(readyMessage));
   pushControls();
-  const queuedAcpTurnStart = queuedServeMessages.some(
-    (message) => message.type === "worker_turn_started",
+  const activeTurn = currentActiveTurn();
+  const queuedTurnStart = queuedServeMessages.some(
+    (message) =>
+      message.type === "worker_turn_started" ||
+      (message.type === "worker_event" &&
+        message.event.type === "codex_app_server" &&
+        message.event.method === "turn/started"),
   );
   // If start happened on the previous connection, restore WORKING before replaying chunks. When
   // start itself is queued, preserve backlog order (previous result -> next start -> next chunks).
-  if (isAcpProvider(provider) && acpTurn && !queuedAcpTurnStart) {
-    socket.write(serializeWorkerMsg(acpTurnStarted()));
+  if (activeTurn && !queuedTurnStart) {
+    socket.write(
+      serializeWorkerMsg({
+        type: "worker_turn_started",
+        ...(activeTurn === "compact" ? { compact: true } : {}),
+      }),
+    );
   }
   flushQueuedServeMessages();
   if (latestAcpCommandEvent && socket.writable) {

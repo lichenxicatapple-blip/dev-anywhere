@@ -290,6 +290,7 @@ describe("CodexAppServerSession", () => {
   async function openThread(
     resume = false,
     onExtensionRequest?: import("#src/providers/interactive-requests.js").ExtensionHandler,
+    onEvent?: (event: import("#src/worker/json-session.js").StreamJsonEvent) => void,
   ) {
     const onControlsChange = vi.fn();
     const session = new CodexAppServerSession({
@@ -297,6 +298,7 @@ describe("CodexAppServerSession", () => {
       resumeSessionId: resume ? "thread-1" : undefined,
       onExtensionRequest,
       onControlsChange,
+      onEvent,
     });
     session.start();
     const [initialize] = readStdinLines();
@@ -918,4 +920,52 @@ describe("CodexAppServerSession", () => {
       expect(readStdinLines()).toEqual([]);
     },
   );
+
+  it("tracks getActiveTurnKind across chat, compaction, and turn interrupt", async () => {
+    const events: unknown[] = [];
+    const { session, skills, models } = await openThread(false, undefined, (ev) => events.push(ev));
+    for (const item of [skills, models]) writeStdout({ id: item.id, result: { data: [] } });
+    expect(session.getActiveTurnKind()).toBeUndefined();
+
+    session.sendMessage("check status");
+    expect(session.getActiveTurnKind()).toBe("chat");
+    const [startReq] = await waitForStdinLines();
+    writeStdout({ id: startReq.id, result: { turn: { id: "turn-chat-1" } } });
+    writeStdout({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "turn-chat-1" } },
+    });
+    expect(session.getActiveTurnKind()).toBe("chat");
+
+    const interrupting = session.interruptCurrentTurn();
+    expect(session.getActiveTurnKind()).toBeUndefined();
+    // Trailing delta while interrupting must not be forwarded after worker_interrupted.
+    writeStdout({
+      method: "item/agentMessage/delta",
+      params: { threadId: "thread-1", itemId: "msg-1", delta: "late" },
+    });
+    const [interruptReq] = await waitForStdinLines();
+    writeStdout({ id: interruptReq.id, result: {} });
+    await interrupting;
+    writeStdout({
+      method: "turn/completed",
+      params: { threadId: "thread-1", turn: { id: "turn-chat-1", status: "interrupted" } },
+    });
+    expect(session.getActiveTurnKind()).toBeUndefined();
+    expect(
+      events.some((ev) => (ev as { method?: string }).method === "item/agentMessage/delta"),
+    ).toBe(false);
+
+    const compactPromise = session.compact();
+    expect(session.getActiveTurnKind()).toBe("compact");
+    const [compactReq] = await waitForStdinLines();
+    writeStdout({ id: compactReq.id, result: {} });
+    await compactPromise;
+    expect(session.getActiveTurnKind()).toBe("compact");
+    writeStdout({
+      method: "thread/compacted",
+      params: { threadId: "thread-1", turnId: "turn-compact-1" },
+    });
+    expect(session.getActiveTurnKind()).toBeUndefined();
+  });
 });

@@ -151,6 +151,13 @@ export class CodexAppServerSession {
     return this.controls.commands;
   }
 
+  getActiveTurnKind(): "chat" | "compact" | undefined {
+    if (this.compacting) return "compact";
+    if (this.interruptingTurnId) return undefined;
+    if (this.startingTurn || this.activeTurnId) return "chat";
+    return undefined;
+  }
+
   private get busy(): boolean {
     return !!(
       this.startingTurn ||
@@ -391,6 +398,11 @@ export class CodexAppServerSession {
         this.startingTurn = undefined;
         this.activeTurnId = null;
         this.compacting = false;
+      } else if (
+        this.interruptingTurnId &&
+        (message.method === "item/agentMessage/delta" || message.method === "item/started")
+      ) {
+        return;
       }
       this.onEvent?.({
         type: "codex_app_server",

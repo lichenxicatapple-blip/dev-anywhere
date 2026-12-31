@@ -876,4 +876,60 @@ describe("WorkerRegistry Codex app-server events", () => {
     registry.replayAssistantSnapshot("s1");
     expect(relay.envelopes).toHaveLength(2);
   });
+
+  it("promotes an idle Codex JSON session to working on turn/started and mid-turn live activity", async () => {
+    const { session, onTurnResult } = await createConnectedRegistry();
+    expect(session.state).toBe("idle");
+
+    // Case 1: Codex starts a new turn (e.g. queued delegation or internal subagent wakeup)
+    // after the previous turn completed and moved the session back to idle.
+    acceptedSocket?.write(
+      serializeWorkerMsg({
+        type: "worker_event",
+        seq: 1,
+        event: {
+          type: "codex_app_server",
+          method: "turn/started",
+          params: { turn: { id: "turn-2" } },
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(session.state).toBe("working"));
+
+    acceptedSocket?.write(
+      serializeWorkerMsg({
+        type: "worker_event",
+        seq: 2,
+        event: {
+          type: "codex_app_server",
+          method: "turn/completed",
+          params: { turn: { id: "turn-2", status: "completed" } },
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(onTurnResult).toHaveBeenCalledTimes(1));
+    expect(session.state).toBe("idle");
+
+    // Case 2: A surviving pre-upgrade worker reconnects mid-turn and streams commandExecution
+    // without re-sending turn/started; live tool execution promotes idle back to working.
+    acceptedSocket?.write(
+      serializeWorkerMsg({
+        type: "worker_event",
+        seq: 3,
+        event: {
+          type: "codex_app_server",
+          method: "item/started",
+          params: {
+            item: {
+              type: "commandExecution",
+              id: "call-ps-1",
+              command: "powershell.exe -Command Get-Date",
+              cwd: "C:\\Work",
+            },
+          },
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(session.state).toBe("working"));
+  });
 });

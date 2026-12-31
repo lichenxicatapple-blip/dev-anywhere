@@ -801,4 +801,32 @@ describe("JsonSession", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(mockChild.mockStdin.readableLength).toBe(0);
   });
+
+  it("tracks getActiveTurnKind across chat and compact turns", async () => {
+    const session = new JsonSession();
+    session.start();
+    expect(session.getActiveTurnKind()).toBeUndefined();
+
+    void session.sendMessage("hello");
+    expect(session.getActiveTurnKind()).toBe("chat");
+    await readStdinWhenReady();
+    mockChild.mockStdout.write(
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "ok" }) + "\n",
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(session.getActiveTurnKind()).toBeUndefined();
+
+    void session.compact();
+    expect(session.getActiveTurnKind()).toBe("compact");
+    await readStdinWhenReady();
+    mockChild.mockStdout.write(
+      JSON.stringify({
+        type: "system",
+        subtype: "local_command",
+        content: "<local-command-stdout>Compacted</local-command-stdout>",
+      }) + "\n",
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(session.getActiveTurnKind()).toBeUndefined();
+  });
 });

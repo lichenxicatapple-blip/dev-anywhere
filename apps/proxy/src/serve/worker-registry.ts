@@ -1351,9 +1351,13 @@ export class WorkerRegistry {
       isCompactingSession: this.isCompactingSession(sessionId),
     })) {
       if (mapped.kind === "assistant_text") {
+        this.ensureActiveJsonTurn(sessionId);
         this.appendAssistantSnapshot(sessionId, seq, mapped.text, mapped.turnId);
         forwardedActivity = true;
       } else if (mapped.kind === "envelope") {
+        if (mapped.envelope.type === "thinking" || mapped.envelope.type === "assistant_tool_use") {
+          this.ensureActiveJsonTurn(sessionId);
+        }
         if (mapped.envelope.type === "assistant_tool_use") {
           this.completeAssistantSnapshot(sessionId, seq);
         }
@@ -1404,6 +1408,7 @@ export class WorkerRegistry {
         this.deps.sessionManager.getSession(sessionId)?.parentSessionId
       )
         this.codexReplyTurns.set(socket, { id, finished: false });
+      this.ensureActiveJsonTurn(sessionId);
       return;
     }
     if (event.method === "turn/completed" && this.completedCompactions.has(sessionId)) {
@@ -1428,12 +1433,14 @@ export class WorkerRegistry {
         this.finishCompact(sessionId, seq, { success: true, message: "上下文压缩完成。" });
         return;
       } else if (mapped.kind === "assistant_text") {
+        this.ensureActiveJsonTurn(sessionId);
         this.appendAssistantSnapshot(sessionId, seq, mapped.text, mapped.turnId);
         forwardedActivity = true;
       } else if (mapped.kind === "assistant_completed") {
         this.completeAssistantSnapshot(sessionId, seq, mapped.turnId);
       } else if (mapped.kind === "envelope") {
         if (mapped.envelope.type === "assistant_tool_use") {
+          this.ensureActiveJsonTurn(sessionId);
           this.completeAssistantSnapshot(sessionId, seq);
         }
         relay.sendEnvelope(this.publicToolResult(mapped.envelope));
@@ -1666,6 +1673,13 @@ export class WorkerRegistry {
     return this.deps.sessionManager.getSession(sessionId)?.state === SessionState.COMPACTING;
   }
 
+  private ensureActiveJsonTurn(sessionId: string): void {
+    if (this.isCompactingSession(sessionId)) return;
+    if (this.deps.sessionManager.getSession(sessionId)?.state === SessionState.IDLE) {
+      this.deps.jsonObserver.onTurnStart(sessionId);
+    }
+  }
+
   private publicToolResult(envelope: MessageEnvelope): MessageEnvelope {
     if (envelope.type !== "tool_result") return envelope;
     const { toolId, result, isError } = envelope.payload;
@@ -1692,6 +1706,7 @@ export class WorkerRegistry {
       { sessionId, requestId: msg.requestId },
       "Tool approval forwarding to relay",
     );
+    this.ensureActiveJsonTurn(sessionId);
     this.deps.jsonObserver.onApprovalRequested(sessionId);
     try {
       const toolCallId = validToolCallId(msg.toolCallId ?? msg.cursorPrompt?.toolCallId);
