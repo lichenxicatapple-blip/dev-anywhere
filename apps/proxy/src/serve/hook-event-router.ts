@@ -4,8 +4,10 @@ import {
   SessionState,
   type AgentStatusPayload,
   type ProviderId,
+  type PtySemanticState,
 } from "@dev-anywhere/shared";
 import { createScopedApprovalRequestIdFactory } from "../common/approval-request-id.js";
+import { createIdleChecker } from "../common/pty-idle-checker.js";
 import { getSeqCounterFor } from "../common/seq-counter.js";
 import { serviceLogger } from "../common/logger.js";
 import type { RelayConnection } from "./relay-connection.js";
@@ -14,6 +16,13 @@ import type { AuthenticatedHookEvent } from "./hook-server.js";
 import type { AgentStatusRegistry } from "./agent-status-registry.js";
 
 type AgentStatusEvent = Omit<AuthenticatedHookEvent, "provider"> & { provider: ProviderId };
+
+interface ActiveHookTurn {
+  provider: AuthenticatedHookEvent["provider"];
+  promptOwned: boolean;
+  inFlightTools: Set<string>;
+  postToolIdleChecker?: ReturnType<typeof createIdleChecker>;
+}
 
 interface HookEventRouterDeps {
   relayConnection: RelayConnection;
@@ -26,17 +35,75 @@ interface HookEventRouterDeps {
 }
 
 export class HookEventRouter {
-  private readonly activeHookTurns = new Set<string>();
+  private readonly activeHookTurns = new Map<string, ActiveHookTurn>();
   private readonly nextFallbackRequestId = createScopedApprovalRequestIdFactory();
 
   constructor(private readonly deps: HookEventRouterDeps) {}
 
   isHookTurnActive(sessionId: string): boolean {
-    return this.activeHookTurns.has(sessionId);
+    const turn = this.activeHookTurns.get(sessionId);
+    return (
+      !!turn &&
+      (turn.promptOwned ||
+        turn.inFlightTools.size > 0 ||
+        Boolean(turn.postToolIdleChecker?.pending))
+    );
   }
 
   clearSession(sessionId: string): void {
+    const turn = this.activeHookTurns.get(sessionId);
+    turn?.postToolIdleChecker?.stop();
     this.activeHookTurns.delete(sessionId);
+  }
+
+  onPtyOutput(sessionId: string): void {
+    const turn = this.activeHookTurns.get(sessionId);
+    if (turn?.postToolIdleChecker?.pending) turn.postToolIdleChecker.refresh();
+  }
+
+  onPtySemanticState(sessionId: string, state: PtySemanticState): void {
+    if (state === "turn_complete") {
+      this.clearSession(sessionId);
+      return;
+    }
+    if (state === "approval_wait") {
+      this.activeHookTurns.get(sessionId)?.postToolIdleChecker?.stop();
+    }
+  }
+
+  private ensureTurn(
+    sessionId: string,
+    provider: AuthenticatedHookEvent["provider"],
+  ): ActiveHookTurn {
+    let turn = this.activeHookTurns.get(sessionId);
+    if (!turn) {
+      turn = { provider, promptOwned: false, inFlightTools: new Set() };
+      this.activeHookTurns.set(sessionId, turn);
+    } else {
+      turn.provider = provider;
+    }
+    return turn;
+  }
+
+  private armPostToolPtyIdleFallback(sessionId: string, turn: ActiveHookTurn): void {
+    // Cursor CLI 2026.12.04 invokes plugin hooks for preToolUse/postToolUse but omits
+    // pluginHooks on beforeSubmitPrompt and stop. When no prompt hook claimed Stop
+    // ownership, settle back to idle after post-tool output goes quiet even if the
+    // worker's own 3s idle guess already fired during the silent tool execution.
+    if (
+      turn.promptOwned ||
+      turn.inFlightTools.size > 0 ||
+      this.deps.getSessionMode?.(sessionId) !== "pty"
+    ) {
+      return;
+    }
+    turn.postToolIdleChecker ??= createIdleChecker(() => {
+      if (this.isHookTurnActive(sessionId) || this.deps.hasPendingApprovals?.(sessionId)) return;
+      const provider = turn.provider;
+      this.clearSession(sessionId);
+      this.forwardTurnStatus({ sessionId, provider, event: "Stop", payload: {} }, "idle");
+    });
+    turn.postToolIdleChecker.refresh();
   }
 
   private forwardTurnStatus(
@@ -46,7 +113,6 @@ export class HookEventRouter {
     const { sessionId } = event;
     const active = phase !== "idle";
     if (active) {
-      this.activeHookTurns.add(sessionId);
       // Concurrent tools confirm a live turn, but a pending permission still owns the UI.
       if (this.deps.hasPendingApprovals?.(sessionId)) return;
     } else {
@@ -85,19 +151,36 @@ export class HookEventRouter {
       case "Stop":
         this.forwardTurnStatus(event, "idle");
         break;
-      case "UserPromptSubmit":
+      case "UserPromptSubmit": {
+        const turn = this.ensureTurn(event.sessionId, event.provider);
+        turn.promptOwned = true;
+        turn.postToolIdleChecker?.stop();
         this.forwardTurnStatus(event, "thinking");
         break;
+      }
       case "PostToolUse":
-      case "PostToolUseFailure":
+      case "PostToolUseFailure": {
+        const turn = this.ensureTurn(event.sessionId, event.provider);
+        if (event.provider !== "cursor") turn.promptOwned = true;
+        const toolKey = event.toolCallId ?? event.requestId;
+        if (toolKey) turn.inFlightTools.delete(toolKey);
+        else turn.inFlightTools.clear();
         this.forwardTurnStatus(event, "outputting");
+        this.armPostToolPtyIdleFallback(event.sessionId, turn);
         break;
+      }
       case "PermissionRequest":
+        this.activeHookTurns.get(event.sessionId)?.postToolIdleChecker?.stop();
         this.forwardPermissionRequest(event);
         break;
-      case "PreToolUse":
+      case "PreToolUse": {
+        const turn = this.ensureTurn(event.sessionId, event.provider);
+        if (event.provider !== "cursor") turn.promptOwned = true;
+        turn.inFlightTools.add(event.toolCallId ?? event.requestId ?? "__tool__");
+        turn.postToolIdleChecker?.stop();
         this.forwardTurnStatus(event, "tool_use");
         break;
+      }
       default:
         serviceLogger.debug(
           { sessionId: event.sessionId, provider: event.provider, event: event.event },

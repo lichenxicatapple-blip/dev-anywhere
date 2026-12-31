@@ -46,7 +46,8 @@ interface TerminalConnectionDeps {
   terminalSubscriptionBacklog: TerminalSubscriptionBacklog;
   relayConnection: RelayConnection;
   permissionBroker: PermissionBroker;
-  hookEventRouter: Pick<HookEventRouter, "isHookTurnActive" | "clearSession">;
+  hookEventRouter: Pick<HookEventRouter, "isHookTurnActive" | "clearSession"> &
+    Partial<Pick<HookEventRouter, "onPtyOutput" | "onPtySemanticState">>;
   hookRegistry: Pick<HookRegistry, "getSession">;
   createHookContext: (
     sessionId: string,
@@ -88,6 +89,7 @@ export function handleTerminalConnection(
     sessionId: string,
     { state, seq, title, tool }: PtyStatePayload,
   ): void => {
+    deps.hookEventRouter.onPtySemanticState?.(sessionId, state);
     applyPtyStateToSession(bridgeDeps, sessionId, state);
     // Hooks and terminal events share one Web sequence. Preserve the lower
     // bound from a live terminal which may predate this daemon.
@@ -496,6 +498,7 @@ export function handleTerminalConnection(
         data.length > 0 &&
         (session.kind === "terminal" || session.state === SessionState.WORKING)
       ) {
+        if (session.kind === "agent") deps.hookEventRouter.onPtyOutput?.(sessionId);
         touchSessionActivity(sessionManager, relayConnection, sessionId);
       }
       // Local-terminal lifecycle is owned by pty_semantic_event. Codex and Claude can emit

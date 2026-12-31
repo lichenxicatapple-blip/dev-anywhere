@@ -76,7 +76,7 @@ describe("HookEventRouter", () => {
         nextSeq: () => ++seq,
       });
       const handle = (event: string) =>
-        router.handle({ sessionId: "pty", provider: "cursor", event, payload: {} });
+        router.handle({ sessionId: "pty", provider: "claude", event, payload: {} });
       for (const end of ["SessionStart", "Stop"]) {
         handle(event);
         expect(router.isHookTurnActive("pty")).toBe(true);
@@ -98,6 +98,61 @@ describe("HookEventRouter", () => {
       expect(router.isHookTurnActive("pty")).toBe(false);
     },
   );
+
+  it("guards in-flight Cursor plugin tools without hanging when Cursor omits Stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const relay = createRelayConnectionFake();
+      const changeSessionState = vi.fn(() => true);
+      let seq = 0;
+      const router = new HookEventRouter({
+        relayConnection: relay.relayConnection,
+        agentStatusRegistry: new AgentStatusRegistry(),
+        changeSessionState,
+        getSessionMode: () => "pty",
+        nextSeq: () => ++seq,
+      });
+
+      router.handle({
+        sessionId: "cursor-pty",
+        provider: "cursor",
+        event: "PreToolUse",
+        toolCallId: "call-1",
+        payload: { tool_name: "Shell" },
+      });
+      expect(router.isHookTurnActive("cursor-pty")).toBe(true);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(router.isHookTurnActive("cursor-pty")).toBe(true);
+
+      router.handle({
+        sessionId: "cursor-pty",
+        provider: "cursor",
+        event: "PostToolUse",
+        toolCallId: "call-1",
+        payload: { tool_name: "Shell" },
+      });
+      // Post-tool settle stays guarded against stale idle guesses until streaming finishes.
+      expect(router.isHookTurnActive("cursor-pty")).toBe(true);
+
+      // Post-tool streaming refreshes the 3s fallback settle until Cursor finishes responding.
+      await vi.advanceTimersByTimeAsync(2_000);
+      router.onPtyOutput("cursor-pty");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(router.isHookTurnActive("cursor-pty")).toBe(true);
+      expect(changeSessionState).toHaveBeenLastCalledWith("cursor-pty", SessionState.WORKING);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(router.isHookTurnActive("cursor-pty")).toBe(false);
+      expect(changeSessionState).toHaveBeenLastCalledWith("cursor-pty", SessionState.IDLE);
+      const ptyStates = relay.raw
+        .map((raw) => RelayControlSchema.parse(JSON.parse(raw)))
+        .filter((msg) => msg.type === "pty_state")
+        .map((msg) => msg.payload.state);
+      expect(ptyStates.at(-1)).toBe("turn_complete");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each(["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure"])(
     "records %s without overwriting a concurrent tool's pending permission",
