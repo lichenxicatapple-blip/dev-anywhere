@@ -72,6 +72,18 @@ export default tseslint.config(
       parserOptions: { projectService: false },
     },
   },
+  // packages/shared/tsconfig.json excludes tests so tsc -b from apps/web never emits test artifacts;
+  // typecheck & ESLint include them via tsconfig.typecheck.json.
+  {
+    files: ["packages/shared/src/**/__tests__/**/*.ts", "packages/shared/src/**/*.test.ts"],
+    languageOptions: {
+      parserOptions: {
+        projectService: false,
+        project: "./packages/shared/tsconfig.typecheck.json",
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+  },
   // proxy 进程边界：terminal/serve/worker 三进程的私有代码不可互相导入。
   // common/ 和 ipc/ 是共享层，任意进程都可以用。
   // 下面四组规则覆盖了四种情形：三个进程各自的私有代码目录，以及共享层自身。

@@ -28,6 +28,7 @@ done
 grep -Fq 'RELEASE_VITE_OWNER="$SMOKE_STARTED_VITE_PID"' scripts/release/smoke.sh
 grep -q '^  smoke_allocate_ports 3' scripts/release/deep.sh
 grep -q 'mobile_identity' scripts/release/deep.sh
+grep -q 'ensure_android_tools' scripts/release/deep.sh
 
 check_script="$(cat scripts/release/check.sh)"
 grep -q -- '--static-only)' <<<"$check_script"

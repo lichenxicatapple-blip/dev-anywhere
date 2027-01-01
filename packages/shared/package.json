@@ -22,7 +22,7 @@
     "build": "tsup && node -e \"require('node:fs').rmSync('dist/.tsbuildinfo', { force: true })\" && tsc -p tsconfig.build.json --outDir dist",
     "dev": "tsup --watch",
     "test": "bash ../../scripts/test/vitest.sh",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json"
   },
   "dependencies": {
     "pino": "^10.3.1",

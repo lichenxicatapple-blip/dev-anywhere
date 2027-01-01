@@ -50,6 +50,21 @@ cleanup_mobile_emulators() {
   MOBILE_STARTED=0
 }
 
+ensure_android_tools() {
+  local default_sdk_root sdk_root
+  case "$(uname -s)" in
+    Darwin) default_sdk_root="$HOME/Library/Android/sdk" ;;
+    *) default_sdk_root="$HOME/Android/Sdk" ;;
+  esac
+  sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$default_sdk_root}}"
+  if ! command -v adb >/dev/null 2>&1 && [[ -x "$sdk_root/platform-tools/adb" ]]; then
+    export PATH="$sdk_root/platform-tools:$PATH"
+  fi
+  if ! command -v emulator >/dev/null 2>&1 && [[ -x "$sdk_root/emulator/emulator" ]]; then
+    export PATH="$sdk_root/emulator:$PATH"
+  fi
+}
+
 mobile_identity() {
   local build chrome
   build="$(adb -s "$RELEASE_MOBILE_SERIAL" shell getprop ro.build.fingerprint | tr -d '\r')" || return 1
@@ -257,6 +272,7 @@ if [[ "$RELEASE_DEEP_SCOPE" != "mobile" ]]; then
   cleanup_isolated_runtime
 fi
 if [[ "$RELEASE_DEEP_SCOPE" == "all" || "$RELEASE_DEEP_SCOPE" == "mobile" ]]; then
+  ensure_android_tools
   # Never borrow (and later shut down) a running device from another invocation.
   devices="$(adb devices)"
   for index in $(seq 1 "$RELEASE_MOBILE_EMULATORS"); do

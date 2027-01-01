@@ -9,7 +9,8 @@
         "scripts/release/release.mjs",
         "scripts/release/npm-registry.mjs",
         "scripts/release/github-release.mjs"
-      ]
+      ],
+      "ignoreDependencies": ["@playwright/test", "vite"]
     },
     "apps/proxy": {
       "entry": ["scripts/verify-auto-update.ts"]
