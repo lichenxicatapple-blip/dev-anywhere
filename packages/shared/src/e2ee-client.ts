@@ -2,6 +2,7 @@ import { E2eeAckSchema, E2eeSelectionSchema, type E2eeSelection } from "./schema
 import { RelayControlSchema } from "./schemas/relay-control.js";
 import { desktopRoute, verifyDesktopRoute } from "./e2ee-desktop.js";
 import { readE2eeFrame, relayVisible, startE2ee, type E2eeChannel } from "./e2ee.js";
+import { E2EE_DEFLATE_NEGOTIATION_TYPES, supportsE2eeDeflateRaw } from "./e2ee-compression.js";
 import type { PreviewScope } from "./schemas/preview-scope.js";
 import { ControlErrorCode } from "./constants/control-errors.js";
 
@@ -261,6 +262,12 @@ export class BrowserE2ee {
         return false;
     }
     if (msg.type === "subagent_close" && msg.bindingId !== channel.bindingId) return false;
+    const wire =
+      msg.e2eeDeflate === undefined &&
+      E2EE_DEFLATE_NEGOTIATION_TYPES.has(msg.type) &&
+      supportsE2eeDeflateRaw()
+        ? JSON.stringify({ ...msg, e2eeDeflate: true })
+        : raw;
     let route;
     if (msg.type === "remote_desktop_request") {
       const request = RelayControlSchema.safeParse(msg);
@@ -278,7 +285,7 @@ export class BrowserE2ee {
         this.relayRequests.set(requestId, action.kind);
       }
     }
-    this.seal(channel, raw, route);
+    this.seal(channel, wire, route);
     return true;
   }
   private seal(channel: E2eeChannel, ...args: Parameters<E2eeChannel["seal"]>) {

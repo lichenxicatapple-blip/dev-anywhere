@@ -39,7 +39,10 @@ import { attachXtermRawInput } from "@/lib/pty-input";
 import { isOnlyPtyNonTypingInput } from "@/lib/pty-non-typing-input";
 import { attachPtyScrollController, type PtyScrollState } from "@/lib/pty-scroll-controller";
 import { attachPtyTerminalController } from "@/lib/pty-terminal-controller";
-import { schedulePtyTransportAttach } from "@/lib/pty-transport-attach-scheduler";
+import {
+  markPtyTransportAttachReady,
+  schedulePtyTransportAttach,
+} from "@/lib/pty-transport-attach-scheduler";
 import { registerMediaPreviewLinkProvider } from "@/lib/xterm-media-preview-links";
 import { registerFileDownloadLinkProvider } from "@/lib/xterm-file-download-links";
 import {
@@ -1176,6 +1179,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
       onFrameWritten,
       onRawInput,
       onError: (err) => {
+        markPtyTransportAttachReady(entryKey);
         const message = err instanceof Error ? err.message : String(err);
         if (activeRef.current && context.isForeground()) toast.error(`终端初始化失败：${message}`);
       },
@@ -1191,6 +1195,7 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
           });
         }
         connection.transport.onReady();
+        markPtyTransportAttachReady(entryKey);
       },
     });
     terminalControllerRef.current = termCtrl;
@@ -1281,8 +1286,13 @@ export function usePtyView(options: UsePtyViewOptions): UsePtyViewResult {
     attachedBinding.current = bindingId;
     if (!connected || !proxyOnline || replaced) {
       markDisconnected();
+      markPtyTransportAttachReady(entryKey);
       controller.setTransportActive(false);
       if (!connected || !proxyOnline || !bindingId) return;
+    }
+    if (readyRef.current && !replaced) {
+      controller.setTransportActive(true);
+      return;
     }
     return schedulePtyTransportAttach(entryKey, active ? "active" : "background", () => {
       terminalControllerRef.current?.setTransportActive(true);

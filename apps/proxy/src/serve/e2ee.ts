@@ -2,6 +2,7 @@ import { nanoid } from "nanoid";
 import {
   acceptE2ee,
   E2eeCloseSchema,
+  E2EE_DEFLATE_NEGOTIATION_TYPES,
   E2eeVerifiedInitSchema,
   isClientToProxyRelayControlType,
   REMOTE_DESKTOP_VERSIONS,
@@ -172,6 +173,15 @@ export class ProxyE2ee {
         }
         const control = RelayControlSchema.parse(msg);
         if (
+          "e2eeDeflate" in control &&
+          control.e2eeDeflate === true &&
+          E2EE_DEFLATE_NEGOTIATION_TYPES.has(control.type)
+        ) {
+          b.channel?.enableJsonCompression();
+        }
+        const forwardedControl =
+          "e2eeDeflate" in control ? { ...control, e2eeDeflate: undefined } : control;
+        if (
           "scope" in control &&
           control.scope &&
           (control.scope.bindingId !== bindingId || control.scope.proxyId !== b.scope.proxyId)
@@ -218,8 +228,8 @@ export class ProxyE2ee {
           if (this.requests.size >= 8192) throw new Error("Too many pending requests");
           const token = REQUEST_PREFIX + nanoid();
           this.requests.set(token, { binding: b, id, expires: now + 120_000 });
-          this.deliver({ ...control, requestId: token });
-        } else this.deliver(control);
+          this.deliver({ ...forwardedControl, requestId: token });
+        } else this.deliver(forwardedControl);
       })
       .catch(() => this.close(b, true));
   }

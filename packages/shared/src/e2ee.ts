@@ -6,6 +6,13 @@ import type { E2eeAck, E2eeInit, E2eeSelection, E2eeVerifiedInit } from "./schem
 import { BindingIdSchema } from "./schemas/e2ee.js";
 import { DesktopRouteSchema, type DesktopRoute } from "./e2ee-desktop.js";
 import { DesktopCipher } from "./e2ee-media.js";
+import {
+  compressE2eeJson,
+  decompressE2eeJson,
+  E2EE_DEFLATE_THRESHOLD_BYTES,
+  isCompressedE2eeJson,
+  supportsE2eeDeflateRaw,
+} from "./e2ee-compression.js";
 
 const utf8 = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
@@ -250,12 +257,19 @@ export class E2eeChannel {
   private queuedFrames = 0;
   private desktopCipher?: DesktopCipher;
   private readonly usedLeaseIds = new Set<string>();
+  private compressJson = false;
 
   constructor(
     readonly bindingId: string,
     private readonly tx: Direction,
     private keys?: Keys,
   ) {}
+  enableJsonCompression() {
+    if (supportsE2eeDeflateRaw()) this.compressJson = true;
+  }
+  isJsonCompressionEnabled() {
+    return this.compressJson;
+  }
   destroy() {
     this.keys = undefined;
     this.desktopCipher?.destroy();
@@ -311,13 +325,17 @@ export class E2eeChannel {
         bytes.length > (binary ? RELAY_BINARY_FRAME_MAX_BYTES : RELAY_JSON_MESSAGE_MAX_BYTES)
       )
         throw new Error("E2EE payload limit exceeded");
+      const plain =
+        this.compressJson && !binary && !route && bytes.length >= E2EE_DEFLATE_THRESHOLD_BYTES
+          ? ((await compressE2eeJson(bytes, RELAY_JSON_MESSAGE_MAX_BYTES)) ?? bytes)
+          : bytes;
       const id = utf8.encode(BindingIdSchema.parse(this.bindingId));
       const routing = route
         ? utf8.encode(JSON.stringify(DesktopRouteSchema.parse(route)))
         : new Uint8Array();
       if (routing.length > MAX_ROUTE || (binary && route)) throw new Error("Invalid E2EE route");
       const end = PREFIX + id.length + routing.length;
-      const frame = new Uint8Array(end + bytes.length + TAG);
+      const frame = new Uint8Array(end + plain.length + TAG);
       frame.set([0, 0xda, 1, this.tx === "c2p" ? 1 : 2, Number(binary), id.length]);
       const header = new DataView(frame.buffer);
       header.setUint16(6, routing.length);
@@ -328,7 +346,9 @@ export class E2eeChannel {
       const encrypted = await crypto.subtle.encrypt(
         { name: "AES-GCM", iv: iv(seq), additionalData: frame.subarray(0, end) },
         keys[this.tx][Number(binary)],
-        bytes,
+        plain.buffer instanceof ArrayBuffer
+          ? (plain as Uint8Array<ArrayBuffer>)
+          : new Uint8Array(plain),
       );
       frame.set(new Uint8Array(encrypted), end);
       return frame;
@@ -350,7 +370,14 @@ export class E2eeChannel {
         new Uint8Array(frame.subarray(headerLength)),
       );
       this.received = seq;
-      return { payload: binary ? new Uint8Array(body) : decode.decode(body), route };
+      if (binary) return { payload: new Uint8Array(body), route };
+      const plain = new Uint8Array(body);
+      if (isCompressedE2eeJson(plain)) {
+        if (route) throw new Error("Compressed E2EE desktop frame rejected");
+        const inflated = await decompressE2eeJson(plain, RELAY_JSON_MESSAGE_MAX_BYTES);
+        return { payload: decode.decode(inflated), route };
+      }
+      return { payload: decode.decode(plain), route };
     });
   }
 }

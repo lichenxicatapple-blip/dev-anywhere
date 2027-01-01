@@ -1914,6 +1914,7 @@ const relayControlDefinitions = [
       sessionId: IdSchema,
       limit: z.number().int().min(1).max(200).optional(),
       before: z.string().optional(),
+      e2eeDeflate: z.boolean().optional(),
     },
     "client_to_proxy",
   ),
@@ -1958,7 +1959,7 @@ const relayControlDefinitions = [
   // 客户端请求会话资源（命令列表、模型控制和文件树），client -> proxy
   control(
     "session_resources_request",
-    { ...RequiredRequestIdShape, sessionId: IdSchema },
+    { ...RequiredRequestIdShape, sessionId: IdSchema, e2eeDeflate: z.boolean().optional() },
     "client_to_proxy",
   ),
   control(
@@ -2056,7 +2057,7 @@ const relayControlDefinitions = [
   // 客户端请求当前 provider 语义状态；不经 relay 缓存，由 proxy 返回当前值
   control(
     "agent_status_request",
-    { ...RequestIdShape, sessionId: IdSchema.optional() },
+    { ...RequestIdShape, sessionId: IdSchema.optional(), e2eeDeflate: z.boolean().optional() },
     "client_to_proxy",
   ),
   control(
@@ -2190,7 +2191,11 @@ const relayControlDefinitions = [
   ...delegationControls(),
 
   // PTY 会话订阅，client -> proxy，触发 terminal serialize() 返回当前状态
-  control("session_subscribe", { sessionId: IdSchema, requestId: IdSchema }, "client_to_proxy"),
+  control(
+    "session_subscribe",
+    { sessionId: IdSchema, requestId: IdSchema, e2eeDeflate: z.boolean().optional() },
+    "client_to_proxy",
+  ),
 
   // PTY 会话快照，proxy -> client，serialize() 的全量终端状态
   control(
