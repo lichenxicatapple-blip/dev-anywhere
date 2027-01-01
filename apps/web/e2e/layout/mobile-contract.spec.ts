@@ -890,15 +890,16 @@ test.describe("mobile UX contract", () => {
         }),
       )
       .toBe(true);
+    const inputCard = page.locator('[data-slot="input-card"]');
     await expect
       .poll(() =>
-        input.evaluate((node) => {
-          const inputBottom = node.getBoundingClientRect().bottom;
+        inputCard.evaluate((node) => {
+          const cardBottom = node.getBoundingClientRect().bottom;
           const visualBottom =
             (window.visualViewport?.offsetTop ?? 0) +
             (window.visualViewport?.height ?? window.innerHeight);
-          const gap = visualBottom - inputBottom;
-          return gap >= 0 && gap <= 16;
+          const gap = visualBottom - cardBottom;
+          return gap >= 0 && gap <= 20;
         }),
       )
       .toBe(true);

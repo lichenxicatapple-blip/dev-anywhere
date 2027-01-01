@@ -1626,9 +1626,11 @@ html[data-sidebar-resizing="true"] * {
     transform: none;
     transition: opacity 110ms ease;
   }
-  *:not(.dev-msg-enter-user):not(.dev-msg-enter-assistant):not(.dev-activity-expand-body):not(
-      .dev-msg-actions
-    ):not(.dev-icon-swap):not(.dev-back-to-bottom):not(.dev-approval-card),
+  :where(
+    *:not(.dev-msg-enter-user):not(.dev-msg-enter-assistant):not(.dev-activity-expand-body):not(
+        .dev-msg-actions
+      ):not(.dev-icon-swap):not(.dev-back-to-bottom):not(.dev-approval-card)
+  ),
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
