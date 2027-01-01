@@ -202,6 +202,84 @@ function createRouter(options: {
   });
 }
 
+describe("RelayRouter Source Control", () => {
+  const oid = "abc1234";
+  const target = { kind: "commit", oid };
+  const path = "dir/file";
+
+  it.each(["missing", "no-cwd"])(
+    "returns typed empty results for a %s session",
+    async (sessionId) => {
+      const relaySend = vi.fn();
+      const sessionManager = createSessionManagerFake();
+      if (sessionId === "no-cwd") {
+        vi.mocked(sessionManager.getSession).mockReturnValue({ id: sessionId, cwd: "" } as never);
+      }
+      const router = createRouter({ mode: "json", relaySend, sessionManager });
+      const rpc = { sessionId, requestId: "e2-query" };
+      router.handle({ type: "source_control_status_request", ...rpc });
+      router.handle({ type: "source_control_commit_files_request", oid, ...rpc });
+      router.handle({
+        type: "source_control_diff_request",
+        target,
+        path,
+        oldPath: "old",
+        status: "renamed",
+        ...rpc,
+      });
+      await vi.waitFor(() => expect(relaySend).toHaveBeenCalledTimes(3));
+      const replies = relaySend.mock.calls.map(([raw]) =>
+        RelayControlSchema.parse(JSON.parse(raw)),
+      );
+      const error = { ...rpc, errorCode: ControlErrorCode.SESSION_NOT_FOUND };
+      expect(replies).toMatchObject([
+        {
+          ...error,
+          type: "source_control_status_response",
+          available: false,
+          totalChangedCount: 0,
+          staged: [],
+          unstaged: [],
+          commits: [],
+        },
+        { ...error, type: "source_control_commit_files_response", oid, files: [] },
+        {
+          ...error,
+          type: "source_control_diff_response",
+          target,
+          path,
+          oldPath: "old",
+          status: "renamed",
+        },
+      ]);
+      expect(replies[2]).not.toHaveProperty("diff");
+      router.destroy();
+    },
+  );
+
+  it("rejects missing tokens, forged cwd, invalid limits, paths and revisions before looking up a session", () => {
+    const relaySend = vi.fn();
+    const sessionManager = createSessionManagerFake();
+    const router = createRouter({ mode: "pty", relaySend, sessionManager });
+    const rpc = { sessionId: "s1", requestId: "e2-id" };
+    router.handle({ type: "source_control_status_request", sessionId: "s1" });
+    router.handle({ type: "source_control_status_request", ...rpc, commitLimit: 51 });
+    router.handle({ type: "source_control_status_request", ...rpc, cwd: testCwd });
+    router.handle({ type: "source_control_commit_files_request", ...rpc, oid: "--output=x" });
+    router.handle({ type: "source_control_diff_request", ...rpc, target, path: "../secret" });
+    router.handle({
+      type: "source_control_diff_request",
+      ...rpc,
+      target,
+      path,
+      oldPath: "/outside",
+    });
+    expect(sessionManager.getSession).not.toHaveBeenCalled();
+    expect(relaySend).not.toHaveBeenCalled();
+    router.destroy();
+  });
+});
+
 describe("RelayRouter preview runtime boundary", () => {
   const scope = { proxyId: "proxy-1", bindingId: "binding-1" };
   const request = { requestId: "request-1", scope };

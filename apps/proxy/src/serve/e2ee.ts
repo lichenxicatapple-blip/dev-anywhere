@@ -246,6 +246,9 @@ export class ProxyE2ee {
     }
     if (!msg || typeof msg.type !== "string") return false;
     const { type, requestId } = msg;
+    // Git data is always a single-binding RPC. A malformed reply must never
+    // fall through to the encrypted broadcast path.
+    if (type.startsWith("source_control_") && typeof requestId !== "string") return false;
     if (
       typeof msg.sessionId === "string" &&
       (type === "user_input" ||

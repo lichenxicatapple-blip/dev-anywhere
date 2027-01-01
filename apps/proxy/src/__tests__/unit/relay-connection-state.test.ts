@@ -177,6 +177,53 @@ describe("RelayConnection: async ws events arriving after close()", () => {
     conn.close();
   });
 
+  it("never queues or transports source control RPCs on an unpaired plaintext connection", async () => {
+    const { conn, fakeWs } = await connectAndGrabWs();
+    const message = vi.fn();
+    conn.on("message", message);
+    const response = JSON.stringify({
+      type: "source_control_status_response",
+      requestId: "e2-test",
+      sessionId: "s1",
+      available: false,
+      staged: [],
+      unstaged: [],
+      commits: [],
+      totalChangedCount: 0,
+    });
+    conn.sendRaw(response);
+    expect(conn.getStatus().queueDepth).toBe(0);
+    fakeWs.readyState = 1;
+    fakeWs.emit("open");
+    fakeWs.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "proxy_register_response",
+          protocolVersion: RELAY_CONTROL_PROTOCOL_VERSION,
+          status: "new",
+          relayVersion: "0.9.0",
+          connectionId: "unpaired",
+        }),
+      ),
+    );
+    expect(conn.getStatus().connected).toBe(true);
+    fakeWs.emit(
+      "message",
+      Buffer.from(
+        JSON.stringify({
+          type: "source_control_status_request",
+          requestId: "e2-test",
+          sessionId: "s1",
+        }),
+      ),
+    );
+    expect(message).not.toHaveBeenCalled();
+    expect(conn.sendRawNow(response)).toBe(false);
+    expect(fakeWs.send).toHaveBeenCalledTimes(1);
+    conn.close();
+  });
+
   it("does not emit queued business traffic or proxy_disconnect before admission", async () => {
     const { conn, fakeWs } = await connectAndGrabWs();
     fakeWs.readyState = 1;

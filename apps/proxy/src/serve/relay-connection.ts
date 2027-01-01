@@ -59,6 +59,18 @@ const WAKE_PROBE_TIMEOUT_MS = 1_800;
 // Covers both the HTTP/WebSocket handshake and Relay registration. A transport which opens but
 // never admits this Proxy is no more usable than one which never opens.
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
+
+function isSourceControlRpc(raw: string): boolean {
+  // Avoid parsing unrelated terminal and chat traffic on the unpaired path.
+  if (!raw.includes("source_control_") && !raw.includes("\\u")) return false;
+  try {
+    const type: unknown = JSON.parse(raw)?.type;
+    return typeof type === "string" && type.startsWith("source_control_");
+  } catch {
+    return false;
+  }
+}
+
 export const RELAY_CONNECTION_WEBSOCKET_OPTIONS = {
   maxPayload: E2EE_MAX_FRAME_BYTES,
   perMessageDeflate: {
@@ -493,7 +505,7 @@ export class RelayConnection extends EventEmitter {
         }
         this.recordInbound();
         if (this.e2ee) return this.e2ee.control(msg);
-        if (msg.type === "remote_desktop_command") return;
+        if (msg.type === "remote_desktop_command" || msg.type.startsWith("source_control_")) return;
         this.emit("message", msg);
       });
 
@@ -851,6 +863,8 @@ export class RelayConnection extends EventEmitter {
       return false;
     }
     if (this.identity) return this.e2ee?.raw(raw) ?? false;
+    // Unpaired development connections have no authenticated private channel.
+    if (isSourceControlRpc(raw)) return false;
     this.ws.send(raw);
     return true;
   }
@@ -861,6 +875,9 @@ export class RelayConnection extends EventEmitter {
       this.ws?.readyState === WebSocket.OPEN
     ) {
       this.sendRawNow(raw);
+    } else if (isSourceControlRpc(raw)) {
+      // The request token is valid only on the original connection.
+      return;
     } else if (this.blockedByAuth) {
       this.emit("envelope_dropped", raw);
     } else if (this.fsm.current() === RelayConnectionState.CLOSED) {

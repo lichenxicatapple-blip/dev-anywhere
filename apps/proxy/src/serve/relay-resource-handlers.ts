@@ -10,6 +10,8 @@ import {
 import type { ControlMessageHandlers } from "./handlers/control-messages.js";
 import type { RelaySend } from "./relay-router-types.js";
 import type { SessionManager } from "./session-manager.js";
+import { SourceControlError } from "./source-control/git-runner.js";
+import { getCommitFiles, getDiff, getStatus } from "./source-control/source-control-service.js";
 import { serviceLogger } from "../common/logger.js";
 import { listTerminalShells } from "../common/terminal-shell.js";
 import { listFileSystemRoots } from "../common/filesystem-roots.js";
@@ -144,6 +146,77 @@ export class RelayResourceHandlers {
       path: msg.path ?? "",
       requestId: msg.requestId,
     });
+  }
+
+  private async sourceControlQuery<T>(sessionId: string, read: (cwd: string) => Promise<T>) {
+    const cwd = this.deps.sessionManager.getSession(sessionId)?.cwd;
+    if (!cwd) {
+      return {
+        errorCode: ControlErrorCode.SESSION_NOT_FOUND,
+        error: "Session not found or cwd unavailable",
+      };
+    }
+    try {
+      return await read(cwd);
+    } catch (error) {
+      return error instanceof SourceControlError
+        ? { errorCode: error.code, error: error.message }
+        : { errorCode: ControlErrorCode.UNKNOWN, error: "Git query failed" };
+    }
+  }
+
+  async onSourceControlStatusRequest(msg: ControlMessage<"source_control_status_request">) {
+    const { requestId, sessionId } = msg;
+    const result = await this.sourceControlQuery(sessionId, (cwd) => getStatus(cwd, msg));
+    this.deps.relaySend(
+      serializeControl({
+        type: "source_control_status_response",
+        requestId,
+        sessionId,
+        available: false,
+        staged: [],
+        unstaged: [],
+        totalChangedCount: 0,
+        commits: [],
+        ...result,
+      }),
+    );
+  }
+
+  async onSourceControlCommitFilesRequest(
+    msg: ControlMessage<"source_control_commit_files_request">,
+  ) {
+    const { requestId, sessionId, oid } = msg;
+    const result = await this.sourceControlQuery(sessionId, (cwd) => getCommitFiles(cwd, oid));
+    this.deps.relaySend(
+      serializeControl({
+        type: "source_control_commit_files_response",
+        requestId,
+        sessionId,
+        oid,
+        files: [],
+        ...result,
+      }),
+    );
+  }
+
+  async onSourceControlDiffRequest(msg: ControlMessage<"source_control_diff_request">) {
+    const { requestId, sessionId, target, path, oldPath, status } = msg;
+    const result = await this.sourceControlQuery(sessionId, async (cwd) => ({
+      diff: await getDiff(cwd, msg),
+    }));
+    this.deps.relaySend(
+      serializeControl({
+        type: "source_control_diff_response",
+        requestId,
+        sessionId,
+        target,
+        path,
+        oldPath,
+        status,
+        ...result,
+      }),
+    );
   }
 
   onSessionResourcesRequest(msg: ControlMessage<"session_resources_request">): void {
