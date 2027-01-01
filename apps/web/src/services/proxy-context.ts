@@ -6,6 +6,7 @@ import { usePreviewStore } from "@/stores/preview-store";
 import type { ProxyStoreScope } from "@/stores/proxy-store";
 import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useSessionStore } from "@/stores/session-store";
+import { useSourceControlStore } from "@/stores/source-control-store";
 import { PreviewController, previewController } from "./preview-controller";
 import type { RelayClient } from "./relay-client";
 
@@ -14,6 +15,7 @@ export function createProxyContext(scope?: ProxyStoreScope) {
     connection: scope ? createProxyConnection() : useAppStore,
     session: useSessionStore.forScope(scope),
     chat: useChatStore.forScope(scope),
+    sourceControl: useSourceControlStore.forScope(scope),
     controls: useSessionControlsStore.forScope(scope),
     commands: useCommandStore.forScope(scope),
     file: useFileStore.forScope(scope),

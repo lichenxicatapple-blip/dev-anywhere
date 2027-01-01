@@ -108,6 +108,132 @@ function restorePreviewScope(
   return scope;
 }
 
+describe("RelayClient source control", () => {
+  const status = {
+    type: "source_control_status_response",
+    sessionId: "s1",
+    available: true,
+    staged: [],
+    unstaged: [],
+    totalChangedCount: 0,
+    commits: [],
+  };
+  const oid = "12345678";
+
+  it("keeps simultaneous probes separate by request and session", async () => {
+    const { relay, ws } = createClient();
+    const probe = relay.requestSourceControlStatus("s1", { includeStats: false, commitLimit: 0 });
+    const full = relay.requestSourceControlStatus("s1", { includeStats: true });
+    const requestId = sentRequestId(ws);
+    expect(JSON.parse(ws.sent[0])).toEqual({
+      type: "source_control_status_request",
+      sessionId: "s1",
+      requestId,
+      includeStats: false,
+      commitLimit: 0,
+    });
+    ws.emit({ ...status, requestId, sessionId: "s2", totalChangedCount: 10 });
+    ws.emit({ ...status, requestId: sentRequestId(ws, 1), totalChangedCount: 2 });
+    ws.emit({ ...status, requestId, totalChangedCount: 1 });
+    await expect(full).resolves.toMatchObject({ totalChangedCount: 2 });
+    await expect(probe).resolves.toMatchObject({ totalChangedCount: 1 });
+  });
+
+  it("validates commit identities and the complete file target before returning the diff", async () => {
+    const { relay, ws } = createClient();
+    const commit = relay.requestSourceControlCommitFiles("s1", oid);
+    const files = {
+      type: "source_control_commit_files_response",
+      sessionId: "s1",
+      requestId: sentRequestId(ws),
+      oid,
+      files: [],
+    };
+    expect(JSON.parse(ws.sent[0])).toEqual({
+      type: "source_control_commit_files_request",
+      sessionId: "s1",
+      requestId: files.requestId,
+      oid,
+    });
+    ws.emit({ ...files, oid: "76543210", error: "other commit" });
+    ws.emit({ ...files, sessionId: "s2", error: "other session" });
+    ws.emit({
+      ...files,
+      commit: {
+        oid: "abcdef12",
+        shortOid: "abcd",
+        subject: "",
+        authorName: "",
+        authoredAt: 0,
+        parentOids: [],
+      },
+      error: "mismatch",
+    });
+    ws.emit(files);
+    await expect(commit).resolves.toEqual(files);
+
+    const req = {
+      target: { kind: "commit", oid },
+      path: "新.ts",
+      oldPath: "旧.ts",
+      status: "renamed",
+    } as const;
+    const pending = relay.requestSourceControlDiff("s1", req);
+    const requestId = sentRequestId(ws, 1);
+    expect(JSON.parse(ws.sent[1])).toEqual({
+      type: "source_control_diff_request",
+      requestId,
+      sessionId: "s1",
+      ...req,
+    });
+    const reply = { type: "source_control_diff_response", requestId, sessionId: "s1", ...req };
+    for (const mismatch of [
+      { requestId: "another" },
+      { sessionId: "s2" },
+      { path: "a" },
+      { oldPath: "b" },
+      { status: "modified" },
+      { target: { kind: "staged" } },
+      { target: { kind: "commit", oid: "abcdef12" } },
+    ])
+      ws.emit({ ...reply, ...mismatch, error: "wrong file" });
+    const diff = { contentKind: "binary", newBytes: 4 };
+    ws.emit({ ...reply, diff });
+    await expect(pending).resolves.toEqual(diff);
+  });
+
+  it("rejects errors, missing payloads, disconnects and replies after a rebind", async () => {
+    const { relay, ws } = createClient();
+    restorePreviewScope(relay, ws);
+    const pending = relay.requestSourceControlStatus("s1");
+    restorePreviewScope(relay, ws, "proxy-a", "new-binding");
+    ws.emit({ ...status, requestId: sentRequestId(ws) });
+    await expect(pending).rejects.toThrow("绑定");
+    const req = { target: { kind: "unstaged" }, path: "a" } as const;
+    const missing = relay.requestSourceControlDiff("s1", req);
+    ws.emit({
+      type: "source_control_diff_response",
+      sessionId: "s1",
+      ...req,
+      requestId: sentRequestId(ws, 1),
+    });
+    await expect(missing).rejects.toThrow("未收到文件差异");
+    const failed = relay.requestSourceControlCommitFiles("s1", oid);
+    ws.emit({
+      type: "source_control_commit_files_response",
+      sessionId: "s1",
+      oid,
+      files: [],
+      requestId: sentRequestId(ws, 2),
+      error: "git failed",
+    });
+    await expect(failed).rejects.toThrow("git failed");
+    const disconnected = relay.requestSourceControlStatus("s1");
+    ws.setConnected(false);
+    await expect(disconnected).rejects.toThrow("连接已断开");
+  });
+});
+
 describe("RelayClient request handling", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
