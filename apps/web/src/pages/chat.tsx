@@ -8,6 +8,7 @@ import { switchProxy } from "@/services/proxy-navigation";
 import { clearLastChatRoute, consumeRestoredTarget } from "@/lib/route-restore";
 import { toast } from "@/components/toast";
 import { ChatHeader } from "@/components/chat/chat-header";
+import { SourceControlWorkspace } from "@/components/source-control/source-control-workspace";
 import { ChatJsonView } from "@/components/chat/chat-json-view";
 import { PtyKeepAliveViewport } from "@/components/chat/pty-keepalive-provider";
 import { InputBar } from "@/components/chat/input-bar";
@@ -265,7 +266,7 @@ function ChatPageInner({
     setFindRequest({ sessionId: id, sequence: findRequestSequenceRef.current });
   }
 
-  return (
+  const chat = (
     <MediaPreviewProvider sessionId={id}>
       <FileDownloadProvider sessionId={id}>
         <div
@@ -283,6 +284,7 @@ function ChatPageInner({
           <ChatHeader
             sessionId={id}
             mode={mode}
+            sessionEnded={routeSessionEnded}
             onFind={requestFind}
             onResizeTerminal={(action) =>
               setResizeRequest({
@@ -405,6 +407,15 @@ function ChatPageInner({
         </div>
       </FileDownloadProvider>
     </MediaPreviewProvider>
+  );
+  return (
+    <SourceControlWorkspace
+      sessionId={id}
+      mode={mode}
+      enabled={connected && proxyOnline && !routeSessionEnded}
+    >
+      {chat}
+    </SourceControlWorkspace>
   );
 }
 

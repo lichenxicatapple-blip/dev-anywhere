@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Columns3,
   Cpu,
+  GitBranch,
   Shrink,
   Headphones,
   ImageIcon,
@@ -63,6 +64,7 @@ import { uploadFilesAndShowToast } from "@/lib/file-upload-payload";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { useSessionControlsStore } from "@/stores/session-controls-store";
 import { useChatStore } from "@/stores/chat-store";
+import { useSourceControlStore } from "@/stores/source-control-store";
 import { effortLabel } from "@/lib/session-model";
 import { showCompactStartToast } from "@/lib/compact-toast";
 import { SubagentLink } from "./subagent-link";
@@ -77,6 +79,7 @@ interface ChatHeaderProps {
   sessionId: string;
   mode?: "json" | "pty";
   onFind: () => void;
+  sessionEnded?: boolean;
   onResizeTerminal?: (action: PtyResizeAction) => void;
 }
 
@@ -165,7 +168,13 @@ function ShortcutKeyIcon({ label }: { label: string }) {
   );
 }
 
-export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHeaderProps) {
+export function ChatHeader({
+  sessionId,
+  mode,
+  onFind,
+  onResizeTerminal,
+  sessionEnded,
+}: ChatHeaderProps) {
   const homePath = useFileStore((s) => s.homePath);
   const uploadPickerPolicy = getUploadPickerPolicy();
   const navigate = useNavigate();
@@ -179,6 +188,11 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
   const selectedProxyId = useAppStore((s) => s.selectedProxyId);
   const connected = useAppStore((s) => s.connected);
   const proxyOnline = useAppStore((s) => s.proxyOnline);
+  const gitStatus = useSourceControlStore((s) => s.bySessionId[sessionId]?.status);
+  const sourceOpen = useSourceControlStore((s) => s.bySessionId[sessionId]?.open ?? false);
+  const setSourceOpen = useSourceControlStore((s) => s.setOpen);
+  const showSource = !sessionEnded && relayClientRef?.e2eeActive && gitStatus?.available !== false;
+  const changes = gitStatus?.available ? gitStatus.totalChangedCount : 0;
   const adjustPtyFontSize = useAppStore((s) => s.adjustPtyFontSize);
   const adjustChatContentFontSize = useAppStore((s) => s.adjustChatContentFontSize);
   const setChatContentFontSize = useAppStore((s) => s.setChatContentFontSize);
@@ -363,9 +377,14 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
       className="border-b border-border bg-card pt-[env(safe-area-inset-top)] shrink-0"
       data-slot="chat-header"
     >
-      <div className="dev-chat-shell-rail-inset" data-slot="chat-header-rail-inset">
+      <div className="dev-chat-shell-rail-inset max-md:px-2!" data-slot="chat-header-rail-inset">
         <div
-          className="grid min-h-12 w-full grid-cols-[2.25rem_minmax(0,1fr)_2.25rem] items-center"
+          className={cn(
+            "grid min-h-12 w-full items-center",
+            showSource
+              ? "grid-cols-[5.5rem_minmax(0,1fr)_2.75rem_2.75rem] md:pointer-fine:grid-cols-[4.5rem_minmax(0,1fr)_2.25rem_2.25rem]"
+              : "grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] md:pointer-fine:grid-cols-[2.25rem_minmax(0,1fr)_2.25rem]",
+          )}
           data-slot="chat-header-rail"
         >
           <div className="flex justify-start">
@@ -373,7 +392,7 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
             <Button
               variant="ghost"
               size="icon-sm"
-              className="md:hidden"
+              className="size-11 touch-manipulation select-none active:bg-accent duration-100 md:hidden"
               onClick={() => navigate("/sessions")}
               aria-label="返回会话列表"
               data-slot="chat-back-button"
@@ -388,6 +407,26 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
             </span>
             {session && <SubagentLink session={session} />}
           </div>
+          {showSource && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="relative size-11 touch-manipulation select-none duration-100 active:bg-accent aria-expanded:bg-accent md:pointer-fine:size-9"
+              data-slot="source-control-trigger"
+              aria-label={changes > 0 ? `源代码管理，${changes} 个更改` : "源代码管理"}
+              aria-expanded={sourceOpen}
+              title="源代码管理"
+              disabled={!connected || !proxyOnline}
+              onClick={() => setSourceOpen(sessionId, !sourceOpen)}
+            >
+              <GitBranch aria-hidden="true" />
+              {changes > 0 && (
+                <span className="absolute right-0 top-0 min-w-3.5 rounded-full bg-primary px-1 text-[10px] font-semibold leading-[14px] tabular-nums text-primary-foreground ring-1 ring-card">
+                  {changes}
+                </span>
+              )}
+            </Button>
+          )}
           <DropdownMenu
             modal={false}
             onOpenChange={(open) => {
@@ -408,7 +447,7 @@ export function ChatHeader({ sessionId, mode, onFind, onResizeTerminal }: ChatHe
                 ref={menuTriggerRef}
                 variant="ghost"
                 size="icon-sm"
-                className="justify-self-end"
+                className="size-11 touch-manipulation select-none justify-self-end active:bg-accent duration-100 md:pointer-fine:size-9"
                 aria-label="会话操作"
                 data-slot="chat-overflow-trigger"
                 onPointerDownCapture={(event) => {

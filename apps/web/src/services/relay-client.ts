@@ -41,6 +41,8 @@ import type {
   PreviewScope,
   RelayControlMessage,
   SessionControlsState,
+  SourceControlDiffTarget,
+  SourceControlFileStatus,
   TerminalShellOption,
   TunnelProvider,
   VoiceConfigUpdate,
@@ -151,6 +153,7 @@ type FileUploadResult = {
 
 type RelayTransport = Pick<
   WebSocketManager,
+  | "e2eeActive"
   | "failPermanently"
   | "markProtocolReady"
   | "onMessage"
@@ -2033,6 +2036,124 @@ export class RelayClient {
       requestId,
     );
     if (!response.success) throw new Error(response.error || "压缩上下文失败");
+  }
+
+  get e2eeActive(): boolean {
+    return this.ws.e2eeActive;
+  }
+
+  // Unpaired development connections support chat but discard Git requests.
+  // Reject before waitForMessage installs a listener and its timeout.
+  private sourceControlScope() {
+    if (!this.e2eeActive) throw new Error("源代码管理需要端到端加密连接");
+    return this.previewScope;
+  }
+
+  async requestSourceControlStatus(
+    sessionId: string,
+    options: { includeStats?: boolean; commitLimit?: number } = {},
+  ) {
+    const scope = this.sourceControlScope();
+    const requestId = nextRequestId("git-status");
+    const response = await this.waitForMessage(
+      (msg): msg is Extract<RelayControlMessage, { type: "source_control_status_response" }> =>
+        msg.type === "source_control_status_response" &&
+        msg.requestId === requestId &&
+        msg.sessionId === sessionId,
+      () =>
+        this.sendControl({
+          type: "source_control_status_request",
+          requestId,
+          sessionId,
+          includeStats: options.includeStats,
+          commitLimit: options.commitLimit,
+        }),
+      "读取仓库状态超时",
+      DEFAULT_REQUEST_TIMEOUT_MS,
+      requestId,
+    );
+    this.checkSourceControlResponse(scope, response);
+    return response;
+  }
+
+  async requestSourceControlCommitFiles(sessionId: string, oid: string) {
+    const scope = this.sourceControlScope();
+    const requestId = nextRequestId("git-commit");
+    const response = await this.waitForMessage(
+      (
+        msg,
+      ): msg is Extract<RelayControlMessage, { type: "source_control_commit_files_response" }> =>
+        msg.type === "source_control_commit_files_response" &&
+        msg.requestId === requestId &&
+        msg.sessionId === sessionId &&
+        msg.oid === oid &&
+        (!msg.commit || msg.commit.oid.startsWith(oid)),
+      () =>
+        this.sendControl({
+          type: "source_control_commit_files_request",
+          requestId,
+          sessionId,
+          oid,
+        }),
+      "读取提交文件超时",
+      DEFAULT_REQUEST_TIMEOUT_MS,
+      requestId,
+    );
+    this.checkSourceControlResponse(scope, response);
+    return response;
+  }
+
+  async requestSourceControlDiff(
+    sessionId: string,
+    {
+      target,
+      path,
+      oldPath,
+      status,
+    }: {
+      target: SourceControlDiffTarget;
+      path: string;
+      oldPath?: string;
+      status?: SourceControlFileStatus;
+    },
+  ) {
+    const scope = this.sourceControlScope();
+    const requestId = nextRequestId("git-diff");
+    const response = await this.waitForMessage(
+      (msg): msg is Extract<RelayControlMessage, { type: "source_control_diff_response" }> =>
+        msg.type === "source_control_diff_response" &&
+        msg.requestId === requestId &&
+        msg.sessionId === sessionId &&
+        msg.path === path &&
+        (msg.oldPath === undefined || msg.oldPath === oldPath) &&
+        (msg.status === undefined || status === undefined || msg.status === status) &&
+        msg.target.kind === target.kind &&
+        (msg.target.kind !== "commit" ||
+          (target.kind === "commit" && msg.target.oid === target.oid)),
+      () =>
+        this.sendControl({
+          type: "source_control_diff_request",
+          requestId,
+          sessionId,
+          target,
+          path,
+          oldPath,
+          status,
+        }),
+      "读取文件差异超时",
+      DEFAULT_REQUEST_TIMEOUT_MS,
+      requestId,
+    );
+    this.checkSourceControlResponse(scope, response);
+    if (!response.diff) throw new Error("未收到文件差异");
+    return response.diff;
+  }
+
+  private checkSourceControlResponse(scope: PreviewScope | null, response: RequestError) {
+    // The wire response is session scoped. A new registration replaces the
+    // frozen scope even when it restores the same proxy on the same client.
+    if (scope !== this.sourceControlScope()) throw new Error("开发机绑定已更换");
+    if (response.error || response.errorCode) throw new Error(response.error || response.errorCode);
   }
 
   requestSessionResources(

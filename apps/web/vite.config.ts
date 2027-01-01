@@ -167,6 +167,8 @@ function manualChunks(id: string) {
 
   const file = id.split("/web/src/")[1];
   if (!file) return;
+  // Only the lazy Git reader needs tree construction and diff alignment.
+  if (file.startsWith("lib/source-control-")) return;
   if (file.startsWith("components/chat/remark-")) return "markdown";
   // Keep router-dependent controllers with the app. The voice session imports
   // the agent, which reaches every page through the Relay setup hook.

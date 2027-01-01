@@ -193,13 +193,17 @@ describe("WebSocketManager", () => {
   ] as const)(
     "checks desktop security after admission from %s to %s",
     async (protocol, url, allowed) => {
-      const { socket, manager, selection, respond } = await pairedSocket(protocol, url);
+      const { socket, manager, relay, selection, respond } = await pairedSocket(protocol, url);
       try {
         socket.receive(JSON.stringify(selection));
         const { ack } = await respond();
+        expect(manager.e2eeActive).toBe(false);
+        expect(relay.e2eeActive).toBe(false);
         expect(manager.secureDesktopTransport).toBe(false);
         socket.receive(JSON.stringify(ack));
         await vi.waitFor(() => expect(manager.isConnected()).toBe(true));
+        expect(manager.e2eeActive).toBe(true);
+        expect(relay.e2eeActive).toBe(true);
         expect(manager.secureDesktopTransport).toBe(allowed);
         socket.readyState = FakeWebSocket.CLOSING;
         expect(manager.secureDesktopTransport).toBe(false);
@@ -207,8 +211,48 @@ describe("WebSocketManager", () => {
         manager.close();
         vi.unstubAllGlobals();
       }
+      expect(relay.e2eeActive).toBe(false);
     },
   );
+  it("sends a Git probe only after the paired channel is ready and reads its encrypted reply", async () => {
+    const { socket, manager, relay, selection, respond } = await pairedSocket();
+    try {
+      socket.receive(JSON.stringify(selection));
+      const { ack, channel } = await respond();
+      await expect(relay.requestSourceControlStatus("git-session")).rejects.toThrow("端到端加密");
+      socket.receive(JSON.stringify(ack));
+      await vi.waitFor(() => expect(manager.isConnected()).toBe(true));
+      const pending = relay.requestSourceControlStatus("git-session", {
+        includeStats: false,
+        commitLimit: 0,
+      });
+      await vi.waitFor(() => expect(socket.encrypted).toHaveLength(1));
+      expect(socket.sent.join("")).not.toContain("source_control_");
+      const { payload } = await channel.open(socket.encrypted[0]!);
+      const request = JSON.parse(String(payload));
+      expect(request).toMatchObject({
+        type: "source_control_status_request",
+        sessionId: "git-session",
+        includeStats: false,
+        commitLimit: 0,
+      });
+      const reply = {
+        type: "source_control_status_response",
+        sessionId: request.sessionId,
+        requestId: request.requestId,
+        available: true,
+        staged: [],
+        unstaged: [],
+        commits: [],
+        totalChangedCount: 2,
+      };
+      socket.receiveBinary((await channel.seal(JSON.stringify(reply))).buffer);
+      await expect(pending).resolves.toEqual(reply);
+      channel.destroy();
+    } finally {
+      manager.close();
+    }
+  });
   it("holds first-selection input before the response and rejects late input while switching machines", async () => {
     const { socket, manager, relay, selection, respond } = await pairedSocket();
     try {

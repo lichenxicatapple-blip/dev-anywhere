@@ -1,0 +1,500 @@
+.sc-panel {
+  /* Pull secondary and syntax colors towards the theme foreground. They must
+     remain readable over both diff fills, including under the global hljs theme. */
+  --sc-muted: color-mix(in srgb, var(--muted-foreground) 54%, var(--foreground));
+  --sc-red: color-mix(in srgb, var(--color-status-error) 54%, var(--foreground));
+  --sc-green: color-mix(in srgb, var(--color-status-success) 72%, var(--foreground));
+  --sc-blue: color-mix(in srgb, var(--ring) 72%, var(--foreground));
+  --sc-purple: color-mix(in srgb, var(--color-status-compacting) 65%, var(--foreground));
+  --sc-amber: color-mix(in srgb, var(--color-status-warning) 75%, var(--foreground));
+  --sc-selected: color-mix(in srgb, var(--ring) 14%, var(--card));
+  --sc-target: 34px;
+  position: relative;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+  min-height: 0;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  border-inline-start: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  outline: none;
+}
+.sc-panel[data-touch="true"] {
+  --sc-target: 44px;
+}
+.sc-panel[data-overlay="true"] {
+  border: 0;
+}
+.sc-panel[data-overlay="true"][data-mobile="false"] {
+  position: absolute;
+  inset: 0;
+}
+.sc-panel[data-mobile="true"] {
+  position: fixed;
+  inset-inline: 0;
+  top: 0;
+  height: 100dvh;
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  overflow: hidden;
+  animation: sc-enter 240ms var(--ease-drawer) both;
+}
+.sc-panel[data-mobile="true"][data-closing="true"] {
+  animation: sc-exit 180ms var(--ease-out) both;
+}
+@keyframes sc-enter {
+  from {
+    transform: translateX(100%);
+  }
+}
+@keyframes sc-exit {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.sc-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  padding-inline: 4px;
+  min-height: 48px;
+  background: var(--card);
+  font-size: 13px;
+}
+header.sc-bar {
+  border-bottom: 1px solid var(--border);
+}
+@media (max-width: 350px) {
+  footer.sc-bar .sc-button {
+    padding-inline: 4px;
+    gap: 2px;
+  }
+}
+.sc-panel .sc-secondary,
+.sc-notice {
+  color: var(--sc-muted);
+}
+.sc-panel [data-tone="added"] {
+  color: var(--sc-green);
+}
+.sc-panel [data-tone="deleted"] {
+  color: var(--sc-red);
+}
+.sc-panel [data-tone="modified"] {
+  color: var(--sc-amber);
+}
+.sc-panel [data-tone="moved"] {
+  color: var(--sc-blue);
+}
+.sc-notice[role="alert"] {
+  color: var(--sc-red);
+  max-height: 30dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.sc-warning {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--sc-amber);
+  background: color-mix(in srgb, var(--color-status-warning) 9%, var(--card));
+}
+
+.sc-panel button,
+.sc-menu [role="menuitem"],
+.sc-curtain,
+.sc-resize {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.sc-panel button,
+.sc-menu [role="menuitem"] {
+  touch-action: manipulation;
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease-out),
+    color 120ms var(--ease-out);
+}
+.sc-menu [role="menuitem"] {
+  min-height: 44px;
+}
+.sc-panel button:disabled {
+  cursor: default;
+  opacity: 0.42;
+}
+.sc-panel :focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.sc-button {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: var(--sc-target);
+  min-width: var(--sc-target);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  border-radius: var(--radius);
+}
+.sc-icon {
+  width: var(--sc-target);
+}
+.sc-button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.sc-panel[data-touch="true"] .sc-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.sc-button[aria-pressed="true"],
+.sc-quote {
+  color: var(--sc-blue);
+  background: var(--sc-selected);
+}
+.sc-panel [role="group"] .sc-button[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 1px 3px #0002;
+}
+.sc-group {
+  display: flex;
+  align-items: center;
+  min-height: var(--sc-target);
+  color: var(--sc-muted);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--card);
+}
+.sc-group button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 10px;
+  min-height: var(--sc-target);
+}
+.sc-group:not(:has(button)) {
+  padding-inline: 12px;
+}
+.sc-row {
+  width: 100%;
+  min-height: 31px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 10px;
+  text-align: start;
+  font-size: 13px;
+}
+.sc-panel[data-touch="true"] .sc-row {
+  min-height: 48px;
+  font-size: 14px;
+}
+.sc-row[aria-current="true"] {
+  background: var(--sc-selected);
+  box-shadow: inset 2px 0 var(--ring);
+}
+.sc-scroll {
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--sc-muted) 48%, transparent) transparent;
+}
+.sc-scroll::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+.sc-scroll::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--sc-muted) 48%, transparent) padding-box;
+}
+.sc-resize {
+  position: absolute;
+  z-index: 3;
+  inset-block: 0;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: pan-y pinch-zoom;
+}
+.sc-resize[data-edge="left"] {
+  left: -5px;
+}
+.sc-resize[data-edge="right"] {
+  right: -5px;
+}
+.sc-resize::after {
+  content: "";
+  position: absolute;
+  inset: 0 3px;
+  transition: background-color 120ms var(--ease-out);
+}
+/* A thumb-sized grip in the middle leaves both toolbar edges tappable. */
+.sc-panel[data-touch="true"] .sc-resize::before {
+  content: "";
+  position: absolute;
+  top: calc(50% - 22px);
+  left: calc(50% - 22px);
+  width: 44px;
+  height: 44px;
+  background: linear-gradient(var(--sc-muted) 0 0) center / 3px 26px no-repeat;
+}
+.sc-resize:focus-visible::after,
+.sc-resize:active::after {
+  background: var(--ring);
+}
+@media (hover: hover) and (pointer: fine) {
+  .sc-panel button:enabled:hover {
+    background-color: var(--accent);
+  }
+  .sc-resize:hover::after {
+    background: var(--primary);
+  }
+}
+.sc-panel button:enabled:active,
+.sc-menu [role="menuitem"]:active {
+  background-color: color-mix(in srgb, var(--ring) 14%, var(--card));
+}
+
+.sc-images {
+  display: flex;
+  position: relative;
+  gap: 8px;
+  overflow: hidden;
+  border-radius: var(--radius);
+}
+.sc-image {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  flex: 1;
+  min-width: 0;
+  height: clamp(150px, 50dvh, 520px);
+  background: repeating-conic-gradient(var(--accent) 0 25%, var(--card) 0 50%) 0/18px 18px;
+}
+.sc-image img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  min-height: 0;
+  min-width: 0;
+}
+.sc-images[data-curtain="true"] .sc-image:first-child {
+  position: absolute;
+  inset: 0;
+}
+.sc-curtain {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  cursor: ew-resize;
+  touch-action: pan-y pinch-zoom;
+}
+.sc-curtain::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: var(--sc-curtain);
+  transform: translateX(-50%);
+  width: 2px;
+  background: var(--ring);
+  box-shadow: 0 0 0 1px var(--card);
+}
+.sc-curtain svg {
+  position: absolute;
+  top: 50%;
+  left: clamp(17px, var(--sc-curtain), calc(100% - 17px));
+  transform: translate(-50%, -50%);
+  width: 34px;
+  height: 34px;
+  padding: 6px;
+  background: var(--popover);
+  border: 1px solid var(--ring);
+  border-radius: 50%;
+}
+
+/* The header stays outside the native scroll surface. Keep each unwrapped
+   pane independently pannable without intercepting vertical touch events. */
+.sc-diff {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  font: 13px/20px var(--font-mono);
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums;
+  tab-size: 4;
+}
+.sc-viewport {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  overflow-anchor: none;
+}
+.sc-viewport + .sc-viewport,
+.sc-line + .sc-line {
+  border-left: 1px solid var(--border);
+}
+.sc-canvas {
+  position: relative;
+  min-width: var(--sc-extent);
+}
+.sc-virtual-row {
+  display: flex;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+}
+.sc-line {
+  --sc-fill: var(--card);
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: var(--sc-line);
+  background: var(--sc-fill);
+}
+.sc-line[data-change="add"] {
+  --sc-color: var(--color-status-success);
+  --sc-sign: var(--sc-green);
+}
+.sc-line[data-change="delete"] {
+  --sc-color: var(--color-status-error);
+  --sc-sign: var(--sc-red);
+}
+.sc-line:is([data-change="add"], [data-change="delete"]) {
+  --sc-fill: color-mix(in srgb, var(--sc-color) 10%, var(--card));
+}
+.sc-line[data-selected="true"] {
+  --sc-fill: var(--sc-selected);
+}
+.sc-filler {
+  --sc-fill: var(--muted);
+}
+.sc-gutter {
+  flex: none;
+  display: flex;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--sc-fill);
+  box-shadow: inset 2px 0 var(--sc-color, transparent);
+}
+.sc-number {
+  display: flex;
+  justify-content: flex-end;
+  width: var(--sc-gutter);
+  min-height: var(--sc-line);
+  padding-top: calc((var(--sc-line) - 20px) / 2);
+  padding-right: 6px;
+  color: var(--sc-muted);
+  font-size: 12px;
+}
+.sc-line .sc-number[aria-pressed="true"] {
+  color: var(--sc-blue);
+  font-weight: 700;
+  box-shadow: inset 2px 0 var(--ring);
+}
+.sc-sign,
+.sc-eof {
+  width: 2.5ch;
+  padding-block: calc((var(--sc-line) - 20px) / 2);
+  text-align: center;
+  color: var(--sc-sign, var(--sc-muted));
+  user-select: none;
+  flex: none;
+}
+.sc-eof {
+  margin-left: 4px;
+  text-decoration: line-through;
+}
+.sc-panel .sc-code.hljs {
+  display: block;
+  align-self: flex-start;
+  background: transparent;
+  white-space: pre;
+  margin-block: calc((var(--sc-line) - 20px) / 2);
+  margin-right: 1ch;
+  color: var(--foreground);
+}
+.sc-diff[data-wrap="true"] .sc-canvas {
+  min-width: 0;
+}
+.sc-diff[data-wrap="true"] .sc-code.hljs {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sc-gap {
+  display: flex;
+  align-items: center;
+  height: var(--sc-gap);
+  width: 100%;
+  background: var(--muted);
+  color: var(--sc-muted);
+  font-size: 12px;
+}
+.sc-gap .sc-button {
+  color: var(--sc-blue);
+  font: 12px var(--font-sans);
+}
+.sc-panel .sc-code.hljs > span {
+  color: inherit;
+  background: none;
+}
+.sc-panel .sc-code.hljs > :is(.hljs-keyword, .hljs-doctag, .hljs-type, .hljs-deletion) {
+  color: var(--sc-red);
+}
+.sc-panel .sc-code.hljs > :is(.hljs-title, .hljs-section, .hljs-built_in) {
+  color: var(--sc-purple);
+}
+.sc-panel
+  .sc-code.hljs
+  > :is(
+    .hljs-literal,
+    .hljs-number,
+    .hljs-attr,
+    .hljs-attribute,
+    .hljs-meta,
+    .hljs-variable,
+    .hljs-selector-class,
+    .hljs-selector-id
+  ) {
+  color: var(--sc-blue);
+}
+.sc-panel
+  .sc-code.hljs
+  > :is(.hljs-string, .hljs-regexp, .hljs-name, .hljs-selector-tag, .hljs-addition) {
+  color: var(--sc-green);
+}
+.sc-panel .sc-code.hljs > :is(.hljs-symbol, .hljs-bullet, .hljs-template-variable) {
+  color: var(--sc-amber);
+}
+.sc-panel .sc-code.hljs > :is(.hljs-comment, .hljs-code, .hljs-quote) {
+  color: var(--sc-muted);
+}
+.sc-panel .sc-code mark {
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--sc-color) 25%, var(--card));
+  border-radius: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sc-panel[data-mobile="true"],
+  .sc-panel[data-mobile="true"][data-closing="true"] {
+    animation: none;
+  }
+  .sc-panel button,
+  .sc-menu [role="menuitem"],
+  .sc-resize::after {
+    transition: none;
+  }
+}

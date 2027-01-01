@@ -18,13 +18,21 @@ const { uploadFile, toastError, toastInfo, toastLoading, toastSuccess, sendRawSp
     },
   }));
 
-const { updateSessionModel, compactSession } = vi.hoisted(() => ({
+const { updateSessionModel, compactSession, encryption } = vi.hoisted(() => ({
   updateSessionModel: vi.fn(),
   compactSession: vi.fn(),
+  encryption: { active: true },
 }));
 
 vi.mock("@/hooks/use-relay-setup", () => ({
-  relayClientRef: { uploadFile, updateSessionModel, compactSession },
+  relayClientRef: {
+    uploadFile,
+    updateSessionModel,
+    compactSession,
+    get e2eeActive() {
+      return encryption.active;
+    },
+  },
   wsManagerRef: null,
 }));
 
@@ -59,6 +67,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { sessionPreferenceKey, useSessionStore } from "@/stores/session-store";
 import { useAppStore } from "@/stores/app-store";
 import { useChatStore } from "@/stores/chat-store";
+import { EMPTY_SOURCE_CONTROL, useSourceControlStore } from "@/stores/source-control-store";
 import { useFileStore } from "@/stores/file-store";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 
@@ -66,6 +75,8 @@ describe("ChatHeader PTY upload menu", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
+    encryption.active = true;
+    useSourceControlStore.setState(useSourceControlStore.getInitialState(), true);
     useAppStore.setState({ sidebarCollapsed: false });
     useFileStore.setState({ homePath: "/Users/dev" });
     sessionStorage.clear();
@@ -129,6 +140,58 @@ describe("ChatHeader PTY upload menu", () => {
     if (!input) throw new Error("hidden upload input not rendered");
     return input;
   }
+
+  it("hides Git on an online, unpaired development connection", () => {
+    encryption.active = false;
+    const { container } = render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="pty" />);
+    expect(container.querySelector('[data-slot="source-control-trigger"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "会话操作" })).toBeEnabled();
+  });
+
+  it("centers the title between symmetric controls and keeps the Git badge quiet until probed", () => {
+    const { container } = render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
+    const rail = container.querySelector('[data-slot="chat-header-rail"]')!;
+    const trigger = screen.getByRole("button", { name: "源代码管理" });
+    expect(trigger).toHaveAttribute("data-slot", "source-control-trigger");
+    expect(trigger.nextElementSibling).toBe(screen.getByRole("button", { name: "会话操作" }));
+    expect(rail).toHaveClass("grid-cols-[5.5rem_minmax(0,1fr)_2.75rem_2.75rem]");
+    expect(trigger.textContent).toBe("");
+    function status(available: boolean, totalChangedCount: number) {
+      act(() =>
+        useSourceControlStore.setState({
+          bySessionId: {
+            s1: {
+              ...EMPTY_SOURCE_CONTROL,
+              pending: { status: Symbol() },
+              status: {
+                type: "source_control_status_response",
+                requestId: "r",
+                sessionId: "s1",
+                available,
+                totalChangedCount,
+                commits: [],
+                staged: [],
+                unstaged: [],
+              },
+            },
+          },
+        }),
+      );
+    }
+    status(true, 0);
+    expect(trigger.textContent).toBe("");
+    expect(trigger).toHaveAccessibleName("源代码管理");
+    status(true, 12);
+    expect(trigger.textContent).toBe("12");
+    expect(trigger).toHaveAccessibleName("源代码管理，12 个更改");
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    status(false, 3);
+    expect(screen.queryByRole("button", { name: /^源代码管理/ })).toBeNull();
+    expect(rail).toHaveClass("grid-cols-[2.75rem_minmax(0,1fr)_2.75rem]");
+  });
 
   it.each(["json", "pty"] as const)(
     "uses the existing left slot to reopen a collapsed desktop sidebar in %s",

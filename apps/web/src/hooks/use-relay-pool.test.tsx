@@ -398,6 +398,82 @@ afterEach(() => {
 });
 
 describe("warm proxy slots", () => {
+  it("keeps an unpaired chat usable without a Git button, probe or idle refresh", async () => {
+    renderHook(() => useRelaySetup());
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    await visit("a");
+    expect(relayClientRef?.e2eeActive).toBe(false);
+    const probe = vi.spyOn(relayClientRef!, "requestSourceControlStatus");
+    openChatRoute("/chat/same?mode=pty&proxy=a");
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    expect(screens.get("a")).toBeDefined();
+    expect(document.querySelector('[data-slot="source-control-trigger"]')).toBeNull();
+    act(() => {
+      const { updateSessionState } = useSessionStore.getState();
+      updateSessionState(sessionId, "working");
+      updateSessionState(sessionId, "idle");
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(10_500));
+    expect(probe).not.toHaveBeenCalled();
+    expect(sockets[0].requests.some((msg) => msg.type.startsWith("source_control_"))).toBe(false);
+  });
+
+  it("keeps Git probes and the full reader on their owning chat while the PTY stays alive", async () => {
+    renderHook(() => useRelaySetup());
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    for (const id of ["a", "b", "c"]) await visit(id);
+    // TestSocket records JSON. Simulate the two paired slots only in this test.
+    for (const id of ["a", "b"]) {
+      vi.spyOn(useProxyRuntimes.getState().get(id)!.ws, "e2eeActive", "get").mockReturnValue(true);
+    }
+    const [a, b, c] = sockets;
+    const router = openChatRoute("/chat/same?mode=pty&proxy=a");
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    const probe = (socket: TestSocket) => socket.sent("source_control_status_request");
+    const reply = (request: Request, totalChangedCount: number) => ({
+      type: "source_control_status_response",
+      requestId: request.requestId,
+      sessionId,
+      available: true,
+      staged: [],
+      unstaged: [],
+      commits: [],
+      totalChangedCount,
+    });
+    const trigger = () =>
+      document.querySelector<HTMLButtonElement>('[data-slot="source-control-trigger"]')!;
+    expect(probe(a)).toMatchObject([{ sessionId, includeStats: false, commitLimit: 0 }]);
+    expect(probe(b)).toHaveLength(0);
+    expect(probe(c)).toHaveLength(0);
+    await act(async () => a.receive(reply(probe(a)[0], 3)));
+    expect(trigger().textContent).toBe("3");
+    const pty = screens.get("a")!;
+    await act(async () => {
+      trigger().click();
+      await vi.dynamicImportSettled();
+    });
+    expect(probe(a)[1]).toMatchObject({ sessionId, includeStats: true });
+    expect(pty.dispose).not.toHaveBeenCalled();
+    expect(screens.get("a")).toBe(pty);
+    await act(async () => router.navigate("/chat/same?mode=pty&proxy=b"));
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    expect(probe(b)).toMatchObject([{ sessionId, includeStats: false, commitLimit: 0 }]);
+    await act(async () => {
+      b.receive(reply(probe(b)[0], 5));
+      a.receive(reply(probe(a)[1], 99));
+    });
+    expect(trigger().textContent).toBe("5");
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    await act(async () => router.navigate(-1));
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    expect(trigger().textContent).toBe("3");
+    expect(trigger()).toHaveAttribute("aria-expanded", "true");
+    expect(probe(a).at(-1)).toMatchObject({ includeStats: true });
+    expect(screens.get("a")).toBe(pty);
+    expect(pty.dispose).not.toHaveBeenCalled();
+    expect(a.sent("session_subscribe")).toHaveLength(1);
+  });
+
   it("honors an explicit machine on cold start ahead of the saved selection and duplicate session IDs", async () => {
     const path = "/chat/same?mode=pty&proxy=b";
     localStorage.setItem(STORAGE_KEYS.proxyId, "a");

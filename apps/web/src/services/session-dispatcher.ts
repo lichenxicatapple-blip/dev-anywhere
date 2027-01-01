@@ -75,6 +75,7 @@ function handleSessionList(
   }
   ctx.controls.getState().retainSessions(activeSessionIds);
   ctx.commands.getState().retainSessions(activeSessionIds);
+  ctx.sourceControl.getState().retainSessions(activeSessionIds);
   sessionStore.setSessions(sessions, env.payload.recentExits ?? [], {
     remoteSubagents: env.payload.remoteSubagents,
     subagentRevision: env.payload.subagentRevision,
