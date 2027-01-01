@@ -18,8 +18,8 @@ export function SourceControlWorkspace({
   enabled: boolean;
   children: ReactNode;
 }) {
-  useSourceControlSession(sessionId, enabled);
-  const open = useSourceControlStore((s) => !!s.bySessionId[sessionId]?.open);
+  const encrypted = useSourceControlSession(sessionId, enabled);
+  const open = useSourceControlStore((s) => encrypted && !!s.bySessionId[sessionId]?.open);
   const setOpen = useSourceControlStore((s) => s.setOpen);
   const maximized = useSourceControlStore((s) => s.preferences.maximized);
   const mobile = useMediaQuery("(max-width: 767.98px)");

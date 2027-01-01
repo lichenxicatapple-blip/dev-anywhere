@@ -12,6 +12,7 @@ import { SourceControlWorkspace } from "./source-control-workspace";
 
 const { relay, copyText, success, error } = vi.hoisted(() => ({
   relay: {
+    e2eeActive: true,
     getPreviewScope: vi.fn<RelayClient["getPreviewScope"]>(),
     requestSourceControlStatus: vi.fn<RelayClient["requestSourceControlStatus"]>(),
     requestSourceControlDiff: vi.fn<RelayClient["requestSourceControlDiff"]>(),
@@ -144,6 +145,7 @@ beforeEach(() => {
   });
   usePreviewStore.getState().activateScope(scope);
   useAppStore.setState({ selectedProxyId: "p", connected: true, proxyOnline: true });
+  relay.e2eeActive = true;
   relay.getPreviewScope.mockReturnValue(scope);
   relay.requestSourceControlStatus.mockReset().mockResolvedValue(status);
   relay.requestSourceControlDiff.mockReset().mockResolvedValue(patch);
@@ -264,6 +266,18 @@ describe("source control panel", () => {
     expect(slot("panel")).toBeNull();
   });
 
+  it("ignores Alt+Escape and closes in one Escape after a maximized desktop narrows", async () => {
+    state().configure({ maximized: true });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    const panel = await open();
+    expect(screen.queryByRole("button", { name: "还原" })).toBeNull();
+    expect(fireEvent.keyDown(panel, { key: "Escape", altKey: true })).toBe(true);
+    expect(state().preferences.maximized).toBe(true);
+    expect(slot("panel")).toBe(panel);
+    fireEvent.keyDown(panel, { key: "Escape" });
+    expect(slot("panel")).toBeNull();
+  });
+
   it("remeasures paired and single wrapped rows without changing fixed row heights", async () => {
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
       this: HTMLElement,
@@ -335,6 +349,7 @@ describe("source control panel", () => {
     const handle = screen.getByRole("separator", { name: "调整源代码管理宽度" });
     vi.stubGlobal("PointerEvent", MouseEvent);
     handle.setPointerCapture = vi.fn();
+    handle.hasPointerCapture = () => true;
     handle.releasePointerCapture = vi.fn();
     fireEvent.pointerDown(handle, { button: 0, clientX: 700 });
     fireEvent.pointerMove(handle, { clientX: 1200 });
@@ -343,6 +358,11 @@ describe("source control panel", () => {
     expect(panel.style.width).toBe("1000px");
     expect(panel).toHaveAttribute("data-wide", "true");
     expect(handle.setPointerCapture).toHaveBeenCalledOnce();
+    expect(handle.releasePointerCapture).toHaveBeenCalledOnce();
+    handle.hasPointerCapture = () => false;
+    fireEvent.pointerDown(handle, { button: 0, clientX: 0 });
+    fireEvent.pointerUp(handle, { clientX: 16 });
+    expect(panel.style.width).toBe("984px");
     expect(handle.releasePointerCapture).toHaveBeenCalledOnce();
     expect(state().bySessionId.s.selectedFile?.file.path).toBe("src/pages/a.ts");
     expect(relay.requestSourceControlDiff).toHaveBeenCalledTimes(1);
@@ -361,6 +381,8 @@ describe("source control panel", () => {
     expect(panel).toHaveAttribute("data-overlay", "true");
     expect(screen.queryByRole("separator")).toBeNull();
     expect(screen.getByText("暂存")).toBeVisible();
+    expect(button("更改 2")).toHaveAttribute("type", "button");
+    expect(button("提交")).toHaveAttribute("type", "button");
     expect(screen.getByRole("button", { name: "更改 2" })).toHaveAttribute("aria-pressed", "true");
     await readFile();
     expect(slot("text")).toHaveAttribute("data-layout", "unified");
@@ -506,6 +528,10 @@ describe("source control panel", () => {
     expect(slider).toHaveAttribute("aria-valuenow", "75");
     fireEvent.pointerUp(slider, { clientX: 320 });
     expect(slider).toHaveAttribute("aria-valuenow", "100");
+    expect(slider.style.getPropertyValue("--sc-curtain")).toBe("100%");
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider.style.getPropertyValue("--sc-curtain")).toBe("0%");
+    expect(slider).toHaveAttribute("aria-valuenow", "0");
     fireEvent.click(button("并排对比"));
     expect(screen.queryByRole("slider")).toBeNull();
   });
@@ -649,6 +675,32 @@ describe("routed source control refresh", () => {
     expect(screen.getByText("文件已无更改，保留上次差异")).toBeVisible();
     expect(button("新文件第 3 行")).toBeVisible();
     expect(relay.requestSourceControlDiff).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops queued and manual refreshes when an open panel loses encryption", async () => {
+    await open();
+    await readFile();
+    const refresh = button("刷新");
+    vi.useFakeTimers();
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    relay.requestSourceControlStatus.mockClear();
+    relay.requestSourceControlDiff.mockClear();
+    act(() => finishTurn("working"));
+    relay.e2eeActive = false;
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    fireEvent.click(refresh);
+    const unpaired = { ...scope, bindingId: "unpaired" };
+    relay.getPreviewScope.mockReturnValue(unpaired);
+    act(() => usePreviewStore.getState().activateScope(unpaired));
+    expect(slot("panel")).toBeNull();
+    act(() => {
+      fireEvent(document, new Event("visibilitychange"));
+      finishTurn("compacting");
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(10_500));
+    expect(relay.requestSourceControlStatus).not.toHaveBeenCalled();
+    expect(relay.requestSourceControlDiff).not.toHaveBeenCalled();
+    expect(state().bySessionId.s.pending).toEqual({});
   });
 
   it("does not probe offline or poll non-repositories on each turn", async () => {

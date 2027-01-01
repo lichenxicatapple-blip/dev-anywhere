@@ -27,12 +27,16 @@
   --sc-target: 44px;
 }
 .sc-panel[data-overlay="true"] {
+  border: 0;
+}
+.sc-panel[data-overlay="true"][data-mobile="false"] {
   position: absolute;
   inset: 0;
-  border: 0;
 }
 .sc-panel[data-mobile="true"] {
   position: fixed;
+  inset-inline: 0;
+  top: 0;
   height: 100dvh;
   padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
   overflow: hidden;
@@ -295,18 +299,21 @@ header.sc-bar {
   cursor: ew-resize;
   touch-action: pan-y pinch-zoom;
 }
-.sc-curtain div {
+.sc-curtain::before {
+  content: "";
   position: absolute;
   inset-block: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  left: var(--sc-curtain);
+  transform: translateX(-50%);
   width: 2px;
   background: var(--ring);
   box-shadow: 0 0 0 1px var(--card);
 }
 .sc-curtain svg {
-  flex: none;
+  position: absolute;
+  top: 50%;
+  left: clamp(17px, var(--sc-curtain), calc(100% - 17px));
+  transform: translate(-50%, -50%);
   width: 34px;
   height: 34px;
   padding: 6px;

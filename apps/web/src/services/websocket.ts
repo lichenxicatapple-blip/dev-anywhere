@@ -413,10 +413,14 @@ export class WebSocketManager {
     if (!this.options.onReconnect?.()) this.doConnect();
   }
 
+  get e2eeActive(): boolean {
+    return this.e2ee?.secure === true;
+  }
+
   /** Require a live authenticated binding and same-origin WSS for the viewer ticket. */
   get secureDesktopTransport(): boolean {
     if (
-      !this.e2ee?.secure ||
+      !this.e2eeActive ||
       !this.protocolReady ||
       this.ws?.readyState !== WebSocket.OPEN ||
       location.protocol !== "https:"

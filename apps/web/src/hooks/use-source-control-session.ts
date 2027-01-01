@@ -10,9 +10,10 @@ import { relayClientRef } from "./use-relay-setup";
 export function useSourceControlSession(id: string, enabled: boolean) {
   const proxyId = useAppStore((s) => s.selectedProxyId);
   const scope = usePreviewStore((s) => s.authoritative?.scope);
+  const encrypted = relayClientRef?.e2eeActive === true;
   useLayoutEffect(() => {
     const relay = relayClientRef;
-    if (!enabled || !relay || !scope || scope.proxyId !== proxyId) return;
+    if (!enabled || !encrypted || !relay || !scope || scope.proxyId !== proxyId) return;
     const wire = relay.getPreviewScope();
     if (!wire || !samePreviewScope(scope, wire)) return;
     const ctx = proxyContext(relay);
@@ -22,6 +23,7 @@ export function useSourceControlSession(id: string, enabled: boolean) {
       return (
         alive &&
         relay === relayClientRef &&
+        relay.e2eeActive &&
         ctx.isForeground() &&
         app.connected &&
         app.proxyOnline &&
@@ -70,5 +72,6 @@ export function useSourceControlSession(id: string, enabled: boolean) {
       const state = store.getState();
       if (state.binding?.current === current) state.cancel(id);
     };
-  }, [enabled, id, proxyId, scope]);
+  }, [enabled, encrypted, id, proxyId, scope]);
+  return encrypted;
 }

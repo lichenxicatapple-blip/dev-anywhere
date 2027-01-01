@@ -153,6 +153,7 @@ type FileUploadResult = {
 
 type RelayTransport = Pick<
   WebSocketManager,
+  | "e2eeActive"
   | "failPermanently"
   | "markProtocolReady"
   | "onMessage"
@@ -2037,12 +2038,23 @@ export class RelayClient {
     if (!response.success) throw new Error(response.error || "压缩上下文失败");
   }
 
+  get e2eeActive(): boolean {
+    return this.ws.e2eeActive;
+  }
+
+  // Unpaired development connections support chat but discard Git requests.
+  // Reject before waitForMessage installs a listener and its timeout.
+  private sourceControlScope() {
+    if (!this.e2eeActive) throw new Error("源代码管理需要端到端加密连接");
+    return this.previewScope;
+  }
+
   async requestSourceControlStatus(
     sessionId: string,
     options: { includeStats?: boolean; commitLimit?: number } = {},
   ) {
+    const scope = this.sourceControlScope();
     const requestId = nextRequestId("git-status");
-    const scope = this.previewScope;
     const response = await this.waitForMessage(
       (msg): msg is Extract<RelayControlMessage, { type: "source_control_status_response" }> =>
         msg.type === "source_control_status_response" &&
@@ -2065,8 +2077,8 @@ export class RelayClient {
   }
 
   async requestSourceControlCommitFiles(sessionId: string, oid: string) {
+    const scope = this.sourceControlScope();
     const requestId = nextRequestId("git-commit");
-    const scope = this.previewScope;
     const response = await this.waitForMessage(
       (
         msg,
@@ -2105,8 +2117,8 @@ export class RelayClient {
       status?: SourceControlFileStatus;
     },
   ) {
+    const scope = this.sourceControlScope();
     const requestId = nextRequestId("git-diff");
-    const scope = this.previewScope;
     const response = await this.waitForMessage(
       (msg): msg is Extract<RelayControlMessage, { type: "source_control_diff_response" }> =>
         msg.type === "source_control_diff_response" &&
@@ -2140,7 +2152,7 @@ export class RelayClient {
   private checkSourceControlResponse(scope: PreviewScope | null, response: RequestError) {
     // The wire response is session scoped. A new registration replaces the
     // frozen scope even when it restores the same proxy on the same client.
-    if (scope !== this.previewScope) throw new Error("开发机绑定已更换");
+    if (scope !== this.sourceControlScope()) throw new Error("开发机绑定已更换");
     if (response.error || response.errorCode) throw new Error(response.error || response.errorCode);
   }
 

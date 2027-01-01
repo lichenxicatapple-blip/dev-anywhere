@@ -104,7 +104,9 @@ export function ResizeHandle({ label, edge, value, min, max, onChange, reset }: 
         if (drag.current?.id !== event.pointerId) return;
         move(event);
         drag.current = null;
-        event.currentTarget.releasePointerCapture(event.pointerId);
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
       }}
       onLostPointerCapture={() => {
         drag.current = null;

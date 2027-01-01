@@ -398,10 +398,34 @@ afterEach(() => {
 });
 
 describe("warm proxy slots", () => {
+  it("keeps an unpaired chat usable without a Git button, probe or idle refresh", async () => {
+    renderHook(() => useRelaySetup());
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    await visit("a");
+    expect(relayClientRef?.e2eeActive).toBe(false);
+    const probe = vi.spyOn(relayClientRef!, "requestSourceControlStatus");
+    openChatRoute("/chat/same?mode=pty&proxy=a");
+    await act(async () => vi.advanceTimersByTimeAsync(50));
+    expect(screens.get("a")).toBeDefined();
+    expect(document.querySelector('[data-slot="source-control-trigger"]')).toBeNull();
+    act(() => {
+      const { updateSessionState } = useSessionStore.getState();
+      updateSessionState(sessionId, "working");
+      updateSessionState(sessionId, "idle");
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(10_500));
+    expect(probe).not.toHaveBeenCalled();
+    expect(sockets[0].requests.some((msg) => msg.type.startsWith("source_control_"))).toBe(false);
+  });
+
   it("keeps Git probes and the full reader on their owning chat while the PTY stays alive", async () => {
     renderHook(() => useRelaySetup());
     await act(async () => vi.advanceTimersByTimeAsync(1));
     for (const id of ["a", "b", "c"]) await visit(id);
+    // TestSocket records JSON. Simulate the two paired slots only in this test.
+    for (const id of ["a", "b"]) {
+      vi.spyOn(useProxyRuntimes.getState().get(id)!.ws, "e2eeActive", "get").mockReturnValue(true);
+    }
     const [a, b, c] = sockets;
     const router = openChatRoute("/chat/same?mode=pty&proxy=a");
     await act(async () => vi.advanceTimersByTimeAsync(50));

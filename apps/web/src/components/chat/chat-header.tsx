@@ -191,7 +191,7 @@ export function ChatHeader({
   const gitStatus = useSourceControlStore((s) => s.bySessionId[sessionId]?.status);
   const sourceOpen = useSourceControlStore((s) => s.bySessionId[sessionId]?.open ?? false);
   const setSourceOpen = useSourceControlStore((s) => s.setOpen);
-  const showSource = !sessionEnded && gitStatus?.available !== false;
+  const showSource = !sessionEnded && relayClientRef?.e2eeActive && gitStatus?.available !== false;
   const changes = gitStatus?.available ? gitStatus.totalChangedCount : 0;
   const adjustPtyFontSize = useAppStore((s) => s.adjustPtyFontSize);
   const adjustChatContentFontSize = useAppStore((s) => s.adjustChatContentFontSize);
@@ -413,7 +413,7 @@ export function ChatHeader({
               size="icon-sm"
               className="relative size-11 touch-manipulation select-none duration-100 active:bg-accent aria-expanded:bg-accent md:pointer-fine:size-9"
               data-slot="source-control-trigger"
-              aria-label="源代码管理"
+              aria-label={changes > 0 ? `源代码管理，${changes} 个更改` : "源代码管理"}
               aria-expanded={sourceOpen}
               title="源代码管理"
               disabled={!connected || !proxyOnline}

@@ -123,8 +123,8 @@ export default function SourceControlPanel({
       event.shiftKey
     )
       return;
-    if (event.key === "Escape") {
-      if (maximized && !mobile) configure({ maximized: false });
+    if (event.key === "Escape" && !event.altKey) {
+      if (maximized && !compact) configure({ maximized: false });
       else if (mobile && item) void selectFile(id);
       else if (mobile && oid) void selectCommit(id);
       else close();

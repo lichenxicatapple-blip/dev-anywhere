@@ -237,6 +237,7 @@ export function FileBrowser({ sessionId: id, session, groups, wide, mobile }: Br
             aria-label="源代码视图"
           >
             <button
+              type="button"
               className="sc-button flex-1"
               aria-pressed={section === "changes"}
               onClick={() => setSection(id, "changes")}
@@ -244,6 +245,7 @@ export function FileBrowser({ sessionId: id, session, groups, wide, mobile }: Br
               更改 <span className="tabular-nums">{status.totalChangedCount}</span>
             </button>
             <button
+              type="button"
               className="sc-button flex-1"
               aria-pressed={section === "commits"}
               onClick={() => setSection(id, "commits")}

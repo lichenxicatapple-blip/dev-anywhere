@@ -16,6 +16,7 @@ class FakeWebSocketManager {
   sent: string[] = [];
   admissionSent: string[] = [];
   connected = true;
+  e2eeActive = false;
   secureDesktopTransport = false;
   closed = false;
   permanentFailure: RelayProtocolRejectReasonType | null = null;
@@ -120,8 +121,33 @@ describe("RelayClient source control", () => {
   };
   const oid = "12345678";
 
+  function pairedClient() {
+    const client = createClient();
+    client.ws.e2eeActive = true;
+    return client;
+  }
+
+  it("rejects all three Git reads before sending or starting timers on an unpaired binding", async () => {
+    vi.useFakeTimers();
+    try {
+      const { relay, ws } = createClient();
+      restorePreviewScope(relay, ws);
+      const before = vi.getTimerCount();
+      const requests = [
+        relay.requestSourceControlStatus("s1"),
+        relay.requestSourceControlCommitFiles("s1", oid),
+        relay.requestSourceControlDiff("s1", { target: { kind: "unstaged" }, path: "a.ts" }),
+      ];
+      expect(ws.sent).toEqual([]);
+      expect(vi.getTimerCount()).toBe(before);
+      for (const request of requests) await expect(request).rejects.toThrow("端到端加密");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps simultaneous probes separate by request and session", async () => {
-    const { relay, ws } = createClient();
+    const { relay, ws } = pairedClient();
     const probe = relay.requestSourceControlStatus("s1", { includeStats: false, commitLimit: 0 });
     const full = relay.requestSourceControlStatus("s1", { includeStats: true });
     const requestId = sentRequestId(ws);
@@ -140,7 +166,7 @@ describe("RelayClient source control", () => {
   });
 
   it("validates commit identities and the complete file target before returning the diff", async () => {
-    const { relay, ws } = createClient();
+    const { relay, ws } = pairedClient();
     const commit = relay.requestSourceControlCommitFiles("s1", oid);
     const files = {
       type: "source_control_commit_files_response",
@@ -203,7 +229,7 @@ describe("RelayClient source control", () => {
   });
 
   it("rejects errors, missing payloads, disconnects and replies after a rebind", async () => {
-    const { relay, ws } = createClient();
+    const { relay, ws } = pairedClient();
     restorePreviewScope(relay, ws);
     const pending = relay.requestSourceControlStatus("s1");
     restorePreviewScope(relay, ws, "proxy-a", "new-binding");

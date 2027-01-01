@@ -1,4 +1,4 @@
-import { useMemo, useState, type PointerEvent } from "react";
+import { useMemo, useState, type CSSProperties, type PointerEvent } from "react";
 import type { SourceControlFileDiff, SourceControlImageSide } from "@dev-anywhere/shared";
 import { Columns2, SplitSquareHorizontal } from "lucide-react";
 import { IconButton, Notice } from "./controls";
@@ -136,6 +136,7 @@ function ImageCompare({
         {overlay && (
           <div
             className="sc-curtain"
+            style={{ "--sc-curtain": position + "%" } as CSSProperties}
             role="slider"
             tabIndex={0}
             aria-label="图片对比分界线"
@@ -167,9 +168,7 @@ function ImageCompare({
               event.stopPropagation();
             }}
           >
-            <div style={{ left: position + "%" }}>
-              <SplitSquareHorizontal aria-hidden="true" />
-            </div>
+            <SplitSquareHorizontal aria-hidden="true" />
           </div>
         )}
       </div>

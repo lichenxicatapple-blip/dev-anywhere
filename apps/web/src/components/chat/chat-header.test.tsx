@@ -18,13 +18,21 @@ const { uploadFile, toastError, toastInfo, toastLoading, toastSuccess, sendRawSp
     },
   }));
 
-const { updateSessionModel, compactSession } = vi.hoisted(() => ({
+const { updateSessionModel, compactSession, encryption } = vi.hoisted(() => ({
   updateSessionModel: vi.fn(),
   compactSession: vi.fn(),
+  encryption: { active: true },
 }));
 
 vi.mock("@/hooks/use-relay-setup", () => ({
-  relayClientRef: { uploadFile, updateSessionModel, compactSession },
+  relayClientRef: {
+    uploadFile,
+    updateSessionModel,
+    compactSession,
+    get e2eeActive() {
+      return encryption.active;
+    },
+  },
   wsManagerRef: null,
 }));
 
@@ -67,6 +75,7 @@ describe("ChatHeader PTY upload menu", () => {
   afterEach(() => cleanup());
 
   beforeEach(() => {
+    encryption.active = true;
     useSourceControlStore.setState(useSourceControlStore.getInitialState(), true);
     useAppStore.setState({ sidebarCollapsed: false });
     useFileStore.setState({ homePath: "/Users/dev" });
@@ -132,6 +141,13 @@ describe("ChatHeader PTY upload menu", () => {
     return input;
   }
 
+  it("hides Git on an online, unpaired development connection", () => {
+    encryption.active = false;
+    const { container } = render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="pty" />);
+    expect(container.querySelector('[data-slot="source-control-trigger"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "会话操作" })).toBeEnabled();
+  });
+
   it("centers the title between symmetric controls and keeps the Git badge quiet until probed", () => {
     const { container } = render(<ChatHeader onFind={vi.fn()} sessionId="s1" mode="json" />);
     const rail = container.querySelector('[data-slot="chat-header-rail"]')!;
@@ -164,14 +180,16 @@ describe("ChatHeader PTY upload menu", () => {
     }
     status(true, 0);
     expect(trigger.textContent).toBe("");
+    expect(trigger).toHaveAccessibleName("源代码管理");
     status(true, 12);
     expect(trigger.textContent).toBe("12");
+    expect(trigger).toHaveAccessibleName("源代码管理，12 个更改");
     fireEvent.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(trigger);
     expect(trigger).toHaveAttribute("aria-expanded", "false");
     status(false, 3);
-    expect(screen.queryByRole("button", { name: "源代码管理" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^源代码管理/ })).toBeNull();
     expect(rail).toHaveClass("grid-cols-[2.75rem_minmax(0,1fr)_2.75rem]");
   });
 
