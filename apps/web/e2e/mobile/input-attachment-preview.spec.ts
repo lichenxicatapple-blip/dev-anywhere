@@ -130,7 +130,7 @@ test.describe("L4 mobile / chat attachment preview", () => {
     );
     for (const preview of layout) {
       expect(preview.width).toBe(preview.height);
-      expect(preview.objectFit).toBe("contain");
+      expect(preview.objectFit).toBe("cover");
       expect(preview.left).toBeGreaterThanOrEqual(preview.cardLeft);
       expect(preview.right).toBeLessThanOrEqual(preview.cardRight);
     }
