@@ -67,5 +67,21 @@ it.each([":root {", ':root[data-theme="dark"] {', ':root:not([data-theme="light"
     expect(contrast(color("primary"), color("primary-foreground"))).toBeGreaterThanOrEqual(4.5);
     expect(panel).toMatch(/\.sc-panel \.sc-code\.hljs\s*\{[^}]*color: var\(--foreground\)/);
     expect(panel).toMatch(/\.sc-panel \.sc-code\.hljs > span\s*\{[^}]*color: inherit/);
+    // Ensure segmented tabs and recessed surfaces never collapse onto --card in dark mode.
+    const isDark = selector.includes("dark") || selector.includes("not(");
+    const track = isDark ? color("background") : color("secondary");
+    const activeTab = isDark ? mix(fg, 13, card) : card;
+    const recessed = color("background");
+    const colorDistance = (a: number[], b: number[]) => Math.abs(luminance(a) - luminance(b));
+    expect(colorDistance(track, activeTab)).toBeGreaterThan(0.01);
+    expect(colorDistance(recessed, card)).toBeGreaterThan(0.005);
+    expect(contrast(fg, activeTab)).toBeGreaterThanOrEqual(4.5);
+    const mutedToken = tokens.find(([, token]) => token === "muted")!;
+    expect(
+      contrast(mix(color(mutedToken[2]), Number(mutedToken[3]), fg), track),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(panel).toContain("--sc-tab-active:");
+    expect(panel).toContain("--sc-track:");
+    expect(panel).toContain("--sc-recessed:");
   },
 );

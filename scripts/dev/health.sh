@@ -8,6 +8,8 @@ cd "$ROOT"
 
 RELAY_PORT="3100"
 WEB_PORT="5173"
+PREVIEW_HTTPS_PORT="${PREVIEW_HTTPS_PORT:-3102}"
+ENABLE_HTTPS=0
 # 默认空：未显式指定时由 resolve-dev-profile.mjs 按 ws://localhost:<relay-port> 在
 # config.json 里反查 profile 名。和 dev-restart.sh 保持同一解析口径。
 DEV_PROFILE=""
@@ -17,7 +19,7 @@ PROXY_LOG_DIR=""
 usage() {
   cat >&2 <<'EOF'
 usage:
-  scripts/dev/health.sh [--profile <name>] [--relay-port <port>] [--web-port <port>]
+  scripts/dev/health.sh [--profile <name>] [--relay-port <port>] [--web-port <port>] [--https]
 
 Defaults:
   --profile  auto-resolved from config (whichever profile points at the local relay URL)
@@ -56,6 +58,10 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --web-port=*)
       WEB_PORT="${1#--web-port=}"
+      shift
+      ;;
+    --https)
+      ENABLE_HTTPS=1
       shift
       ;;
     --log-dir)
@@ -109,9 +115,12 @@ else
 fi
 PROXY_LOG_DIR="${PROXY_LOG_DIR:-$DEFAULT_PROXY_LOG_DIR}"
 WEB_SCHEME="http"
-if [[ -n "${DEV_ANYWHERE_WEB_HTTPS_CERT:-}" || -n "${DEV_ANYWHERE_WEB_HTTPS_KEY:-}" ]]; then
+if [[ "$ENABLE_HTTPS" == "1" || -n "${DEV_ANYWHERE_WEB_HTTPS_CERT:-}" || -n "${DEV_ANYWHERE_WEB_HTTPS_KEY:-}" ]]; then
+  WEB_SCHEME="https"
+elif curl --noproxy '*' -kfsS --max-time 1 "https://127.0.0.1:$WEB_PORT/" >/dev/null 2>&1; then
   WEB_SCHEME="https"
 fi
+LAN_IP="$(node "$ROOT/scripts/lib/dev-https.mjs" lan-ip 2>/dev/null || true)"
 
 EXIT_CODE=0
 RELAY_PIDS=""
@@ -265,6 +274,14 @@ scan_log() {
 section "Ports"
 check_port "Relay" "$RELAY_PORT"
 check_port "Web" "$WEB_PORT"
+if [[ "$WEB_SCHEME" == "https" ]]; then
+  preview_tls_pids="$(lsof -tiTCP:"$PREVIEW_HTTPS_PORT" -sTCP:LISTEN 2>/dev/null || true)"
+  if [ -n "$preview_tls_pids" ]; then
+    ok "Preview TLS listening on :$PREVIEW_HTTPS_PORT (PID: $(echo "$preview_tls_pids" | tr '\n' ' '))"
+  else
+    warn "Preview TLS is not listening on :$PREVIEW_HTTPS_PORT (restart with pnpm dev:restart -- --https for phone web previews)"
+  fi
+fi
 
 section "Relay HTTP"
 check_http "Relay health" "http://localhost:$RELAY_PORT/health"
@@ -272,6 +289,15 @@ check_http "Relay status" "http://localhost:$RELAY_PORT/api/status"
 
 section "Proxy Serve"
 check_proxy_status
+IDENTITY_PAIRED="$(
+  node "$ROOT/scripts/lib/dev-https.mjs" identity-status --profile "$DEV_PROFILE" --relay-url "ws://localhost:$RELAY_PORT" |
+    node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(String(d.paired));'
+)"
+if [[ "$IDENTITY_PAIRED" == "true" ]]; then
+  ok "proxy profile \"$DEV_PROFILE\" is paired for E2EE (Source Control enabled)"
+else
+  warn "proxy profile \"$DEV_PROFILE\" is unpaired (run pnpm dev:pair -- --profile $DEV_PROFILE --relay-port $RELAY_PORT --web-port $WEB_PORT to enable E2EE / Source Control)"
+fi
 
 section "Logs"
 detect_terminal_pids
@@ -281,7 +307,13 @@ scan_log "proxy service" "$PROXY_LOG_DIR/service.log" "$SERVICE_PID"
 scan_log "proxy terminal" "$PROXY_LOG_DIR/terminal.log" "$TERMINAL_PIDS"
 
 section "Manual Smoke"
-echo "Open: $WEB_SCHEME://localhost:$WEB_PORT"
+echo "PC:    $WEB_SCHEME://localhost:$WEB_PORT"
+if [[ -n "$LAN_IP" ]]; then
+  echo "Phone: $WEB_SCHEME://$LAN_IP:$WEB_PORT"
+  if [[ "$WEB_SCHEME" == "https" ]]; then
+    echo "CA:    $WEB_SCHEME://$LAN_IP:$WEB_PORT/__dev_anywhere_debug/root-ca.pem"
+  fi
+fi
 echo "Create a real hosted terminal from Web:"
 echo "  1. New session -> select Terminal mode -> Agent CLI Claude Code or Codex"
 echo "  2. Send a short message; verify per-key input, Shift+Enter, Ctrl+C menu, session terminate"

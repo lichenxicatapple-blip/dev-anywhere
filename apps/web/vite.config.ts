@@ -9,6 +9,7 @@ import { VitePWA } from "vite-plugin-pwa";
 const BROWSER_STATE_DUMP_ENDPOINT = "/__dev_anywhere_debug/browser-state-dumps";
 const BROWSER_STATE_DUMP_LIMIT_BYTES = 20 * 1024 * 1024;
 const VOICE_FIXTURE_ENDPOINT = "/__dev_anywhere_debug/voice-fixture";
+const DEV_ROOT_CA_ENDPOINT = "/__dev_anywhere_debug/root-ca.pem";
 // Keep Vite 6's targets, correcting Safari's destructuring support to 14.1.
 // https://github.com/evanw/esbuild/issues/4436
 const BROWSER_TARGETS = ["es2020", "edge88", "firefox78", "chrome87", "safari14.1"];
@@ -98,6 +99,38 @@ function browserStateDumpPlugin(): Plugin {
           fs.writeFileSync(filePath, payload);
           reply(200, { ok: true, path: filePath, bytes: Buffer.byteLength(payload) });
         });
+      });
+    },
+  };
+}
+
+function devRootCaPlugin(): Plugin {
+  return {
+    name: "dev-anywhere-local-root-ca",
+    configureServer(server) {
+      server.middlewares.use(DEV_ROOT_CA_ENDPOINT, (req, res, next) => {
+        if (req.method !== "GET") {
+          next();
+          return;
+        }
+        const caPath = process.env.DEV_ANYWHERE_WEB_HTTPS_CA;
+        if (!caPath || /key\.pem$/iu.test(caPath) || !fs.existsSync(caPath)) {
+          res.statusCode = 404;
+          res.end("Local dev CA certificate not configured");
+          return;
+        }
+        const pem = fs.readFileSync(caPath);
+        if (pem.toString("utf8").includes("PRIVATE KEY")) {
+          res.statusCode = 500;
+          res.end("Refusing to serve a private key");
+          return;
+        }
+        // Serve only the public CA certificate so phones can trust local HTTPS once.
+        res.statusCode = 200;
+        res.setHeader("content-type", "application/x-pem-file");
+        res.setHeader("content-disposition", 'attachment; filename="dev-anywhere-local-ca.pem"');
+        res.setHeader("cache-control", "no-store");
+        res.end(pem);
       });
     },
   };
@@ -206,6 +239,7 @@ export default defineConfig({
   },
   plugins: [
     browserStateDumpPlugin(),
+    devRootCaPlugin(),
     voiceFixturePlugin(),
     react(),
     tailwindcss(),

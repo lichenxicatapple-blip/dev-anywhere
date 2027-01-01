@@ -29,6 +29,7 @@ test("restart preserves argv with spaces and explicit overrides", () => {
     "--web-port",
     "5174",
     "--log-retention=0",
+    "--https",
   ]);
   assert.equal(options.profile, "local-test");
   assert.equal(options.relay, "local relay");
@@ -36,7 +37,9 @@ test("restart preserves argv with spaces and explicit overrides", () => {
   assert.equal(options["relay-port"], "3101");
   assert.equal(options["web-port"], "5174");
   assert.equal(options["log-retention"], "0");
+  assert.equal(options.https, true);
   assert.equal(parseArgs("restart", []).profile, undefined);
+  assert.equal(parseArgs("restart", []).https, false);
 });
 
 test("invalid arguments fail before any process starts", () => {

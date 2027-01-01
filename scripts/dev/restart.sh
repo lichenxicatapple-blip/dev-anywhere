@@ -14,28 +14,36 @@ LOG_DIR="$HOME/.dev-anywhere/logs"
 LOG_RETENTION="50"
 RELAY_PORT="3100"
 PREVIEW_PORT="${PREVIEW_PORT:-3101}"
+PREVIEW_HTTPS_PORT="${PREVIEW_HTTPS_PORT:-3102}"
+PREVIEW_ORIGINS_EXPLICIT=0
+if [[ -n "${PREVIEW_ORIGINS:-}" ]]; then
+  PREVIEW_ORIGINS_EXPLICIT=1
+fi
 PREVIEW_ORIGINS="${PREVIEW_ORIGINS:-http://127.0.0.1:$PREVIEW_PORT}"
 WEB_PORT="5173"
 # 默认空：未显式指定 --profile/--relay 时由 resolve-dev-profile.mjs 按 URL 在
 # ~/.dev-anywhere/config.json 里解析，避免和具体名字（"local"/"dev"/...）耦合。
 DEV_RELAY=""
 DEV_PROFILE=""
+ENABLE_HTTPS=0
 
 usage() {
   cat >&2 <<'EOF'
 usage:
-  scripts/dev/restart.sh [--profile <name>] [--relay <name>] [--relay-port <port>] [--web-port <port>]
+  scripts/dev/restart.sh [--profile <name>] [--relay <name>] [--relay-port <port>] [--web-port <port>] [--https]
 
 Defaults:
   --profile  auto-resolved from config (whichever profile points at the local relay URL)
   --relay    follows an explicit profile's config; auto-resolved when profile is omitted
   --relay-port 3100
   --web-port 5173
+  --https    serve Vite over local HTTPS (enables WebCrypto / E2EE on LAN phones)
 
 Environment:
   RELAY_URL                  Direct Proxy at an isolated Relay without a config entry
   PREVIEW_PORT               Isolated Relay preview listener (default: 3101)
-  PREVIEW_ORIGINS            Comma-separated preview origins (default: loopback HTTP)
+  PREVIEW_HTTPS_PORT         Local TLS proxy for phone previews when --https is set (default: 3102)
+  PREVIEW_ORIGINS            Comma-separated preview origins (default: loopback HTTP, plus HTTPS when --https)
   DEV_ANYWHERE_HOOK_PORT     Override the Proxy hook port (useful for parallel E2E runs)
 EOF
 }
@@ -81,6 +89,10 @@ while [[ "$#" -gt 0 ]]; do
       WEB_PORT="${1#--web-port=}"
       shift
       ;;
+    --https)
+      ENABLE_HTTPS=1
+      shift
+      ;;
     --log-dir)
       LOG_DIR="${2:-}"
       [[ -n "$LOG_DIR" ]] || { echo "ERROR: missing value for --log-dir" >&2; exit 2; }
@@ -111,7 +123,7 @@ while [[ "$#" -gt 0 ]]; do
   esac
 done
 
-for port in "$RELAY_PORT" "$WEB_PORT" "$PREVIEW_PORT"; do
+for port in "$RELAY_PORT" "$WEB_PORT" "$PREVIEW_PORT" "$PREVIEW_HTTPS_PORT"; do
   if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
     echo "ERROR: ports must be between 1 and 65535" >&2
     exit 2
@@ -119,6 +131,10 @@ for port in "$RELAY_PORT" "$WEB_PORT" "$PREVIEW_PORT"; do
 done
 if [[ "$PREVIEW_PORT" == "$WEB_PORT" || "$PREVIEW_PORT" == "$RELAY_PORT" ]]; then
   echo "ERROR: PREVIEW_PORT must be separate from the Web and Relay ports" >&2
+  exit 2
+fi
+if [[ "$PREVIEW_HTTPS_PORT" == "$WEB_PORT" || "$PREVIEW_HTTPS_PORT" == "$RELAY_PORT" || "$PREVIEW_HTTPS_PORT" == "$PREVIEW_PORT" ]]; then
+  echo "ERROR: PREVIEW_HTTPS_PORT must be separate from Web, Relay, and PREVIEW_PORT" >&2
   exit 2
 fi
 
@@ -158,14 +174,19 @@ wait_port() {
   local port="$1"
   local label="$2"
   local log_file="$3"
+  local scheme="${4:-http}"
+  local curl_flags=(-fsS --max-time 1)
+  if [[ "$scheme" == "https" ]]; then
+    curl_flags=(-kfsS --max-time 1)
+  fi
   for _ in $(seq 1 50); do
-    if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$port/" >/dev/null 2>&1; then
-      echo "$label ready on :$port (log: $log_file)"
+    if curl --noproxy '*' "${curl_flags[@]}" "$scheme://127.0.0.1:$port/" >/dev/null 2>&1; then
+      echo "$label ready on :$port ($scheme, log: $log_file)"
       return
     fi
     sleep 0.1
   done
-  echo "ERROR: $label failed its HTTP readiness check on :$port. Log: $log_file" >&2
+  echo "ERROR: $label failed its HTTP readiness check on :$port ($scheme). Log: $log_file" >&2
   tail -n 80 "$log_file" 2>/dev/null || true
   exit 1
 }
@@ -217,8 +238,29 @@ if [ ! -d "$FONT_DIR/sarasa-fixed-sc" ] && [ -d "$PACKAGE_FONT_DIR/sarasa-fixed-
 fi
 
 WEB_SCHEME="http"
-if [[ -n "${DEV_ANYWHERE_WEB_HTTPS_CERT:-}" || -n "${DEV_ANYWHERE_WEB_HTTPS_KEY:-}" ]]; then
+WEB_CERT_PATH="${DEV_ANYWHERE_WEB_HTTPS_CERT:-}"
+WEB_KEY_PATH="${DEV_ANYWHERE_WEB_HTTPS_KEY:-}"
+WEB_CA_PATH="${DEV_ANYWHERE_WEB_HTTPS_CA:-}"
+WEB_CERT_METHOD=""
+LAN_IP="$(node "$ROOT/scripts/lib/dev-https.mjs" lan-ip 2>/dev/null || true)"
+if [[ "$ENABLE_HTTPS" == "1" || -n "$WEB_CERT_PATH" || -n "$WEB_KEY_PATH" ]]; then
   WEB_SCHEME="https"
+  if [[ -z "$WEB_CERT_PATH" && -z "$WEB_KEY_PATH" ]]; then
+    cert_json="$(node "$ROOT/scripts/lib/dev-https.mjs" ensure)"
+    WEB_CERT_PATH="$(printf '%s' "$cert_json" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(d.cert);')"
+    WEB_KEY_PATH="$(printf '%s' "$cert_json" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(d.key);')"
+    WEB_CA_PATH="$(printf '%s' "$cert_json" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(d.ca ?? "");')"
+    WEB_CERT_METHOD="$(printf '%s' "$cert_json" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(d.method);')"
+  elif [[ -z "$WEB_CERT_PATH" || -z "$WEB_KEY_PATH" ]]; then
+    echo "ERROR: DEV_ANYWHERE_WEB_HTTPS_CERT and DEV_ANYWHERE_WEB_HTTPS_KEY must be set together" >&2
+    exit 2
+  fi
+  if [[ "$PREVIEW_ORIGINS_EXPLICIT" == "0" ]]; then
+    PREVIEW_ORIGINS="http://127.0.0.1:$PREVIEW_PORT,https://localhost:$PREVIEW_HTTPS_PORT"
+    if [[ -n "$LAN_IP" ]]; then
+      PREVIEW_ORIGINS="${PREVIEW_ORIGINS},https://$LAN_IP:$PREVIEW_HTTPS_PORT"
+    fi
+  fi
 fi
 
 echo ""
@@ -266,12 +308,42 @@ if [[ "${RELAY_READY:-0}" != "1" ]]; then
   exit 1
 fi
 
+preview_tls_pids="$(lsof -tiTCP:"$PREVIEW_HTTPS_PORT" -sTCP:LISTEN 2>/dev/null || true)"
+if [ -n "$preview_tls_pids" ]; then
+  for pid in $preview_tls_pids; do
+    cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    if [[ "$cmd" == *"dev-preview-tls"* ]]; then
+      kill_port "$PREVIEW_HTTPS_PORT" "relay preview TLS"
+      break
+    elif [[ "$WEB_SCHEME" == "https" && "$PREVIEW_ORIGINS_EXPLICIT" == "0" ]]; then
+      echo "ERROR: PREVIEW_HTTPS_PORT :$PREVIEW_HTTPS_PORT is already in use by an unrelated process (PID $pid: $cmd)" >&2
+      exit 1
+    fi
+  done
+fi
+if [[ "$WEB_SCHEME" == "https" && "$PREVIEW_ORIGINS_EXPLICIT" == "0" ]]; then
+  PREVIEW_TLS_LOG="$(prepare_run_log "$LOG_DIR/preview-tls-dev.log")"
+  start_detached "$ROOT" "$PREVIEW_TLS_LOG" node "$ROOT/scripts/lib/dev-preview-tls.mjs" \
+    --port "$PREVIEW_HTTPS_PORT" --target-port "$PREVIEW_PORT" \
+    --cert "$WEB_CERT_PATH" --key "$WEB_KEY_PATH"
+fi
+
 echo ""
 echo "=== Restarting web ==="
 kill_port "$WEB_PORT" "web"
 WEB_LOG="$(prepare_run_log "$LOG_DIR/web-dev.log")"
-start_detached "$ROOT/apps/web" "$WEB_LOG" env DEV_ANYWHERE_WEB_RELAY_TARGET="http://127.0.0.1:$RELAY_PORT" "$ROOT/apps/web/node_modules/.bin/vite" --host 0.0.0.0 --port "$WEB_PORT" --strictPort
-wait_port "$WEB_PORT" "Web" "$WEB_LOG"
+WEB_ENV=(DEV_ANYWHERE_WEB_RELAY_TARGET="http://127.0.0.1:$RELAY_PORT")
+if [[ "$WEB_SCHEME" == "https" ]]; then
+  WEB_ENV+=(
+    DEV_ANYWHERE_WEB_HTTPS_CERT="$WEB_CERT_PATH"
+    DEV_ANYWHERE_WEB_HTTPS_KEY="$WEB_KEY_PATH"
+  )
+  if [[ -n "$WEB_CA_PATH" ]]; then
+    WEB_ENV+=(DEV_ANYWHERE_WEB_HTTPS_CA="$WEB_CA_PATH")
+  fi
+fi
+start_detached "$ROOT/apps/web" "$WEB_LOG" env "${WEB_ENV[@]}" "$ROOT/apps/web/node_modules/.bin/vite" --host 0.0.0.0 --port "$WEB_PORT" --strictPort
+wait_port "$WEB_PORT" "Web" "$WEB_LOG" "$WEB_SCHEME"
 
 echo ""
 if [[ -n "$DEV_RELAY" ]]; then
@@ -285,14 +357,33 @@ echo "=== Restarting proxy serve daemon (profile=$DEV_PROFILE, relay=$PROXY_RELA
 INIT_CWD="$ROOT" pnpm --filter @dev-anywhere/proxy run dev -- \
   --profile "$DEV_PROFILE" serve restart ${PROXY_RELAY_ARGS[@]+"${PROXY_RELAY_ARGS[@]}"}
 
+IDENTITY_PAIRED="$(
+  node "$ROOT/scripts/lib/dev-https.mjs" identity-status --profile "$DEV_PROFILE" --relay-url "ws://localhost:$RELAY_PORT" |
+    node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(String(d.paired));'
+)"
+
 echo ""
 echo "=== All services restarted ==="
 echo "  Log run: $LOG_RUN_ID"
 echo "  Relay: http://localhost:$RELAY_PORT"
 echo "  Preview: $PREVIEW_ORIGINS"
 echo "  Web:   $WEB_SCHEME://localhost:$WEB_PORT"
+if [[ -n "$LAN_IP" ]]; then
+  echo "  Phone: $WEB_SCHEME://$LAN_IP:$WEB_PORT"
+  if [[ "$WEB_SCHEME" == "http" ]]; then
+    echo "         (HTTP on LAN disables WebCrypto/E2EE on phones; pass --https for full mobile experience)"
+  elif [[ "$WEB_CERT_METHOD" == "local-ca" ]]; then
+    echo "  CA:    $WEB_SCHEME://$LAN_IP:$WEB_PORT/__dev_anywhere_debug/root-ca.pem"
+    echo "         (install & trust once on phone/Mac, or run pnpm dev:cert for steps; mkcert also supported)"
+  fi
+fi
 echo "  Proxy profile: $DEV_PROFILE"
 echo "  Proxy relay: $PROXY_RELAY_DESCRIPTION"
+if [[ "$IDENTITY_PAIRED" == "true" ]]; then
+  echo "  E2EE:  paired (Source Control enabled)"
+else
+  echo "  E2EE:  unpaired (run pnpm dev:pair -- --profile $DEV_PROFILE --relay-port $RELAY_PORT --web-port $WEB_PORT to enable Source Control)"
+fi
 echo ""
 echo "Check local chain health:"
 echo "  pnpm dev:health -- --profile $DEV_PROFILE --relay-port $RELAY_PORT --web-port $WEB_PORT"

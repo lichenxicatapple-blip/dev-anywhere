@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BrowserContext, Page } from "@playwright/test";
 import { expect, test } from "../fixtures/local-runtime";
+import { pairLocalRuntimeViaBrowser } from "../fixtures/e2ee-pairing";
 import { spawnSessionViaRelay, type SessionViaRelay } from "../fixtures/relay-control";
 import {
   startPtyBenchmarkGateway,
@@ -11,6 +12,7 @@ import {
 } from "../fixtures/pty-sync-benchmark-runtime";
 
 const ENABLED = process.env.DEV_ANYWHERE_PTY_SYNC_BENCHMARK === "1";
+const E2EE_MODE = process.env.PTY_SYNC_BENCH_E2EE === "1";
 const CLIENT_COUNTS = (process.env.PTY_SYNC_BENCH_CLIENTS ?? "1")
   .split(",")
   .map(Number)
@@ -203,6 +205,11 @@ test.describe("real PTY sync benchmark", () => {
         });
         web = await startPtyBenchmarkWeb(gateway.httpUrl);
 
+        if (E2EE_MODE) {
+          phase = "pairing-e2ee";
+          await pairLocalRuntimeViaBrowser(browser, localRuntime, web.baseUrl);
+        }
+
         phase = "opening-browser-clients";
         for (let index = 0; index < clientCount; index += 1) {
           const context = await browser.newContext({
@@ -214,6 +221,7 @@ test.describe("real PTY sync benchmark", () => {
           pages.push(page);
         }
 
+        const gotoStartedAt = performance.now();
         await Promise.all(
           pages.map((page) =>
             page.goto(`${web!.baseUrl}/#/chat/${session!.sessionId}?mode=pty`, {
@@ -223,15 +231,17 @@ test.describe("real PTY sync benchmark", () => {
           ),
         );
 
-        await Promise.all(
-          pages.map((page) =>
-            expect
-              .poll(() => readBrowserTrace(page).then((trace) => trace.subscribes.length), {
-                timeout: 30_000,
-              })
-              .toBeGreaterThan(0),
-          ),
-        );
+        if (!E2EE_MODE) {
+          await Promise.all(
+            pages.map((page) =>
+              expect
+                .poll(() => readBrowserTrace(page).then((trace) => trace.subscribes.length), {
+                  timeout: 30_000,
+                })
+                .toBeGreaterThan(0),
+            ),
+          );
+        }
         phase = "waiting-for-ready";
         await Promise.all(
           pages.map((page) =>
@@ -242,11 +252,33 @@ test.describe("real PTY sync benchmark", () => {
             ),
           ),
         );
+        const readyAt = performance.now();
+
+        if (E2EE_MODE) {
+          const e2eeStates = await Promise.all(
+            pages.map((page) =>
+              page.evaluate(() => {
+                const runtime = (
+                  globalThis as typeof globalThis & {
+                    __devAnywhereRelayRuntime?: {
+                      relayClientRef?: { e2eeActive?: boolean };
+                    };
+                  }
+                ).__devAnywhereRelayRuntime;
+                return runtime?.relayClientRef?.e2eeActive === true;
+              }),
+            ),
+          );
+          for (const [index, active] of e2eeStates.entries()) {
+            expect(active, `client ${index} expected E2EE active`).toBe(true);
+          }
+        }
 
         // This marker is emitted only after every client reports snapshot replay ready. It is an
         // exact, server-generated tail watermark: seeing it painted proves the client consumed the
         // snapshot plus every contiguous live outputSeq through this point while output continues.
         phase = "waiting-for-tail-watermark";
+        const watermarkSentAt = performance.now();
         await sendViaPage(pages[0], {
           type: "remote_input_raw",
           sessionId: session.sessionId,
@@ -264,8 +296,61 @@ test.describe("real PTY sync benchmark", () => {
             await markPaintBarrier(page, session!.sessionId);
           }),
         );
+        const watermarkPaintedAt = performance.now();
 
         phase = "checking-correctness";
+        const downlink = gateway.stats();
+        const rawSnapshotFanoutBytes = workloadMetric.snapshotBytes * clientCount;
+        const downlinkWireToRawSnapshotFanoutRatio =
+          downlink.totalBytesQueued / rawSnapshotFanoutBytes;
+        // This is deliberately a conservative whole-channel bound: totalBytesQueued includes
+        // control traffic and continuous binary output in addition to the compressed snapshots.
+        // A missing deflate negotiation (plaintext or E2EE) exceeds it decisively.
+        expect(downlinkWireToRawSnapshotFanoutRatio).toBeLessThan(0.65);
+
+        if (E2EE_MODE) {
+          const e2eeMetric = {
+            schemaVersion: 2,
+            status: "complete",
+            e2ee: true,
+            recordedAt: new Date().toISOString(),
+            gitCommit: process.env.GIT_COMMIT ?? "working-tree",
+            scenario: {
+              cols: 179,
+              rows: 37,
+              seedLines: 5000,
+              targetFps: 38,
+              browserClients: clientCount,
+              downlinkBytesPerSecond: DOWNLINK_BYTES_PER_SECOND,
+              latencyMs: LATENCY_MS,
+            },
+            workload: workloadMetric,
+            downlink,
+            timing: {
+              pageLoadToReadyMs: round(readyAt - gotoStartedAt),
+              watermarkSendToPaintMs: round(watermarkPaintedAt - watermarkSentAt),
+              pageLoadToWatermarkPaintMs: round(watermarkPaintedAt - gotoStartedAt),
+            },
+            aggregate: {
+              rawSnapshotFanoutBytes,
+              downlinkWireToRawSnapshotFanoutRatio: round(downlinkWireToRawSnapshotFanoutRatio),
+            },
+          };
+          const json = `${JSON.stringify(e2eeMetric, null, 2)}\n`;
+          const outputPath = benchmarkOutputPath(clientCount);
+          mkdirSync(dirname(outputPath), { recursive: true });
+          writeFileSync(outputPath, json);
+          await testInfo.attach("pty-sync-benchmark-e2ee.json", {
+            body: Buffer.from(json),
+            contentType: "application/json",
+          });
+          console.log(`PTY_SYNC_BENCHMARK_E2EE_JSON ${JSON.stringify(e2eeMetric)}`);
+          console.log(`PTY sync E2EE benchmark written to ${outputPath}`);
+          phase = "complete";
+          await sendViaPage(pages[0], { type: "session_terminate", sessionId: session.sessionId });
+          return;
+        }
+
         const traces = await Promise.all(pages.map(readBrowserTrace));
         const clients = traces.map((trace, index) => buildClientMetric(trace, index));
         for (const [index, trace] of traces.entries()) {
@@ -291,15 +376,6 @@ test.describe("real PTY sync benchmark", () => {
           ).toBe(0);
           expect(client.retryCount, `client ${client.client} retries`).toBe(0);
         }
-
-        const downlink = gateway.stats();
-        const rawSnapshotFanoutBytes = workloadMetric.snapshotBytes * clientCount;
-        const downlinkWireToRawSnapshotFanoutRatio =
-          downlink.totalBytesQueued / rawSnapshotFanoutBytes;
-        // This is deliberately a conservative whole-channel bound: totalBytesQueued includes
-        // control traffic and continuous binary output in addition to the compressed snapshots.
-        // A missing deflate negotiation still exceeds it decisively for the ~1.05 MB workload.
-        expect(downlinkWireToRawSnapshotFanoutRatio).toBeLessThan(0.65);
 
         const metric: BenchmarkMetric = {
           schemaVersion: 2,

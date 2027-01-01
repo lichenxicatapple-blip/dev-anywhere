@@ -1,5 +1,15 @@
 import { Columns2, GitBranch, Maximize2, Minimize2, RefreshCw, Rows2, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type RefObject,
+  type TransitionEvent,
+} from "react";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { cn } from "@/lib/utils";
 import {
@@ -9,7 +19,7 @@ import {
 } from "@/stores/source-control-store";
 import { IconButton, Notice, ResizeHandle } from "./controls";
 import { DiffReader } from "./diff-reader";
-import { buildGroups, FileBrowser, TreeToggle } from "./file-browser";
+import { buildGroups, FileBrowser, TreeMenu, TreeToggle } from "./file-browser";
 import type { HunkNavigation } from "./text-diff";
 import "./source-control.css";
 
@@ -20,6 +30,53 @@ interface PanelProps {
   compact: boolean;
   available: number;
   connected: boolean;
+  closing?: boolean;
+  scrimRef?: RefObject<HTMLDivElement | null>;
+  onExitEnd?: () => void;
+}
+
+const EDGE_SWIPE_PX = 28;
+const SWIPE_LOCK_PX = 8;
+const SWIPE_CANCEL_VERTICAL_PX = 10;
+const SWIPE_MIN_FLICK_PX = 36;
+const SWIPE_VELOCITY_THRESHOLD = 0.35;
+const EASE_OUT_CSS = "cubic-bezier(0.23, 1, 0.32, 1)";
+
+interface EdgeSwipe {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  startTime: number;
+  locked: boolean;
+  target: HTMLElement;
+  kind: "panel" | "reader" | "commit";
+  width: number;
+  dx: number;
+}
+
+function prefersReducedMotion() {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+function slideElement(node: HTMLElement | null, dx: number, duration: number, opacity: number) {
+  if (!node || typeof node.animate !== "function") return null;
+  if (prefersReducedMotion()) {
+    return node.animate([{ opacity: 0.72 }, { opacity: 1 }], {
+      duration: 120,
+      easing: EASE_OUT_CSS,
+    });
+  }
+  return node.animate(
+    [
+      { opacity, transform: `translateX(${dx}px)` },
+      { opacity: 1, transform: "translateX(0)" },
+    ],
+    { duration, easing: EASE_OUT_CSS },
+  );
 }
 
 export default function SourceControlPanel({
@@ -29,6 +86,9 @@ export default function SourceControlPanel({
   compact,
   available,
   connected,
+  closing = false,
+  scrimRef,
+  onExitEnd,
 }: PanelProps) {
   const session = useSourceControlStore((s) => s.bySessionId[id] ?? EMPTY_SOURCE_CONTROL);
   const { configure, setOpen, refresh, selectFile, selectCommit } =
@@ -43,8 +103,17 @@ export default function SourceControlPanel({
   const coarse = useMediaQuery("(any-pointer: coarse), (hover: none)");
   const touch = mobile || coarse;
   const panel = useRef<HTMLElement>(null);
+  const browserRef = useRef<HTMLDivElement>(null);
   const navigation = useRef<HunkNavigation>(null);
-  const [closing, setClosing] = useState(false);
+  const swipe = useRef<EdgeSwipe | null>(null);
+  const navPrev = useRef<{
+    section: string;
+    oid: string | undefined;
+    key: string | undefined;
+    index: number;
+  } | null>(null);
+  const navAnim = useRef<Animation | null>(null);
+  const [entered, setEntered] = useState(() => !mobile || prefersReducedMotion());
   const overlay = compact || maximized;
   const maxWidth = Math.max(360, available - 320);
   const width = overlay
@@ -70,10 +139,26 @@ export default function SourceControlPanel({
   const branchName =
     branch?.detached && branch.oid ? branch.oid.slice(0, 8) : (branch?.head ?? status?.repoName);
 
+  useEffect(() => {
+    if (!mobile || entered) return;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => setEntered(true));
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [mobile, entered]);
+
   useLayoutEffect(() => {
+    if (closing) return;
+    if (panel.current?.style.transform) panel.current.style.transform = "";
+    if (scrimRef?.current?.style.opacity) scrimRef.current.style.opacity = "";
     panel.current?.focus({ preventScroll: true });
-  }, []);
+  }, [closing, scrimRef]);
   useLayoutEffect(() => {
+    if (closing) return;
     // Returning to the document body on a file switch can send the next
     // keyboard shortcut straight to xterm on a touch device.
     const node = panel.current;
@@ -86,12 +171,38 @@ export default function SourceControlPanel({
     ) {
       node.focus({ preventScroll: true });
     }
-  }, [key, oid, wide]);
-  useEffect(() => {
-    if (!closing) return;
-    const timer = setTimeout(() => setOpen(id, false), 180);
-    return () => clearTimeout(timer);
-  }, [closing, id, setOpen]);
+  }, [key, oid, wide, closing]);
+  useLayoutEffect(() => {
+    const prev = navPrev.current;
+    navPrev.current = { section, oid, key, index };
+    if (!prev || wide || closing) return;
+    navAnim.current?.cancel();
+    navAnim.current = null;
+    if (key && !prev.key) {
+      const reader = panel.current?.querySelector<HTMLElement>(
+        '[data-slot="source-control-reader"]',
+      );
+      navAnim.current = slideElement(reader ?? null, 22, 210, 0.35);
+    } else if (key && prev.key && key !== prev.key && index >= 0 && prev.index >= 0) {
+      const reader = panel.current?.querySelector<HTMLElement>(
+        '[data-slot="source-control-reader"]',
+      );
+      const dx = index > prev.index ? 12 : -12;
+      navAnim.current = slideElement(reader ?? null, dx, 150, 0.65);
+    } else if (!key && prev.key) {
+      navAnim.current = slideElement(browserRef.current, -18, 190, 0.45);
+    } else if (oid && !prev.oid) {
+      navAnim.current = slideElement(browserRef.current, 20, 200, 0.4);
+    } else if (!oid && prev.oid) {
+      navAnim.current = slideElement(browserRef.current, -18, 190, 0.45);
+    } else if (section !== prev.section && !key && !oid) {
+      const dx = section === "commits" ? 14 : -14;
+      navAnim.current = slideElement(browserRef.current, dx, 180, 0.55);
+    }
+    return () => {
+      navAnim.current?.cancel();
+    };
+  }, [wide, closing, section, oid, key, index]);
   useEffect(() => {
     if (!connected || !wide || item || session.pending.status || !files.length) return;
     if (section === "commits" && !oid) return;
@@ -101,13 +212,112 @@ export default function SourceControlPanel({
   }, [connected, wide, id, item, section, oid, files, selectFile, session.pending.status]);
 
   function close() {
-    if (mobile && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) setClosing(true);
-    else setOpen(id, false);
+    setOpen(id, false);
   }
   function step(direction: 1 | -1) {
     if (!item && !wide && section === "commits" && !oid) return;
     const next = files[index + direction];
     if (next) void selectFile(id, next);
+  }
+  function resetSwipeStyles(state: EdgeSwipe) {
+    state.target.removeAttribute("data-swiping");
+    state.target.style.transform = "";
+    if (state.kind === "panel" && scrimRef?.current) {
+      scrimRef.current.removeAttribute("data-swiping");
+      scrimRef.current.style.opacity = "";
+    }
+  }
+  function onPointerDown(event: PointerEvent<HTMLElement>) {
+    if (!mobile || closing || swipe.current || event.button !== 0) return;
+    if (event.clientX > EDGE_SWIPE_PX) return;
+    const node = event.target;
+    if (node instanceof Element && node.closest('.sc-curtain, [role="slider"], .sc-resize')) {
+      return;
+    }
+    const kind: EdgeSwipe["kind"] = item ? "reader" : oid ? "commit" : "panel";
+    const target =
+      kind === "panel"
+        ? panel.current
+        : kind === "reader"
+          ? panel.current?.querySelector<HTMLElement>('[data-slot="source-control-reader"]')
+          : browserRef.current;
+    if (!target) return;
+    swipe.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startTime: event.timeStamp,
+      locked: false,
+      target,
+      kind,
+      width: Math.max(target.getBoundingClientRect().width, window.innerWidth, 1),
+      dx: 0,
+    };
+  }
+  function onPointerMove(event: PointerEvent<HTMLElement>) {
+    const state = swipe.current;
+    if (!state || event.pointerId !== state.pointerId) return;
+    const rawDx = event.clientX - state.startX;
+    const dy = event.clientY - state.startY;
+    if (!state.locked) {
+      if (Math.abs(dy) > SWIPE_CANCEL_VERTICAL_PX && Math.abs(dy) >= Math.abs(rawDx)) {
+        swipe.current = null;
+        return;
+      }
+      if (Math.abs(rawDx) < SWIPE_LOCK_PX || Math.abs(rawDx) <= Math.abs(dy) * 1.25) return;
+      state.locked = true;
+      state.target.setAttribute("data-swiping", "true");
+      if (state.kind === "panel" && scrimRef?.current) {
+        scrimRef.current.setAttribute("data-swiping", "true");
+      }
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }
+    const dx = rawDx >= 0 ? rawDx : rawDx * 0.2;
+    state.dx = dx;
+    state.target.style.transform = `translateX(${dx}px)`;
+    if (state.kind === "panel" && scrimRef?.current) {
+      const progress = Math.min(1, Math.max(0, dx / state.width));
+      scrimRef.current.style.opacity = String(1 - progress);
+    }
+  }
+  function finishSwipe(event: PointerEvent<HTMLElement>, cancelled: boolean) {
+    const state = swipe.current;
+    if (!state || event.pointerId !== state.pointerId) return;
+    swipe.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (!state.locked) return;
+    const elapsed = event.timeStamp - state.startTime;
+    const threshold = Math.min(state.width * 0.35, 140);
+    const isFlick =
+      elapsed >= 16 &&
+      elapsed <= 600 &&
+      state.dx >= SWIPE_MIN_FLICK_PX &&
+      state.dx / elapsed > SWIPE_VELOCITY_THRESHOLD;
+    const commit = !cancelled && (state.dx >= threshold || isFlick);
+    if (!commit) {
+      resetSwipeStyles(state);
+      return;
+    }
+    if (state.kind === "panel") {
+      state.target.removeAttribute("data-swiping");
+      state.target.style.transform = "translateX(100%)";
+      if (scrimRef?.current) {
+        scrimRef.current.removeAttribute("data-swiping");
+        scrimRef.current.style.opacity = "0";
+      }
+      close();
+    } else {
+      resetSwipeStyles(state);
+      if (state.kind === "reader") void selectFile(id);
+      else void selectCommit(id);
+    }
+  }
+  function onTransitionEnd(event: TransitionEvent<HTMLElement>) {
+    if (closing && event.target === panel.current && event.propertyName === "transform") {
+      onExitEnd?.();
+    }
   }
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     const target = event.target;
@@ -145,6 +355,7 @@ export default function SourceControlPanel({
     <aside
       ref={panel}
       aria-label="源代码管理"
+      aria-hidden={closing || undefined}
       tabIndex={-1}
       className="sc-panel"
       data-slot="source-control-panel"
@@ -153,10 +364,16 @@ export default function SourceControlPanel({
       data-wide={wide}
       data-touch={touch}
       data-maximized={maximized && !mobile}
+      data-entered={entered}
       data-closing={closing}
       inert={closing}
       style={overlay ? undefined : { width }}
       onKeyDown={onKeyDown}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={(event) => finishSwipe(event, false)}
+      onPointerCancel={(event) => finishSwipe(event, true)}
+      onTransitionEnd={onTransitionEnd}
     >
       {!overlay && (
         <ResizeHandle
@@ -195,6 +412,7 @@ export default function SourceControlPanel({
               </IconButton>
             </>
           )}
+          {mobile && (section === "changes" || !!oid) && <TreeMenu />}
           <IconButton label="刷新" disabled={!connected} onClick={() => void refresh(id)}>
             <RefreshCw className={cn(session.pending.status && "motion-safe:animate-spin")} />
           </IconButton>
@@ -220,6 +438,8 @@ export default function SourceControlPanel({
       )}
       <div className="flex min-h-0 flex-1">
         <div
+          ref={browserRef}
+          data-slot="source-control-browser"
           hidden={!wide && !!item}
           className={cn(
             "relative min-h-0 min-w-0 flex-col",
@@ -228,13 +448,7 @@ export default function SourceControlPanel({
           )}
           style={wide ? { width: treeWidth } : undefined}
         >
-          <FileBrowser
-            sessionId={id}
-            session={session}
-            groups={groups}
-            wide={wide}
-            mobile={mobile}
-          />
+          <FileBrowser sessionId={id} session={session} groups={groups} wide={wide} />
           {wide && (
             <ResizeHandle
               label="调整文件树宽度"

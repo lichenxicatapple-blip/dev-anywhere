@@ -92,6 +92,9 @@ function Gap({
   expand: (direction: "top" | "bottom" | "all") => void;
 }) {
   const count = row.count;
+  if (mirror && row.expandable) {
+    return <div className="sc-gap" aria-hidden="true" />;
+  }
   if (!row.expandable || mirror)
     return (
       <div className="sc-gap" aria-hidden={mirror}>
@@ -161,8 +164,8 @@ export function TextDiffView({
   const { selectLine, setExpandedGaps } = useSourceControlStore.getState();
   const { rows, hunkStarts, maxColumns, maxLine } = model;
   const language = model.syntax ? languageFor(path) : undefined;
-  const lineHeight = touch ? 44 : 24;
-  const gapHeight = touch ? 44 : 34;
+  const lineHeight = touch ? 28 : 24;
+  const gapHeight = touch ? 40 : 34;
   const independent = split && !wrap;
   // Wrapped heights cannot be reused in fixed rows or in the other layout.
   // Changing the key also reattaches measurement refs before the first paint.

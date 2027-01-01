@@ -125,7 +125,7 @@ beforeEach(() => {
     this: HTMLElement,
   ) {
     if (this.classList.contains("sc-viewport")) return 480;
-    return mobile ? 44 : 24;
+    return mobile ? 28 : 24;
   });
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(680);
   useSourceControlStore.setState(useSourceControlStore.getInitialState(), true);
@@ -405,6 +405,55 @@ describe("source control panel", () => {
     expect(button("新文件第 3 行")).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(button("引用到对话"));
     expect(useChatStore.getState().bySessionId.s.inputDraft).toBe("src/pages/a.ts:L2-L4 ");
+    expect(panel).toHaveAttribute("data-closing", "true");
+    expect(panel).toHaveAttribute("aria-hidden", "true");
+    await waitFor(() => expect(slot("panel")).toBeNull());
+  });
+
+  it("reverses mobile closing when reopened mid-exit and keeps the segmented thumb synced", async () => {
+    const panel = await open({ phone: true });
+    expect(panel.querySelector(".sc-tabs")).toHaveAttribute("data-section", "changes");
+    fireEvent.click(button("提交"));
+    expect(panel.querySelector(".sc-tabs")).toHaveAttribute("data-section", "commits");
+    fireEvent.click(button("关闭源代码管理"));
+    expect(panel).toHaveAttribute("data-closing", "true");
+    await act(async () => state().setOpen("s", true));
+    expect(panel).toHaveAttribute("data-closing", "false");
+    expect(slot("panel")).toBe(panel);
+    vi.useFakeTimers();
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(slot("panel")).toBe(panel);
+  });
+
+  it("handles mobile edge swipe-back with snap-back and dismiss threshold", async () => {
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    const panel = await open({ phone: true });
+    panel.setPointerCapture = vi.fn();
+    panel.hasPointerCapture = () => true;
+    panel.releasePointerCapture = vi.fn();
+    // Short drag cancels back to root without closing.
+    fireEvent.pointerDown(panel, { button: 0, clientX: 10, clientY: 200, pointerId: 1 });
+    fireEvent.pointerMove(panel, { clientX: 60, clientY: 202, pointerId: 1 });
+    expect(panel).toHaveAttribute("data-swiping", "true");
+    expect(panel.style.transform).toBe("translateX(50px)");
+    fireEvent.pointerUp(panel, { clientX: 60, clientY: 202, pointerId: 1 });
+    expect(panel).not.toHaveAttribute("data-swiping");
+    expect(panel).toHaveAttribute("data-closing", "false");
+    // Fast short flick closes the panel via velocity.
+    const down = new MouseEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      clientX: 10,
+      clientY: 200,
+    });
+    const move = new MouseEvent("pointermove", { bubbles: true, clientX: 70, clientY: 202 });
+    const up = new MouseEvent("pointerup", { bubbles: true, clientX: 70, clientY: 202 });
+    Object.defineProperty(down, "timeStamp", { value: 1000 });
+    Object.defineProperty(move, "timeStamp", { value: 1040 });
+    Object.defineProperty(up, "timeStamp", { value: 1080 });
+    fireEvent(panel, down);
+    fireEvent(panel, move);
+    fireEvent(panel, up);
     expect(panel).toHaveAttribute("data-closing", "true");
     await waitFor(() => expect(slot("panel")).toBeNull());
   });

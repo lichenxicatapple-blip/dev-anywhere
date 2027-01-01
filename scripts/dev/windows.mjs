@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
 import { cp, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
@@ -10,11 +10,13 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { detectLanIpv4, ensureDevHttpsCert, proxyIdentityPath } from "../lib/dev-https.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const exec = promisify(execFile);
 const tsx = join(root, "node_modules/tsx/dist/cli.mjs");
 const vite = join(root, "apps/web/node_modules/vite/bin/vite.js");
+const previewTls = join(root, "scripts/lib/dev-preview-tls.mjs");
 const configPath = join(homedir(), ".dev-anywhere/config.json");
 const stateDir = join(root, ".tmp/dev-services");
 const checkoutId = createHash("sha256").update(root.toLowerCase()).digest("hex").slice(0, 24);
@@ -22,6 +24,11 @@ const valueOptions = {
   restart: ["profile", "relay", "relay-port", "web-port", "log-dir", "log-retention"],
   health: ["profile", "relay-port", "web-port", "log-dir", "proxy-log-dir"],
   web: ["relay", "target", "port", "host"],
+};
+const flagOptions = {
+  restart: ["https"],
+  health: ["https"],
+  web: ["https"],
 };
 
 function invalid(message) {
@@ -35,13 +42,19 @@ export function parseArgs(command, args) {
     "log-dir": join(homedir(), ".dev-anywhere/logs"),
     "log-retention": "50",
     host: "127.0.0.1",
+    https: false,
   };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") continue;
     if (arg === "--help" || arg === "-h") return { help: true };
     const match = /^--([^=]+)(?:=(.*))?$/.exec(arg);
-    if (!match || !valueOptions[command]?.includes(match[1])) invalid(`unknown argument: ${arg}`);
+    if (!match) invalid(`unknown argument: ${arg}`);
+    if (match[2] === undefined && flagOptions[command]?.includes(match[1])) {
+      options[match[1]] = true;
+      continue;
+    }
+    if (!valueOptions[command]?.includes(match[1])) invalid(`unknown argument: ${arg}`);
     const value = match[2] ?? args[++i];
     if (!value || value.startsWith("--")) invalid(`missing value for --${match[1]}`);
     options[match[1]] = value;
@@ -116,10 +129,43 @@ async function resolveProfile(options) {
   options.relay ??= resolved.relay;
 }
 
-function webScheme() {
-  return process.env.DEV_ANYWHERE_WEB_HTTPS_CERT || process.env.DEV_ANYWHERE_WEB_HTTPS_KEY
+function webScheme(options) {
+  return options?.https ||
+    process.env.DEV_ANYWHERE_WEB_HTTPS_CERT ||
+    process.env.DEV_ANYWHERE_WEB_HTTPS_KEY
     ? "https"
     : "http";
+}
+
+function resolveHttpsEnv(options) {
+  const scheme = webScheme(options);
+  if (scheme !== "https") return { scheme, env: {}, method: null, ca: null };
+  let cert = process.env.DEV_ANYWHERE_WEB_HTTPS_CERT;
+  let key = process.env.DEV_ANYWHERE_WEB_HTTPS_KEY;
+  let ca = process.env.DEV_ANYWHERE_WEB_HTTPS_CA || null;
+  let method = null;
+  if (!cert && !key) {
+    const lanIp = detectLanIpv4();
+    const generated = ensureDevHttpsCert({ ips: lanIp ? [lanIp] : [] });
+    cert = generated.cert;
+    key = generated.key;
+    ca = generated.ca;
+    method = generated.method;
+  } else if (!cert || !key) {
+    invalid("DEV_ANYWHERE_WEB_HTTPS_CERT and DEV_ANYWHERE_WEB_HTTPS_KEY must be set together");
+  }
+  return {
+    scheme,
+    cert,
+    key,
+    ca,
+    method,
+    env: {
+      DEV_ANYWHERE_WEB_HTTPS_CERT: cert,
+      DEV_ANYWHERE_WEB_HTTPS_KEY: key,
+      ...(ca ? { DEV_ANYWHERE_WEB_HTTPS_CA: ca } : {}),
+    },
+  };
 }
 
 export function portAvailable(port, host = "0.0.0.0") {
@@ -135,11 +181,16 @@ export function portAvailable(port, host = "0.0.0.0") {
   });
 }
 
-function request(url) {
+function request(url, { insecure = false, caFile } = {}) {
   return new Promise((resolveRequest, reject) => {
-    const cert = process.env.DEV_ANYWHERE_WEB_HTTPS_CERT;
-    const tls =
-      url.startsWith("https:") && cert ? { ca: readFileSync(resolve(root, "apps/web", cert)) } : {};
+    const cert = caFile ?? process.env.DEV_ANYWHERE_WEB_HTTPS_CERT;
+    const tls = url.startsWith("https:")
+      ? insecure
+        ? { rejectUnauthorized: false }
+        : cert
+          ? { ca: readFileSync(resolve(root, "apps/web", cert)) }
+          : {}
+      : {};
     const req = (url.startsWith("https:") ? https : http).get(
       url,
       { ...tls, timeout: 1500 },
@@ -159,10 +210,10 @@ function request(url) {
   });
 }
 
-async function waitReady(label, url, logFile) {
+async function waitReady(label, url, logFile, reqOptions) {
   for (let attempt = 0; attempt < 100; attempt++) {
     try {
-      await request(url);
+      await request(url, reqOptions);
       console.log(`${label} ready: ${url} (log: ${logFile})`);
       return;
     } catch {
@@ -331,10 +382,29 @@ async function restart(options) {
     await cp(bundled, fonts, { recursive: true, force: false, errorOnExist: false });
   }
   await stopManaged("web");
+  await stopManaged("preview-tls");
   await stopManaged("relay");
+  const httpsInfo = resolveHttpsEnv(options);
+  const lanIp = detectLanIpv4();
+  const previewPort = Number(process.env.PREVIEW_PORT || 3101);
+  const previewHttpsPort = Number(process.env.PREVIEW_HTTPS_PORT || 3102);
+  const explicitPreviewOrigins = process.env.PREVIEW_ORIGINS;
+  const usePreviewTls = httpsInfo.scheme === "https" && !explicitPreviewOrigins;
+  const previewOrigins =
+    explicitPreviewOrigins ||
+    [
+      `http://127.0.0.1:${previewPort}`,
+      ...(usePreviewTls
+        ? [
+            `https://localhost:${previewHttpsPort}`,
+            ...(lanIp ? [`https://${lanIp}:${previewHttpsPort}`] : []),
+          ]
+        : []),
+    ].join(",");
   for (const [name, port] of [
     ["Relay", options["relay-port"]],
     ["Web", options["web-port"]],
+    ...(usePreviewTls ? [["Preview TLS", previewHttpsPort]] : []),
   ]) {
     if (!(await portAvailable(port)))
       throw new Error(
@@ -348,7 +418,12 @@ async function restart(options) {
     .replace("T", "-")}-${process.pid}`;
   const relayLog = await prepareLog("relay", options, runId);
   const webLog = await prepareLog("web", options, runId);
-  const relayEnv = { ...process.env, PORT: options["relay-port"] };
+  const relayEnv = {
+    ...process.env,
+    PORT: options["relay-port"],
+    PREVIEW_PORT: String(previewPort),
+    PREVIEW_ORIGINS: previewOrigins,
+  };
   for (const key of ["RELAY_PROXY_TOKEN", "RELAY_CLIENT_TOKEN", "ALLOWED_ORIGINS"])
     delete relayEnv[key];
   try {
@@ -360,28 +435,58 @@ async function restart(options) {
       relayLog,
     );
     await waitReady("Relay", `http://127.0.0.1:${options["relay-port"]}/api/status`, relayLog);
+    if (usePreviewTls) {
+      const previewTlsLog = await prepareLog("preview-tls", options, runId);
+      await startManaged(
+        "preview-tls",
+        [
+          previewTls,
+          "--port",
+          String(previewHttpsPort),
+          "--target-port",
+          String(previewPort),
+          "--cert",
+          httpsInfo.cert,
+          "--key",
+          httpsInfo.key,
+        ],
+        root,
+        process.env,
+        previewTlsLog,
+      );
+    }
     await startManaged(
       "web",
       [vite, "--host", "0.0.0.0", "--port", options["web-port"], "--strictPort"],
       join(root, "apps/web"),
       {
         ...process.env,
+        ...httpsInfo.env,
         DEV_ANYWHERE_WEB_RELAY_TARGET: `http://127.0.0.1:${options["relay-port"]}`,
       },
       webLog,
     );
-    await waitReady("Web", `${webScheme()}://127.0.0.1:${options["web-port"]}/`, webLog);
+    await waitReady(
+      "Web",
+      `${httpsInfo.scheme}://127.0.0.1:${options["web-port"]}/`,
+      webLog,
+      httpsInfo.scheme === "https" ? { insecure: true } : undefined,
+    );
     await runNode(proxyArgs(options, "restart"), {
       cwd: join(root, "apps/proxy"),
       env: { ...process.env, INIT_CWD: root },
     });
   } catch (error) {
     await stopManaged("web");
+    await stopManaged("preview-tls");
     await stopManaged("relay");
     throw error;
   }
+  const paired = existsSync(
+    proxyIdentityPath(options.profile, `ws://localhost:${options["relay-port"]}`),
+  );
   console.log(
-    `\nAll services restarted.\n  Relay: http://localhost:${options["relay-port"]}\n  Web:   ${webScheme()}://localhost:${options["web-port"]}\n  Proxy profile: ${options.profile}\n  Proxy relay: ${options.relay ?? process.env.RELAY_URL ?? "profile config"}\n  Logs: ${resolve(options["log-dir"])}`,
+    `\nAll services restarted.\n  Relay: http://localhost:${options["relay-port"]}\n  Preview: ${previewOrigins}\n  Web:   ${httpsInfo.scheme}://localhost:${options["web-port"]}${lanIp ? `\n  Phone: ${httpsInfo.scheme}://${lanIp}:${options["web-port"]}` : ""}${httpsInfo.scheme === "https" && httpsInfo.method === "local-ca" && lanIp ? `\n  CA:    https://${lanIp}:${options["web-port"]}/__dev_anywhere_debug/root-ca.pem` : ""}\n  Proxy profile: ${options.profile}\n  Proxy relay: ${options.relay ?? process.env.RELAY_URL ?? "profile config"}\n  E2EE:  ${paired ? "paired (Source Control enabled)" : `unpaired (run pnpm dev:pair -- --profile ${options.profile} --relay-port ${options["relay-port"]} --web-port ${options["web-port"]})`}\n  Logs: ${resolve(options["log-dir"])}`,
   );
   console.log(
     `\nCheck health: pnpm dev:health -- --profile ${options.profile} --relay-port ${options["relay-port"]} --web-port ${options["web-port"]}`,
@@ -399,10 +504,11 @@ async function web(options) {
   while (!(await portAvailable(port, options.host))) {
     if (++port > 65535) throw new Error("No available port at or above the requested port");
   }
-  console.log(`Web: ${webScheme()}://${options.host}:${port}\nRelay target: ${target}`);
+  const httpsInfo = resolveHttpsEnv(options);
+  console.log(`Web: ${httpsInfo.scheme}://${options.host}:${port}\nRelay target: ${target}`);
   await runNode([vite, "--host", options.host, "--port", String(port)], {
     cwd: join(root, "apps/web"),
-    env: { ...process.env, DEV_ANYWHERE_WEB_RELAY_TARGET: target },
+    env: { ...process.env, ...httpsInfo.env, DEV_ANYWHERE_WEB_RELAY_TARGET: target },
   });
 }
 
@@ -454,19 +560,41 @@ async function health(options) {
   await resolveProfile(options);
   let failed = false;
   let servicePid;
-  for (const [label, url] of [
-    ["Relay health", `http://localhost:${options["relay-port"]}/health`],
-    ["Relay status", `http://localhost:${options["relay-port"]}/api/status`],
-    ["Web", `${webScheme()}://localhost:${options["web-port"]}/`],
+  let scheme = webScheme(options);
+  if (scheme === "http") {
+    const httpsUp = await request(`https://127.0.0.1:${options["web-port"]}/`, {
+      insecure: true,
+    }).then(
+      () => true,
+      () => false,
+    );
+    if (httpsUp) scheme = "https";
+  }
+  for (const [label, url, reqOptions] of [
+    ["Relay health", `http://localhost:${options["relay-port"]}/health`, undefined],
+    ["Relay status", `http://localhost:${options["relay-port"]}/api/status`, undefined],
+    [
+      "Web",
+      `${scheme}://localhost:${options["web-port"]}/`,
+      scheme === "https" ? { insecure: true } : undefined,
+    ],
   ]) {
     try {
-      await request(url);
+      await request(url, reqOptions);
       console.log(`OK   ${label}: ${url}`);
     } catch (error) {
       console.error(`FAIL ${label}: ${error.message}`);
       failed = true;
     }
   }
+  const paired = existsSync(
+    proxyIdentityPath(options.profile, `ws://localhost:${options["relay-port"]}`),
+  );
+  console.log(
+    paired
+      ? `OK   E2EE: profile "${options.profile}" is paired`
+      : `WARN E2EE: profile "${options.profile}" is unpaired (run pnpm dev:pair -- --profile ${options.profile} --relay-port ${options["relay-port"]} --web-port ${options["web-port"]})`,
+  );
   try {
     const { stdout, stderr } = await exec(process.execPath, proxyArgs(options, "status"), {
       cwd: join(root, "apps/proxy"),
@@ -517,7 +645,7 @@ export async function main(command, args) {
   const options = parseArgs(command, args);
   if (options.help) {
     console.log(
-      `Usage: pnpm dev:${command} -- ${valueOptions[command].map((name) => `[--${name} <value>]`).join(" ")}\nRestart/health default ports: relay 3100, web 5173. Profile is resolved from local relay URL in config.\nEnvironment: RELAY_URL, DEV_ANYWHERE_HOOK_PORT, DEV_ANYWHERE_WEB_HTTPS_CERT, DEV_ANYWHERE_WEB_HTTPS_KEY.`,
+      `Usage: pnpm dev:${command} -- ${valueOptions[command].map((name) => `[--${name} <value>]`).join(" ")} [--https]\nRestart/health default ports: relay 3100, web 5173. Profile is resolved from local relay URL in config.\nEnvironment: RELAY_URL, DEV_ANYWHERE_HOOK_PORT, DEV_ANYWHERE_WEB_HTTPS_CERT, DEV_ANYWHERE_WEB_HTTPS_KEY, DEV_ANYWHERE_WEB_HTTPS_CA.`,
     );
     return;
   }

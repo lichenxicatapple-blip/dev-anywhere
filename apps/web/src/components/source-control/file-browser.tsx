@@ -3,8 +3,14 @@ import type {
   SourceControlDiffTarget,
   SourceControlFileEntry,
 } from "@dev-anywhere/shared";
-import { ArrowLeft, ChevronDown, ChevronRight, Folder, List, ListTree } from "lucide-react";
+import { ArrowLeft, Check, ChevronRight, Ellipsis, Folder, List, ListTree } from "lucide-react";
 import { memo, useLayoutEffect, useRef, useState } from "react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { buildFileRows, type FileTreeRow } from "@/lib/source-control-tree";
 import {
   fileKey,
@@ -18,6 +24,7 @@ import { IconButton, Notice, Stats, StatusBadge } from "./controls";
 interface FileGroup {
   target: SourceControlDiffTarget;
   name: string;
+  count: number;
   rows: FileTreeRow[];
 }
 
@@ -32,7 +39,7 @@ export function buildGroups(
   function add(target: SourceControlDiffTarget, name: string, entries?: SourceControlFileEntry[]) {
     if (!entries?.length) return;
     const rows = buildFileRows(entries, view);
-    groups.push({ target, name, rows });
+    groups.push({ target, name, rows, count: entries.length });
     for (const row of rows) if (row.kind === "file") files.push({ target, file: row.file });
   }
   if (oid) add({ kind: "commit", oid }, "", commitFiles);
@@ -57,7 +64,6 @@ const Files = memo(function Files({
   const selectFile = useSourceControlStore((s) => s.selectFile);
   const [closed, setClosed] = useState(new Set<string>());
   const [collapsed, setCollapsed] = useState(false);
-  const GroupChevron = collapsed ? ChevronRight : ChevronDown;
   const active = selected && fileKey(selected);
   let hiddenDepth = Infinity;
   return (
@@ -65,8 +71,9 @@ const Files = memo(function Files({
       {group.name && (
         <h3 className="sc-group">
           <button type="button" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
-            <GroupChevron className="size-4" />
+            <ChevronRight className="sc-chevron size-4 shrink-0" data-open={!collapsed} />
             {group.name}
+            <span className="sc-group-count">{group.count}</span>
           </button>
         </h3>
       )}
@@ -78,7 +85,6 @@ const Files = memo(function Files({
           if (row.kind === "folder") {
             const collapsed = closed.has(row.path);
             if (collapsed) hiddenDepth = row.depth;
-            const Chevron = collapsed ? ChevronRight : ChevronDown;
             return (
               <button
                 type="button"
@@ -94,7 +100,7 @@ const Files = memo(function Files({
                   setClosed(next);
                 }}
               >
-                <Chevron className="size-4 shrink-0" />
+                <ChevronRight className="sc-chevron size-4 shrink-0" data-open={!collapsed} />
                 <Folder className="size-4 shrink-0 sc-secondary" />
                 <span className="truncate">{row.name}</span>
               </button>
@@ -178,15 +184,34 @@ export function TreeToggle() {
   );
 }
 
+export function TreeMenu() {
+  const tree = useSourceControlStore((s) => s.preferences.view === "tree");
+  const configure = useSourceControlStore((s) => s.configure);
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <IconButton label="更多视图操作">
+          <Ellipsis />
+        </IconButton>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="sc-menu min-w-40 overscroll-contain">
+        <DropdownMenuItem onSelect={() => configure({ view: tree ? "list" : "tree" })}>
+          <ListTree />
+          树形视图{tree && <Check className="ml-auto" />}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 interface BrowserProps {
   sessionId: string;
   session: SourceControlSession;
   groups: FileGroup[];
   wide: boolean;
-  mobile: boolean;
 }
 
-export function FileBrowser({ sessionId: id, session, groups, wide, mobile }: BrowserProps) {
+export function FileBrowser({ sessionId: id, session, groups, wide }: BrowserProps) {
   const { status, section, selectedCommitOid: oid, selectedFile, errors, pending } = session;
   const { setSection, selectCommit, refresh } = useSourceControlStore.getState();
   const view = useSourceControlStore((s) => s.preferences.view);
@@ -230,12 +255,9 @@ export function FileBrowser({ sessionId: id, session, groups, wide, mobile }: Br
   return (
     <>
       {!wide && !oid && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-border px-2 py-1">
-          <div
-            className="flex min-w-0 flex-1 rounded-md bg-muted p-0.5"
-            role="group"
-            aria-label="源代码视图"
-          >
+        <div className="flex shrink-0 items-center border-b border-border px-2.5 py-2">
+          <div className="sc-tabs" role="group" aria-label="源代码视图" data-section={section}>
+            <span className="sc-tabs-thumb" aria-hidden="true" />
             <button
               type="button"
               className="sc-button flex-1"
@@ -253,7 +275,6 @@ export function FileBrowser({ sessionId: id, session, groups, wide, mobile }: Br
               提交
             </button>
           </div>
-          {mobile && section === "changes" && <TreeToggle />}
         </div>
       )}
       {oid && (
@@ -264,7 +285,6 @@ export function FileBrowser({ sessionId: id, session, groups, wide, mobile }: Br
           <span className="min-w-0 flex-1 truncate text-sm font-medium">
             {detail?.subject || oid.slice(0, 8)}
           </span>
-          {mobile && <TreeToggle />}
         </div>
       )}
       <div
