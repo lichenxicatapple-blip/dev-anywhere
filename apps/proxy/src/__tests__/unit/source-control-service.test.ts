@@ -844,4 +844,83 @@ describe("read-only boundaries", () => {
       expect(r.reason).toMatchObject({ code: ControlErrorCode.RATE_LIMITED });
     expect((await getStatus(repo)).available).toBe(true);
   }, 20_000);
+
+  it("lists linked worktrees, serves queries inside them, and blocks unrelated paths", async () => {
+    write("app.txt", "main-base\n");
+    const mainHead = commit("main base");
+    expect((await getStatus(repo, { includeStats: true })).worktrees).toBeUndefined();
+
+    const linked = join(root, "wt-feature");
+    const detached = join(root, "wt-detached");
+    const unrelated = join(root, "unrelated-repo");
+    git("worktree", "add", "-q", "-b", "feat/wt", linked, mainHead);
+    git("worktree", "add", "-q", "--detach", detached, mainHead);
+    gitIn(root, "init", "-q", "-b", "main", unrelated);
+
+    writeFileSync(join(linked, "app.txt"), "main-base\nlinked-edit\n");
+    writeFileSync(join(linked, "wt-only.txt"), "feature file\n");
+    gitIn(linked, "add", "wt-only.txt");
+    gitIn(linked, "commit", "-qm", "wt commit");
+    const wtHead = gitIn(linked, "rev-parse", "HEAD");
+
+    const closed = await getStatus(repo, { includeStats: false, commitLimit: 0 });
+    expect(closed.worktrees).toBeUndefined();
+
+    const full = await getStatus(repo, { includeStats: true });
+    expect(full.worktrees).toHaveLength(3);
+    const linkedPosix = linked.split(sep).join("/");
+    const repoPosix = repo.split(sep).join("/");
+    expect(full.worktrees).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: repoPosix, branch: "main", current: true }),
+        expect.objectContaining({ path: linkedPosix, name: "wt-feature", branch: "feat/wt" }),
+        expect.objectContaining({
+          path: detached.split(sep).join("/"),
+          detached: true,
+          oid: mainHead,
+        }),
+      ]),
+    );
+    expect(full.worktrees?.find((w) => w.path === linkedPosix)?.current).toBeUndefined();
+
+    const wtStatus = await getStatus(repo, { includeStats: true, worktreePath: linkedPosix });
+    expect(wtStatus).toMatchObject({
+      available: true,
+      repoRoot: linkedPosix,
+      branch: { head: "feat/wt", detached: false },
+      unstaged: [{ path: "app.txt", status: "modified", additions: 1, deletions: 0 }],
+    });
+    expect(wtStatus.worktrees?.find((w) => w.path === repoPosix)?.current).toBe(true);
+    expect(wtStatus.worktrees?.find((w) => w.path === linkedPosix)?.current).toBeUndefined();
+
+    const wtCommit = await getCommitFiles(repo, wtHead, linkedPosix);
+    expect(wtCommit.files).toContainEqual(expect.objectContaining({ path: "wt-only.txt" }));
+
+    const wtDiff = await getDiff(repo, {
+      target: unstaged,
+      path: "app.txt",
+      worktreePath: linkedPosix,
+    });
+    expect(wtDiff).toMatchObject({
+      contentKind: "text",
+      additions: 1,
+      newText: "main-base\nlinked-edit\n",
+    });
+
+    await expect(
+      getStatus(repo, { worktreePath: unrelated.split(sep).join("/") }),
+    ).rejects.toMatchObject({
+      code: ControlErrorCode.PATH_NOT_FOUND,
+    });
+    await expect(getStatus(repo, { worktreePath: "relative/wt" })).rejects.toMatchObject({
+      code: ControlErrorCode.INVALID_PATH,
+    });
+
+    rmSync(detached, { recursive: true, force: true });
+    await expect(
+      getStatus(repo, { worktreePath: detached.split(sep).join("/") }),
+    ).rejects.toMatchObject({
+      code: ControlErrorCode.PATH_NOT_FOUND,
+    });
+  });
 });

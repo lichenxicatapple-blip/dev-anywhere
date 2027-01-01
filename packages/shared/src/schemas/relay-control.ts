@@ -81,6 +81,7 @@ import {
   GitCommitOidSchema,
   SOURCE_CONTROL_MAX_COMMITS,
   SOURCE_CONTROL_MAX_FILES,
+  SOURCE_CONTROL_MAX_WORKTREES,
   SourceControlBranchInfoSchema,
   SourceControlCommitDetailSchema,
   SourceControlCommitSummarySchema,
@@ -89,6 +90,8 @@ import {
   SourceControlFileEntrySchema,
   SourceControlFileStatusSchema,
   SourceControlRepoPathSchema,
+  SourceControlWorktreePathSchema,
+  SourceControlWorktreeSchema,
 } from "./source-control.js";
 
 // Web, Relay 与 Proxy 的控制协议版本。只在握手或消息协议不兼容时递增，
@@ -1983,6 +1986,7 @@ const relayControlDefinitions = [
       sessionId: IdSchema,
       includeStats: z.boolean().optional(),
       commitLimit: z.number().int().min(0).max(SOURCE_CONTROL_MAX_COMMITS).optional(),
+      worktreePath: SourceControlWorktreePathSchema.optional(),
     },
     "client_to_proxy",
   ),
@@ -1997,6 +2001,7 @@ const relayControlDefinitions = [
       repoName: z.string().max(256).optional(),
       cwdRelativePath: z.string().max(4096).optional(),
       branch: SourceControlBranchInfoSchema.optional(),
+      worktrees: z.array(SourceControlWorktreeSchema).max(SOURCE_CONTROL_MAX_WORKTREES).optional(),
       staged: z.array(SourceControlFileEntrySchema).max(SOURCE_CONTROL_MAX_FILES),
       unstaged: z.array(SourceControlFileEntrySchema).max(SOURCE_CONTROL_MAX_FILES),
       totalChangedCount: z.number().int().nonnegative(),
@@ -2011,6 +2016,7 @@ const relayControlDefinitions = [
       ...RequiredRequestIdShape,
       sessionId: IdSchema,
       oid: GitCommitOidSchema,
+      worktreePath: SourceControlWorktreePathSchema.optional(),
     },
     "client_to_proxy",
   ),
@@ -2036,6 +2042,7 @@ const relayControlDefinitions = [
       path: SourceControlRepoPathSchema,
       oldPath: SourceControlRepoPathSchema.optional(),
       status: SourceControlFileStatusSchema.optional(),
+      worktreePath: SourceControlWorktreePathSchema.optional(),
     },
     "client_to_proxy",
   ),

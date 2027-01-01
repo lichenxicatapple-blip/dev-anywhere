@@ -190,4 +190,76 @@ describe("source control store", () => {
     expect(slice().selection).toBeUndefined();
     expect(slice().expandedHunkGaps).toEqual({});
   });
+
+  it("switches linked worktrees, keeps closed probes anchored, and preserves worktrees on error", async () => {
+    const { relay, state, slice } = setup();
+    const worktrees = [
+      { path: "/repo", name: "repo", branch: "main", current: true },
+      { path: "/repo.wt/feat", name: "feat", branch: "feat/x" },
+    ];
+    relay.requestSourceControlStatus
+      .mockResolvedValueOnce({ ...status(2), repoRoot: "/repo", worktrees })
+      .mockResolvedValueOnce({ ...status(5), repoRoot: "/repo.wt/feat", worktrees })
+      .mockResolvedValueOnce({ ...status(1), repoRoot: "/repo" })
+      .mockRejectedValueOnce(new Error("Worktree unavailable"))
+      .mockResolvedValueOnce({ ...status(2), repoRoot: "/repo", worktrees });
+
+    state().setOpen("s", true);
+    await vi.waitFor(() => expect(slice().worktrees).toEqual(worktrees));
+    await state().selectFile("s", item);
+    await state().selectWorktree("s", "/repo.wt/feat");
+
+    expect(relay.requestSourceControlStatus).toHaveBeenNthCalledWith(2, "s", {
+      includeStats: true,
+      commitLimit: 30,
+      worktreePath: "/repo.wt/feat",
+    });
+    expect(slice()).toMatchObject({
+      selectedWorktreePath: "/repo.wt/feat",
+      selectedFile: undefined,
+      defaultAvailable: true,
+      defaultChangedCount: 2,
+      status: { repoRoot: "/repo.wt/feat", totalChangedCount: 5 },
+    });
+
+    await state().selectCommit("s", "abcdef12");
+    expect(relay.requestSourceControlCommitFiles).toHaveBeenCalledWith(
+      "s",
+      "abcdef12",
+      "/repo.wt/feat",
+    );
+    await state().selectFile("s", item);
+    expect(relay.requestSourceControlDiff).toHaveBeenLastCalledWith("s", {
+      target: item.target,
+      path: item.file.path,
+      oldPath: undefined,
+      status: item.file.status,
+      worktreePath: "/repo.wt/feat",
+    });
+
+    // Closing keeps the selected worktree, while background probes only update the badge count.
+    state().setOpen("s", false);
+    await state().refresh("s");
+    expect(relay.requestSourceControlStatus).toHaveBeenNthCalledWith(3, "s", {
+      includeStats: false,
+      commitLimit: 0,
+    });
+    expect(slice()).toMatchObject({
+      selectedWorktreePath: "/repo.wt/feat",
+      defaultChangedCount: 1,
+      status: { repoRoot: "/repo.wt/feat", totalChangedCount: 5 },
+    });
+
+    state().setOpen("s", true);
+    await vi.waitFor(() => expect(slice().errors.status).toBe("Worktree unavailable"));
+    expect(slice().worktrees).toEqual(worktrees);
+
+    await state().selectWorktree("s", "/repo");
+    expect(relay.requestSourceControlStatus).toHaveBeenNthCalledWith(5, "s", {
+      includeStats: true,
+      commitLimit: 30,
+    });
+    expect(slice().selectedWorktreePath).toBeUndefined();
+    expect(slice().errors.status).toBeUndefined();
+  });
 });

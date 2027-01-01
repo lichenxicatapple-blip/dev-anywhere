@@ -142,4 +142,62 @@ describe("Source Control schemas & E2EE privacy invariants", () => {
       }).success,
     ).toBe(true);
   });
+
+  it("accepts absolute worktreePath and worktrees metadata while rejecting relative or NUL paths", () => {
+    expect(
+      RelayControlSchema.safeParse({
+        type: "source_control_status_request",
+        requestId: "req-wt",
+        sessionId: "sess-1",
+        worktreePath: "/repo.wt/feat-a",
+      }).success,
+    ).toBe(true);
+    expect(
+      RelayControlSchema.safeParse({
+        type: "source_control_diff_request",
+        requestId: "req-wt-win",
+        sessionId: "sess-1",
+        target: { kind: "unstaged" },
+        path: "src/a.ts",
+        worktreePath: "C:/repo.wt/feat-a",
+      }).success,
+    ).toBe(true);
+    for (const bad of ["relative/path", "../other", "/repo\0bad", "C:\\repo\\a"]) {
+      expect(
+        RelayControlSchema.safeParse({
+          type: "source_control_status_request",
+          requestId: "req-bad",
+          sessionId: "sess-1",
+          worktreePath: bad,
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      RelayControlSchema.safeParse({
+        type: "source_control_status_response",
+        requestId: "req-wt",
+        sessionId: "sess-1",
+        available: true,
+        staged: [],
+        unstaged: [],
+        totalChangedCount: 0,
+        commits: [],
+        worktrees: [
+          {
+            path: "/repo",
+            name: "repo",
+            branch: "main",
+            oid: "73509ba8",
+            current: true,
+          },
+          {
+            path: "/repo.wt/feat-a",
+            name: "feat-a",
+            detached: true,
+            oid: "abcdef12",
+          },
+        ],
+      }).success,
+    ).toBe(true);
+  });
 });

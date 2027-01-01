@@ -90,15 +90,20 @@ export function DiffReader({
   const expanded = canExpand && !model.hasHiddenContext;
   const contextLabel = expanded ? "收起上下文" : "展开全部上下文";
   const ContextIcon = expanded ? ChevronsDownUp : ChevronsUpDown;
+  const externalRoot =
+    session.selectedWorktreePath && session.status?.repoRoot
+      ? session.status.repoRoot.replace(/\/+$/u, "")
+      : undefined;
+  const displayPath = (rel: string) => (externalRoot ? `${externalRoot}/${rel}` : rel);
   const reference =
     selection &&
     text &&
     formatLineReference(
-      selection.side === "old" ? (file.oldPath ?? file.path) : file.path,
+      displayPath(selection.side === "old" ? (file.oldPath ?? file.path) : file.path),
       selection,
     );
   const quoteLabel = mode === "pty" ? "复制引用" : "引用到对话";
-  const copyPath = () => void copy(file.path, "已复制路径");
+  const copyPath = () => void copy(displayPath(file.path), "已复制路径");
   const toggleWrap = () => configure({ wrap: !wrap });
   function toggleContext() {
     if (!model) return;

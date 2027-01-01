@@ -188,11 +188,18 @@ export function ChatHeader({
   const selectedProxyId = useAppStore((s) => s.selectedProxyId);
   const connected = useAppStore((s) => s.connected);
   const proxyOnline = useAppStore((s) => s.proxyOnline);
-  const gitStatus = useSourceControlStore((s) => s.bySessionId[sessionId]?.status);
+  const sourceAvailable = useSourceControlStore(
+    (s) =>
+      s.bySessionId[sessionId]?.defaultAvailable ?? s.bySessionId[sessionId]?.status?.available,
+  );
+  const changes = useSourceControlStore((s) => {
+    const entry = s.bySessionId[sessionId];
+    if (entry?.defaultChangedCount !== undefined) return entry.defaultChangedCount;
+    return entry?.status?.available ? entry.status.totalChangedCount : 0;
+  });
   const sourceOpen = useSourceControlStore((s) => s.bySessionId[sessionId]?.open ?? false);
   const setSourceOpen = useSourceControlStore((s) => s.setOpen);
-  const showSource = !sessionEnded && relayClientRef?.e2eeActive && gitStatus?.available !== false;
-  const changes = gitStatus?.available ? gitStatus.totalChangedCount : 0;
+  const showSource = !sessionEnded && relayClientRef?.e2eeActive && sourceAvailable !== false;
   const adjustPtyFontSize = useAppStore((s) => s.adjustPtyFontSize);
   const adjustChatContentFontSize = useAppStore((s) => s.adjustChatContentFontSize);
   const setChatContentFontSize = useAppStore((s) => s.setChatContentFontSize);

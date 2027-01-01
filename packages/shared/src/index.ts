@@ -143,6 +143,7 @@ export type { PreviewScope } from "./schemas/preview-scope.js";
 export {
   SOURCE_CONTROL_MAX_FILES,
   SOURCE_CONTROL_MAX_COMMITS,
+  SOURCE_CONTROL_MAX_WORKTREES,
   SOURCE_CONTROL_MAX_FULL_TEXT_BYTES,
   SOURCE_CONTROL_MAX_FULL_TEXT_CHARS,
   SOURCE_CONTROL_MAX_PATCH_BYTES,
@@ -154,6 +155,7 @@ export {
   sourceControlFileStatusValues,
   SourceControlFileStatusSchema,
   SourceControlFileEntrySchema,
+  SourceControlWorktreeSchema,
   SourceControlBranchInfoSchema,
   SourceControlCommitSummarySchema,
   SourceControlCommitDetailSchema,
@@ -170,6 +172,7 @@ export type {
   SourceControlRepoPath,
   SourceControlFileStatus,
   SourceControlFileEntry,
+  SourceControlWorktree,
   SourceControlBranchInfo,
   SourceControlCommitSummary,
   SourceControlCommitDetail,

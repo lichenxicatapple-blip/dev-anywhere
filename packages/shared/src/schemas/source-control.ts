@@ -2,6 +2,7 @@ import { z } from "zod";
 
 export const SOURCE_CONTROL_MAX_FILES = 500;
 export const SOURCE_CONTROL_MAX_COMMITS = 50;
+export const SOURCE_CONTROL_MAX_WORKTREES = 50;
 export const SOURCE_CONTROL_MAX_FULL_TEXT_BYTES = 384 * 1024;
 export const SOURCE_CONTROL_MAX_FULL_TEXT_CHARS = 384 * 1024;
 export const SOURCE_CONTROL_MAX_PATCH_BYTES = 512 * 1024;
@@ -56,6 +57,25 @@ export const SourceControlFileEntrySchema = z.object({
   submodule: z.boolean().optional(),
 });
 export type SourceControlFileEntry = z.infer<typeof SourceControlFileEntrySchema>;
+
+export const SourceControlWorktreePathSchema = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine(
+    (value) => !value.includes("\0") && (value.startsWith("/") || /^[A-Za-z]:\//u.test(value)),
+    { message: "Invalid absolute POSIX worktree path" },
+  );
+
+export const SourceControlWorktreeSchema = z.object({
+  path: SourceControlWorktreePathSchema,
+  name: z.string().min(1).max(256),
+  branch: z.string().min(1).max(256).optional(),
+  detached: z.boolean().optional(),
+  oid: GitCommitOidSchema.optional(),
+  current: z.boolean().optional(),
+});
+export type SourceControlWorktree = z.infer<typeof SourceControlWorktreeSchema>;
 
 export const SourceControlBranchInfoSchema = z.object({
   head: z.string().min(1).max(256),

@@ -3,6 +3,7 @@ import type {
   SourceControlFileDiff,
   SourceControlFileEntry,
   SourceControlDiffTarget,
+  SourceControlWorktree,
 } from "@dev-anywhere/shared";
 import type { RelayClient } from "@/services/relay-client";
 import { samePreviewScope } from "@/services/preview-scope";
@@ -42,6 +43,10 @@ export interface SourceControlSession {
   open: boolean;
   section: "changes" | "commits";
   status?: Status;
+  worktrees?: SourceControlWorktree[];
+  selectedWorktreePath?: string;
+  defaultAvailable?: boolean;
+  defaultChangedCount?: number;
   commitFilesByOid: Record<string, CommitFiles>;
   diffsByKey: Record<string, SourceControlFileDiff>;
   selectedFile?: SelectedFile;
@@ -70,6 +75,7 @@ interface SourceControlState {
   configure: (options: Partial<Layout>) => void;
   setOpen: (id: string, open: boolean) => void;
   refresh: (id: string) => Promise<void>;
+  selectWorktree: (id: string, worktreePath?: string) => Promise<void>;
   setSection: (id: string, section: SourceControlSession["section"]) => void;
   selectCommit: (id: string, oid?: string) => Promise<void>;
   selectFile: (id: string, item?: SelectedFile) => Promise<void>;
@@ -156,10 +162,18 @@ export const useSourceControlStore = createProxyStore<SourceControlState>()((set
       file: { path, oldPath, status },
     } = item;
     const key = fileKey(item);
+    const worktreePath = read(id).selectedWorktreePath;
     return request(
       id,
       "diff",
-      (relay) => relay.requestSourceControlDiff(id, { target, path, oldPath, status }),
+      (relay) =>
+        relay.requestSourceControlDiff(id, {
+          target,
+          path,
+          oldPath,
+          status,
+          ...(worktreePath ? { worktreePath } : {}),
+        }),
       (diff, s) => patch(id, { diffsByKey: remember(s.diffsByKey, key, diff, 6) }),
     );
   }
@@ -190,15 +204,22 @@ export const useSourceControlStore = createProxyStore<SourceControlState>()((set
         patch(id, { open: true });
         void get().refresh(id);
       } else {
+        const previous = read(id);
         patch(id, {
           ...EMPTY_SOURCE_CONTROL,
-          status: read(id).status,
+          status: previous.status,
+          worktrees: previous.worktrees,
+          selectedWorktreePath: previous.selectedWorktreePath,
+          defaultAvailable: previous.defaultAvailable,
+          defaultChangedCount: previous.defaultChangedCount,
           selectedCommitOid: undefined,
         });
       }
     },
     refresh(id) {
-      const full = read(id).open;
+      const current = read(id);
+      const full = current.open;
+      const worktreePath = full ? current.selectedWorktreePath : undefined;
       return request(
         id,
         "status",
@@ -206,20 +227,43 @@ export const useSourceControlStore = createProxyStore<SourceControlState>()((set
           relay.requestSourceControlStatus(
             id,
             full
-              ? { includeStats: true, commitLimit: 30 }
+              ? {
+                  includeStats: true,
+                  commitLimit: 30,
+                  ...(worktreePath ? { worktreePath } : {}),
+                }
               : { includeStats: false, commitLimit: 0 },
           ),
         (status, s) => {
+          const defaultPatch = !worktreePath
+            ? {
+                defaultAvailable: status.available,
+                defaultChangedCount: status.available ? status.totalChangedCount : 0,
+              }
+            : {};
+          // Background closed probes always target the session cwd so the header
+          // badge stays anchored there without overwriting a selected worktree view.
+          if (!full && s.selectedWorktreePath && status.available) {
+            patch(id, defaultPatch);
+            return;
+          }
           if (!status.available || (s.status?.repoRoot && status.repoRoot !== s.status.repoRoot)) {
             patch(id, {
               ...EMPTY_SOURCE_CONTROL,
+              ...defaultPatch,
               open: s.open,
               status,
+              worktrees: status.available ? status.worktrees : undefined,
+              selectedWorktreePath: status.available ? worktreePath : undefined,
               selectedCommitOid: undefined,
             });
             return;
           }
-          patch(id, { status });
+          patch(id, {
+            ...defaultPatch,
+            status,
+            ...(full ? { worktrees: status.worktrees } : {}),
+          });
           if (!s.open) return;
           const item = s.selectedFile;
           if (s.selectedCommitOid) {
@@ -248,6 +292,23 @@ export const useSourceControlStore = createProxyStore<SourceControlState>()((set
         },
       );
     },
+    async selectWorktree(id, worktreePath) {
+      const current = read(id);
+      const matched = worktreePath
+        ? current.worktrees?.find((entry) => entry.path === worktreePath)
+        : undefined;
+      const next = matched?.current ? undefined : worktreePath;
+      if (current.selectedWorktreePath === next && !current.errors.status) return;
+      patch(id, {
+        ...EMPTY_SOURCE_CONTROL,
+        open: current.open,
+        worktrees: current.worktrees,
+        selectedWorktreePath: next,
+        defaultAvailable: current.defaultAvailable,
+        defaultChangedCount: current.defaultChangedCount,
+      });
+      await get().refresh(id);
+    },
     setSection(id, section) {
       const { pending, errors } = read(id);
       patch(id, {
@@ -262,10 +323,14 @@ export const useSourceControlStore = createProxyStore<SourceControlState>()((set
       get().setSection(id, "commits");
       if (!oid) return;
       patch(id, { selectedCommitOid: oid });
+      const worktreePath = read(id).selectedWorktreePath;
       await request(
         id,
         "commit",
-        (relay) => relay.requestSourceControlCommitFiles(id, oid),
+        (relay) =>
+          worktreePath
+            ? relay.requestSourceControlCommitFiles(id, oid, worktreePath)
+            : relay.requestSourceControlCommitFiles(id, oid),
         (files, s) => patch(id, { commitFilesByOid: remember(s.commitFilesByOid, oid, files, 12) }),
       );
     },

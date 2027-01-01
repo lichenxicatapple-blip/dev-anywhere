@@ -18,11 +18,17 @@ import {
 import { sep } from "node:path";
 import { fileDiff } from "./file-diff.js";
 import { diffRecords, statusRecords, truncateGitText, type Change } from "./git-records.js";
-import { SourceControlError, withRepository, type Repository } from "./git-runner.js";
+import {
+  formatWorktrees,
+  listWorktrees,
+  SourceControlError,
+  withRepository,
+  type Repository,
+} from "./git-runner.js";
 
 type StatusOptions = Pick<
   ControlMessage<"source_control_status_request">,
-  "includeStats" | "commitLimit"
+  "includeStats" | "commitLimit" | "worktreePath"
 >;
 type Status = Omit<
   ControlMessage<"source_control_status_response">,
@@ -30,7 +36,7 @@ type Status = Omit<
 >;
 type DiffRequest = Pick<
   ControlMessage<"source_control_diff_request">,
-  "target" | "path" | "oldPath" | "status"
+  "target" | "path" | "oldPath" | "status" | "worktreePath"
 >;
 
 const STATUS = [
@@ -174,41 +180,53 @@ async function addStats(repo: Repository, list: FileList, cached: boolean) {
 }
 
 export function getStatus(cwd: string, options: StatusOptions = {}): Promise<Status> {
-  return withRepository<Status>(cwd, async (repo) => {
-    if (!repo)
-      return { available: false, staged: [], unstaged: [], commits: [], totalChangedCount: 0 };
-    const { repoRoot, repoName, cwdRelativePath } = repo;
-    const branch = emptyBranch();
-    const staged = new FileList();
-    const unstaged = new FileList();
-    const limit = new FileLimit();
-    await repo.git(STATUS, {
-      onRecord: statusRecords(branch, (area, file) => {
-        limit.append(area === "staged" ? staged : unstaged, file.entry);
-      }),
-    });
-    const commitLimit = Math.min(
-      SOURCE_CONTROL_MAX_COMMITS,
-      Math.max(0, Math.floor(options.commitLimit ?? 30)),
-    );
-    const [commits] = await Promise.all([
-      history(repo, branch.oid, commitLimit),
-      options.includeStats && addStats(repo, staged, true),
-      options.includeStats && addStats(repo, unstaged, false),
-    ]);
-    return {
-      available: true,
-      repoRoot: repoRoot.split(sep).join("/"),
-      repoName,
-      cwdRelativePath,
-      branch,
-      staged: staged.files,
-      unstaged: unstaged.files,
-      totalChangedCount: limit.count,
-      truncatedFiles: limit.truncated,
-      commits,
-    };
-  });
+  return withRepository<Status>(
+    cwd,
+    async (repo, context) => {
+      if (!repo)
+        return { available: false, staged: [], unstaged: [], commits: [], totalChangedCount: 0 };
+      const { repoRoot, repoName, cwdRelativePath } = repo;
+      const branch = emptyBranch();
+      const staged = new FileList();
+      const unstaged = new FileList();
+      const limit = new FileLimit();
+      await repo.git(STATUS, {
+        onRecord: statusRecords(branch, (area, file) => {
+          limit.append(area === "staged" ? staged : unstaged, file.entry);
+        }),
+      });
+      const commitLimit = Math.min(
+        SOURCE_CONTROL_MAX_COMMITS,
+        Math.max(0, Math.floor(options.commitLimit ?? 30)),
+      );
+      const includeWorktrees = Boolean(options.includeStats || commitLimit > 0);
+      const [commits, worktreeEntries] = await Promise.all([
+        history(repo, branch.oid, commitLimit),
+        includeWorktrees
+          ? context?.worktrees
+            ? Promise.resolve(context.worktrees)
+            : listWorktrees(repo).catch(() => undefined)
+          : Promise.resolve(undefined),
+        options.includeStats && addStats(repo, staged, true),
+        options.includeStats && addStats(repo, unstaged, false),
+      ]);
+      const worktrees = worktreeEntries ? formatWorktrees(worktreeEntries) : undefined;
+      return {
+        available: true,
+        repoRoot: repoRoot.split(sep).join("/"),
+        repoName,
+        cwdRelativePath,
+        branch,
+        ...(worktrees ? { worktrees } : {}),
+        staged: staged.files,
+        unstaged: unstaged.files,
+        totalChangedCount: limit.count,
+        truncatedFiles: limit.truncated,
+        commits,
+      };
+    },
+    options.worktreePath,
+  );
 }
 
 function requireRepo(repo?: Repository): Repository {
@@ -217,21 +235,25 @@ function requireRepo(repo?: Repository): Repository {
   return repo;
 }
 
-export async function getCommitFiles(cwd: string, oid: string) {
+export async function getCommitFiles(cwd: string, oid: string, worktreePath?: string) {
   GitCommitOidSchema.parse(oid);
-  return withRepository(cwd, async (found) => {
-    const repo = requireRepo(found);
-    const commit = await commitDetail(repo, oid);
-    const list = new FileList();
-    const limit = new FileLimit();
-    await repo.git(
-      [...commitDiff(commit), "--find-copies-harder", "--raw", "--numstat", "-z", "--"],
-      {
-        onRecord: diffRecords(({ entry }) => limit.append(list, entry), list.stats),
-      },
-    );
-    return { commit, files: list.files, truncatedFiles: limit.truncated };
-  });
+  return withRepository(
+    cwd,
+    async (found) => {
+      const repo = requireRepo(found);
+      const commit = await commitDetail(repo, oid);
+      const list = new FileList();
+      const limit = new FileLimit();
+      await repo.git(
+        [...commitDiff(commit), "--find-copies-harder", "--raw", "--numstat", "-z", "--"],
+        {
+          onRecord: diffRecords(({ entry }) => limit.append(list, entry), list.stats),
+        },
+      );
+      return { commit, files: list.files, truncatedFiles: limit.truncated };
+    },
+    worktreePath,
+  );
 }
 
 async function findChange(repo: Repository, req: DiffRequest, args: string[]): Promise<Change> {
@@ -280,29 +302,36 @@ export async function getDiff(cwd: string, req: DiffRequest): Promise<SourceCont
   SourceControlRepoPathSchema.parse(path);
   if (oldPath !== undefined) SourceControlRepoPathSchema.parse(oldPath);
   if (status !== undefined) SourceControlFileStatusSchema.parse(status);
-  return withRepository(cwd, async (found) => {
-    const repo = requireRepo(found);
-    const args =
-      target.kind === "commit"
-        ? commitDiff(await commitDetail(repo, target.oid))
-        : ["diff", ...(target.kind === "staged" ? ["--cached"] : []), ...DIFF];
-    const file = await findChange(repo, { target, path, oldPath, status }, args);
-    const patch = () => {
-      const options = ["--patch", "--unified=3"];
-      // A copy's source can have its own edits. Compare the selected blobs
-      // directly so the response can never include an unrelated second patch.
-      if (file.entry.oldPath && file.oldOid && file.newOid) {
-        return repo.git(["diff", ...DIFF, ...options, file.oldOid, file.newOid, "--"], patchLimit);
-      }
-      // Even a literal pathspec selects descendants. When a file becomes a
-      // directory (or vice versa), exclude the other side's child patches.
-      if (file.entry.status === "deleted") options.push("--diff-filter=D");
-      if (file.entry.status === "added") options.push("--diff-filter=A");
-      if (file.entry.status === "conflicted") options.push("--ours");
-      return repo.git([...args, ...options, "--", file.entry.path], patchLimit);
-    };
-    return fileDiff(repo, file, target.kind === "unstaged", patch);
-  });
+  return withRepository(
+    cwd,
+    async (found) => {
+      const repo = requireRepo(found);
+      const args =
+        target.kind === "commit"
+          ? commitDiff(await commitDetail(repo, target.oid))
+          : ["diff", ...(target.kind === "staged" ? ["--cached"] : []), ...DIFF];
+      const file = await findChange(repo, { target, path, oldPath, status }, args);
+      const patch = () => {
+        const options = ["--patch", "--unified=3"];
+        // A copy's source can have its own edits. Compare the selected blobs
+        // directly so the response can never include an unrelated second patch.
+        if (file.entry.oldPath && file.oldOid && file.newOid) {
+          return repo.git(
+            ["diff", ...DIFF, ...options, file.oldOid, file.newOid, "--"],
+            patchLimit,
+          );
+        }
+        // Even a literal pathspec selects descendants. When a file becomes a
+        // directory (or vice versa), exclude the other side's child patches.
+        if (file.entry.status === "deleted") options.push("--diff-filter=D");
+        if (file.entry.status === "added") options.push("--diff-filter=A");
+        if (file.entry.status === "conflicted") options.push("--ours");
+        return repo.git([...args, ...options, "--", file.entry.path], patchLimit);
+      };
+      return fileDiff(repo, file, target.kind === "unstaged", patch);
+    },
+    req.worktreePath,
+  );
 }
 
 const patchLimit = { maxBytes: SOURCE_CONTROL_MAX_PATCH_BYTES + 1, allowPartial: true };

@@ -790,4 +790,50 @@ describe("routed source control refresh", () => {
     await act(async () => resolve({ ...status, totalChangedCount: 99 }));
     expect(state().bySessionId.s.status?.totalChangedCount).toBe(2);
   });
+
+  it("hides the worktree switcher for single repos and qualifies citations for external worktrees", async () => {
+    const first = await open();
+    expect(first.querySelector('[data-slot="source-control-worktree-trigger"]')).toBeNull();
+    cleanup();
+
+    const worktrees = [
+      { path: "/repo", name: "repo", branch: "main", current: true },
+      { path: "/repo.wt/feat-wt", name: "feat-wt", branch: "feat/wt" },
+    ];
+    relay.requestSourceControlStatus
+      .mockResolvedValueOnce({ ...status, repoRoot: "/repo", worktrees })
+      .mockResolvedValueOnce({
+        ...status,
+        repoRoot: "/repo.wt/feat-wt",
+        branch: { head: "feat/wt", ahead: 0, behind: 0, detached: false },
+        worktrees,
+      });
+
+    useSourceControlStore.setState(useSourceControlStore.getInitialState(), true);
+    await open();
+    const trigger = await screen.findByRole("button", { name: "切换 worktree" });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const option = await screen.findByRole("menuitem", { name: /feat\/wt/ });
+    await act(async () => fireEvent.click(option));
+
+    await waitFor(() =>
+      expect(relay.requestSourceControlStatus).toHaveBeenLastCalledWith("s", {
+        includeStats: true,
+        commitLimit: 30,
+        worktreePath: "/repo.wt/feat-wt",
+      }),
+    );
+
+    await readFile();
+    fireEvent.click(button("复制路径"));
+    expect(copyText).toHaveBeenCalledWith("/repo.wt/feat-wt/src/pages/a.ts", {
+      allowUserGestureFallback: true,
+    });
+    const lineButton = await screen.findByRole("button", { name: "新文件第 2 行" });
+    fireEvent.click(lineButton);
+    fireEvent.click(button("引用到对话"));
+    expect(useChatStore.getState().bySessionId.s?.inputDraft).toBe(
+      "/repo.wt/feat-wt/src/pages/a.ts:L2 ",
+    );
+  });
 });

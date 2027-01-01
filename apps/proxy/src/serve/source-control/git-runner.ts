@@ -4,8 +4,10 @@ import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   ControlErrorCode,
+  SOURCE_CONTROL_MAX_WORKTREES,
   isValidSourceControlRepoPath,
   type ControlErrorCodeType,
+  type SourceControlWorktree,
 } from "@dev-anywhere/shared";
 import { truncateGitText } from "./git-records.js";
 
@@ -133,6 +135,83 @@ export interface Repository {
   git: (args: string[], options?: GitOptions) => Promise<Buffer>;
 }
 
+interface ResolvedWorktree extends SourceControlWorktree {
+  realRoot: string;
+}
+
+const COMMIT_OID_RE = /^[0-9a-f]{7,64}$/iu;
+
+function toPosixPath(value: string): string {
+  return value.split(sep).join("/");
+}
+
+function capWorktrees(entries: ResolvedWorktree[]): SourceControlWorktree[] | undefined {
+  if (entries.length <= 1) return undefined;
+  const limited =
+    entries.length > SOURCE_CONTROL_MAX_WORKTREES
+      ? entries.slice(0, SOURCE_CONTROL_MAX_WORKTREES)
+      : entries;
+  if (entries.length > SOURCE_CONTROL_MAX_WORKTREES && !limited.some((entry) => entry.current)) {
+    const current = entries.find((entry) => entry.current);
+    if (current) limited[limited.length - 1] = current;
+  }
+  return limited.map(({ realRoot: _realRoot, ...entry }) => entry);
+}
+
+export async function listWorktrees(repo: Repository): Promise<ResolvedWorktree[]> {
+  const out = await repo.git(["worktree", "list", "--porcelain"], { maxBytes: 1024 * 1024 });
+  const text = out.toString("utf8");
+  const blocks = text.split(/\r?\n\r?\n/u);
+  const seen = new Set<string>();
+  const resolved: ResolvedWorktree[] = [];
+
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/u).filter(Boolean);
+    if (!lines.length) continue;
+    let rawPath = "";
+    let oid: string | undefined;
+    let branch: string | undefined;
+    let detached = false;
+    let bare = false;
+    for (const line of lines) {
+      if (line.startsWith("worktree ")) rawPath = line.slice("worktree ".length);
+      else if (line.startsWith("HEAD ")) {
+        const candidate = line.slice("HEAD ".length).trim();
+        if (COMMIT_OID_RE.test(candidate)) oid = candidate;
+      } else if (line.startsWith("branch ")) {
+        const ref = line.slice("branch ".length);
+        const name = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+        if (name) branch = truncateGitText(name, 256);
+      } else if (line === "detached") detached = true;
+      else if (line === "bare") bare = true;
+    }
+    if (!rawPath || bare || rawPath.includes("\0")) continue;
+    let realRoot: string;
+    try {
+      realRoot = await realpath(rawPath);
+    } catch {
+      continue;
+    }
+    if (realRoot.length > 4096 || seen.has(realRoot)) continue;
+    seen.add(realRoot);
+    const posix = toPosixPath(realRoot);
+    resolved.push({
+      realRoot,
+      path: posix,
+      name: truncateGitText(basename(realRoot), 256) || posix.slice(0, 256),
+      ...(branch ? { branch } : {}),
+      ...(detached ? { detached: true } : {}),
+      ...(oid ? { oid } : {}),
+      ...(realRoot === repo.repoRoot ? { current: true } : {}),
+    });
+  }
+  return resolved;
+}
+
+export function formatWorktrees(entries: ResolvedWorktree[]): SourceControlWorktree[] | undefined {
+  return capWorktrees(entries);
+}
+
 function inside(root: string, path: string): string {
   const rel = relative(root, path);
   if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) {
@@ -178,21 +257,17 @@ function busy(): never {
   throw new SourceControlError(ControlErrorCode.RATE_LIMITED, "Too many Git queries");
 }
 
-export async function withRepository<T>(
-  cwd: string,
-  query: (repo: Repository | undefined) => Promise<T>,
-): Promise<T> {
+async function discoverCached(cwd: string): Promise<Repository | undefined> {
   let discovery = discoveries.get(cwd);
   if (!discovery) {
     if (discoveries.size >= 8) busy();
     discovery = discover(cwd).finally(() => discoveries.delete(cwd));
     discoveries.set(cwd, discovery);
   }
-  const repo = await discovery;
-  if (!repo) return query(undefined);
+  return discovery;
+}
 
-  // Two concurrent requests per worktree. A bounded FIFO absorbs tab switches.
-  const key = repo.repoRoot;
+async function withQueue<T>(key: string, work: () => Promise<T>): Promise<T> {
   const queue = queues.get(key) ?? { active: 0, waiting: [] };
   queues.set(key, queue);
   if (queue.active < 2) queue.active++;
@@ -201,12 +276,62 @@ export async function withRepository<T>(
     await new Promise<void>((resolve) => queue.waiting.push(resolve));
   }
   try {
-    return await query(repo);
+    return await work();
   } finally {
     const next = queue.waiting.shift();
     if (next) next();
     else if (--queue.active === 0) queues.delete(key);
   }
+}
+
+interface RepositoryContext {
+  repo: Repository;
+  worktrees?: ResolvedWorktree[];
+}
+
+export async function withRepository<T>(
+  cwd: string,
+  query: (repo: Repository | undefined, context?: RepositoryContext) => Promise<T>,
+  worktreePath?: string,
+): Promise<T> {
+  const sessionRepo = await discoverCached(cwd);
+  if (!sessionRepo) {
+    if (worktreePath) {
+      throw new SourceControlError(ControlErrorCode.PATH_NOT_FOUND, "Git repository unavailable");
+    }
+    return query(undefined);
+  }
+
+  // Two concurrent requests per worktree. A bounded FIFO absorbs tab switches.
+  if (!worktreePath) {
+    return withQueue(sessionRepo.repoRoot, () => query(sessionRepo, { repo: sessionRepo }));
+  }
+
+  if (worktreePath.includes("\0") || !isAbsolute(worktreePath)) {
+    throw new SourceControlError(ControlErrorCode.INVALID_PATH, "Invalid worktree path");
+  }
+  let requested: string;
+  try {
+    requested = await realpath(worktreePath);
+  } catch {
+    throw new SourceControlError(ControlErrorCode.PATH_NOT_FOUND, "Worktree unavailable");
+  }
+  // Always validate the requested path against the session repository's own
+  // linked worktree list before releasing its queue slot, so callers can never
+  // escape to an arbitrary directory or deadlock across two worktrees.
+  const worktrees = await withQueue(sessionRepo.repoRoot, () => listWorktrees(sessionRepo));
+  const matched = worktrees.find((entry) => entry.realRoot === requested);
+  if (!matched) {
+    throw new SourceControlError(ControlErrorCode.PATH_NOT_FOUND, "Worktree unavailable");
+  }
+  const targetRepo =
+    matched.realRoot === sessionRepo.repoRoot
+      ? sessionRepo
+      : await discoverCached(matched.realRoot);
+  if (!targetRepo || targetRepo.repoRoot !== matched.realRoot) {
+    throw new SourceControlError(ControlErrorCode.PATH_NOT_FOUND, "Worktree unavailable");
+  }
+  return withQueue(targetRepo.repoRoot, () => query(targetRepo, { repo: targetRepo, worktrees }));
 }
 
 export interface FileContent {

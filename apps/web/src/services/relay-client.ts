@@ -2051,7 +2051,7 @@ export class RelayClient {
 
   async requestSourceControlStatus(
     sessionId: string,
-    options: { includeStats?: boolean; commitLimit?: number } = {},
+    options: { includeStats?: boolean; commitLimit?: number; worktreePath?: string } = {},
   ) {
     const scope = this.sourceControlScope();
     const requestId = nextRequestId("git-status");
@@ -2067,6 +2067,7 @@ export class RelayClient {
           sessionId,
           includeStats: options.includeStats,
           commitLimit: options.commitLimit,
+          ...(options.worktreePath ? { worktreePath: options.worktreePath } : {}),
         }),
       "读取仓库状态超时",
       DEFAULT_REQUEST_TIMEOUT_MS,
@@ -2076,7 +2077,7 @@ export class RelayClient {
     return response;
   }
 
-  async requestSourceControlCommitFiles(sessionId: string, oid: string) {
+  async requestSourceControlCommitFiles(sessionId: string, oid: string, worktreePath?: string) {
     const scope = this.sourceControlScope();
     const requestId = nextRequestId("git-commit");
     const response = await this.waitForMessage(
@@ -2094,6 +2095,7 @@ export class RelayClient {
           requestId,
           sessionId,
           oid,
+          ...(worktreePath ? { worktreePath } : {}),
         }),
       "读取提交文件超时",
       DEFAULT_REQUEST_TIMEOUT_MS,
@@ -2110,11 +2112,13 @@ export class RelayClient {
       path,
       oldPath,
       status,
+      worktreePath,
     }: {
       target: SourceControlDiffTarget;
       path: string;
       oldPath?: string;
       status?: SourceControlFileStatus;
+      worktreePath?: string;
     },
   ) {
     const scope = this.sourceControlScope();
@@ -2139,6 +2143,7 @@ export class RelayClient {
           path,
           oldPath,
           status,
+          ...(worktreePath ? { worktreePath } : {}),
         }),
       "读取文件差异超时",
       DEFAULT_REQUEST_TIMEOUT_MS,

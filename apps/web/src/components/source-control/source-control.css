@@ -378,6 +378,23 @@ header.sc-bar {
 .sc-panel .sc-tabs .sc-button:enabled:active {
   transform: none;
 }
+.sc-panel .sc-worktree-trigger {
+  flex-shrink: 1;
+}
+.sc-panel .sc-worktree-trigger > svg:last-child {
+  width: 14px;
+  height: 14px;
+  transition: transform 160ms var(--ease-out);
+}
+.sc-panel .sc-worktree-trigger[data-state="open"] > svg:last-child {
+  transform: rotate(180deg);
+}
+.sc-panel .sc-worktree-trigger[data-state="open"] {
+  background-color: var(--accent);
+}
+.sc-panel .sc-worktree-trigger:enabled:active {
+  transform: scale(0.98);
+}
 
 .sc-images {
   display: flex;
@@ -629,6 +646,7 @@ header.sc-bar {
   .sc-panel[data-mobile="true"] [data-slot="source-control-browser"],
   .sc-tabs-thumb,
   .sc-chevron,
+  .sc-panel .sc-worktree-trigger > svg:last-child,
   .sc-panel button,
   .sc-menu [role="menuitem"],
   .sc-resize::after {

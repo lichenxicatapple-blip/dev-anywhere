@@ -1,4 +1,14 @@
-import { Columns2, GitBranch, Maximize2, Minimize2, RefreshCw, Rows2, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  Columns2,
+  GitBranch,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+  Rows2,
+  X,
+} from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
@@ -10,6 +20,12 @@ import {
   type RefObject,
   type TransitionEvent,
 } from "react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { cn } from "@/lib/utils";
 import {
@@ -91,7 +107,7 @@ export default function SourceControlPanel({
   onExitEnd,
 }: PanelProps) {
   const session = useSourceControlStore((s) => s.bySessionId[id] ?? EMPTY_SOURCE_CONTROL);
-  const { configure, setOpen, refresh, selectFile, selectCommit } =
+  const { configure, setOpen, refresh, selectWorktree, selectFile, selectCommit } =
     useSourceControlStore.getState();
   const {
     view,
@@ -138,6 +154,17 @@ export default function SourceControlPanel({
   const branch = status?.branch;
   const branchName =
     branch?.detached && branch.oid ? branch.oid.slice(0, 8) : (branch?.head ?? status?.repoName);
+  const worktrees = session.worktrees;
+  const canSwitchWorktree = (worktrees?.length ?? 0) >= 2;
+  const activeWorktreePath = session.selectedWorktreePath;
+  const activeWorktree = worktrees?.find((wt) =>
+    activeWorktreePath ? wt.path === activeWorktreePath : wt.current,
+  );
+  const headerLabel =
+    branchName ??
+    (activeWorktree
+      ? (activeWorktree.branch ?? activeWorktree.oid?.slice(0, 8) ?? activeWorktree.name)
+      : activeWorktreePath?.split("/").filter(Boolean).pop());
 
   useEffect(() => {
     if (!mobile || entered) return;
@@ -388,19 +415,75 @@ export default function SourceControlPanel({
       )}
       {(!mobile || !item) && (
         <header className="sc-bar" data-slot="source-control-toolbar">
-          <div
-            className="mx-2 flex min-w-0 flex-1 items-center gap-2 text-sm"
-            title={branch?.upstream ?? branchName}
-          >
-            <GitBranch className="size-4 shrink-0 sc-secondary" />
-            <bdi className="min-w-0 truncate font-medium">{branchName || "源代码管理"}</bdi>
-            {branch && (branch.ahead > 0 || branch.behind > 0) && (
-              <span className="sc-secondary flex shrink-0 gap-1 text-xs tabular-nums">
-                {branch.ahead > 0 && <span>↑{branch.ahead}</span>}
-                {branch.behind > 0 && <span>↓{branch.behind}</span>}
-              </span>
-            )}
-          </div>
+          {canSwitchWorktree && worktrees ? (
+            <div className="flex min-w-0 flex-1 items-center">
+              <DropdownMenu modal={false}>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    data-slot="source-control-worktree-trigger"
+                    aria-label="切换 worktree"
+                    title={activeWorktree?.path ?? branch?.upstream ?? headerLabel}
+                    className="sc-button sc-worktree-trigger mx-1 min-w-0 max-w-full shrink justify-start gap-1.5 rounded-md px-2 text-sm"
+                  >
+                    <GitBranch className="size-4 shrink-0 sc-secondary" />
+                    <bdi className="min-w-0 truncate font-medium">
+                      {headerLabel || "源代码管理"}
+                    </bdi>
+                    {branch && (branch.ahead > 0 || branch.behind > 0) && (
+                      <span className="sc-secondary flex shrink-0 gap-1 text-xs tabular-nums">
+                        {branch.ahead > 0 && <span>↑{branch.ahead}</span>}
+                        {branch.behind > 0 && <span>↓{branch.behind}</span>}
+                      </span>
+                    )}
+                    <ChevronDown className="size-3.5 shrink-0 sc-secondary" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="start"
+                  className="sc-menu max-h-[60dvh] w-64 max-w-[85vw] overflow-y-auto overscroll-contain"
+                >
+                  {worktrees.map((wt) => {
+                    const label = wt.branch ?? wt.oid?.slice(0, 8) ?? wt.name;
+                    const selected = activeWorktreePath
+                      ? wt.path === activeWorktreePath
+                      : !!wt.current;
+                    return (
+                      <DropdownMenuItem
+                        key={wt.path}
+                        title={wt.path}
+                        className="flex items-center gap-2"
+                        onSelect={() => void selectWorktree(id, wt.current ? undefined : wt.path)}
+                      >
+                        <GitBranch className="size-4 shrink-0 sc-secondary" />
+                        <div className="min-w-0 flex-1">
+                          <bdi className="block truncate font-medium">{label}</bdi>
+                          {wt.name !== label && (
+                            <bdi className="sc-secondary block truncate text-xs">{wt.name}</bdi>
+                          )}
+                        </div>
+                        {selected && <Check className="size-4 shrink-0" />}
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          ) : (
+            <div
+              className="mx-2 flex min-w-0 flex-1 items-center gap-2 text-sm"
+              title={branch?.upstream ?? branchName}
+            >
+              <GitBranch className="size-4 shrink-0 sc-secondary" />
+              <bdi className="min-w-0 truncate font-medium">{branchName || "源代码管理"}</bdi>
+              {branch && (branch.ahead > 0 || branch.behind > 0) && (
+                <span className="sc-secondary flex shrink-0 gap-1 text-xs tabular-nums">
+                  {branch.ahead > 0 && <span>↑{branch.ahead}</span>}
+                  {branch.behind > 0 && <span>↓{branch.behind}</span>}
+                </span>
+              )}
+            </div>
+          )}
           {!mobile && (
             <>
               <TreeToggle />

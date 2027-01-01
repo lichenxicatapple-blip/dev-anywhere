@@ -38,11 +38,13 @@ export function useSourceControlSession(id: string, enabled: boolean) {
     let lastRefresh = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     function schedule() {
-      if (!current() || timer || session()?.status?.available === false) return;
+      const available = session()?.defaultAvailable ?? session()?.status?.available;
+      if (!current() || timer || available === false) return;
       timer = setTimeout(
         () => {
           timer = undefined;
-          if (!current() || session()?.status?.available === false) return;
+          const stillAvailable = session()?.defaultAvailable ?? session()?.status?.available;
+          if (!current() || stillAvailable === false) return;
           lastRefresh = Date.now();
           void store.getState().refresh(id);
         },

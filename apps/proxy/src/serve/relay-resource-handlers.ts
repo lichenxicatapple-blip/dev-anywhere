@@ -186,8 +186,10 @@ export class RelayResourceHandlers {
   async onSourceControlCommitFilesRequest(
     msg: ControlMessage<"source_control_commit_files_request">,
   ) {
-    const { requestId, sessionId, oid } = msg;
-    const result = await this.sourceControlQuery(sessionId, (cwd) => getCommitFiles(cwd, oid));
+    const { requestId, sessionId, oid, worktreePath } = msg;
+    const result = await this.sourceControlQuery(sessionId, (cwd) =>
+      getCommitFiles(cwd, oid, worktreePath),
+    );
     this.deps.relaySend(
       serializeControl({
         type: "source_control_commit_files_response",
