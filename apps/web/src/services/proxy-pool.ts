@@ -538,10 +538,15 @@ export class ProxyPool {
         return false;
       }
       useAppStore.setState({ relayAuth: result });
-      app.setRelayConnectionIssue(null);
       // An online event can retire the socket while a visibility probe is in
       // flight. Reuse the same cookie check and reopen that transport here.
-      if (probeOnly && slot.ws.isConnected()) return true;
+      if (probeOnly && slot.ws.isConnected()) {
+        app.setRelayConnectionIssue(null);
+        return true;
+      }
+      // Keep any active relayConnectionIssue until the WebSocket finishes
+      // client_register (phase-machine clears it on protocolReady). Clearing
+      // it on HTTP preflight alone unblocks dialogs while the socket is dead.
       app.setConnected(false);
       app.setProxyOnline(false);
       if (slot === this.foreground) invalidateDisconnectedProxyList();

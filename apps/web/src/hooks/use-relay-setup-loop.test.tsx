@@ -299,4 +299,25 @@ describe("useRelaySetup reconnect ownership", () => {
     expect(setupMocks.checkRelayClientPreflight).toHaveBeenCalledTimes(1);
     hook.unmount();
   });
+
+  it("keeps relayConnectionIssue visible after HTTP preflight succeeds until WebSocket is ready", async () => {
+    setupMocks.checkRelayClientPreflight.mockResolvedValue(browserSession);
+    const hook = renderHook(() => useRelaySetup());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(setupMocks.ws.connect).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      setupMocks.ws.onStatusChange.mock.calls[0][0](false, { willReconnect: true });
+    });
+    expect(useAppStore.getState().relayConnectionIssue).toBe("unreachable");
+
+    await act(async () => reconnectRelayClient());
+    expect(setupMocks.checkRelayClientPreflight).toHaveBeenCalledTimes(2);
+    expect(setupMocks.ws.connect).toHaveBeenCalledTimes(2);
+    expect(useAppStore.getState().relayConnectionIssue).toBe("unreachable");
+    hook.unmount();
+  });
 });
