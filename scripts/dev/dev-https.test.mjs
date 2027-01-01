@@ -30,8 +30,10 @@ test("ensureDevHttpsCert creates 0600 cert with SANs, reuses cache, and regenera
 
   const first = ensureDevHttpsCert({ certDir: dir, ips: ["192.168.1.10"] });
   assert.equal(first.reused, false);
-  const keyMode = (await stat(first.key)).mode & 0o777;
-  assert.equal(keyMode, 0o600);
+  if (process.platform !== "win32") {
+    const keyMode = (await stat(first.key)).mode & 0o777;
+    assert.equal(keyMode, 0o600);
+  }
 
   const sanText = execFileSync(
     "openssl",
@@ -62,8 +64,10 @@ test("ensureDevHttpsCert creates 0600 cert with SANs, reuses cache, and regenera
   if (third.method === "local-ca") {
     assert.ok(third.ca);
     execFileSync("openssl", ["verify", "-CAfile", third.ca, third.cert], { stdio: "ignore" });
-    const caKeyMode = (await stat(join(dir, "rootCA-key.pem"))).mode & 0o777;
-    assert.equal(caKeyMode, 0o600);
+    if (process.platform !== "win32") {
+      const caKeyMode = (await stat(join(dir, "rootCA-key.pem"))).mode & 0o777;
+      assert.equal(caKeyMode, 0o600);
+    }
   }
 });
 
@@ -121,9 +125,9 @@ test("proxyIdentityPath normalizes HTTP/WS URLs and isolates profiles", () => {
   const b = proxyIdentityPath("local", "ws://localhost:3100", "/tmp/home");
   const c = proxyIdentityPath("default", "ws://localhost:3100", "/tmp/home");
   assert.equal(a, b);
-  assert.match(a, /\/profiles\/local\/identity\/[0-9a-f]{64}\.json$/);
+  assert.match(a.replaceAll("\\", "/"), /\/profiles\/local\/identity\/[0-9a-f]{64}\.json$/);
   assert.notEqual(a, c);
-  assert.doesNotMatch(c, /\/profiles\//);
+  assert.doesNotMatch(c.replaceAll("\\", "/"), /\/profiles\//);
 });
 
 test("rewriteApprovalUrl points local pairing links at the Vite dev origin and LAN phone origin", () => {
