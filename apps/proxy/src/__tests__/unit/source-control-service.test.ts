@@ -32,6 +32,7 @@ import {
   getDiff,
   getStatus,
 } from "#src/serve/source-control/source-control-service.js";
+import { readWorktreeFile, withRepository } from "#src/serve/source-control/git-runner.js";
 import { gitIn, isolateGit } from "../source-control-fixture.js";
 
 const staged = { kind: "staged" } as const;
@@ -188,6 +189,15 @@ describe("session repository and Git history", () => {
     expect(readFileSync(lock, "utf8")).toBe("reserved by another operation");
     expect(readFileSync(index)).toEqual(before.bytes);
     expect(statSync(index).mtimeMs).toBe(before.time);
+  });
+
+  it("truncates Git metadata without splitting surrogate pairs", async () => {
+    const subject = "s".repeat(1023);
+    const body = "b".repeat(16_381) + "🦉";
+    write("file", "content");
+    const oid = commit(subject + "🦉", body + "𠮷");
+    expect((await getStatus(repo)).commits[0].subject).toBe(subject);
+    expect((await getCommitFiles(repo, oid)).commit).toMatchObject({ subject, body });
   });
 
   it("uses the empty tree for a root commit, then only the first parent of a merge", async () => {
@@ -558,7 +568,7 @@ describe("bounded file content", () => {
     expect(largeDiff).not.toHaveProperty("newImage.base64");
     const second = commit("oversized");
     expect(await diff(at(second), path)).toMatchObject({ oldImage: image, newImage: oversized });
-    write(path, large.subarray(1));
+    write(path, large.subarray(0, SOURCE_CONTROL_MAX_IMAGE_SIDE_BYTES));
     const limit = await diff(unstaged, path);
     expect(limit).toMatchObject({ oldImage: oversized, newImage: { base64: expect.any(String) } });
     unlinkSync(file);
@@ -567,6 +577,34 @@ describe("bounded file content", () => {
     const deleted = await diff(at(deletion), path);
     expect(deleted).toMatchObject({ contentKind: "image", oldImage: oversized });
     expect(deleted).not.toHaveProperty("newImage", expect.anything());
+  });
+
+  it("requires a matching image signature on each present side, even for -diff paths", async () => {
+    write("broken.png", Buffer.from([0, 1, 2]));
+    write("text.png", "plain text");
+    write("valid.png", png);
+    write("forced.png", "before");
+    expect(await diff(unstaged, "broken.png")).toMatchObject({
+      contentKind: "binary",
+      newBytes: 3,
+    });
+    commit("mixed images");
+    write("text.png", Buffer.from([0, 1, 2]));
+    expect(await diff(unstaged, "text.png")).toMatchObject({
+      contentKind: "binary",
+      oldBytes: 10,
+      newBytes: 3,
+    });
+    write("text.png", png);
+    write("valid.png", Buffer.from([0xff, 0xfe]));
+    write(".gitattributes", "*.png -diff\n");
+    write("forced.png", "after");
+    for (const path of ["text.png", "valid.png", "forced.png"]) {
+      const result = await getDiff(repo, { target: unstaged, path });
+      expect(result.contentKind).toBe("binary");
+      expect(result).not.toHaveProperty("oldImage");
+      expect(result).not.toHaveProperty("newImage");
+    }
   });
 
   it("keeps SVG and malformed text images as text, and binary bytes out of JSON", async () => {
@@ -713,6 +751,8 @@ describe("read-only boundaries", () => {
       symlinkSync(target, tracked);
       symlinkSync(target, join(repo, "untracked.png"));
       symlinkSync(outside, join(repo, "linked-directory"), "dir");
+      write(".git/secret", secret);
+      symlinkSync(join(repo, ".git"), join(repo, "linked-git"), "dir");
       symlinkSync("../missing", join(repo, "broken"));
       const changed = await diff(unstaged, "tracked");
       expect(changed).toMatchObject({
@@ -732,9 +772,15 @@ describe("read-only boundaries", () => {
         contentKind: "text",
         newText: "../missing",
       });
-      await expect(
-        getDiff(repo, { target: unstaged, status: "untracked", path: "linked-directory/secret" }),
-      ).rejects.toThrow();
+      for (const path of ["linked-directory/secret", "linked-git/secret"]) {
+        await expect(
+          getDiff(repo, { target: unstaged, status: "untracked", path }),
+        ).rejects.toThrow();
+        // Exercise the reader even when Git itself rejects the pathspec.
+        await expect(
+          withRepository(repo, (found) => readWorktreeFile(found!, path, 1024)),
+        ).rejects.toMatchObject({ code: ControlErrorCode.INVALID_PATH });
+      }
     },
   );
 

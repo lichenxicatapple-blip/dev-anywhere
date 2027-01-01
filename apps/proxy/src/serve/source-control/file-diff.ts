@@ -111,20 +111,17 @@ export async function fileDiff(
   ]);
   const newMode = file.newMode ?? after?.mode;
   const meta = { oldMode, newMode, oldBytes: before?.size, newBytes: after?.size };
+  const oldIsImage = hasImageHeader(oldMime, before);
+  const newIsImage = hasImageHeader(newMime, after);
   let diff: SourceControlFileDiff;
-  if (
-    hasImageHeader(oldMime, before) ||
-    hasImageHeader(newMime, after) ||
-    isBinary(before) ||
-    isBinary(after)
-  ) {
+  if (oldIsImage || newIsImage || isBinary(before) || isBinary(after)) {
     diff = { contentKind: "binary", ...meta };
   } else if (untracked && after && newMode) {
     diff = untrackedText(after.bytes, newMode);
   } else {
     diff = parseDiff(await patch(), meta);
   }
-  if (diff.contentKind === "binary" && (!before || oldMime) && (!after || newMime)) {
+  if (diff.contentKind === "binary" && (!before || oldIsImage) && (!after || newIsImage)) {
     return {
       contentKind: "image",
       oldImage: before && imageSide(before, oldMime),

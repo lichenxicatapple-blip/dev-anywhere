@@ -6,6 +6,10 @@ import {
   type SourceControlFileStatus,
 } from "@dev-anywhere/shared";
 
+export function truncateGitText(value: string, limit: number): string {
+  return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
 export interface Change {
   entry: SourceControlFileEntry;
   oldMode?: string;
@@ -72,9 +76,9 @@ export function statusRecords(branch: SourceControlBranchInfo, receive: StatusRe
       if (key === "oid" && GitCommitOidSchema.safeParse(value).success) branch.oid = value;
       if (key === "head") {
         branch.detached = value === "(detached)";
-        branch.head = branch.detached ? "HEAD" : value.slice(0, 256);
+        branch.head = branch.detached ? "HEAD" : truncateGitText(value, 256);
       }
-      if (key === "upstream") branch.upstream = value.slice(0, 256);
+      if (key === "upstream") branch.upstream = truncateGitText(value, 256);
       if (key === "ab") {
         branch.ahead = Math.abs(Number(value));
         branch.behind = Math.abs(Number(behind));

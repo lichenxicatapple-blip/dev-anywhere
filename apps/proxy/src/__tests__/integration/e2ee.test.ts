@@ -805,6 +805,8 @@ describe("blind Browser / Proxy Relay", () => {
     const assignedClientId = String(devTab1.received[0]?.clientId ?? "dev-unpaired-client");
     devTab1.socket.terminate();
     (unpaired as unknown as { ws: WebSocket | null }).ws?.terminate();
+    // Prevent an automatic redial before the browser restores its offline binding.
+    unpaired.close();
     await vi.waitFor(() => expect(relay.registry.isProxyOnline(unpairedId)).toBe(false));
 
     const socket2 = new WebSocket(relayUrl + "/client", { headers: browser.headers });
@@ -828,7 +830,6 @@ describe("blind Browser / Proxy Relay", () => {
       proxyId: unpairedId,
     });
 
-    unpaired.close();
     const unpaired2 = new RelayConnection(relayUrl, { proxyIdPath: unpairedIdPath });
     try {
       const ready2 = once(unpaired2, "connected", { signal: AbortSignal.timeout(5000) });

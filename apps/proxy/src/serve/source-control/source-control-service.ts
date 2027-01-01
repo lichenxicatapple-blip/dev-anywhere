@@ -17,7 +17,7 @@ import {
 } from "@dev-anywhere/shared";
 import { sep } from "node:path";
 import { fileDiff } from "./file-diff.js";
-import { diffRecords, statusRecords, type Change } from "./git-records.js";
+import { diffRecords, statusRecords, truncateGitText, type Change } from "./git-records.js";
 import { SourceControlError, withRepository, type Repository } from "./git-runner.js";
 
 type StatusOptions = Pick<
@@ -73,9 +73,9 @@ function summary(fields: string[], offset: number): SourceControlCommitSummary {
   const timestamp = Number(fields[offset + 4]) * 1000;
   return {
     oid: GitCommitOidSchema.parse(fields[offset]),
-    shortOid: fields[offset + 1].slice(0, 16),
-    subject: fields[offset + 2].slice(0, 1024),
-    authorName: fields[offset + 3].slice(0, 256),
+    shortOid: truncateGitText(fields[offset + 1], 16),
+    subject: truncateGitText(fields[offset + 2], 1024),
+    authorName: truncateGitText(fields[offset + 3], 256),
     authoredAt: Number.isSafeInteger(timestamp) && timestamp >= 0 ? timestamp : 0,
   };
 }
@@ -114,7 +114,7 @@ async function commitDetail(repo: Repository, oid: string): Promise<SourceContro
       .filter(Boolean)
       .slice(0, 16)
       .map((parent) => GitCommitOidSchema.parse(parent)),
-    body: fields[6].trimEnd().slice(0, 16_384),
+    body: truncateGitText(fields[6].trimEnd(), 16_384),
   };
 }
 

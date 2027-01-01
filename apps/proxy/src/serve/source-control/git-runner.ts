@@ -7,6 +7,7 @@ import {
   isValidSourceControlRepoPath,
   type ControlErrorCodeType,
 } from "@dev-anywhere/shared";
+import { truncateGitText } from "./git-records.js";
 
 const GIT_FLAGS = [
   "--no-pager",
@@ -161,7 +162,7 @@ async function discover(cwd: string): Promise<Repository | undefined> {
       .flatMap((key) => ["-c", key + (key.endsWith(".required") ? "=false" : "=")]);
     return {
       repoRoot,
-      repoName: basename(repoRoot).slice(0, 256),
+      repoName: truncateGitText(basename(repoRoot), 256),
       cwdRelativePath,
       git: (args, options) => runGit(repoRoot, [...filters, ...args], options),
     };
@@ -233,19 +234,24 @@ export async function readBlob(repo: Repository, oid: string, limit: number): Pr
   return { bytes, size };
 }
 
-export async function readWorktreeFile(
-  repo: Repository,
-  path: string,
-  limit: number,
-): Promise<FileContent & { mode: string }> {
+function validateWorktreePath(path: string) {
   if (
     !isValidSourceControlRepoPath(path) ||
     path.split("/").some((part) => /^\.git$/iu.test(part))
   ) {
     throw new SourceControlError(ControlErrorCode.INVALID_PATH, "Invalid worktree path");
   }
+}
+
+export async function readWorktreeFile(
+  repo: Repository,
+  path: string,
+  limit: number,
+): Promise<FileContent & { mode: string }> {
+  validateWorktreePath(path);
   const file = join(repo.repoRoot, path);
-  inside(repo.repoRoot, await realpath(dirname(file)));
+  const parent = inside(repo.repoRoot, await realpath(dirname(file)));
+  if (parent) validateWorktreePath(parent);
   const before = await lstat(file);
   if (before.isSymbolicLink()) {
     // Mode 120000 represents the link text, even for broken/external links.
@@ -256,7 +262,7 @@ export async function readWorktreeFile(
     throw new SourceControlError(ControlErrorCode.INVALID_PATH, "Not a regular file");
   }
   const resolved = await realpath(file);
-  inside(repo.repoRoot, resolved);
+  validateWorktreePath(inside(repo.repoRoot, resolved));
   const handle = await open(
     resolved,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,

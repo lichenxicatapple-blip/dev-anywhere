@@ -369,6 +369,7 @@ export class RelayConnection extends EventEmitter {
       );
       const socket = this.ws;
       let socketError: Error | undefined;
+      let warnedUnpairedSourceControl = false;
       this.startReadyTimeout(socket);
 
       socket.on("open", () => {
@@ -505,7 +506,16 @@ export class RelayConnection extends EventEmitter {
         }
         this.recordInbound();
         if (this.e2ee) return this.e2ee.control(msg);
-        if (msg.type === "remote_desktop_command" || msg.type.startsWith("source_control_")) return;
+        if (msg.type === "remote_desktop_command") return;
+        if (msg.type.startsWith("source_control_")) {
+          if (!warnedUnpairedSourceControl) {
+            warnedUnpairedSourceControl = true;
+            serviceLogger.warn(
+              "Ignoring Source Control requests on an unpaired Relay connection (E2EE required)",
+            );
+          }
+          return;
+        }
         this.emit("message", msg);
       });
 

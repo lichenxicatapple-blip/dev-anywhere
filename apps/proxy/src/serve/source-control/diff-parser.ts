@@ -5,6 +5,7 @@ import {
   type SourceControlDiffLine,
   type SourceControlFileDiff,
 } from "@dev-anywhere/shared";
+import { truncateGitText } from "./git-records.js";
 
 interface DiffMetadata {
   oldMode?: string;
@@ -95,7 +96,7 @@ export function parseDiff(input: Buffer | string, meta: DiffMetadata = {}): Sour
       oldLine = Number(header[1]);
       newLine = Number(header[3]);
       hunk = {
-        header: line.slice(0, 512).replace(/[\uD800-\uDBFF]$/u, ""),
+        header: truncateGitText(line, 512),
         oldStart: oldLine,
         oldLines: Number(header[2] ?? 1),
         newStart: newLine,

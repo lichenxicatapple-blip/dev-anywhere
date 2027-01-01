@@ -11,6 +11,11 @@ import {
 // RelayConnectionState 需要从 relay-connection.ts 导出
 import { RelayConnection, RelayConnectionState, proxyOsName } from "#src/serve/relay-connection.js";
 import { networkFingerprint } from "#src/common/network-address.js";
+import { serviceLogger } from "#src/common/logger.js";
+
+vi.mock("#src/common/logger.js", () => ({
+  serviceLogger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
 
 // mock ws 模块：用 EventEmitter 派生类，每次 new 把实例挂到 static lastInstance 供测试访问
 vi.mock("ws", async () => {
@@ -891,6 +896,26 @@ describe("RelayConnection recovery after sleep or a network change", () => {
     if (code) socket().emit("error", Object.assign(new Error(code), { code }));
     socket().emit("close", 1006, Buffer.alloc(0));
   }
+
+  it("warns only once per unpaired socket when ignoring Source Control requests", () => {
+    const warn = vi.mocked(serviceLogger.warn);
+    const request = Buffer.from(
+      '{"type":"source_control_status_request","requestId":"private","sessionId":"s1"}',
+    );
+    const checkSocket = (ws: MockWebSocketInstance) => {
+      admit(ws);
+      warn.mockClear();
+      ws.emit("message", request);
+      ws.emit("message", request);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        "Ignoring Source Control requests on an unpaired Relay connection (E2EE required)",
+      );
+    };
+    checkSocket(start());
+    fail();
+    vi.advanceTimersByTime(500);
+    checkSocket(socket());
+  });
 
   // After 15.5 seconds, the next observer tick is in 500 ms and the next dial in 18.7 s.
   function longBackoff() {
