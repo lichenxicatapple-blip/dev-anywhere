@@ -680,8 +680,8 @@ export function CreateSessionButton() {
       variant="outline"
       data-slot="create-session-trigger"
       className={cn(
-        "h-[46px] w-full justify-center gap-2 border-border px-3",
-        !canCreate && "opacity-50 hover:bg-background",
+        "h-[46px] w-full justify-center gap-2 rounded-[12px] border-border/80 bg-background/85 px-3 transition-[color,background-color,border-color,transform] duration-[var(--duration-press)] ease-[var(--ease-out)] active:not-disabled:scale-[0.97] pointer-fine:hover:border-foreground/15 pointer-fine:hover:bg-accent",
+        !canCreate && "opacity-50 pointer-fine:hover:bg-background/85",
       )}
       aria-label="新建"
       aria-disabled={!canCreate}

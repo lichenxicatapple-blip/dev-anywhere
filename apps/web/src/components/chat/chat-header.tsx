@@ -381,7 +381,7 @@ export function ChatHeader({
 
   return (
     <div
-      className="border-b border-border bg-card pt-[env(safe-area-inset-top)] shrink-0"
+      className="border-b border-border bg-background pt-[env(safe-area-inset-top)] shrink-0"
       data-slot="chat-header"
     >
       <div className="dev-chat-shell-rail-inset" data-slot="chat-header-rail-inset">
@@ -428,7 +428,7 @@ export function ChatHeader({
             >
               <GitBranch aria-hidden="true" />
               {changes > 0 && (
-                <span className="absolute right-0 top-0 min-w-3.5 rounded-full bg-primary px-1 text-[10px] font-semibold leading-[14px] tabular-nums text-primary-foreground ring-1 ring-card">
+                <span className="absolute left-1/2 top-1/2 min-w-3.5 translate-x-[4px] -translate-y-[15px] rounded-full bg-primary px-1 text-[10px] font-semibold leading-[14px] tabular-nums text-primary-foreground ring-1 ring-background">
                   {changes}
                 </span>
               )}

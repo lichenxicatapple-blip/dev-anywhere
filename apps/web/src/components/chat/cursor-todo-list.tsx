@@ -1,3 +1,4 @@
+import { Check, Circle, LoaderCircle, X } from "lucide-react";
 import type { CursorTodo } from "@dev-anywhere/shared";
 import { cn } from "@/lib/utils";
 
@@ -5,40 +6,50 @@ interface CursorTodoListProps {
   todos: CursorTodo[];
 }
 
-function statusMark(status: CursorTodo["status"]): string {
-  switch (status) {
-    case "completed":
-      return "✓";
-    case "in_progress":
-      return "→";
-    case "cancelled":
-      return "×";
-    default:
-      return "○";
-  }
+function StatusIcon({ status }: { status: CursorTodo["status"] }) {
+  return (
+    <span className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center" aria-hidden="true">
+      {status === "completed" ? (
+        <Check className="size-3.5 text-[var(--color-status-success)]" />
+      ) : status === "in_progress" ? (
+        <LoaderCircle className="size-3.5 text-[var(--color-status-working)] motion-safe:animate-spin" />
+      ) : status === "cancelled" ? (
+        <X className="size-3.5 text-muted-foreground" />
+      ) : (
+        <Circle className="size-3 text-muted-foreground/70" />
+      )}
+    </span>
+  );
 }
 
 export function CursorTodoList({ todos }: CursorTodoListProps) {
   if (todos.length === 0) return null;
+  const completedCount = todos.filter((todo) => todo.status === "completed").length;
   return (
     <div
       data-slot="cursor-todo-list"
-      className="dev-chat-floating-card rounded-xl border border-border px-3 py-2 text-xs"
+      className="rounded-[12px] border border-[var(--border)] bg-muted/75 px-3.5 py-2.5 text-xs"
     >
-      <div className="mb-1 font-medium">Cursor Todos</div>
-      <ul className="space-y-1">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span className="font-medium text-foreground">任务</span>
+        <span className="tabular-nums text-muted-foreground">
+          {completedCount}/{todos.length}
+        </span>
+      </div>
+      <ul className="space-y-1.5">
         {todos.map((todo) => (
           <li
             key={todo.id}
             className={cn(
-              "flex gap-2",
-              todo.status === "completed" && "text-muted-foreground line-through",
+              "flex items-start gap-2 leading-relaxed",
+              todo.status === "completed" &&
+                "text-muted-foreground line-through decoration-muted-foreground/55",
               todo.status === "cancelled" && "text-muted-foreground",
               todo.status === "in_progress" && "text-foreground",
             )}
           >
-            <span aria-hidden="true">{statusMark(todo.status)}</span>
-            <span>{todo.content}</span>
+            <StatusIcon status={todo.status} />
+            <span className="min-w-0">{todo.content}</span>
           </li>
         ))}
       </ul>

@@ -200,7 +200,7 @@ describe("ToolApprovalCard", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "展开详情" }));
+    fireEvent.click(container.querySelector("button[aria-expanded]")!);
 
     expect(container.querySelector('[data-slot="tool-approval-preview"]')).not.toBeNull();
     expect(container.querySelector('[data-slot="tool-approval-json"]')).toBeNull();
@@ -272,10 +272,10 @@ describe("ToolApprovalCard", () => {
     expect(nameEl?.textContent).toBe("运行命令");
     const summary = container.querySelector('[data-slot="tool-approval-summary"]');
     expect(summary?.textContent).toContain("python3 -c");
-    expect(summary?.className).toContain("truncate");
+    expect(summary?.className).toContain("line-clamp-2");
     expect(summary?.textContent).not.toContain("\n");
 
-    fireEvent.click(screen.getByRole("button", { name: "展开详情" }));
+    fireEvent.click(container.querySelector("button[aria-expanded]")!);
 
     const expandedPre = container.querySelector('[data-slot="tool-approval-json"]');
     expect(expandedPre?.textContent).toBe(longCommand);
@@ -293,5 +293,28 @@ describe("ToolApprovalCard", () => {
     );
 
     expect(container.querySelector('[data-slot="tool-approval-card"]')).toBeNull();
+  });
+
+  it("renders a non-interactive exiting card when exiting is true", () => {
+    const { container } = render(
+      <ToolApprovalCard
+        approval={makeApproval({ status: "approved" })}
+        sessionId="s1"
+        container="inline"
+        exiting
+      />,
+    );
+
+    const card = container.querySelector('[data-slot="tool-approval-card"]');
+    expect(card).not.toBeNull();
+    expect(card?.getAttribute("data-status")).toBe("exiting");
+    expect(card?.getAttribute("data-exiting")).toBe("true");
+    expect(card?.getAttribute("aria-hidden")).toBe("true");
+    expect(card).toHaveAttribute("inert");
+
+    const allow = container.querySelector<HTMLButtonElement>('[data-action="allow"]')!;
+    expect(allow.disabled).toBe(true);
+    fireEvent.click(allow);
+    expect(sendControl).not.toHaveBeenCalled();
   });
 });

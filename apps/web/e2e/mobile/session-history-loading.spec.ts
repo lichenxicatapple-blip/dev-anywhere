@@ -37,8 +37,8 @@ test.describe("L4 mobile / session history loading", () => {
     });
     await expect(refresh).toBeEnabled();
     await expect(refresh).toHaveAttribute("aria-busy", "false");
-    await expect(emuPage.locator('[data-slot="history-section-header"]:visible')).toContainText(
-      "· 2",
-    );
+    const historyHeader = emuPage.locator('[data-slot="history-section-header"]:visible');
+    await expect(historyHeader).toContainText("2");
+    await expect(historyHeader).not.toContainText("·");
   });
 });

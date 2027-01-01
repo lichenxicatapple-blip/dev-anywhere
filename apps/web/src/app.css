@@ -26,13 +26,13 @@
   --primary-foreground: #ffffff;
   --secondary: #eceff3;
   --secondary-foreground: #24292f;
-  --muted: #eef1f4;
-  --muted-foreground: #667085;
+  --muted: #eceef2;
+  --muted-foreground: #57606a;
   --accent: #e8edf3;
   --accent-foreground: #1f2328;
   --destructive: #cf222e;
-  --border: #d0d7de;
-  --input: #d8dee4;
+  --border: rgb(31 35 40 / 0.1);
+  --input: rgb(31 35 40 / 0.14);
   /* Focus is an interaction state, not a primary/selection state. */
   --ring: #0969da;
   --radius: 0.375rem;
@@ -42,35 +42,56 @@
   --color-status-success: #1a7f64;
   --color-status-warning: #9a6700;
   --color-status-error: #cf222e;
+
+  --dev-primary-ink: #7d532b;
+  --dev-user-bg: #eceae5;
+  --dev-code-bg: #f0f2f5;
+  --dev-code-header: #e8eaee;
+  --dev-composer-bg: #ffffff;
+  --dev-composer-shadow:
+    0 0 0 1px rgb(31 35 40 / 0.08), 0 8px 24px -6px rgb(15 23 42 / 0.08),
+    0 2px 6px -1px rgb(15 23 42 / 0.04);
+  --dev-composer-shadow-focus:
+    0 0 0 1px color-mix(in srgb, var(--primary) 42%, transparent),
+    0 10px 28px -8px rgb(15 23 42 / 0.1), 0 2px 6px -1px rgb(15 23 42 / 0.04);
+  --dev-warn-bg: #fdf4e3;
+  --dev-warn-ink: #8a5a00;
+  --dev-err-bg: #fef2f2;
+  --dev-err-ink: #b42318;
+
   --dev-chat-rail-inset: 0.875rem;
   --dev-chat-scrollbar-compensation: 11px;
-  --dev-message-rail-width: 90rem;
+  --dev-message-rail-width: 55rem;
   --dev-mobile-keyboard-overlap-guard: 1rem;
   --dev-mobile-keyboard-gap: 0.5rem;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --duration-press: 120ms;
+  --duration-micro: 150ms;
+  --duration-ui: 200ms;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --background: #1e1e1e;
-    --foreground: #d4d4d4;
-    --card: #252526;
-    --card-foreground: #d4d4d4;
-    --popover: #2d2d2d;
-    --popover-foreground: #d4d4d4;
+    --foreground: #e3e3e6;
+    --card: #252528;
+    --card-foreground: #e3e3e6;
+    --popover: #2c2c30;
+    --popover-foreground: #e3e3e6;
     --primary: #d4a574;
     --primary-foreground: #1e1e1e;
-    --secondary: #2d2d2d;
-    --secondary-foreground: #d4d4d4;
-    --muted: #252526;
-    --muted-foreground: #808080;
-    --accent: #2d2d2d;
-    --accent-foreground: #d4d4d4;
+    --secondary: #2d2d31;
+    --secondary-foreground: #e3e3e6;
+    --muted: #2a2a2e;
+    --muted-foreground: #9b9ba2;
+    --accent: #2f2f34;
+    --accent-foreground: #e3e3e6;
     --destructive: #f44747;
-    --border: #404040;
-    --input: #3c3c3c;
+    --border: rgb(255 255 255 / 0.1);
+    --input: rgb(255 255 255 / 0.14);
     --ring: #58a6ff;
 
     --color-status-working: #4fc1ff;
@@ -78,28 +99,44 @@
     --color-status-success: #00d4aa;
     --color-status-warning: #e8ab5a;
     --color-status-error: #f44747;
+
+    --dev-primary-ink: #d4a574;
+    --dev-user-bg: #2e2b27;
+    --dev-code-bg: #151517;
+    --dev-code-header: #1d1d20;
+    --dev-composer-bg: #27272a;
+    --dev-composer-shadow:
+      0 0 0 1px rgb(255 255 255 / 0.09), 0 12px 28px -8px rgb(0 0 0 / 0.48),
+      0 2px 6px -1px rgb(0 0 0 / 0.24);
+    --dev-composer-shadow-focus:
+      0 0 0 1px rgb(255 255 255 / 0.18), 0 14px 32px -8px rgb(0 0 0 / 0.52),
+      0 2px 6px -1px rgb(0 0 0 / 0.26);
+    --dev-warn-bg: #2b251c;
+    --dev-warn-ink: #f0b96b;
+    --dev-err-bg: #2d2020;
+    --dev-err-ink: #ff8a80;
   }
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
   --background: #1e1e1e;
-  --foreground: #d4d4d4;
-  --card: #252526;
-  --card-foreground: #d4d4d4;
-  --popover: #2d2d2d;
-  --popover-foreground: #d4d4d4;
+  --foreground: #e3e3e6;
+  --card: #252528;
+  --card-foreground: #e3e3e6;
+  --popover: #2c2c30;
+  --popover-foreground: #e3e3e6;
   --primary: #d4a574;
   --primary-foreground: #1e1e1e;
-  --secondary: #2d2d2d;
-  --secondary-foreground: #d4d4d4;
-  --muted: #252526;
-  --muted-foreground: #808080;
-  --accent: #2d2d2d;
-  --accent-foreground: #d4d4d4;
+  --secondary: #2d2d31;
+  --secondary-foreground: #e3e3e6;
+  --muted: #2a2a2e;
+  --muted-foreground: #9b9ba2;
+  --accent: #2f2f34;
+  --accent-foreground: #e3e3e6;
   --destructive: #f44747;
-  --border: #404040;
-  --input: #3c3c3c;
+  --border: rgb(255 255 255 / 0.1);
+  --input: rgb(255 255 255 / 0.14);
   --ring: #58a6ff;
 
   --color-status-working: #4fc1ff;
@@ -107,6 +144,22 @@
   --color-status-success: #00d4aa;
   --color-status-warning: #e8ab5a;
   --color-status-error: #f44747;
+
+  --dev-primary-ink: #d4a574;
+  --dev-user-bg: #2e2b27;
+  --dev-code-bg: #151517;
+  --dev-code-header: #19191c;
+  --dev-composer-bg: #27272a;
+  --dev-composer-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.09), 0 12px 28px -8px rgb(0 0 0 / 0.48),
+    0 2px 6px -1px rgb(0 0 0 / 0.24);
+  --dev-composer-shadow-focus:
+    0 0 0 1px rgb(255 255 255 / 0.18), 0 14px 32px -8px rgb(0 0 0 / 0.52),
+    0 2px 6px -1px rgb(0 0 0 / 0.26);
+  --dev-warn-bg: #2b251c;
+  --dev-warn-ink: #f0b96b;
+  --dev-err-bg: #2d2020;
+  --dev-err-ink: #ff8a80;
 }
 
 @theme inline {
@@ -151,6 +204,32 @@ body {
   @apply bg-background text-foreground;
   font-family: var(--font-sans);
   overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
+button,
+a,
+[role="button"] {
+  touch-action: manipulation;
+}
+
+button,
+[role="button"],
+summary {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--primary) 22%, transparent);
+}
+
+input,
+textarea,
+[contenteditable="true"] {
+  caret-color: var(--primary);
 }
 
 .dev-pty-mobile-controls {
@@ -295,37 +374,303 @@ body {
   }
 }
 
-/* Thinking 三点渐亮: 触发态 = 请求已发出但 assistant 还没开始 streaming / 工具执行中 */
-.dev-thinking-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--foreground) 40%, transparent);
-  animation: dev-thinking-pulse 1.4s ease-in-out infinite;
+/* Thinking 单行柔和扫光（精确 background-position 数学：从左向右连续掠过，零空转） */
+.dev-thinking-shimmer {
+  --dev-shimmer-base: #8e96a0;
+  --dev-shimmer-peak: #1f2328;
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: transparent;
+  background-image: linear-gradient(
+    90deg,
+    var(--dev-shimmer-base) 0%,
+    var(--dev-shimmer-base) 36%,
+    var(--dev-shimmer-peak) 50%,
+    var(--dev-shimmer-base) 64%,
+    var(--dev-shimmer-base) 100%
+  );
+  background-size: 250% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: dev-thinking-shimmer 1.5s linear infinite;
+  vertical-align: top;
 }
 
-.dev-thinking-dot:nth-child(2) {
-  animation-delay: 0.2s;
-}
-.dev-thinking-dot:nth-child(3) {
-  animation-delay: 0.4s;
+:root[data-theme="dark"] .dev-thinking-shimmer {
+  --dev-shimmer-base: #76767f;
+  --dev-shimmer-peak: #f4f4f6;
 }
 
-@keyframes dev-thinking-pulse {
-  0%,
-  60%,
-  100% {
-    opacity: 0.4;
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .dev-thinking-shimmer {
+    --dev-shimmer-base: #76767f;
+    --dev-shimmer-peak: #f4f4f6;
   }
-  30% {
+}
+
+@keyframes dev-thinking-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+/* 新消息轻量入场：仅挂在 live 消息体上，严禁触碰虚拟列表外层 translateY */
+.dev-msg-enter-user {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--duration-micro) var(--ease-out),
+    transform var(--duration-micro) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.dev-msg-enter-assistant {
+  opacity: 1;
+  transition: opacity var(--duration-press) var(--ease-out);
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+/* 工具组展开内容轻量淡入，高度由虚拟列表一次提交 */
+.dev-activity-expand-body {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 140ms var(--ease-out),
+    transform 140ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+/* 悬浮输入岛（0 backdrop-filter，保证低端 Android 流畅度） */
+.dev-composer-island {
+  background: var(--dev-composer-bg);
+  box-shadow: var(--dev-composer-shadow);
+  transition:
+    box-shadow var(--duration-micro) var(--ease-out),
+    background-color var(--duration-micro) var(--ease-out);
+}
+
+.dev-composer-island:focus-within {
+  box-shadow: var(--dev-composer-shadow-focus);
+}
+
+.dev-composer-island[data-drag-over="true"] {
+  background: color-mix(in srgb, var(--primary) 5%, var(--dev-composer-bg));
+  box-shadow:
+    0 0 0 1.5px var(--primary),
+    0 10px 28px -8px rgb(0 0 0 / 0.12);
+}
+
+.dev-composer-scrim {
+  background: linear-gradient(to top, var(--background) 62%, transparent);
+}
+
+/* 双主题代码块语法高亮（作用域隔离，完整覆盖 github-dark.css 避免浅色残留） */
+.dev-code-block .hljs {
+  --dev-syn-keyword: #b62324;
+  --dev-syn-title: #6e40c9;
+  --dev-syn-number: #0550ae;
+  --dev-syn-string: #116329;
+  --dev-syn-symbol: #8a4b08;
+  --dev-syn-comment: #57606a;
+  --dev-syn-add-bg: rgb(26 127 100 / 0.14);
+  --dev-syn-del-bg: rgb(207 34 46 / 0.12);
+  color: var(--foreground);
+}
+
+:root[data-theme="dark"] .dev-code-block .hljs {
+  --dev-syn-keyword: #ff8b82;
+  --dev-syn-title: #d2a8ff;
+  --dev-syn-number: #79c0ff;
+  --dev-syn-string: #7ee787;
+  --dev-syn-symbol: #f0b26b;
+  --dev-syn-comment: #9097a1;
+  --dev-syn-add-bg: rgb(0 212 170 / 0.16);
+  --dev-syn-del-bg: rgb(244 71 71 / 0.16);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .dev-code-block .hljs {
+    --dev-syn-keyword: #ff8b82;
+    --dev-syn-title: #d2a8ff;
+    --dev-syn-number: #79c0ff;
+    --dev-syn-string: #7ee787;
+    --dev-syn-symbol: #f0b26b;
+    --dev-syn-comment: #9097a1;
+    --dev-syn-add-bg: rgb(0 212 170 / 0.16);
+    --dev-syn-del-bg: rgb(244 71 71 / 0.16);
+  }
+}
+
+.dev-code-block
+  .hljs
+  :is(.hljs-keyword, .hljs-type, .hljs-doctag, .hljs-template-tag, .hljs-template-variable) {
+  color: var(--dev-syn-keyword);
+}
+.dev-code-block .hljs :is(.hljs-title, .hljs-built_in, .hljs-section) {
+  color: var(--dev-syn-title);
+}
+.dev-code-block
+  .hljs
+  :is(
+    .hljs-number,
+    .hljs-literal,
+    .hljs-attr,
+    .hljs-attribute,
+    .hljs-variable,
+    .hljs-meta,
+    .hljs-operator,
+    .hljs-selector-id,
+    .hljs-selector-class,
+    .hljs-selector-attr
+  ) {
+  color: var(--dev-syn-number);
+}
+.dev-code-block
+  .hljs
+  :is(
+    .hljs-string,
+    .hljs-regexp,
+    .hljs-name,
+    .hljs-selector-tag,
+    .hljs-selector-pseudo,
+    .hljs-meta .hljs-string
+  ) {
+  color: var(--dev-syn-string);
+}
+.dev-code-block .hljs :is(.hljs-symbol, .hljs-bullet, .hljs-link) {
+  color: var(--dev-syn-symbol);
+}
+.dev-code-block .hljs :is(.hljs-comment, .hljs-quote) {
+  color: var(--dev-syn-comment);
+}
+.dev-code-block .hljs :is(.hljs-subst, .hljs-emphasis, .hljs-strong) {
+  color: var(--foreground);
+}
+.dev-code-block .hljs .hljs-addition {
+  background-color: var(--dev-syn-add-bg);
+  color: var(--dev-syn-string);
+}
+.dev-code-block .hljs .hljs-deletion {
+  background-color: var(--dev-syn-del-bg);
+  color: var(--dev-err-ink);
+}
+
+/* 回到底部悬浮钮（与 Composer 岛同源） */
+.dev-back-to-bottom {
+  background: var(--dev-composer-bg);
+  box-shadow: var(--dev-composer-shadow);
+  transition:
+    opacity 160ms var(--ease-out),
+    transform 160ms var(--ease-out),
+    background-color var(--duration-micro) ease;
+}
+
+[data-slot="back-to-bottom"][data-placement="bottom"] {
+  top: auto;
+  right: auto;
+  left: 50%;
+  bottom: calc(0.75rem + var(--dev-chat-tray-clearance, 0px));
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+
+[data-slot="back-to-bottom"][data-placement="bottom"]:active:not(:disabled) {
+  transform: translateX(-50%) translateY(0) scale(0.95);
+}
+
+[data-slot="back-to-bottom"][data-placement="bottom"][data-visible="false"] {
+  transform: translateX(-50%) translateY(8px) scale(0.95);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dev-back-to-bottom:hover {
+    background: color-mix(in srgb, var(--foreground) 4%, var(--dev-composer-bg));
+  }
+}
+
+/* 消息操作栏仅桌面 hover/focus 渐显，触屏常驻保持可读对比 */
+.dev-msg-actions {
+  opacity: 0.86;
+  transition:
+    opacity var(--duration-press) var(--ease-out),
+    transform var(--duration-press) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dev-msg-actions {
+    opacity: 0;
+    transform: translateY(2px);
+    pointer-events: none;
+  }
+  [data-slot="message-bubble"]:hover .dev-msg-actions,
+  [data-slot="message-bubble"]:focus-within .dev-msg-actions,
+  .dev-msg-actions[data-pinned="true"] {
+    opacity: 0.86;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+  .dev-msg-actions:hover {
     opacity: 1;
   }
 }
 
+/* 交叉图标切换（Send/Queue/Stop 与 Copy/Check） */
+.dev-icon-swap {
+  transition:
+    opacity var(--duration-micro) var(--ease-out),
+    transform var(--duration-micro) var(--ease-out);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .dev-thinking-dot,
+  .dev-thinking-shimmer {
+    animation: none;
+    background: none;
+    color: var(--muted-foreground);
+  }
   .dev-cursor-blink {
     animation: none;
+    opacity: 1;
+  }
+  .dev-msg-enter-user,
+  .dev-msg-enter-assistant,
+  .dev-activity-expand-body,
+  .dev-msg-actions,
+  .dev-icon-swap,
+  .dev-back-to-bottom {
+    transition: opacity 110ms ease;
+    transform: none;
+  }
+  [data-slot="back-to-bottom"][data-placement="bottom"],
+  [data-slot="back-to-bottom"][data-placement="bottom"][data-visible="false"],
+  [data-slot="back-to-bottom"][data-placement="bottom"]:active:not(:disabled) {
+    transform: translateX(-50%);
+  }
+  .dev-msg-enter-user {
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
+  }
+  .dev-activity-expand-body {
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
   }
 }
 
@@ -489,37 +834,89 @@ code.hljs,
   content: none;
 }
 .dev-markdown :where(a):not(:where([class~="not-prose"] *)) {
-  color: var(--primary);
+  color: var(--dev-primary-ink);
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--dev-primary-ink) 40%, transparent);
 }
 .dev-markdown :where(a):not(:where([class~="not-prose"] *)):hover {
-  color: color-mix(in srgb, var(--primary) 82%, var(--foreground));
+  color: color-mix(in srgb, var(--dev-primary-ink) 80%, var(--foreground));
 }
 .dev-markdown-on-primary :where(a):not(:where([class~="not-prose"] *)) {
-  color: var(--primary-foreground);
+  color: var(--dev-primary-ink);
 }
 .dev-markdown-on-primary :where(a):not(:where([class~="not-prose"] *)):hover {
-  color: var(--primary-foreground);
-  background: color-mix(in srgb, var(--primary-foreground) 10%, transparent);
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
 }
 .dev-markdown :where(blockquote):not(:where([class~="not-prose"] *)) {
   color: var(--muted-foreground);
+  border-inline-start: 2px solid var(--border);
+  padding-inline-start: 1em;
+  font-style: normal;
+  font-weight: 400;
+}
+.dev-markdown blockquote p:first-of-type::before,
+.dev-markdown blockquote p:last-of-type::after {
+  content: none;
+}
+.dev-markdown :where(h1):not(:where([class~="not-prose"] *)) {
+  font-size: 1.3em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
+  margin-top: 1.5em;
+  margin-bottom: 0.55em;
+}
+.dev-markdown :where(h2):not(:where([class~="not-prose"] *)) {
+  font-size: 1.16em;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.4;
+  margin-top: 1.35em;
+  margin-bottom: 0.45em;
+}
+.dev-markdown :where(h3):not(:where([class~="not-prose"] *)) {
+  font-size: 1.04em;
+  font-weight: 600;
+  line-height: 1.45;
+  margin-top: 1.15em;
+  margin-bottom: 0.35em;
+}
+.dev-markdown :where(h4):not(:where([class~="not-prose"] *)) {
+  font-size: 1em;
+  font-weight: 600;
+  line-height: 1.5;
+  margin-top: 1em;
+  margin-bottom: 0.3em;
+}
+.dev-markdown :where(p):not(:where([class~="not-prose"] *)) {
+  margin-top: 0;
+  margin-bottom: 0.85em;
+}
+.dev-markdown
+  :where(p:last-child, ul:last-child, ol:last-child, blockquote:last-child):not(
+    :where([class~="not-prose"] *)
+  ) {
+  margin-bottom: 0;
+}
+.dev-markdown :where(ul, ol):not(:where([class~="not-prose"] *)) {
+  padding-inline-start: 1.4em;
+  margin-top: 0.35em;
+  margin-bottom: 0.85em;
+}
+.dev-markdown :where(li):not(:where([class~="not-prose"] *)) {
+  margin-top: 0.25em;
+  margin-bottom: 0.25em;
+}
+.dev-markdown :where(ol):not(:where([class~="not-prose"] *)) {
+  font-variant-numeric: tabular-nums;
+}
+.dev-markdown :where(hr):not(:where([class~="not-prose"] *)) {
+  border-color: var(--border);
+  margin-block: 1.25em;
 }
 .prose input[type="checkbox"] {
   accent-color: var(--primary);
-}
-
-.dev-sidebar-chrome {
-  border-color: color-mix(in srgb, var(--primary) 24%, var(--border));
-  background:
-    linear-gradient(
-      135deg,
-      color-mix(in srgb, var(--primary) 12%, transparent),
-      color-mix(in srgb, var(--color-status-success) 5%, transparent)
-    ),
-    color-mix(in srgb, var(--card) 92%, black);
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--foreground) 5%, transparent),
-    inset 0 -1px 0 color-mix(in srgb, var(--primary) 7%, transparent);
 }
 
 .dev-mobile-brand-hero {
@@ -603,12 +1000,24 @@ code.hljs,
 }
 
 .dev-chat-floating-card {
-  background: color-mix(in srgb, var(--card) 82%, transparent);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
-  backdrop-filter: blur(20px) saturate(160%);
+  background: var(--card);
   box-shadow:
-    0 8px 20px -4px rgb(0 0 0 / 0.24),
-    0 2px 6px -1px rgb(0 0 0 / 0.14);
+    0 8px 24px -6px rgb(15 23 42 / 0.14),
+    0 2px 6px -1px rgb(15 23 42 / 0.06);
+}
+
+:root[data-theme="dark"] .dev-chat-floating-card {
+  box-shadow:
+    0 12px 28px -8px rgb(0 0 0 / 0.5),
+    0 2px 6px -1px rgb(0 0 0 / 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .dev-chat-floating-card {
+    box-shadow:
+      0 12px 28px -8px rgb(0 0 0 / 0.5),
+      0 2px 6px -1px rgb(0 0 0 / 0.28);
+  }
 }
 
 .dev-floating-preview-window {
@@ -816,10 +1225,20 @@ code.hljs,
   width: min(var(--dev-sidebar-width, 280px), 50vw);
   height: 100%;
   border-right: 1px solid var(--border);
-  background: var(--card);
+  background: #f0f1f4;
   transition:
     width 260ms var(--ease-drawer),
     border-color 180ms var(--ease-out);
+}
+
+:root[data-theme="dark"] .dev-sidebar-panel {
+  background: #171719;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .dev-sidebar-panel {
+    background: #171719;
+  }
 }
 
 .dev-sidebar-shell[data-collapsed="true"] .dev-sidebar-panel {
@@ -986,7 +1405,7 @@ html[data-sidebar-resizing="true"] * {
 .dev-sidebar-scroll:focus-within,
 .dev-render-scroll:hover,
 .dev-render-scroll:focus-within {
-  scrollbar-color: color-mix(in srgb, var(--primary) 34%, var(--muted-foreground)) transparent;
+  scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent;
 }
 
 .dev-sidebar-scroll::-webkit-scrollbar,
@@ -1005,18 +1424,32 @@ html[data-sidebar-resizing="true"] * {
   min-height: 36px;
   border: 2px solid transparent;
   border-radius: 999px;
-  background: linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--primary) 30%, transparent),
-      color-mix(in srgb, var(--color-status-success) 18%, transparent)
-    )
-    padding-box;
+  background: color-mix(in srgb, var(--foreground) 18%, transparent) padding-box;
   opacity: 0;
 }
 
 .dev-sidebar-scroll:not(:hover):not(:focus-within)::-webkit-scrollbar-thumb,
 .dev-render-scroll:not(:hover):not(:focus-within)::-webkit-scrollbar-thumb {
   background: transparent;
+}
+
+/* 右侧尚有横向溢出时叠加 alpha 渐隐提示（滑至最右自动消失，双主题自适应） */
+.dev-code-scroll[data-scroll-right="true"],
+.dev-table-scroll[data-scroll-right="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+}
+
+/* 触屏设备为代码块与宽表格保留极淡滚动条，提示可横向滑动 */
+@media (hover: none) {
+  .dev-code-scroll,
+  [data-slot="markdown-table-wrapper"] {
+    scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent;
+  }
+  .dev-code-scroll::-webkit-scrollbar-thumb,
+  [data-slot="markdown-table-wrapper"]::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--foreground) 18%, transparent) padding-box;
+  }
 }
 
 .dev-render-scrollbar-track {
@@ -1071,21 +1504,21 @@ html[data-sidebar-resizing="true"] * {
   }
 }
 
-/* 用户气泡在 primary 背景上，不能沿用默认 prose token，否则对比度不足。 */
+/* 用户气泡改为柔和暖灰底，复用主色前景令牌保持高对比度。 */
 .dev-markdown-on-primary {
-  --tw-prose-body: var(--primary-foreground);
-  --tw-prose-headings: var(--primary-foreground);
-  --tw-prose-lead: var(--primary-foreground);
-  --tw-prose-links: var(--primary-foreground);
-  --tw-prose-bold: var(--primary-foreground);
-  --tw-prose-counters: color-mix(in srgb, var(--primary-foreground) 76%, transparent);
-  --tw-prose-bullets: color-mix(in srgb, var(--primary-foreground) 76%, transparent);
-  --tw-prose-quotes: var(--primary-foreground);
-  --tw-prose-quote-borders: color-mix(in srgb, var(--primary-foreground) 42%, transparent);
-  --tw-prose-captions: color-mix(in srgb, var(--primary-foreground) 76%, transparent);
-  --tw-prose-code: var(--primary-foreground);
-  --tw-prose-pre-code: var(--primary-foreground);
-  --tw-prose-pre-bg: color-mix(in srgb, var(--primary-foreground) 12%, transparent);
+  --tw-prose-body: var(--foreground);
+  --tw-prose-headings: var(--foreground);
+  --tw-prose-lead: var(--foreground);
+  --tw-prose-links: var(--dev-primary-ink);
+  --tw-prose-bold: var(--foreground);
+  --tw-prose-counters: var(--muted-foreground);
+  --tw-prose-bullets: var(--muted-foreground);
+  --tw-prose-quotes: var(--muted-foreground);
+  --tw-prose-quote-borders: var(--border);
+  --tw-prose-captions: var(--muted-foreground);
+  --tw-prose-code: var(--foreground);
+  --tw-prose-pre-code: var(--foreground);
+  --tw-prose-pre-bg: color-mix(in srgb, var(--foreground) 7%, transparent);
 }
 
 /* PTY 只展示自研滚动条，隐藏宿主容器、xterm viewport 和 xterm 自带滚动条。 */
@@ -1138,9 +1571,64 @@ html[data-sidebar-resizing="true"] * {
   z-index: 1000 !important;
 }
 
-/* 用户开启“减少动态效果”时，关掉循环动画和过渡。 */
+/* 审批卡片单层轮廓：浅色柔投影，深色 1px 淡发丝边（避免 OLED 黑底吞掉阴影） */
+.dev-approval-card {
+  background: var(--card);
+  box-shadow:
+    0 8px 24px -6px rgb(15 23 42 / 0.14),
+    0 2px 6px -1px rgb(15 23 42 / 0.06);
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 180ms var(--ease-out),
+    transform 180ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+}
+
+.dev-approval-card[data-exiting="true"] {
+  opacity: 0;
+  transform: translateY(6px) scale(0.985);
+  pointer-events: none;
+  transition:
+    opacity 120ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+:root[data-theme="dark"] .dev-approval-card {
+  background: #26262a;
+  border: 1px solid rgb(255 255 255 / 0.08);
+  box-shadow: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .dev-approval-card {
+    background: #26262a;
+    border: 1px solid rgb(255 255 255 / 0.08);
+    box-shadow: none;
+  }
+}
+
+/* 用户开启“减少动态效果”时保留全站安全兜底，同时允许新版聊天柔和 opacity 过渡。 */
 @media (prefers-reduced-motion: reduce) {
-  *,
+  .dev-approval-card {
+    transition: opacity 110ms ease;
+    transform: none;
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
+  }
+  .dev-approval-card[data-exiting="true"] {
+    opacity: 0;
+    transform: none;
+    transition: opacity 110ms ease;
+  }
+  *:not(.dev-msg-enter-user):not(.dev-msg-enter-assistant):not(.dev-activity-expand-body):not(
+      .dev-msg-actions
+    ):not(.dev-icon-swap):not(.dev-back-to-bottom):not(.dev-approval-card),
   *::before,
   *::after {
     animation-duration: 0.01ms !important;

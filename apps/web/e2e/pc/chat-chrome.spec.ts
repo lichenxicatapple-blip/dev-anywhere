@@ -484,16 +484,11 @@ test.describe("AppShell Settings slot", () => {
     expect(inputBox).not.toBeNull();
     expect(createBox).not.toBeNull();
     expect(settingsBox).not.toBeNull();
-    for (const actionBox of [createBox, settingsBox]) {
-      expect(Math.abs((actionBox?.height ?? 0) - (inputBox?.height ?? 0))).toBeLessThanOrEqual(0.5);
-      expect(Math.abs((actionBox?.y ?? 0) - (inputBox?.y ?? 0))).toBeLessThanOrEqual(0.5);
-      expect(
-        Math.abs(
-          (actionBox?.y ?? 0) +
-            (actionBox?.height ?? 0) -
-            ((inputBox?.y ?? 0) + (inputBox?.height ?? 0)),
-        ),
-      ).toBeLessThanOrEqual(0.5);
+    expect(inputBox!.height).toBeGreaterThanOrEqual(44);
+    expect(inputBox!.y + inputBox!.height).toBeLessThanOrEqual(800);
+    await expectMatchingActionHeights();
+    for (const actionBox of [createBox!, settingsBox!]) {
+      expect(inputBox!.x).toBeGreaterThanOrEqual(actionBox.x + actionBox.width);
     }
 
     await page.locator('[data-slot="sidebar-collapse-trigger"]').click();

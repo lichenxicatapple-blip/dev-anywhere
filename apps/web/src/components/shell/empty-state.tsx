@@ -22,7 +22,7 @@ const COPY: Record<Variant, { heading: string; body: string }> = {
     body: "",
   },
   "no-messages": {
-    heading: "开始对话",
+    heading: "有什么可以帮忙？",
     body: "",
   },
 };
@@ -33,8 +33,8 @@ export function EmptyState({ variant, action }: EmptyStateProps) {
 
   if (isMinimal) {
     return (
-      <div className="flex h-full w-full items-center justify-center animate-in fade-in-0 duration-200 motion-reduce:animate-none">
-        <p className="text-sm text-muted-foreground">{heading}</p>
+      <div className="flex h-full w-full items-center justify-center pb-[12vh] dev-msg-enter-assistant">
+        <p className="text-xl font-medium tracking-[-0.015em] text-foreground/80">{heading}</p>
       </div>
     );
   }

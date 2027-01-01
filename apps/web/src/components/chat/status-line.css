@@ -1,37 +1,53 @@
-/* Chat panel 顶部 4px 状态色带，颜色+流动/呼吸承载 6 态会话状态
-   方案 B "注意力梯度":
-     idle              — 绿色 + 慢速低强度 sweep (待命)
-     working           — 蓝色 + 中速 sweep (干活)
-     compacting        — 紫色 + 慢速 sweep + 低强度呼吸 (维护)
-     waiting_approval  — 橙色 + 快速 sweep + 呼吸叠加 (召唤)
-     disconnected     — 红色 + 呼吸 (异常搏动)
-     terminated        — 灰色静态 (已结束)
-*/
+/* Chat panel 顶部 2px 冷静状态细轨：idle 完全静止隐藏，非空闲用纯合成器 transform 轻量提示 */
 
 .dev-status-line {
-  height: 4px;
+  height: 2px;
   width: 100%;
+  margin-top: -2px;
   position: relative;
+  z-index: 10;
   overflow: hidden;
   flex-shrink: 0;
   pointer-events: none;
+  background-color: transparent;
+  transition:
+    opacity var(--duration-ui) var(--ease-out),
+    background-color var(--duration-ui) var(--ease-out);
 }
 
 .dev-status-line-idle {
-  background-color: var(--color-status-success);
+  opacity: 0;
 }
 
 .dev-status-line-working {
-  background-color: var(--color-status-working);
+  opacity: 1;
+  background-color: color-mix(in srgb, var(--color-status-working) 18%, transparent);
 }
 
 .dev-status-line-compacting {
-  background-color: var(--color-status-compacting);
-  animation: dev-status-compacting-breathe 2.4s ease-in-out infinite;
+  opacity: 1;
+  background-color: color-mix(in srgb, var(--color-status-compacting) 22%, transparent);
 }
 
 .dev-status-line-waiting_approval {
-  background-color: var(--color-status-warning);
+  opacity: 1;
+  background-color: color-mix(in srgb, var(--color-status-warning) 72%, transparent);
+  animation: dev-status-breathe 2.4s ease-in-out infinite;
+}
+
+.dev-status-line-terminated {
+  opacity: 0.45;
+  background-color: var(--muted-foreground);
+}
+
+.dev-status-line-error {
+  opacity: 0.85;
+  background-color: var(--destructive);
+}
+
+.dev-status-line-disconnected {
+  opacity: 0.85;
+  background-color: var(--destructive);
   animation: dev-status-breathe 2s ease-in-out infinite;
 }
 
@@ -87,9 +103,11 @@
     border-color 140ms ease;
 }
 
-.dev-pty-approval-auto-yes:hover {
-  border-color: color-mix(in srgb, var(--background) 64%, transparent);
-  background: color-mix(in srgb, var(--background) 76%, var(--color-status-warning));
+@media (hover: hover) and (pointer: fine) {
+  .dev-pty-approval-auto-yes:hover {
+    border-color: color-mix(in srgb, var(--background) 64%, transparent);
+    background: color-mix(in srgb, var(--background) 76%, var(--color-status-warning));
+  }
 }
 
 .dev-pty-approval-auto-yes[aria-pressed="true"] {
@@ -98,91 +116,46 @@
   color: color-mix(in srgb, var(--background) 90%, black);
 }
 
-.dev-status-line-terminated {
-  background-color: var(--muted-foreground);
-}
-
-.dev-status-line-error {
-  background-color: var(--destructive);
-}
-
-.dev-status-line-disconnected {
-  background-color: var(--destructive);
-  animation: dev-status-breathe 1.5s ease-in-out infinite;
-}
-
-/* sweep 基类: 绝对定位覆盖色带, 白色渐变带水平位移
-   不同 intensity 通过 alpha / duration 差异化 */
+/* 纯合成器滑过短高光，不重绘整条 background-position */
 .dev-status-line-sweep {
   position: absolute;
-  inset: 0;
-  background-size: 50% 100%;
-  background-repeat: no-repeat;
-}
-
-.dev-status-line-sweep-idle {
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.15) 50%,
-    transparent 100%
-  );
-  animation: dev-status-sweep 3s linear infinite;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 38%;
+  transform: translate3d(-100%, 0, 0);
 }
 
 .dev-status-line-sweep-working {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.4) 50%,
+    color-mix(in srgb, var(--color-status-working) 78%, transparent) 50%,
     transparent 100%
   );
-  animation: dev-status-sweep 1.5s linear infinite;
+  animation: dev-status-sweep-transform 1.8s linear infinite;
 }
 
 .dev-status-line-sweep-compacting {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.3) 50%,
+    color-mix(in srgb, var(--color-status-compacting) 65%, transparent) 50%,
     transparent 100%
   );
-  animation: dev-status-sweep 2s linear infinite;
+  animation: dev-status-sweep-transform 2.6s linear infinite;
 }
 
-.dev-status-line-sweep-waiting {
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(255, 255, 255, 0.35) 50%,
-    transparent 100%
-  );
-  animation: dev-status-sweep 1.2s linear infinite;
-}
-
-@keyframes dev-status-sweep {
-  0% {
-    background-position: -100% 0;
-  }
-  100% {
-    background-position: 200% 0;
+@keyframes dev-status-sweep-transform {
+  to {
+    transform: translate3d(265%, 0, 0);
   }
 }
 
 @keyframes dev-status-breathe {
   0%,
   100% {
-    opacity: 0.4;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-@keyframes dev-status-compacting-breathe {
-  0%,
-  100% {
-    opacity: 0.68;
+    opacity: 0.55;
   }
   50% {
     opacity: 1;
@@ -200,8 +173,26 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .dev-status-line-sweep,
+  .dev-status-line-waiting_approval,
+  .dev-status-line-disconnected,
   .dev-pty-approval-hint::before {
     animation: none;
+  }
+
+  .dev-status-line-sweep {
+    display: none;
+  }
+
+  .dev-status-line-working {
+    background-color: color-mix(in srgb, var(--color-status-working) 65%, transparent);
+  }
+
+  .dev-status-line-compacting {
+    background-color: color-mix(in srgb, var(--color-status-compacting) 65%, transparent);
+  }
+
+  .dev-pty-approval-hint::before {
     opacity: 0.2;
   }
 }

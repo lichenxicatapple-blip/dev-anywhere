@@ -539,8 +539,11 @@ describe("HistoryList", () => {
       "上次加载的结果",
     );
     expect(container.querySelector('[data-slot="history-section-header"]')?.textContent).toContain(
-      "· 1",
+      "1",
     );
+    expect(
+      container.querySelector('[data-slot="history-section-header"]')?.textContent,
+    ).not.toContain("·");
     expect(screen.getByRole("button", { name: "刷新全部会话" })).not.toBeDisabled();
   });
 

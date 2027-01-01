@@ -34,15 +34,11 @@ export function StatusLine({ state }: StatusLineProps) {
       role="status"
       aria-label={ARIA_LABEL[state]}
     >
-      {state === "idle" && <div className="dev-status-line-sweep dev-status-line-sweep-idle" />}
       {state === "working" && (
         <div className="dev-status-line-sweep dev-status-line-sweep-working" />
       )}
       {state === "compacting" && (
         <div className="dev-status-line-sweep dev-status-line-sweep-compacting" />
-      )}
-      {state === "waiting_approval" && (
-        <div className="dev-status-line-sweep dev-status-line-sweep-waiting" />
       )}
     </div>
   );

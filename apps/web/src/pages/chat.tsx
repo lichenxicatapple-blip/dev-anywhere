@@ -14,7 +14,6 @@ import { PtyKeepAliveViewport } from "@/components/chat/pty-keepalive-provider";
 import { InputBar } from "@/components/chat/input-bar";
 import { FileDownloadProvider } from "@/components/chat/file-download-link";
 import { MediaPreviewProvider } from "@/components/chat/media-preview";
-import { QuotePreviewBar } from "@/components/chat/quote-preview-bar";
 import { StatusLine } from "@/components/chat/status-line";
 import { PtyApprovalHint } from "@/components/chat/pty-approval-hint";
 import { VoicePilotStage } from "@/components/chat/voice-pilot-stage";
@@ -361,6 +360,7 @@ function ChatPageInner({
                 <ChatJsonView
                   sessionId={id}
                   findRequest={activeFindRequest}
+                  showInlineStop={voiceExpanded}
                   onScrollbarWidthChange={setScrollbarWidth}
                   onReadHistory={
                     voiceExpanded
@@ -382,26 +382,23 @@ function ChatPageInner({
               (voiceExpanded ? (
                 <VoicePilotStage sessionId={id} />
               ) : (
-                <>
-                  <QuotePreviewBar sessionId={id} />
-                  <div
-                    className={`dev-chat-input-rail-inset relative z-20 overflow-visible bg-background pt-2 transition-[padding-bottom] duration-200 ease-out motion-reduce:transition-none ${
-                      effectiveLayoutKbInset > 0
-                        ? "pb-2"
-                        : "pb-[max(env(safe-area-inset-bottom),0.5rem)]"
-                    }`}
-                    data-slot="input-bar-region"
-                    // Android 输入法工具栏会侵入 visual viewport 边缘；layout inset 只负责
-                    // 键盘覆盖区，不能替代这段 Android 专属的可见安全间距。
-                    data-keyboard-edge-guard={
-                      isAndroidClient && effectiveKbOffset > 0 ? "true" : undefined
-                    }
-                  >
-                    <div className="dev-message-rail mx-auto w-full">
-                      <InputBar sessionId={id} />
-                    </div>
+                <div
+                  className={`dev-chat-input-rail-inset dev-composer-scrim relative z-20 overflow-visible pt-2 transition-[padding-bottom] duration-200 ease-out motion-reduce:transition-none ${
+                    effectiveLayoutKbInset > 0
+                      ? "pb-2"
+                      : "pb-[max(env(safe-area-inset-bottom),0.75rem)] md:pb-[max(env(safe-area-inset-bottom),1rem)]"
+                  }`}
+                  data-slot="input-bar-region"
+                  // Android 输入法工具栏会侵入 visual viewport 边缘；layout inset 只负责
+                  // 键盘覆盖区，不能替代这段 Android 专属的可见安全间距。
+                  data-keyboard-edge-guard={
+                    isAndroidClient && effectiveKbOffset > 0 ? "true" : undefined
+                  }
+                >
+                  <div className="dev-message-rail mx-auto w-full">
+                    <InputBar sessionId={id} />
                   </div>
-                </>
+                </div>
               ))}
           </div>
         </div>

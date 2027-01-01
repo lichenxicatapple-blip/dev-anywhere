@@ -36,6 +36,7 @@ export function submitChatInput(sessionId: string, text: string, queued: boolean
   });
   chat.requestFollowLatest(sessionId);
   if (!queued) {
+    chat.setStopping(sessionId, false);
     useSessionStore.getState().updateSessionState(sessionId, "working", now);
   }
   return true;

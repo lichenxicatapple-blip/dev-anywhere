@@ -125,7 +125,7 @@ export function CursorAskQuestionCard({ approval, sessionId }: CursorAskQuestion
       <div
         data-slot="cursor-ask-question-card"
         data-status={approval.status}
-        className="rounded-md border border-border bg-card px-3 py-2 text-xs [overflow-wrap:anywhere]"
+        className="rounded-[14px] border border-border bg-card px-3.5 py-2.5 text-xs [overflow-wrap:anywhere]"
       >
         <div
           className={cn(

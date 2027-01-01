@@ -109,6 +109,7 @@ interface ChatSessionSlice {
   inputDraft: string;
   draftAttachments: ChatDraftAttachment[];
   pendingAttachmentUploads: number;
+  stopping: boolean;
 }
 
 export const EMPTY_SLICE: ChatSessionSlice = {
@@ -130,6 +131,7 @@ export const EMPTY_SLICE: ChatSessionSlice = {
   inputDraft: "",
   draftAttachments: [],
   pendingAttachmentUploads: 0,
+  stopping: false,
 };
 
 interface ChatStoreState {
@@ -195,6 +197,7 @@ interface ChatStoreState {
     },
   ) => void;
   setHistoryLoading: (sessionId: string, loading: boolean) => void;
+  setStopping: (sessionId: string, stopping: boolean) => void;
   clearSession: (sessionId: string) => void;
   clearAllSessions: () => void;
 }
@@ -204,9 +207,10 @@ function updateSlice(
   state: ChatStoreState,
   sessionId: string,
   updater: (slice: ChatSessionSlice) => ChatSessionSlice,
-): Partial<ChatStoreState> {
+): ChatStoreState | Partial<ChatStoreState> {
   const current = state.bySessionId[sessionId] ?? EMPTY_SLICE;
   const next = updater(current);
+  if (next === current) return state;
   return { bySessionId: { ...state.bySessionId, [sessionId]: next } };
 }
 
@@ -925,6 +929,13 @@ export const useChatStore = createProxyStore<ChatStoreState>()(
       setHistoryLoading: (sessionId, loading) =>
         set((state) =>
           updateSlice(state, sessionId, (slice) => ({ ...slice, historyLoading: loading })),
+        ),
+
+      setStopping: (sessionId, stopping) =>
+        set((state) =>
+          updateSlice(state, sessionId, (slice) =>
+            slice.stopping === stopping ? slice : { ...slice, stopping },
+          ),
         ),
 
       clearSession: (sessionId) =>

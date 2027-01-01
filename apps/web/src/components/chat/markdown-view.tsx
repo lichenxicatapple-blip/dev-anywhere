@@ -12,10 +12,15 @@ import {
   lazy,
   memo,
   Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentPropsWithoutRef,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { Download, ExternalLink, Film, Image as ImageIcon, Music } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, Film, Image as ImageIcon, Music } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { decodeLocalFileUri, FILE_URI_RE, stripLocalSourceLocation } from "@/lib/local-file-uri";
 import { isFileDownloadPath } from "@/lib/file-download-path";
@@ -554,18 +559,137 @@ function shouldOpenExternalLink(event: ReactMouseEvent<HTMLAnchorElement>): bool
   return isCoarsePointer();
 }
 
-// 代码块: 与表格同策略, 外包 not-prose + overflow-x-auto 容器承担滚动
+// 仅在存在右侧可横滑内容时设置 data-scroll-right="true"，驱动 CSS 渐隐遮罩提示。
+function useHorizontalScrollHint() {
+  const cleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => cleanupRef.current?.(), []);
+  return useCallback((el: HTMLDivElement | null) => {
+    cleanupRef.current?.();
+    cleanupRef.current = null;
+    if (!el) return;
+    const update = () => {
+      if (el.scrollWidth - el.scrollLeft - el.clientWidth > 2) {
+        el.dataset.scrollRight = "true";
+      } else {
+        delete el.dataset.scrollRight;
+      }
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    if (observer) {
+      observer.observe(el);
+      if (el.firstElementChild) observer.observe(el.firstElementChild);
+    }
+    cleanupRef.current = () => {
+      el.removeEventListener("scroll", update);
+      observer?.disconnect();
+    };
+  }, []);
+}
+
+function MarkdownTable({ children, ...rest }: ComponentPropsWithoutRef<"table">) {
+  const scrollRef = useHorizontalScrollHint();
+  return (
+    <div className="not-prose my-3.5 w-fit min-w-[min(100%,34rem)] max-w-full overflow-hidden rounded-[10px] border border-[var(--border)]">
+      <div
+        ref={scrollRef}
+        data-slot="markdown-table-wrapper"
+        data-overflow="horizontal"
+        className="dev-render-scroll dev-table-scroll w-full overflow-x-auto [&_code]:break-normal [&_code]:whitespace-nowrap [&_code]:border-transparent [&_code]:bg-foreground/[0.05]"
+      >
+        <table
+          className="w-full border-collapse text-[0.9em] [&_tbody_tr:last-child_td]:border-b-0"
+          {...rest}
+        >
+          {children}
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// 代码块: 顶栏语言标签 + 固定右侧复制按钮，与横向滚动区分离避免长行滚走按钮
 // 直接在 <pre> 上加 overflow-x 会被 prose / highlight.js 注入样式干扰, 分层更稳
-function CodeBlock({ children, ...rest }: { children?: ReactNode }) {
+function CodeBlock({ language, children, ...rest }: { language?: string; children?: ReactNode }) {
+  const codeRef = useRef<HTMLElement>(null);
+  const timerRef = useRef<number | null>(null);
+  const scrollRef = useHorizontalScrollHint();
+  const [copied, setCopied] = useState(false);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const handleCopy = useCallback(() => {
+    const text = codeRef.current?.textContent ?? "";
+    if (!text) return;
+    const markCopied = () => {
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 1600);
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(markCopied, () => {});
+    }
+  }, []);
+
   return (
     <div
       data-slot="markdown-code-block"
       data-overflow="horizontal"
-      className="dev-render-scroll not-prose my-3 max-w-full overflow-x-auto rounded-md bg-popover"
+      className="dev-code-block not-prose my-3.5 max-w-full overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--dev-code-bg)]"
     >
-      <pre className="p-3 text-[0.92em]">
-        <code {...rest}>{children}</code>
-      </pre>
+      <div className="flex h-9 items-center justify-between border-b border-[var(--border)] bg-[var(--dev-code-header)] px-3.5">
+        <span
+          className="truncate font-mono text-xs lowercase text-muted-foreground"
+          data-slot="markdown-code-language"
+        >
+          {language ?? ""}
+        </span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          aria-label={copied ? "已复制代码" : "复制代码"}
+          data-slot="markdown-code-copy"
+          className="relative flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-[color,background-color,transform] duration-[var(--duration-press)] ease-[var(--ease-out)] active:scale-[0.94] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-fine:hover:bg-foreground/[0.06] pointer-fine:hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-2 pointer-coarse:after:content-['']"
+        >
+          <span
+            className={cn(
+              "dev-icon-swap absolute inset-0 flex items-center justify-center",
+              copied ? "opacity-0 scale-90" : "opacity-100 scale-100",
+            )}
+            aria-hidden="true"
+          >
+            <Copy className="size-3.5" />
+          </span>
+          <span
+            className={cn(
+              "dev-icon-swap absolute inset-0 flex items-center justify-center text-[var(--color-status-success)]",
+              copied ? "opacity-100 scale-100" : "opacity-0 scale-90",
+            )}
+            aria-hidden="true"
+          >
+            <Check className="size-3.5" />
+          </span>
+        </button>
+      </div>
+      <div
+        ref={scrollRef}
+        className="dev-render-scroll dev-code-scroll overflow-x-auto px-3 py-3 sm:px-4 sm:py-3.5"
+      >
+        <pre className="m-0 bg-transparent p-0 font-mono text-[12.5px] leading-[1.6] [font-variant-ligatures:none] sm:text-[0.84em]">
+          <code ref={codeRef} {...rest}>
+            {children}
+          </code>
+        </pre>
+      </div>
     </div>
   );
 }
@@ -672,8 +796,16 @@ export const MarkdownView = memo(function MarkdownView({
               (typeof className === "string" && className.includes("language-")) ||
               codeText.includes("\n");
             if (isBlock) {
+              const rawLang =
+                typeof className === "string"
+                  ? className.match(/\blanguage-([a-z0-9_+-]+)\b/i)?.[1]
+                  : undefined;
+              const language =
+                rawLang && !["text", "plaintext", "txt"].includes(rawLang.toLowerCase())
+                  ? rawLang
+                  : undefined;
               return (
-                <CodeBlock {...rest}>
+                <CodeBlock language={language} {...rest}>
                   <span className={className}>{children}</span>
                 </CodeBlock>
               );
@@ -684,10 +816,10 @@ export const MarkdownView = memo(function MarkdownView({
                 data-wrap="break-all"
                 data-tone={tone}
                 className={cn(
-                  "rounded px-1 py-0.5 text-[0.9em] break-all whitespace-normal",
+                  "rounded-[5px] border px-[0.38em] py-[0.14em] font-mono text-[0.88em] break-all whitespace-normal",
                   tone === "on-primary"
-                    ? "bg-primary-foreground/15 text-primary-foreground"
-                    : "bg-muted",
+                    ? "border-foreground/[0.08] bg-foreground/[0.07] text-foreground"
+                    : "border-foreground/[0.06] bg-muted text-foreground",
                 )}
                 {...rest}
               >
@@ -695,28 +827,16 @@ export const MarkdownView = memo(function MarkdownView({
               </code>
             );
           },
-          // GFM 表格: prose 默认样式弱且被 bubble 挤压, 自定义带边框 + 外层 overflow-x-auto
-          // not-prose 禁用 prose 对 table/th/td 的默认规则, 避免与自定义冲突
-          // th/td 用 whitespace-nowrap 让宽度按内容撑开, 超过 bubble 宽度时外层滚动
-          table: ({ children, ...rest }) => (
-            <div
-              data-slot="markdown-table-wrapper"
-              data-overflow="horizontal"
-              className="dev-render-scroll not-prose my-3 w-fit max-w-full overflow-x-auto rounded-md border border-border/60"
-            >
-              <table className="border-collapse text-[0.92em]" {...rest}>
-                {children}
-              </table>
-            </div>
-          ),
+          // GFM 表格: 去掉Excel式四面网格，仅留横向发丝底线与轻淡表头；外框固定，内层横滑淡出
+          table: ({ children, ...rest }) => <MarkdownTable {...rest}>{children}</MarkdownTable>,
           thead: ({ children, ...rest }) => (
-            <thead className="bg-foreground/5" {...rest}>
+            <thead className="bg-foreground/[0.03]" {...rest}>
               {children}
             </thead>
           ),
           th: ({ children, style, ...rest }) => (
             <th
-              className="border border-border/60 px-3 py-1.5 text-left font-semibold whitespace-nowrap"
+              className="border-b border-[var(--border)] px-3.5 py-2 text-left text-[0.95em] font-medium text-muted-foreground whitespace-nowrap"
               style={style}
               {...rest}
             >
@@ -725,7 +845,7 @@ export const MarkdownView = memo(function MarkdownView({
           ),
           td: ({ children, style, ...rest }) => (
             <td
-              className="border border-border/60 px-3 py-1.5 whitespace-nowrap align-top"
+              className="border-b border-[var(--border)] px-3.5 py-2 whitespace-nowrap align-top tabular-nums"
               style={style}
               {...rest}
             >

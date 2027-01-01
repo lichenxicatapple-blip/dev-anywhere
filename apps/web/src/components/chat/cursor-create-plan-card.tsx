@@ -1,3 +1,4 @@
+import { Check, Circle } from "lucide-react";
 import { usePromptAnswer } from "./use-prompt-answer";
 import type { CursorPrompt } from "@dev-anywhere/shared";
 import type { ToolApprovalRequest } from "@/stores/chat-store";
@@ -24,20 +25,31 @@ export function CursorCreatePlanCard({ approval, sessionId }: CursorCreatePlanCa
   return (
     <div
       data-slot="cursor-create-plan-card"
-      className="dev-chat-floating-card min-w-0 rounded-xl border border-border p-3 text-sm [overflow-wrap:anywhere]"
+      className="dev-chat-floating-card min-w-0 rounded-[16px] p-3.5 text-sm [overflow-wrap:anywhere]"
     >
       <div className="mb-1 font-medium">{prompt.name || "执行计划"}</div>
       {prompt.overview ? (
         <div className="mb-2 text-xs text-muted-foreground">{prompt.overview}</div>
       ) : null}
-      <div className="max-h-[50vh] overflow-auto rounded-md bg-muted/40 p-2">
+      <div className="max-h-[50vh] overflow-auto rounded-[12px] bg-[var(--dev-code-bg)] p-3">
         <MarkdownView text={prompt.plan} />
       </div>
       {prompt.todos?.length ? (
-        <ul className="mt-3 space-y-1 text-xs text-muted-foreground">
+        <ul className="mt-3 space-y-1.5 text-xs text-muted-foreground">
           {prompt.todos.map((todo) => (
-            <li key={todo.id}>
-              {todo.status === "completed" ? "✓" : "○"} {todo.content}
+            <li key={todo.id} className="flex items-start gap-2">
+              {todo.status === "completed" ? (
+                <Check
+                  className="mt-0.5 size-3.5 shrink-0 text-[var(--color-status-success)]"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Circle
+                  className="mt-0.5 size-3 shrink-0 text-muted-foreground/70"
+                  aria-hidden="true"
+                />
+              )}
+              <span>{todo.content}</span>
             </li>
           ))}
         </ul>

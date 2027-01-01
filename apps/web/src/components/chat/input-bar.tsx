@@ -34,6 +34,8 @@ import {
 import { SlashCommandPicker } from "./slash-command-picker";
 import { FilePathPicker } from "./file-path-picker";
 import { SendButton } from "./send-button";
+import { QuotePreviewBar } from "./quote-preview-bar";
+import { abortSessionTurn } from "./turn-abort";
 import { InputAttachmentPreview } from "./input-attachment-preview";
 import type { PickerHandle } from "./picker-handle";
 import { getEffectiveChatContentFontSize } from "@/lib/chat-font-size";
@@ -98,6 +100,8 @@ export function InputBar({ sessionId }: InputBarProps) {
   const canSend = !attachmentsUploading && !sendDisabled && submissionText !== "";
   const canQueue =
     !attachmentsUploading && isWorking && !hasPendingApproval && submissionText !== "";
+  const showStop = isWorking && !hasPendingApproval;
+  const stopping = slice.stopping;
 
   // 已插入的原子片段 (slash 命令 / @<路径>), 用于 backspace 整体删除
   const [insertedMentions, setInsertedMentions] = useState<string[]>([]);
@@ -277,9 +281,7 @@ export function InputBar({ sessionId }: InputBarProps) {
     [uploadAndAttachFiles],
   );
 
-  const placeholder = submitOnPlainEnter
-    ? "输入消息... (Enter 发送，Shift+Enter 换行)"
-    : "输入消息...";
+  const placeholder = "输入消息";
 
   return (
     <div className="relative w-full" data-slot="input-bar" data-mode="json">
@@ -335,77 +337,81 @@ export function InputBar({ sessionId }: InputBarProps) {
         }}
         data-slot="input-card"
         data-drag-over={isDragOver ? "true" : undefined}
-        className="flex flex-col w-full rounded-md border border-input bg-transparent shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/75 data-[drag-over=true]:border-primary data-[drag-over=true]:ring-[3px] data-[drag-over=true]:ring-primary/50 dark:bg-input/30"
+        className="dev-composer-island flex flex-col w-full rounded-[28px]"
       >
+        <QuotePreviewBar sessionId={sessionId} />
         {argumentHint && (
           <div
-            className="px-3 pt-1.5 text-[11px] text-muted-foreground font-mono truncate"
+            className="px-[18px] pt-2 text-[11px] text-muted-foreground font-mono truncate"
             data-slot="input-argument-hint"
           >
-            参数: {argumentHint}
+            {argumentHint}
           </div>
         )}
         <InputAttachmentPreview
           attachments={draftAttachments}
           onRemove={(attachmentId) => removeDraftAttachment(sessionId, attachmentId)}
         />
-        <div className="flex items-center w-full">
-          <Textarea
-            ref={textareaRef}
-            value={value}
-            onChange={(e) => handleValueChange(e.target.value)}
-            onPaste={handlePaste}
-            onKeyDown={onKeyDown}
-            enterKeyHint={submitOnPlainEnter ? "send" : "enter"}
-            autoCapitalize="none"
-            autoComplete="off"
-            autoCorrect="off"
-            spellCheck={false}
-            placeholder={placeholder}
-            className="flex-1 resize-none rounded-none border-0 bg-transparent font-normal shadow-none max-h-60 min-h-11 focus-visible:border-0 focus-visible:ring-0 md:min-h-0 dark:bg-transparent"
-            style={{ fontSize: effectiveChatContentFontSize }}
-            rows={1}
-            aria-label="输入聊天消息"
-            aria-busy={attachmentsUploading}
+        <Textarea
+          ref={textareaRef}
+          value={value}
+          onChange={(e) => handleValueChange(e.target.value)}
+          onPaste={handlePaste}
+          onKeyDown={onKeyDown}
+          enterKeyHint={submitOnPlainEnter ? "send" : "enter"}
+          autoCapitalize="none"
+          autoComplete="off"
+          autoCorrect="off"
+          spellCheck={false}
+          placeholder={placeholder}
+          className="w-full resize-none rounded-none border-0 bg-transparent px-[18px] pt-3.5 pb-1.5 font-normal shadow-none max-h-56 min-h-10 focus-visible:border-0 focus-visible:ring-0 md:min-h-9 md:pt-3 dark:bg-transparent"
+          style={{ fontSize: effectiveChatContentFontSize }}
+          rows={1}
+          aria-label="输入聊天消息"
+          aria-busy={attachmentsUploading}
+        />
+        <div
+          className="flex items-center justify-between px-2.5 pb-2.5 pt-1"
+          data-slot="input-actions"
+        >
+          <AttachMenu
+            open={attachOpen}
+            onOpenChange={setAttachOpen}
+            isDesktop={isDesktop}
+            onPickImage={() => {
+              setAttachOpen(false);
+              imageInputRef.current?.click();
+            }}
+            onPickFile={() => {
+              setAttachOpen(false);
+              fileInputRef.current?.click();
+            }}
           />
-          <div
-            className="self-stretch relative flex items-center gap-1 p-1.5 md:p-1 before:absolute before:inset-y-2 before:left-0 before:w-px before:bg-gradient-to-b before:from-transparent before:via-border before:to-transparent"
-            data-slot="input-actions"
-          >
-            <AttachMenu
-              open={attachOpen}
-              onOpenChange={setAttachOpen}
-              isDesktop={isDesktop}
-              onPickImage={() => {
-                setAttachOpen(false);
-                imageInputRef.current?.click();
-              }}
-              onPickFile={() => {
-                setAttachOpen(false);
-                fileInputRef.current?.click();
-              }}
-            />
+          <div className="flex items-center gap-1.5">
             {activeVoiceId !== sessionId && (
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="size-11 data-[occupied=true]:text-muted-foreground md:size-9"
+                className="relative size-9 rounded-full text-muted-foreground data-[occupied=true]:opacity-60 pointer-fine:hover:bg-muted pointer-fine:hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-1 pointer-coarse:after:content-['']"
                 aria-label="开启实时语音"
                 data-occupied={voiceElsewhere || undefined}
                 title={voiceElsewhere ? "其他会话正在使用实时语音" : "开启实时语音"}
                 data-slot="input-voice-pilot-button"
                 onClick={() => voice?.start(sessionId)}
               >
-                <Headphones className="size-5" aria-hidden="true" />
+                <Headphones className="size-[18px]" aria-hidden="true" />
               </Button>
             )}
             <SendButton
               isWorking={isWorking}
               canSend={canSend}
               canQueue={canQueue}
+              showStop={showStop}
+              isStopping={stopping}
               onSend={submitDraft}
               onQueue={queueDraft}
+              onStop={() => abortSessionTurn(sessionId)}
             />
           </div>
         </div>
@@ -450,11 +456,11 @@ function AttachMenu({ open, onOpenChange, isDesktop, onPickImage, onPickFile }: 
       type="button"
       variant="ghost"
       size="icon"
-      className="size-11 md:size-9"
+      className="relative size-9 rounded-full text-muted-foreground pointer-fine:hover:bg-muted pointer-fine:hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-1 pointer-coarse:after:content-['']"
       aria-label="附加"
       data-slot="input-attach-button"
     >
-      <Paperclip aria-hidden="true" />
+      <Paperclip className="size-[18px]" aria-hidden="true" />
     </Button>
   );
 

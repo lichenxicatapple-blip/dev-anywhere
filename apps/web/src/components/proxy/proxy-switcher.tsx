@@ -246,7 +246,7 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
             className={cn(
               "group transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               variant === "sidebarChrome"
-                ? "inline-flex min-h-9 min-w-0 max-w-full items-center justify-start gap-1.5 rounded-md text-left text-foreground hover:text-primary"
+                ? "-mx-1.5 inline-flex min-h-9 min-w-0 max-w-[calc(100%+0.75rem)] items-center justify-start gap-1.5 rounded-[10px] px-1.5 py-1 text-left text-foreground pointer-fine:hover:bg-foreground/[0.05]"
                 : "flex min-h-10 w-full items-center gap-2 rounded-md border border-border bg-background px-4 py-1.5 hover:bg-accent",
             )}
             aria-label={`当前连接：${currentProxyName}`}
@@ -256,7 +256,7 @@ export function ProxySwitcher({ layout, variant = "default" }: ProxySwitcherProp
               name={currentProxyName}
               osName={currentProxy?.osName}
               className={variant === "sidebarChrome" ? "flex-initial" : "text-center"}
-              nameClassName={variant === "sidebarChrome" ? "text-base font-semibold" : undefined}
+              nameClassName={variant === "sidebarChrome" ? "text-[15px] font-semibold" : undefined}
             />
             <ChevronDown
               className="h-4 w-4 text-muted-foreground shrink-0 transition-transform group-data-[state=open]:rotate-180"

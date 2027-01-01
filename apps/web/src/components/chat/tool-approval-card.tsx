@@ -1,10 +1,10 @@
 import { useRef, useState, type ComponentType, type ReactNode } from "react";
 import {
   ChevronDown,
-  ChevronUp,
   Eye,
   FilePen,
   Globe,
+  LoaderCircle,
   Search,
   Terminal,
   Wrench,
@@ -38,6 +38,22 @@ interface ToolApprovalCardProps {
   container: "inline" | "floating";
   queuePosition?: number;
   queueSize?: number;
+  exiting?: boolean;
+}
+
+function DecisionLabel({ pending, children }: { pending: boolean; children: ReactNode }) {
+  return (
+    <span className="relative inline-flex items-center justify-center">
+      <span
+        className={cn("transition-opacity duration-150", pending ? "opacity-0" : "opacity-100")}
+      >
+        {children}
+      </span>
+      {pending ? (
+        <LoaderCircle className="absolute size-3.5 motion-safe:animate-spin" aria-hidden="true" />
+      ) : null}
+    </span>
+  );
 }
 
 export function ToolApprovalCard({
@@ -46,14 +62,24 @@ export function ToolApprovalCard({
   container,
   queuePosition,
   queueSize,
+  exiting = false,
 }: ToolApprovalCardProps) {
-  const [submitted, setSubmitted] = useState<ToolApprovalRequest>();
-  const acted = approval.submitted || submitted === approval;
+  const [submittedState, setSubmittedState] = useState<{
+    approval: ToolApprovalRequest;
+    requestId: string;
+    decisionKey: string;
+  }>();
+  const activeDecision =
+    submittedState?.approval === approval ||
+    ((approval.submitted || exiting) && submittedState?.requestId === approval.requestId)
+      ? submittedState.decisionKey
+      : null;
+  const acted = approval.submitted || activeDecision !== null || exiting;
   const [expanded, setExpanded] = useState(false);
   const transportReady = useAppStore((state) => state.connected && state.proxyOnline);
   const cardRef = useRef<HTMLDivElement>(null);
 
-  if (approval.status !== "pending") return null;
+  if (approval.status !== "pending" && !exiting) return null;
   const action = describeToolActivity(approval.toolName, approval.input);
   const hasInput = Object.keys(approval.input).some((key) => key !== "kind");
   const summaryText = action.target;
@@ -82,7 +108,12 @@ export function ToolApprovalCard({
     );
   }
 
-  function send(decision: "allow" | "deny", whitelistTool = false, optionId?: string) {
+  function send(
+    decision: "allow" | "deny",
+    decisionKey: string,
+    whitelistTool = false,
+    optionId?: string,
+  ) {
     if (acted) return;
     const relay = relayClientRef;
     if (!relay) return;
@@ -110,21 +141,32 @@ export function ToolApprovalCard({
       toast.warning("连接恢复后再审批");
       return;
     }
-    setSubmitted(approval);
+    setSubmittedState({ approval, requestId: approval.requestId, decisionKey });
     useChatStore.getState().markApprovalSubmitted(sessionId, approval.requestId);
     // 状态由 proxy 的 permission_decision_result 回写，避免 UI 本地假定 provider/worker 已收到决策。
   }
+
+  const buttonDimClass = (key: string) =>
+    activeDecision !== null
+      ? activeDecision === key
+        ? "disabled:opacity-100"
+        : "disabled:opacity-30"
+      : "disabled:opacity-45";
 
   return renderContainer(
     <div
       ref={cardRef}
       tabIndex={-1}
       data-slot="tool-approval-card"
-      data-status="pending"
+      data-status={exiting ? "exiting" : "pending"}
+      data-exiting={exiting ? "true" : undefined}
+      aria-hidden={exiting ? "true" : undefined}
+      inert={exiting ? true : undefined}
       className={cn(
-        "dev-chat-floating-card overflow-hidden rounded-xl border border-[var(--color-status-warning)]/45 p-3 flex flex-col gap-3 ring-1 ring-[var(--color-status-warning)]/20",
+        "dev-approval-card overflow-hidden rounded-[18px] p-4 flex flex-col gap-3",
+        exiting && "pointer-events-none",
         container === "inline" && "w-full min-w-0 max-w-full",
-        container === "floating" && "fixed bottom-4 right-4 w-[360px] max-w-[90vw] shadow-lg z-20",
+        container === "floating" && "fixed bottom-4 right-4 w-[360px] max-w-[90vw] z-20",
       )}
       role="region"
       aria-label={`工具审批：${action.text}`}
@@ -133,48 +175,51 @@ export function ToolApprovalCard({
         type="button"
         onClick={() => setExpanded((v) => !v)}
         aria-expanded={expanded}
-        aria-label={expanded ? "收起详情" : "展开详情"}
-        className="flex min-h-11 min-w-0 items-center gap-2 rounded p-2 text-left -m-2 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-0 md:p-1 md:-m-1"
+        className="flex min-h-9 min-w-0 w-full flex-col gap-2 rounded-[10px] text-left transition-[opacity,transform] duration-[var(--duration-press)] ease-[var(--ease-out)] active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-7"
       >
-        <Icon className="size-4 shrink-0 text-[var(--color-status-warning)]" aria-hidden="true" />
-        <span data-slot="tool-approval-name" className="min-w-0 truncate text-sm font-semibold">
-          {action.verb}
-        </span>
-        {queueLabel && (
+        <div className="flex w-full min-w-0 items-center gap-2">
+          <Icon className="size-4 shrink-0 text-[var(--color-status-warning)]" aria-hidden="true" />
           <span
-            className="shrink-0 text-xs tabular-nums text-muted-foreground"
-            aria-label={`第 ${queuePosition} 个审批，共 ${queueSize} 个`}
+            data-slot="tool-approval-name"
+            className="min-w-0 truncate text-[14px] font-medium text-foreground"
           >
-            {queueLabel}
+            {action.verb}
           </span>
-        )}
-        {summaryText ? (
-          <span
-            data-slot="tool-approval-summary"
-            className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
-          >
-            {summaryText}
-          </span>
-        ) : null}
-        {expanded ? (
-          <ChevronUp className="ml-auto size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-        ) : (
+          {queueLabel && (
+            <span
+              className="shrink-0 text-xs tabular-nums text-muted-foreground"
+              aria-label={`第 ${queuePosition} 个审批，共 ${queueSize} 个`}
+            >
+              {queueLabel}
+            </span>
+          )}
           <ChevronDown
-            className="ml-auto size-4 shrink-0 text-muted-foreground"
+            className={cn(
+              "ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-[var(--duration-micro)] ease-[var(--ease-out)]",
+              expanded && "rotate-180",
+            )}
             aria-hidden="true"
           />
-        )}
+        </div>
+        {summaryText && !expanded ? (
+          <div
+            data-slot="tool-approval-summary"
+            className="w-full min-w-0 rounded-[10px] bg-muted/80 px-3 py-2 font-mono text-[12.5px] leading-[1.5] text-foreground/90 break-words line-clamp-2 dark:bg-black/25"
+          >
+            {summaryText}
+          </div>
+        ) : null}
       </button>
       {expanded &&
         (previewDetails.length > 0 ? (
           <div
             data-slot="tool-approval-preview"
-            className="min-w-0 space-y-2 border-t border-border pt-2 text-xs"
+            className="dev-activity-expand-body min-w-0 space-y-2 border-t border-[var(--border)] pt-2.5 text-xs"
           >
             {showFullToolNameInDetails ? (
               <pre
                 data-slot="tool-approval-command"
-                className="max-h-[50vh] overflow-auto rounded bg-muted p-2 font-mono text-xs whitespace-pre-wrap break-words"
+                className="max-h-[50vh] overflow-auto overscroll-contain rounded-[10px] bg-[var(--dev-code-bg)] p-2.5 font-mono text-xs whitespace-pre-wrap break-words"
               >
                 {approval.toolName}
               </pre>
@@ -186,65 +231,84 @@ export function ToolApprovalCard({
         ) : (
           <pre
             data-slot="tool-approval-json"
-            className="text-xs bg-muted rounded p-2 overflow-auto font-mono max-h-[50vh] whitespace-pre-wrap break-words"
+            className="dev-activity-expand-body max-h-[50vh] overflow-auto overscroll-contain rounded-[10px] bg-[var(--dev-code-bg)] p-2.5 font-mono text-xs whitespace-pre-wrap break-words"
           >
             {hasInput ? JSON.stringify(approval.input, null, 2) : approval.toolName}
           </pre>
         ))}
       {approval.options?.length ? (
-        <div className="flex flex-wrap justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2.5">
           {approval.options.map((option) => {
             const isAllow = option.kind === "allow_once" || option.kind === "allow_always";
             const isAlways = option.kind === "allow_always";
+            const isPending = activeDecision === option.optionId;
             return (
               <Button
                 key={option.optionId}
                 variant={isAllow ? "default" : "ghost"}
                 size="sm"
                 className={cn(
-                  "h-11 md:h-8",
-                  !isAllow && "text-destructive hover:bg-destructive/10 hover:text-destructive",
+                  "h-10 rounded-[10px] px-3.5 text-[13.5px] font-medium transition-[opacity,background-color,transform] duration-[var(--duration-micro)] ease-[var(--ease-out)] active:not-disabled:scale-[0.97] md:h-8 md:text-sm",
+                  isAllow && "bg-foreground text-background pointer-fine:hover:bg-foreground/90",
+                  !isAllow &&
+                    "border border-destructive/20 bg-destructive/[0.12] text-[var(--dev-err-ink)] pointer-fine:hover:bg-destructive/[0.18]",
+                  buttonDimClass(option.optionId),
                 )}
                 disabled={acted || !transportReady}
-                onClick={() => send(isAllow ? "allow" : "deny", isAlways, option.optionId)}
+                aria-busy={isPending ? "true" : undefined}
+                onClick={() =>
+                  send(isAllow ? "allow" : "deny", option.optionId, isAlways, option.optionId)
+                }
                 data-action={option.kind}
               >
-                {option.name}
+                <DecisionLabel pending={isPending}>{option.name}</DecisionLabel>
               </Button>
             );
           })}
         </div>
       ) : (
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-3">
           <Button
             variant="ghost"
             size="sm"
-            className="h-11 text-muted-foreground md:h-8"
+            className={cn(
+              "relative h-10 rounded-[10px] px-1.5 text-[13px] font-normal text-foreground/75 transition-[opacity,color,transform] duration-[var(--duration-micro)] ease-[var(--ease-out)] active:not-disabled:scale-[0.97] pointer-fine:hover:bg-transparent pointer-fine:hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-1 pointer-coarse:after:content-[''] md:h-8",
+              buttonDimClass("always"),
+            )}
             disabled={acted || !transportReady}
-            onClick={() => send("allow", true)}
+            aria-busy={activeDecision === "always" ? "true" : undefined}
+            onClick={() => send("allow", "always", true)}
             data-action="always"
           >
-            始终允许
+            <DecisionLabel pending={activeDecision === "always"}>始终允许</DecisionLabel>
           </Button>
-          <div className="flex gap-2">
+          <div className="flex gap-3">
             <Button
               variant="ghost"
               size="sm"
-              className="h-11 text-destructive hover:bg-destructive/10 hover:text-destructive md:h-8"
+              className={cn(
+                "relative h-10 min-w-[68px] rounded-[10px] border border-destructive/20 bg-destructive/[0.12] px-3.5 text-[13.5px] font-medium text-[var(--dev-err-ink)] transition-[opacity,background-color,transform] duration-[var(--duration-micro)] ease-[var(--ease-out)] active:not-disabled:scale-[0.97] pointer-fine:hover:bg-destructive/[0.18] pointer-coarse:after:absolute pointer-coarse:after:-inset-y-1 pointer-coarse:after:-inset-x-0.5 pointer-coarse:after:content-[''] md:h-8 md:text-sm",
+                buttonDimClass("deny"),
+              )}
               disabled={acted || !transportReady}
-              onClick={() => send("deny")}
+              aria-busy={activeDecision === "deny" ? "true" : undefined}
+              onClick={() => send("deny", "deny")}
               data-action="deny"
             >
-              拒绝
+              <DecisionLabel pending={activeDecision === "deny"}>拒绝</DecisionLabel>
             </Button>
             <Button
               size="sm"
-              className="h-11 md:h-8"
+              className={cn(
+                "relative h-10 min-w-[68px] rounded-[10px] bg-foreground px-4 text-[13.5px] font-medium text-background transition-[opacity,background-color,transform] duration-[var(--duration-micro)] ease-[var(--ease-out)] active:not-disabled:scale-[0.97] pointer-fine:hover:bg-foreground/90 pointer-coarse:after:absolute pointer-coarse:after:-inset-y-1 pointer-coarse:after:-inset-x-0.5 pointer-coarse:after:content-[''] md:h-8 md:text-sm",
+                buttonDimClass("allow"),
+              )}
               disabled={acted || !transportReady}
-              onClick={() => send("allow")}
+              aria-busy={activeDecision === "allow" ? "true" : undefined}
+              onClick={() => send("allow", "allow")}
               data-action="allow"
             >
-              允许
+              <DecisionLabel pending={activeDecision === "allow"}>允许</DecisionLabel>
             </Button>
           </div>
         </div>

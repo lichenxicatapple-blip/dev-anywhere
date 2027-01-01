@@ -171,7 +171,7 @@ describe("terminal shell creation choices", () => {
           </TooltipProvider>
         </MemoryRouter>,
       );
-    const terminal = () => screen.getByRole("button", { name: /终端 · 1/ });
+    const terminal = () => screen.getByRole("button", { name: /终端\s*1/ });
     const initial = mount();
     fireEvent.click(terminal());
     initial.unmount();

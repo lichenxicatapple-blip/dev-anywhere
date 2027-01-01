@@ -15,14 +15,14 @@ function makeMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
 }
 
 describe("estimateChatMessageHeight", () => {
-  it("keeps short mobile messages close to their measured one-line height", () => {
+  it("keeps short mobile messages close to their measured one-line height plus actions", () => {
     const estimate = estimateChatMessageHeight(makeMessage({ text: "收到 1" }), {
       fontSize: 16,
       touchEditingSurface: true,
     });
 
-    expect(estimate).toBeGreaterThanOrEqual(56);
-    expect(estimate).toBeLessThan(72);
+    expect(estimate).toBeGreaterThanOrEqual(72);
+    expect(estimate).toBeLessThan(96);
   });
 
   it("estimates long mobile prose higher than short prose", () => {
@@ -78,7 +78,7 @@ describe("estimateChatMessageHeight", () => {
       touchEditingSurface: true,
     });
 
-    expect(pill).toBeGreaterThanOrEqual(40);
+    expect(pill).toBeGreaterThanOrEqual(30);
     expect(pill).toBeLessThan(bubble);
   });
 });

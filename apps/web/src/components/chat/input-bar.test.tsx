@@ -1,28 +1,38 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { uploadClipboardImage, uploadFile, sendEnvelope, toastError, toastLoading, toastDismiss } =
-  vi.hoisted(() => ({
-    uploadClipboardImage: vi.fn(),
-    uploadFile: vi.fn(),
-    sendEnvelope: vi.fn(),
-    toastError: vi.fn(),
-    toastLoading: vi.fn(() => "loading-id"),
-    toastDismiss: vi.fn(),
-  }));
+const {
+  uploadClipboardImage,
+  uploadFile,
+  sendEnvelope,
+  sendControl,
+  toastError,
+  toastWarning,
+  toastLoading,
+  toastDismiss,
+} = vi.hoisted(() => ({
+  uploadClipboardImage: vi.fn(),
+  uploadFile: vi.fn(),
+  sendEnvelope: vi.fn(),
+  sendControl: vi.fn(() => true),
+  toastError: vi.fn(),
+  toastWarning: vi.fn(),
+  toastLoading: vi.fn(() => "loading-id"),
+  toastDismiss: vi.fn(),
+}));
 
 vi.mock("@/hooks/use-relay-setup", () => ({
   relayClientRef: {
     uploadClipboardImage,
     uploadFile,
     sendEnvelope,
-    sendControl: vi.fn(),
+    sendControl,
   },
   wsManagerRef: null,
 }));
 
 vi.mock("@/components/toast", () => ({
-  toast: { error: toastError, loading: toastLoading, dismiss: toastDismiss },
+  toast: { error: toastError, warning: toastWarning, loading: toastLoading, dismiss: toastDismiss },
 }));
 
 import { useCommandStore } from "@/stores/command-store";
@@ -339,15 +349,20 @@ describe("InputBar attach file picker", () => {
       fireEvent.change(input, { target: { files } });
 
       await waitFor(() => expect(getByText("first.txt")).toBeTruthy());
-      expect(getByLabelText("发送")).toBeDisabled();
+      if (state === "idle") {
+        expect(getByLabelText("发送")).toBeDisabled();
+      } else {
+        expect(getByLabelText("停止响应")).toBeEnabled();
+      }
       fireEvent.change(getByLabelText("输入聊天消息"), { target: { value: "both files" } });
       fireEvent.submit(container.querySelector("form")!);
       expect(sendEnvelope).not.toHaveBeenCalled();
       expect(useChatStore.getState().bySessionId.s1?.messages).toHaveLength(0);
 
       slow.resolve({ success: true, path: "/uploads/second.txt" });
-      await waitFor(() => expect(getByLabelText("发送")).toBeEnabled());
-      fireEvent.click(getByLabelText("发送"));
+      const submitLabel = state === "idle" ? "发送" : "排队发送";
+      await waitFor(() => expect(getByLabelText(submitLabel)).toBeEnabled());
+      fireEvent.click(getByLabelText(submitLabel));
       const expectedText = "both files @/uploads/first.txt @/uploads/second.txt";
       if (state === "idle") {
         expect(sendEnvelope).toHaveBeenCalledWith(
@@ -620,7 +635,7 @@ describe("InputBar queued JSON send", () => {
   it("queues ordinary input locally while the JSON agent is working", () => {
     const { getByLabelText } = render(<InputBar sessionId="s1" />);
 
-    fireEvent.click(getByLabelText("发送"));
+    fireEvent.click(getByLabelText("排队发送"));
 
     expect(sendEnvelope).not.toHaveBeenCalled();
     expect((getByLabelText("输入聊天消息") as HTMLTextAreaElement).value).toBe("");
@@ -636,10 +651,19 @@ describe("InputBar queued JSON send", () => {
     );
   });
 
-  it("keeps turn stopping out of the composer while keeping send as the queue entrypoint", () => {
-    const { getByLabelText, queryByLabelText } = render(<InputBar sessionId="s1" />);
+  it("pairs stop with queue inside the floating composer while working with a draft", () => {
+    sendControl.mockClear();
+    const { getByLabelText } = render(<InputBar sessionId="s1" />);
 
-    expect(queryByLabelText("停止响应")).toBeNull();
-    expect(getByLabelText("发送").closest('[data-slot="input-card"]')).not.toBeNull();
+    const stopBtn = getByLabelText("停止响应");
+    const queueBtn = getByLabelText("排队发送");
+    expect(stopBtn.closest('[data-slot="input-card"]')).not.toBeNull();
+    expect(queueBtn.closest('[data-slot="input-card"]')).not.toBeNull();
+
+    fireEvent.click(stopBtn);
+    expect(sendControl).toHaveBeenCalledWith({ type: "session_worker_abort", sessionId: "s1" });
+    expect(sendControl).toHaveBeenCalledTimes(1);
+    fireEvent.click(stopBtn);
+    expect(sendControl).toHaveBeenCalledTimes(1);
   });
 });

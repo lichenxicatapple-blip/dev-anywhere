@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { SessionHistoryMessage } from "@dev-anywhere/shared";
-import { EMPTY_SLICE, useChatStore } from "@/stores/chat-store";
+import { EMPTY_SLICE, useChatStore, type ToolApprovalRequest } from "@/stores/chat-store";
 import { useAppStore } from "@/stores/app-store";
 import { useSessionStore } from "@/stores/session-store";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
-import { MessageBubble } from "./message-bubble";
+import { ActivityGroupRow, MessageBubble } from "./message-bubble";
+import { buildChatDisplayItems, findDisplayItemIndexByMessageId } from "./activity-group";
+import { abortSessionTurn } from "./turn-abort";
 import { ToolApprovalCard } from "./tool-approval-card";
 import { CursorAskQuestionCard } from "./cursor-ask-question-card";
 import { CursorCreatePlanCard } from "./cursor-create-plan-card";
@@ -24,7 +26,7 @@ import { Button } from "@/components/ui/button";
 import { beginSessionRequest } from "@/services/proxy-context";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { getEffectiveChatContentFontSize } from "@/lib/chat-font-size";
-import { estimateChatMessageHeight } from "@/lib/chat-message-size-estimate";
+import { estimateChatDisplayItemHeight } from "@/lib/chat-message-size-estimate";
 import { getTurnControlTarget } from "./turn-control-target";
 import { isLiveVoiceTranscript } from "./chat-message-follow";
 import { findChatMessageIndexes } from "@/lib/chat-message-search";
@@ -38,6 +40,7 @@ import {
 interface ChatJsonViewProps {
   sessionId: string;
   findRequest?: number;
+  showInlineStop?: boolean;
   onReadHistory?: () => void;
   onScrollbarWidthChange?: (width: number) => void;
 }
@@ -50,6 +53,7 @@ type SearchHistoryMessage = SessionHistoryMessage;
 export function ChatJsonView({
   sessionId,
   findRequest,
+  showInlineStop = false,
   onScrollbarWidthChange,
   onReadHistory,
 }: ChatJsonViewProps) {
@@ -122,8 +126,16 @@ export function ChatJsonView({
   });
   const [newMsgsWhileAway, setNewMsgsWhileAway] = useState(false);
   const [traceEnabled, setTraceEnabled] = useState(() => isJsonScrollTraceEnabled());
-  const [stopPending, setStopPending] = useState(false);
-  const stopPendingRef = useRef(false);
+  const stopping = useChatStore((s) => s.bySessionId[sessionId]?.stopping ?? false);
+  const setStopping = useChatStore((s) => s.setStopping);
+  const [expandedAnchorIds, setExpandedAnchorIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedAnchorIds, setCollapsedAnchorIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const trackedSessionIdRef = useRef<string | null>(null);
+  const knownMessageIdsRef = useRef<Set<string> | null>(null);
+  const activeEnterIdsRef = useRef<Set<string>>(new Set());
+  const enterTimersRef = useRef<Map<string, number>>(new Map());
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [activeFindMessageId, setActiveFindMessageId] = useState<string | null>(null);
@@ -410,34 +422,21 @@ export function ChatJsonView({
     }
   }, [loadOlderHistory, onReadHistory, scrollEl]);
 
-  const getMessageItemKey = useCallback(
-    (index: number) => messages[index]?.id ?? index,
-    [messages],
+  const pendingApprovalQueue = useMemo(
+    () => pendingApprovals.filter((a) => a.status === "pending"),
+    [pendingApprovals],
   );
-  const estimateMessageSize = useCallback(
-    (index: number) =>
-      estimateChatMessageHeight(messages[index], {
-        fontSize: effectiveChatContentFontSize,
-        touchEditingSurface,
-      }),
-    [effectiveChatContentFontSize, messages, touchEditingSurface],
+  const { entries: renderedApprovalEntries, hasAny: hasApprovalCards } = useExitingToolApprovals(
+    sessionId,
+    pendingApprovalQueue,
   );
-
-  const virtualizer = useVirtualizer({
-    count: messages.length,
-    getScrollElement: () => scrollEl,
-    estimateSize: estimateMessageSize,
-    overscan: touchEditingSurface ? 8 : 5,
-    getItemKey: getMessageItemKey,
-  });
-  // Single scroll authority: never let virtualizer main-thread corrections fight
-  // active touch compositor gestures, bottom-pinning, or explicit prepend preservation.
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
-    if (isFollowing() || isUserInteracting() || preservePrependRef.current !== null) {
-      return false;
+  const pendingApprovalToolCallIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const approval of pendingApprovalQueue) {
+      if (approval.toolCallId) ids.add(approval.toolCallId);
     }
-    return item.start < (instance.scrollOffset ?? scrollEl?.scrollTop ?? 0);
-  };
+    return ids;
+  }, [pendingApprovalQueue]);
 
   const findMatchIndexes = useMemo(
     () => findChatMessageIndexes(messages, findQuery),
@@ -452,6 +451,112 @@ export function ChatJsonView({
     ? findMatchIds.indexOf(activeFindMessageId)
     : -1;
 
+  const displayItems = useMemo(
+    () =>
+      buildChatDisplayItems(messages, {
+        pendingApprovalToolCallIds,
+        findMatchIdSet,
+      }),
+    [findMatchIdSet, messages, pendingApprovalToolCallIds],
+  );
+
+  // Synchronously reset tracked ids when switching between already-initialized sessions,
+  // and classify truly new live messages so @starting-style runs on mount frame.
+  if (trackedSessionIdRef.current !== sessionId) {
+    trackedSessionIdRef.current = sessionId;
+    knownMessageIdsRef.current = null;
+    activeEnterIdsRef.current.clear();
+  }
+  if (!historyInitialized) {
+    knownMessageIdsRef.current = null;
+    activeEnterIdsRef.current.clear();
+  } else if (!knownMessageIdsRef.current) {
+    knownMessageIdsRef.current = new Set(messages.map((m) => m.id));
+  } else {
+    const known = knownMessageIdsRef.current;
+    const historyPrefix = `history-${sessionId}-`;
+    for (const message of messages) {
+      if (known.has(message.id)) continue;
+      known.add(message.id);
+      if (!message.id.startsWith(historyPrefix)) {
+        activeEnterIdsRef.current.add(message.id);
+      }
+    }
+  }
+
+  useEffect(() => {
+    const timers = enterTimersRef.current;
+    for (const id of activeEnterIdsRef.current) {
+      if (timers.has(id)) continue;
+      timers.set(
+        id,
+        window.setTimeout(() => {
+          activeEnterIdsRef.current.delete(id);
+          timers.delete(id);
+        }, 220),
+      );
+    }
+  }, [messages]);
+
+  useEffect(
+    () => () => {
+      for (const timer of enterTimersRef.current.values()) window.clearTimeout(timer);
+      enterTimersRef.current.clear();
+    },
+    [],
+  );
+
+  const isGroupExpanded = useCallback(
+    (item: (typeof displayItems)[number]): boolean => {
+      if (item.kind !== "activity-group") return false;
+      if (item.lockExpanded) return true;
+      if (item.messages.some((message) => collapsedAnchorIds.has(message.id))) return false;
+      if (item.messages.some((message) => expandedAnchorIds.has(message.id))) return true;
+      return item.defaultExpanded;
+    },
+    [collapsedAnchorIds, expandedAnchorIds],
+  );
+
+  const latestAssistantMessageId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m?.role === "assistant" && !m.isPartial && m.text.trim()) return m.id;
+    }
+    return null;
+  }, [messages]);
+
+  const getDisplayItemKey = useCallback(
+    (index: number) => displayItems[index]?.key ?? index,
+    [displayItems],
+  );
+  const estimateDisplayItemSize = useCallback(
+    (index: number) => {
+      const item = displayItems[index];
+      const expanded = item ? isGroupExpanded(item) : false;
+      return estimateChatDisplayItemHeight(item, expanded, {
+        fontSize: effectiveChatContentFontSize,
+        touchEditingSurface,
+      });
+    },
+    [displayItems, effectiveChatContentFontSize, isGroupExpanded, touchEditingSurface],
+  );
+
+  const virtualizer = useVirtualizer({
+    count: displayItems.length,
+    getScrollElement: () => scrollEl,
+    estimateSize: estimateDisplayItemSize,
+    overscan: touchEditingSurface ? 8 : 5,
+    getItemKey: getDisplayItemKey,
+  });
+  // Single scroll authority: never let virtualizer main-thread corrections fight
+  // active touch compositor gestures, bottom-pinning, or explicit prepend preservation.
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    if (isFollowing() || isUserInteracting() || preservePrependRef.current !== null) {
+      return false;
+    }
+    return item.start < (instance.scrollOffset ?? scrollEl?.scrollTop ?? 0);
+  };
+
   useEffect(() => {
     if (!findOpen || !findQuery || findMatchIndexes.length === 0) {
       setActiveFindMessageId(null);
@@ -460,21 +565,26 @@ export function ChatJsonView({
 
     setActiveFindMessageId((current) => {
       if (current && findMatchIdSet.has(current)) return current;
-      const firstVisibleIndex = virtualizer.getVirtualItems()[0]?.index ?? 0;
+      const firstVirtualIndex = virtualizer.getVirtualItems()[0]?.index ?? 0;
+      const firstVisibleItem = displayItems[firstVirtualIndex];
+      const firstVisibleIndex =
+        firstVisibleItem?.kind === "activity-group"
+          ? (firstVisibleItem.messageIndexes[0] ?? 0)
+          : (firstVisibleItem?.messageIndex ?? 0);
       const visibleResultPosition = findMatchIndexes.findIndex(
         (messageIndex) => messageIndex >= firstVisibleIndex,
       );
       const resultPosition = visibleResultPosition >= 0 ? visibleResultPosition : 0;
       return messages[findMatchIndexes[resultPosition]]?.id ?? null;
     });
-  }, [findMatchIdSet, findMatchIndexes, findOpen, findQuery, messages, virtualizer]);
+  }, [displayItems, findMatchIdSet, findMatchIndexes, findOpen, findQuery, messages, virtualizer]);
 
   useLayoutEffect(() => {
     if (!activeFindMessageId) return;
-    const messageIndex = messages.findIndex((message) => message.id === activeFindMessageId);
-    if (messageIndex < 0) return;
-    virtualizer.scrollToIndex(messageIndex, { align: "center", behavior: "auto" });
-  }, [activeFindMessageId, messages, virtualizer]);
+    const displayIndex = findDisplayItemIndexByMessageId(displayItems, activeFindMessageId);
+    if (displayIndex < 0) return;
+    virtualizer.scrollToIndex(displayIndex, { align: "center", behavior: "auto" });
+  }, [activeFindMessageId, displayItems, virtualizer]);
 
   useEffect(() => {
     if (!activeFindMessageId || !scrollEl) return;
@@ -607,7 +717,7 @@ export function ChatJsonView({
       });
       lastTraceGeometryRef.current = { scrollTop, scrollHeight };
     },
-    [messages.length, scrollEl, virtualizer],
+    [isFollowing, messages.length, scrollEl, virtualizer],
   );
 
   useEffect(() => {
@@ -671,7 +781,12 @@ export function ChatJsonView({
     initialScrollDoneRef.current = false;
     handledFollowLatestRequestRef.current =
       chat.getState().bySessionId[sessionId]?.followLatestRequest ?? 0;
-    setStopPending(false);
+    setExpandedAnchorIds(new Set());
+    setCollapsedAnchorIds(new Set());
+    knownMessageIdsRef.current = null;
+    activeEnterIdsRef.current.clear();
+    for (const timer of enterTimersRef.current.values()) window.clearTimeout(timer);
+    enterTimersRef.current.clear();
     setFindOpen(false);
     setFindQuery("");
     setActiveFindMessageId(null);
@@ -762,9 +877,8 @@ export function ChatJsonView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findOpen, findQuery, messages.length, lastMsg?.text, followIfPinned, scrollToBottom]);
 
-  const pendingApprovalQueue = pendingApprovals.filter((a) => a.status === "pending");
   const hasPendingApprovals = pendingApprovalQueue.length > 0;
-  const hasTray = hasPendingApprovals || cursorTodos.length > 0;
+  const hasTray = hasPendingApprovals || hasApprovalCards || cursorTodos.length > 0;
 
   useLayoutEffect(() => {
     const stage = stageRef.current;
@@ -790,46 +904,67 @@ export function ChatJsonView({
     if (hasTray && !preservePrependRef.current) followIfPinned();
   }, [followIfPinned, hasTray]);
 
-  useEffect(() => {
-    if (!isWorking) {
-      stopPendingRef.current = false;
-      setStopPending(false);
-    }
-  }, [isWorking]);
+  const online = connected && proxyOnline;
+  const wasOnlineRef = useRef(online);
 
   useEffect(() => {
-    stopPendingRef.current = false;
-    setStopPending(false);
-  }, [sessionId]);
+    const wentOffline = wasOnlineRef.current && !online;
+    wasOnlineRef.current = online;
+    if (stopping && (!isWorking || wentOffline)) {
+      setStopping(sessionId, false);
+    }
+  }, [isWorking, online, sessionId, setStopping, stopping]);
 
   const handleStopTurn = useCallback(() => {
-    // React state only disables the button after a render. Keep a synchronous
-    // lock as the actual single-flight boundary for rapid double clicks.
-    if (stopPendingRef.current) return;
-    stopPendingRef.current = true;
-    setStopPending(true);
-    const sent = relayClientRef?.sendControl({ type: "session_worker_abort", sessionId });
-    if (sent === false || !relayClientRef) {
-      stopPendingRef.current = false;
-      setStopPending(false);
-    }
+    abortSessionTurn(sessionId);
   }, [sessionId]);
+
+  const toggleActivityGroup = useCallback(
+    (item: (typeof displayItems)[number]) => {
+      if (item.kind !== "activity-group" || item.lockExpanded) return;
+      const currentlyExpanded = isGroupExpanded(item);
+      if (currentlyExpanded) {
+        setExpandedAnchorIds((current) => {
+          const next = new Set(current);
+          for (const message of item.messages) next.delete(message.id);
+          return next;
+        });
+        setCollapsedAnchorIds((current) => {
+          const next = new Set(current);
+          for (const message of item.messages) next.add(message.id);
+          return next;
+        });
+      } else {
+        setCollapsedAnchorIds((current) => {
+          const next = new Set(current);
+          for (const message of item.messages) next.delete(message.id);
+          return next;
+        });
+        setExpandedAnchorIds((current) => {
+          const next = new Set(current);
+          for (const message of item.messages) next.add(message.id);
+          return next;
+        });
+      }
+    },
+    [isGroupExpanded],
+  );
 
   const turnControlTarget = getTurnControlTarget({
     messages,
     isWorking,
     hasPendingApprovals,
   });
+  // 普通 JSON 模式下 Stop 由 Composer 浮岛同槽位承载；仅语音展开态保留消息流内 Stop。
   const turnStopControl =
-    isWorking && !hasPendingApprovals ? (
-      <StopButton isStopping={stopPending} onStop={handleStopTurn} />
+    showInlineStop && isWorking && !hasPendingApprovals ? (
+      <StopButton isStopping={stopping} onStop={handleStopTurn} />
     ) : null;
   const showThinking = turnControlTarget.showThinking;
   const hasHistoryMessages = messages.some((message) =>
     message.id.startsWith(`history-${sessionId}-`),
   );
   const findLoading = Boolean(findQuery) && (findHistoryLoading || historyLoading);
-  const online = connected && proxyOnline;
   const historyError =
     historyErrorFor === sessionId && online ? (
       <div role="status" className="flex items-center justify-center gap-3 py-2 text-sm">
@@ -895,7 +1030,7 @@ export function ChatJsonView({
         ) : null}
         <div
           ref={setScrollEl}
-          className="dev-render-scroll absolute inset-0 overflow-auto [overflow-anchor:none]"
+          className="dev-render-scroll absolute inset-0 overflow-auto overscroll-contain [overflow-anchor:none]"
           style={{ overflowAnchor: "none" }}
           data-slot="message-list"
           onScroll={handleMessageListScroll}
@@ -933,7 +1068,8 @@ export function ChatJsonView({
                 }}
               >
                 {virtualizer.getVirtualItems().map((vi) => {
-                  const message = messages[vi.index];
+                  const item = displayItems[vi.index];
+                  if (!item) return null;
                   return (
                     <div
                       key={vi.key}
@@ -947,25 +1083,48 @@ export function ChatJsonView({
                         transform: `translateY(${vi.start}px)`,
                       }}
                     >
-                      <MessageBubble
-                        message={message}
-                        waitingApproval={
-                          !!message.activity &&
-                          !message.activity.receiptOnly &&
-                          pendingApprovalQueue.some((a) => a.toolCallId === message.activity?.id)
-                        }
-                        contentFontSize={effectiveChatContentFontSize}
-                        findState={
-                          message?.id === activeFindMessageId
-                            ? "active"
-                            : message && findMatchIdSet.has(message.id)
-                              ? "match"
+                      {item.kind === "activity-group" ? (
+                        <ActivityGroupRow
+                          messages={item.messages}
+                          status={item.status}
+                          summary={item.summary}
+                          expanded={isGroupExpanded(item)}
+                          lockExpanded={item.lockExpanded}
+                          onToggle={() => toggleActivityGroup(item)}
+                          sessionId={sessionId}
+                          contentFontSize={effectiveChatContentFontSize}
+                          pendingApprovalToolCallIds={pendingApprovalToolCallIds}
+                          findMatchIdSet={findMatchIdSet}
+                          activeFindMessageId={activeFindMessageId}
+                          turnControlMessageId={turnControlTarget.messageId}
+                          turnControl={turnStopControl}
+                        />
+                      ) : (
+                        <MessageBubble
+                          message={item.message}
+                          sessionId={sessionId}
+                          waitingApproval={
+                            !!item.message.activity &&
+                            !item.message.activity.receiptOnly &&
+                            pendingApprovalToolCallIds.has(item.message.activity.id)
+                          }
+                          contentFontSize={effectiveChatContentFontSize}
+                          findState={
+                            item.message.id === activeFindMessageId
+                              ? "active"
+                              : findMatchIdSet.has(item.message.id)
+                                ? "match"
+                                : undefined
+                          }
+                          isLatestAssistant={item.message.id === latestAssistantMessageId}
+                          animateEnter={activeEnterIdsRef.current.has(item.message.id)}
+                          turnControl={
+                            item.message.id === turnControlTarget.messageId
+                              ? turnStopControl
                               : undefined
-                        }
-                        turnControl={
-                          message?.id === turnControlTarget.messageId ? turnStopControl : undefined
-                        }
-                      />
+                          }
+                        />
+                      )}
                     </div>
                   );
                 })}
@@ -975,9 +1134,9 @@ export function ChatJsonView({
           )}
         </div>
         <BackToBottom
+          placement="bottom"
           visible={!isAtBottom}
           hasNewMessages={newMsgsWhileAway}
-          className={findOpen ? "top-14" : undefined}
           onClick={() => {
             scrollToBottom();
             setNewMsgsWhileAway(false);
@@ -989,7 +1148,7 @@ export function ChatJsonView({
             ref={setTrayEl}
             data-slot="chat-tray"
             style={{ bottom: "var(--dev-voice-dock-clearance, 0px)" }}
-            className="dev-render-scroll dev-chat-rail-inset pointer-events-none absolute inset-x-0 z-10 flex max-h-[55%] flex-col gap-2 overflow-x-hidden overflow-y-auto bg-transparent pt-5 pb-3"
+            className="dev-render-scroll dev-chat-rail-inset pointer-events-none absolute inset-x-0 z-10 flex max-h-[55%] flex-col gap-3 overflow-x-hidden overflow-y-auto bg-transparent pt-6 pb-4"
             aria-live="polite"
           >
             {cursorTodos.length > 0 ? (
@@ -1004,7 +1163,7 @@ export function ChatJsonView({
                 </span>
               </div>
             )}
-            {pendingApprovalQueue.map((approval, index) =>
+            {renderedApprovalEntries.map(({ approval, queuePosition, queueSize, exiting }) =>
               approval.cursorPrompt?.type === "ask_question" ? (
                 <div
                   key={approval.requestId}
@@ -1025,8 +1184,9 @@ export function ChatJsonView({
                   approval={approval}
                   sessionId={sessionId}
                   container="inline"
-                  queuePosition={index + 1}
-                  queueSize={pendingApprovalQueue.length}
+                  queuePosition={queuePosition}
+                  queueSize={queueSize}
+                  exiting={exiting}
                 />
               ),
             )}
@@ -1035,6 +1195,115 @@ export function ChatJsonView({
       </div>
     </div>
   );
+}
+
+const APPROVAL_EXIT_MS = 120;
+
+type ApprovalRenderEntry = {
+  approval: ToolApprovalRequest;
+  queuePosition: number;
+  queueSize: number;
+  exiting: boolean;
+};
+
+function sameApprovalQueue(prev: ToolApprovalRequest[], next: ToolApprovalRequest[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (prev[i] !== next[i]) return false;
+  }
+  return true;
+}
+
+// 审批卡片移除时保留原节点 120ms 播退出淡出（切会话立即清空，不跨会话残留）
+function useExitingToolApprovals(
+  sessionId: string,
+  pendingApprovalQueue: ToolApprovalRequest[],
+): { entries: ApprovalRenderEntry[]; hasAny: boolean } {
+  const [state, setState] = useState<{
+    sessionId: string;
+    prev: ToolApprovalRequest[];
+    exiting: ApprovalRenderEntry[];
+  }>(() => ({ sessionId, prev: pendingApprovalQueue, exiting: [] }));
+  const timersRef = useRef<Map<string, number>>(new Map());
+
+  if (state.sessionId !== sessionId) {
+    setState({ sessionId, prev: pendingApprovalQueue, exiting: [] });
+  } else if (!sameApprovalQueue(state.prev, pendingApprovalQueue)) {
+    const currentIds = new Set(pendingApprovalQueue.map((a) => a.requestId));
+    const keptExiting = state.exiting.filter((e) => !currentIds.has(e.approval.requestId));
+    const exitingIds = new Set(keptExiting.map((e) => e.approval.requestId));
+    const newlyExiting: ApprovalRenderEntry[] = [];
+    for (let i = 0; i < state.prev.length; i += 1) {
+      const prev = state.prev[i];
+      if (
+        !prev.cursorPrompt &&
+        !currentIds.has(prev.requestId) &&
+        !exitingIds.has(prev.requestId)
+      ) {
+        newlyExiting.push({
+          approval: prev,
+          queuePosition: i + 1,
+          queueSize: state.prev.length,
+          exiting: true,
+        });
+      }
+    }
+    setState({
+      sessionId,
+      prev: pendingApprovalQueue,
+      exiting: newlyExiting.length ? [...keptExiting, ...newlyExiting] : keptExiting,
+    });
+  }
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    const activeExitIds = new Set(state.exiting.map((e) => e.approval.requestId));
+    for (const [id, timer] of timers) {
+      if (!activeExitIds.has(id)) {
+        window.clearTimeout(timer);
+        timers.delete(id);
+      }
+    }
+    for (const entry of state.exiting) {
+      const id = entry.approval.requestId;
+      if (timers.has(id)) continue;
+      timers.set(
+        id,
+        window.setTimeout(() => {
+          timers.delete(id);
+          setState((cur) =>
+            cur.sessionId === state.sessionId
+              ? {
+                  ...cur,
+                  exiting: cur.exiting.filter((item) => item.approval.requestId !== id),
+                }
+              : cur,
+          );
+        }, APPROVAL_EXIT_MS),
+      );
+    }
+  }, [state.exiting, state.sessionId]);
+
+  useEffect(
+    () => () => {
+      for (const timer of timersRef.current.values()) window.clearTimeout(timer);
+      timersRef.current.clear();
+    },
+    [],
+  );
+
+  const exitingForSession = state.sessionId === sessionId ? state.exiting : [];
+  const activeIds = new Set(pendingApprovalQueue.map((a) => a.requestId));
+  const entries: ApprovalRenderEntry[] = [
+    ...pendingApprovalQueue.map((approval, index) => ({
+      approval,
+      queuePosition: index + 1,
+      queueSize: pendingApprovalQueue.length,
+      exiting: false,
+    })),
+    ...exitingForSession.filter((e) => !activeIds.has(e.approval.requestId)),
+  ];
+  return { entries, hasAny: entries.length > 0 };
 }
 
 function JsonScrollTraceButton() {

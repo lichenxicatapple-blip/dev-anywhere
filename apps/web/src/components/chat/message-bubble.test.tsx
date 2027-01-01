@@ -174,7 +174,7 @@ describe("MessageBubble", () => {
     expect(activity?.getAttribute("data-tone")).toBe("neutral");
     expect(activity?.querySelector(".lucide-circle-alert")).not.toBeNull();
     expect(activity?.querySelector('[data-slot="activity-dot"]')).toBeNull();
-    expect(screen.queryByRole("button", { name: "展开工具详情" })).toBeNull();
+    expect(container.querySelector('[data-slot="activity-toggle"]')).toBeNull();
   });
 
   it("keeps raw activity details collapsed behind a chevron", () => {
@@ -198,7 +198,7 @@ describe("MessageBubble", () => {
     );
 
     expect(container.querySelector('[data-slot="activity-details"]')).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "展开工具详情" }));
+    fireEvent.click(container.querySelector('[data-slot="activity-toggle"]')!);
 
     expect(container.querySelector('[data-slot="activity-details"]')).not.toBeNull();
     expect(container.querySelector('[data-slot="activity-detail-content"]')?.textContent).toBe(
@@ -234,7 +234,7 @@ describe("MessageBubble", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "展开工具详情" }));
+    fireEvent.click(container.querySelector('[data-slot="activity-toggle"]')!);
 
     expect(container.querySelector('[data-slot="activity-diff-content"]')).not.toBeNull();
     expect(container.querySelector('[data-slot="activity-detail-content"]')).toBeNull();
@@ -285,7 +285,7 @@ describe("MessageBubble", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "展开工具详情" }));
+    fireEvent.click(container.querySelector('[data-slot="activity-toggle"]')!);
 
     expect(container.querySelector('[data-slot="activity-detail-content"]')).toBeNull();
     expect(
@@ -733,7 +733,7 @@ describe("tool status indicator", () => {
       />,
     );
     expect(screen.queryByText("HTTP 403")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "展开工具详情" }));
+    fireEvent.click(container.querySelector('[data-slot="activity-toggle"]')!);
     const details = container.querySelector('[data-slot="activity-details"]')!.textContent!;
     expect(details).toContain("HTTP 403");
     expect(details.indexOf("错误输出")).toBeLessThan(details.indexOf("参数"));

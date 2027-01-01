@@ -1181,7 +1181,7 @@ test.describe("mobile UX contract", () => {
     const card = page.locator('[data-slot="tool-approval-card"][data-status="pending"]');
     await expect(card).toBeVisible();
     await expectNoHorizontalDocumentOverflow(page);
-    await expectTouchTarget(card.getByRole("button", { name: "展开详情" }));
+    await expectTouchTarget(card.locator("button[aria-expanded]"));
     await expectTouchTarget(card.getByRole("button", { name: "始终允许", exact: true }));
     await expectTouchTarget(card.getByRole("button", { name: "拒绝", exact: true }));
     await expectTouchTarget(card.getByRole("button", { name: "允许", exact: true }));

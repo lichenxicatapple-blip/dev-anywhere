@@ -100,7 +100,7 @@ describe("UserMessageAttachments", () => {
     const { container } = render(<UserMessageAttachments attachments={[{ kind: "file", path }]} />);
 
     expect(container.textContent).toContain("PDF 文件");
-    expect(container.textContent).toContain("点按下载");
+    expect(container.textContent).not.toContain("点按下载");
     expect(container.textContent).not.toContain("final-report.pdf");
     expect(container.textContent).not.toContain("/private/uploads");
 
@@ -117,7 +117,7 @@ describe("UserMessageAttachments", () => {
     const card = screen.getByRole("button", { name: "打开视频 final cut.mp4" });
     expect(card).toHaveAttribute("data-slot", "user-video-attachment");
     expect(card).toHaveTextContent("final cut.mp4");
-    expect(card).toHaveTextContent("点按播放");
+    expect(card).not.toHaveTextContent("点按播放");
     expect(container.textContent).not.toContain("/private/uploads");
     expect(container.querySelector("video, img")).toBeNull();
     expect(requestMediaPreviewUrl).not.toHaveBeenCalled();

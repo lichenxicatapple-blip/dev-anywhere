@@ -184,15 +184,13 @@ export function Sidebar({ className }: SidebarProps) {
             data-slot="sidebar-panel"
           >
             <div className="dev-sidebar-content">
-              <div className="p-2.5" data-slot="sidebar-proxy-switcher">
-                <div className="dev-sidebar-chrome rounded-lg border p-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <BrandMark className="text-[13px]" slot="sidebar-brand" />
-                    <SidebarToggle placement="sidebar" />
-                  </div>
-                  <div className="mt-2.5">
-                    <ProxySwitcher layout="dropdown" variant="sidebarChrome" />
-                  </div>
+              <div className="px-3 pt-2.5 pb-1.5" data-slot="sidebar-proxy-switcher">
+                <div className="flex items-center justify-between gap-2">
+                  <BrandMark className="text-[13px]" slot="sidebar-brand" />
+                  <SidebarToggle placement="sidebar" />
+                </div>
+                <div className="mt-1.5">
+                  <ProxySwitcher layout="dropdown" variant="sidebarChrome" />
                 </div>
               </div>
 
@@ -264,9 +262,9 @@ function SidebarSettingsButton({ onClick }: { onClick: () => void }) {
           data-slot="sidebar-settings-trigger"
           onClick={onClick}
           className={cn(
-            "inline-flex items-center justify-center shrink-0 border text-muted-foreground outline-none transition-[color,background-color,border-color,box-shadow]",
+            "inline-flex items-center justify-center shrink-0 border text-muted-foreground outline-none transition-[color,background-color,border-color,transform] duration-[var(--duration-press)] ease-[var(--ease-out)] active:not-disabled:scale-[0.97]",
             "focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
-            "h-[46px] w-full gap-2 rounded-md border-border bg-background hover:border-primary/50 hover:bg-accent hover:text-foreground",
+            "h-[46px] w-full gap-2 rounded-[12px] border-border/80 bg-background/85 pointer-fine:hover:border-foreground/15 pointer-fine:hover:bg-accent pointer-fine:hover:text-foreground",
           )}
         >
           <Settings className="size-4" aria-hidden="true" />

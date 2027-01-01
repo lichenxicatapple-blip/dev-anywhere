@@ -290,8 +290,8 @@ test.describe("ChatJsonView — wide message layout", () => {
     expect(metrics.list).not.toBeNull();
     expect(metrics.input).not.toBeNull();
     for (const row of metrics.rows) {
-      expect(row.width).toBeGreaterThan(1200);
-      expect(row.width).toBeLessThanOrEqual(1450);
+      expect(row.width).toBeGreaterThanOrEqual(840);
+      expect(row.width).toBeLessThanOrEqual(900);
       expect(Math.abs(row.left - metrics.rows[0].left)).toBeLessThanOrEqual(1);
       expect(Math.abs(row.right - metrics.rows[0].right)).toBeLessThanOrEqual(1);
     }
@@ -302,7 +302,7 @@ test.describe("ChatJsonView — wide message layout", () => {
     expect(metrics.rows[2].bubbleRight).toBeCloseTo(metrics.rows[2].right, 0);
   });
 
-  test("keeps short assistant replies compact inside the rail", async ({ page }) => {
+  test("keeps short assistant replies left-aligned on the full rail", async ({ page }) => {
     await page.evaluate(() => {
       const hooks = window.__ccTest;
       if (!hooks) throw new Error("window.__ccTest 未安装");
@@ -320,22 +320,39 @@ test.describe("ChatJsonView — wide message layout", () => {
 
     const metrics = await page.evaluate(() => {
       const row = document.querySelector<HTMLElement>('[data-slot="message-row"]');
-      const bubble = row?.firstElementChild as HTMLElement | null;
+      const body = row?.firstElementChild as HTMLElement | null;
+      const paragraph = body?.querySelector("p");
+      const range = document.createRange();
+      if (paragraph) range.selectNodeContents(paragraph);
+      const textRect = paragraph ? range.getBoundingClientRect() : null;
       const rowRect = row?.getBoundingClientRect();
-      const bubbleRect = bubble?.getBoundingClientRect();
+      const bodyRect = body?.getBoundingClientRect();
       return {
         rowWidth: rowRect?.width ?? 0,
-        bubbleWidth: bubbleRect?.width ?? 0,
-        bubbleLeft: bubbleRect?.left ?? 0,
+        bodyWidth: bodyRect?.width ?? 0,
+        bodyLeft: bodyRect?.left ?? 0,
         rowLeft: rowRect?.left ?? 0,
+        textWidth: textRect?.width ?? 0,
+        textLeft: textRect?.left ?? 0,
       };
     });
 
-    expect(metrics.rowWidth).toBeGreaterThan(1200);
-    expect(metrics.bubbleWidth).toBeLessThan(180);
-    expect(Math.abs(metrics.bubbleLeft - metrics.rowLeft)).toBeLessThanOrEqual(1);
+    expect(metrics.rowWidth).toBeGreaterThanOrEqual(840);
+    expect(metrics.rowWidth).toBeLessThanOrEqual(900);
+    expect(Math.abs(metrics.bodyWidth - metrics.rowWidth)).toBeLessThanOrEqual(1);
+    expect(Math.abs(metrics.bodyLeft - metrics.rowLeft)).toBeLessThanOrEqual(1);
+    expect(metrics.textWidth).toBeGreaterThan(0);
+    expect(metrics.textWidth).toBeLessThan(180);
+    expect(Math.abs(metrics.textLeft - metrics.rowLeft)).toBeLessThanOrEqual(1);
   });
 });
+
+async function waitForAnimationsSettled(page: Page, selector: string) {
+  await page.waitForFunction((sel) => {
+    const el = document.querySelector(sel);
+    return !!el && el.getAnimations().length === 0;
+  }, selector);
+}
 
 test.describe("ChatJsonView — BackToBottom threshold + click + follow", () => {
   test.use({ viewport: { width: 1280, height: 800 } });
@@ -359,6 +376,8 @@ test.describe("ChatJsonView — BackToBottom threshold + click + follow", () => 
   test("button position is sticky; does not scroll with content", async ({ page }) => {
     await scrollBy(page, 200);
     const btb = page.locator('[data-slot="back-to-bottom"]');
+    await expect(btb).toHaveJSProperty("inert", false);
+    await waitForAnimationsSettled(page, '[data-slot="back-to-bottom"]');
     const first = await btb.boundingBox();
     expect(first).not.toBeNull();
 
@@ -366,6 +385,7 @@ test.describe("ChatJsonView — BackToBottom threshold + click + follow", () => 
     await page.locator('[data-slot="message-list"]').hover();
     await page.mouse.wheel(0, -600);
     await expect(btb).toHaveJSProperty("inert", false);
+    await waitForAnimationsSettled(page, '[data-slot="back-to-bottom"]');
     const second = await btb.boundingBox();
     expect(second).not.toBeNull();
     expect(Math.abs((first!.y ?? 0) - (second!.y ?? 0))).toBeLessThan(2);
@@ -376,18 +396,24 @@ test.describe("ChatJsonView — BackToBottom threshold + click + follow", () => 
     await scrollBy(page, 200);
     const btb = page.locator('[data-slot="back-to-bottom"]');
     await expect(btb).toHaveJSProperty("inert", false);
+    await waitForAnimationsSettled(page, '[data-slot="back-to-bottom"]');
     const visibleBox = await btb.boundingBox();
     expect(visibleBox).not.toBeNull();
 
     await scrollToBottom(page);
     await expect(btb).toHaveJSProperty("inert", true);
+    await waitForAnimationsSettled(page, '[data-slot="back-to-bottom"]');
     const hiddenBox = await btb.boundingBox();
     expect(hiddenBox).not.toBeNull();
 
-    expect(Math.abs((visibleBox!.x ?? 0) - (hiddenBox!.x ?? 0))).toBeLessThan(1);
-    expect(Math.abs((visibleBox!.y ?? 0) - (hiddenBox!.y ?? 0))).toBeLessThan(1);
-    expect(Math.abs((visibleBox!.width ?? 0) - (hiddenBox!.width ?? 0))).toBeLessThan(1);
-    expect(Math.abs((visibleBox!.height ?? 0) - (hiddenBox!.height ?? 0))).toBeLessThan(1);
+    // Exit translates down 8px and scales to 0.95 while staying horizontally centered.
+    const visibleCenterX = visibleBox!.x + visibleBox!.width / 2;
+    const hiddenCenterX = hiddenBox!.x + hiddenBox!.width / 2;
+    expect(Math.abs(visibleCenterX - hiddenCenterX)).toBeLessThan(1);
+    expect(hiddenBox!.y - visibleBox!.y).toBeGreaterThanOrEqual(0);
+    expect(hiddenBox!.y - visibleBox!.y).toBeLessThanOrEqual(10);
+    expect(Math.abs(visibleBox!.width - hiddenBox!.width)).toBeLessThanOrEqual(3);
+    expect(Math.abs(visibleBox!.height - hiddenBox!.height)).toBeLessThanOrEqual(3);
   });
 
   test("click scrolls to bottom and hides button", async ({ page }) => {

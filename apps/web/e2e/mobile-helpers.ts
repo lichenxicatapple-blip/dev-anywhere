@@ -21,8 +21,29 @@ export async function expectTouchTarget(locator: Locator, min = 44): Promise<voi
   await expect(locator).toBeVisible();
   await expect
     .poll(async () => {
-      const box = await locator.boundingBox();
-      return Math.min(box?.width ?? 0, box?.height ?? 0);
+      return locator.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        let left = rect.left;
+        let right = rect.right;
+        let top = rect.top;
+        let bottom = rect.bottom;
+        const after = getComputedStyle(el, "::after");
+        if (
+          after.position === "absolute" &&
+          after.content !== "none" &&
+          after.pointerEvents !== "none"
+        ) {
+          const offsetLeft = Number.parseFloat(after.left);
+          const offsetRight = Number.parseFloat(after.right);
+          const offsetTop = Number.parseFloat(after.top);
+          const offsetBottom = Number.parseFloat(after.bottom);
+          if (Number.isFinite(offsetLeft)) left = Math.min(left, rect.left + offsetLeft);
+          if (Number.isFinite(offsetRight)) right = Math.max(right, rect.right - offsetRight);
+          if (Number.isFinite(offsetTop)) top = Math.min(top, rect.top + offsetTop);
+          if (Number.isFinite(offsetBottom)) bottom = Math.max(bottom, rect.bottom - offsetBottom);
+        }
+        return Math.min(right - left, bottom - top);
+      });
     })
     .toBeGreaterThanOrEqual(min);
 }

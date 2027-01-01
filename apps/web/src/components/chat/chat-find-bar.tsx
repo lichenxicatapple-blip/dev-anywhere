@@ -77,7 +77,7 @@ export function ChatFindBar({
         autoCorrect="off"
         autoCapitalize="off"
         spellCheck={false}
-        className="h-8 min-w-0 flex-1 border-0 bg-transparent px-1 text-sm outline-none placeholder:text-muted-foreground"
+        className="h-8 min-w-0 flex-1 border-0 bg-transparent px-1 text-base outline-none placeholder:text-muted-foreground md:text-sm"
         data-slot="chat-find-input"
       />
       <span

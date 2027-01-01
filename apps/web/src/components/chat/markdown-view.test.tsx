@@ -785,4 +785,35 @@ describe("assistant Markdown images", () => {
     rerender(<MarkdownView text={text} />);
     expect(actions.requestMediaPreviewUrl).not.toHaveBeenCalled();
   });
+
+  it("sets data-scroll-right on overflowing code blocks and tables until scrolled to the end", () => {
+    const { container } = render(
+      <MarkdownView
+        text={[
+          "```ts",
+          "const veryLongIdentifier = 'abcdefghijklmnopqrstuvwxyz0123456789';",
+          "```",
+          "",
+          "| A | B | C | D |",
+          "| - | - | - | - |",
+          "| 1 | 2 | 3 | 4 |",
+        ].join("\n")}
+      />,
+    );
+    const codeScroll = container.querySelector<HTMLElement>(".dev-code-scroll")!;
+    const tableScroll = container.querySelector<HTMLElement>(
+      '[data-slot="markdown-table-wrapper"]',
+    )!;
+    for (const el of [codeScroll, tableScroll]) {
+      Object.defineProperty(el, "clientWidth", { configurable: true, value: 200 });
+      Object.defineProperty(el, "scrollWidth", { configurable: true, value: 420 });
+      Object.defineProperty(el, "scrollLeft", { configurable: true, writable: true, value: 0 });
+      fireEvent.scroll(el);
+      expect(el.dataset.scrollRight).toBe("true");
+
+      el.scrollLeft = 220;
+      fireEvent.scroll(el);
+      expect(el.dataset.scrollRight).toBeUndefined();
+    }
+  });
 });

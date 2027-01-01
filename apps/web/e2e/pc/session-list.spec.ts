@@ -35,7 +35,9 @@ test.describe("Session history initial loading", () => {
     });
     await expect(refresh).toBeEnabled();
     await expect(refresh).toHaveAttribute("aria-busy", "false");
-    await expect(page.locator('[data-slot="history-section-header"]:visible')).toContainText("· 2");
+    const historyHeader = page.locator('[data-slot="history-section-header"]:visible');
+    await expect(historyHeader).toContainText("2");
+    await expect(historyHeader).not.toContainText("·");
   });
 });
 
@@ -209,7 +211,7 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(page.locator('[data-slot="create-session-trigger"]:visible')).not.toBeFocused();
 
     await expect(activeHeading).toHaveText(activeLabel, { useInnerText: true });
-    await expect(terminalSection.getByRole("heading", { level: 3 })).toHaveText(/终端\s*· 1/);
+    await expect(terminalSection.getByRole("heading", { level: 3 })).toHaveText(/终端\s*1/);
     const row = terminalSection
       .locator('[data-slot="session-row"]')
       .filter({ hasText: "~/workspace" });
@@ -220,7 +222,7 @@ test.describe("CreateSessionDialog — 字段校验", () => {
     await expect(row).toContainText("刚刚");
     await expect(row.locator('span[aria-hidden="true"]').filter({ hasText: /^·$/ })).toHaveCount(0);
 
-    const terminalHeading = terminalSection.getByRole("button", { name: /终端\s*· 1/ });
+    const terminalHeading = terminalSection.getByRole("button", { name: /终端\s*1/ });
     await expect(terminalHeading).toHaveAttribute("aria-expanded", "true");
     await terminalHeading.click();
     await expect(row).toBeHidden();

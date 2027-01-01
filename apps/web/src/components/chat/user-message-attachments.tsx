@@ -95,7 +95,7 @@ function ImageGallery({ images }: { images: UserMessageAttachment[] }) {
         data-slot="user-image-gallery-fade-left"
         data-visible={edges.left ? "true" : "false"}
         className={cn(
-          "pointer-events-none absolute inset-y-0 left-0 z-10 w-9 bg-gradient-to-r from-primary to-transparent transition-opacity duration-150",
+          "pointer-events-none absolute inset-y-0 left-0 z-10 w-9 bg-gradient-to-r from-[var(--dev-user-bg)] to-transparent transition-opacity duration-150",
           edges.left ? "opacity-100" : "opacity-0",
         )}
         aria-hidden="true"
@@ -104,7 +104,7 @@ function ImageGallery({ images }: { images: UserMessageAttachment[] }) {
         data-slot="user-image-gallery-fade-right"
         data-visible={edges.right ? "true" : "false"}
         className={cn(
-          "pointer-events-none absolute inset-y-0 right-0 z-10 w-10 bg-gradient-to-l from-primary to-transparent transition-opacity duration-150",
+          "pointer-events-none absolute inset-y-0 right-0 z-10 w-10 bg-gradient-to-l from-[var(--dev-user-bg)] to-transparent transition-opacity duration-150",
           edges.right ? "opacity-100" : "opacity-0",
         )}
         aria-hidden="true"
@@ -151,8 +151,8 @@ function RemoteImageCard({
       type="button"
       data-slot="user-image-attachment"
       className={cn(
-        "group relative snap-start overflow-hidden rounded-lg bg-primary-foreground/10",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground/80 focus-visible:ring-offset-2 focus-visible:ring-offset-primary",
+        "group relative snap-start overflow-hidden rounded-[14px] border border-[var(--border)] bg-background/70 dark:bg-white/[0.06]",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--dev-user-bg)]",
         multiple ? "h-28 basis-[68%] shrink-0 sm:basis-40" : "h-24 w-32 shrink-0",
       )}
       aria-label={label}
@@ -162,18 +162,18 @@ function RemoteImageCard({
         <img
           src={preview.src}
           alt=""
-          className="size-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.015]"
+          className="size-full object-cover transition-transform duration-200 ease-[var(--ease-out)] pointer-fine:group-hover:scale-[1.015]"
           draggable={false}
           onLoad={onSettled}
           onError={preview.onError}
         />
       ) : state.error || preview.error ? (
-        <span className="flex size-full flex-col items-center justify-center gap-1.5 text-primary-foreground/70">
+        <span className="flex size-full flex-col items-center justify-center gap-1.5 text-muted-foreground">
           <ImageOff className="size-5" aria-hidden="true" />
           <span className="text-xs">无法载入图片</span>
         </span>
       ) : (
-        <span className="flex size-full items-center justify-center text-primary-foreground/70">
+        <span className="flex size-full items-center justify-center text-muted-foreground">
           <LoaderCircle className="size-5 animate-spin" aria-hidden="true" />
         </span>
       )}
@@ -195,23 +195,20 @@ function MediaCards({ kind, items }: { kind: "audio" | "video"; items: UserMessa
             type="button"
             data-slot={`user-${kind}-attachment`}
             className={cn(
-              "flex min-h-12 w-[min(66vw,18rem)] max-w-full items-center gap-3 rounded-lg bg-primary-foreground/10 px-3 py-2 text-left",
-              "transition-colors hover:bg-primary-foreground/15 active:bg-primary-foreground/20",
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground/80",
+              "flex min-h-12 w-[min(66vw,18rem)] max-w-full items-center gap-3 rounded-[12px] border border-[var(--border)] bg-background/70 px-3 py-2 text-left text-foreground dark:bg-white/[0.06]",
+              "transition-[background-color,transform] duration-[var(--duration-press)] ease-[var(--ease-out)] active:scale-[0.985] pointer-fine:hover:bg-background/90 dark:pointer-fine:hover:bg-white/[0.1]",
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
             )}
             aria-label={`打开${label} ${fileName}`}
             onClick={() => openMediaPreview(item.path)}
           >
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary-foreground/12">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.06] text-muted-foreground">
               <Icon className="size-4" aria-hidden="true" />
             </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm font-medium leading-tight">{fileName}</span>
-              <span className="mt-0.5 block text-[11px] leading-tight text-primary-foreground/70">
-                点按播放
-              </span>
             </span>
-            <Play className="size-4 shrink-0 text-primary-foreground/75" aria-hidden="true" />
+            <Play className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           </button>
         );
       })}
@@ -233,23 +230,22 @@ function FileCards({ files }: { files: UserMessageAttachment[] }) {
             type="button"
             data-slot="user-file-attachment"
             className={cn(
-              "flex min-h-12 w-[min(66vw,18rem)] max-w-full items-center gap-3 rounded-lg bg-primary-foreground/10 px-3 py-2 text-left",
-              "transition-colors hover:bg-primary-foreground/15 active:bg-primary-foreground/20",
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-foreground/80",
+              "flex min-h-12 w-[min(66vw,18rem)] max-w-full items-center gap-3 rounded-[12px] border border-[var(--border)] bg-background/70 px-3 py-2 text-left text-foreground dark:bg-white/[0.06]",
+              "transition-[background-color,transform] duration-[var(--duration-press)] ease-[var(--ease-out)] active:scale-[0.985] pointer-fine:hover:bg-background/90 dark:pointer-fine:hover:bg-white/[0.1]",
+              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
             )}
             aria-label={`下载 ${fileName}`}
             onClick={() => download(file.path, { label: descriptor.label })}
           >
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary-foreground/12">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/[0.06] text-muted-foreground">
               <Icon className="size-4" aria-hidden="true" />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-medium leading-tight">{descriptor.label}</span>
-              <span className="mt-0.5 block text-[11px] leading-tight text-primary-foreground/70">
-                点按下载
+              <span className="block truncate text-sm font-medium leading-tight">
+                {descriptor.label}
               </span>
             </span>
-            <Download className="size-4 shrink-0 text-primary-foreground/75" aria-hidden="true" />
+            <Download className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           </button>
         );
       })}

@@ -27,10 +27,19 @@ vi.mock("./message-bubble", () => ({
   MessageBubble: ({
     message,
     waitingApproval,
+    animateEnter,
   }: {
     message: { text: string };
     waitingApproval: boolean;
-  }) => <div data-waiting={waitingApproval}>{message.text}</div>,
+    animateEnter?: boolean;
+  }) => (
+    <div data-waiting={waitingApproval} data-animate-enter={animateEnter ? "true" : "false"}>
+      {message.text}
+    </div>
+  ),
+  ActivityGroupRow: ({ status, summary }: { status: string; summary: string }) => (
+    <div data-waiting={status === "waiting_approval"}>{summary}</div>
+  ),
 }));
 
 const id = "voice-scroll";
@@ -311,5 +320,103 @@ describe("ChatJsonView output following", () => {
 
     expect(list.scrollTop).toBe(beforeWheelTop);
     expect(button).not.toHaveAttribute("inert");
+  });
+
+  it("keeps a resolved approval card mounted for 120ms exit transition and clears it on session switch", () => {
+    const approval = {
+      requestId: "ap-exit-1",
+      toolName: "Bash",
+      input: { command: "ls" },
+      status: "pending" as const,
+      timestamp: 1,
+    };
+    act(() => {
+      chat().loadHistoryPage("exit-s1", {
+        mode: "replace",
+        messages: [],
+        hasMore: false,
+      });
+      chat().addApprovalRequest("exit-s1", approval);
+    });
+    const { container, rerender } = render(
+      <main data-voice-dock-host="">
+        <ChatJsonView sessionId="exit-s1" />
+      </main>,
+    );
+    expect(
+      container.querySelector('[data-slot="tool-approval-card"][data-status="pending"]'),
+    ).not.toBeNull();
+
+    act(() => {
+      chat().updateApprovalStatus("exit-s1", "ap-exit-1", "approved");
+    });
+    expect(
+      container.querySelector('[data-slot="tool-approval-card"][data-status="pending"]'),
+    ).toBeNull();
+    const exiting = container.querySelector(
+      '[data-slot="tool-approval-card"][data-exiting="true"]',
+    );
+    expect(exiting).not.toBeNull();
+    expect(exiting?.getAttribute("aria-hidden")).toBe("true");
+
+    act(() => {
+      vi.advanceTimersByTime(125);
+    });
+    expect(container.querySelector('[data-slot="tool-approval-card"]')).toBeNull();
+
+    // Switching sessions clears exiting cards immediately without leaking across sessions.
+    act(() => {
+      chat().addApprovalRequest("exit-s1", { ...approval, requestId: "ap-exit-2" });
+    });
+    expect(
+      container.querySelector('[data-slot="tool-approval-card"][data-status="pending"]'),
+    ).not.toBeNull();
+    act(() => {
+      chat().updateApprovalStatus("exit-s1", "ap-exit-2", "denied");
+    });
+    expect(
+      container.querySelector('[data-slot="tool-approval-card"][data-exiting="true"]'),
+    ).not.toBeNull();
+
+    rerender(
+      <main data-voice-dock-host="">
+        <ChatJsonView sessionId="exit-s2" />
+      </main>,
+    );
+    expect(container.querySelector('[data-slot="tool-approval-card"]')).toBeNull();
+  });
+
+  it("does not trigger entrance animation for cached live messages when switching sessions", () => {
+    act(() => {
+      chat().loadHistoryPage("cached-s1", {
+        mode: "replace",
+        messages: [],
+        hasMore: false,
+      });
+      chat().appendAssistantText("cached-s1", "来自 s1");
+      chat().loadHistoryPage("cached-s2", {
+        mode: "replace",
+        messages: [],
+        hasMore: false,
+      });
+      chat().appendAssistantText("cached-s2", "来自 s2");
+    });
+    const { container, rerender } = render(
+      <main data-voice-dock-host="">
+        <ChatJsonView sessionId="cached-s1" />
+      </main>,
+    );
+    expect(
+      container.querySelector("[data-animate-enter]")?.getAttribute("data-animate-enter"),
+    ).toBe("false");
+
+    rerender(
+      <main data-voice-dock-host="">
+        <ChatJsonView sessionId="cached-s2" />
+      </main>,
+    );
+    expect(
+      container.querySelector("[data-animate-enter]")?.getAttribute("data-animate-enter"),
+    ).toBe("false");
   });
 });

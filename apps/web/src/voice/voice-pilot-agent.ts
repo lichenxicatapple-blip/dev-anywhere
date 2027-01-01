@@ -1,6 +1,6 @@
 import type { VoiceCopilotAction, VoiceRealtimeClientMessage } from "@dev-anywhere/shared";
 import { submitChatInput } from "@/components/chat/submit-chat-input";
-import { toast } from "@/components/toast";
+import { abortSessionTurn } from "@/components/chat/turn-abort";
 import { relayClientRef } from "@/hooks/use-relay-setup";
 import { EMPTY_SLICE, useChatStore, type ChatMessage } from "@/stores/chat-store";
 import { useSessionStore } from "@/stores/session-store";
@@ -308,9 +308,7 @@ export class VoicePilotAgent {
   }
 
   private abort() {
-    if (!relayClientRef?.sendControl({ type: "session_worker_abort", sessionId: this.id })) {
-      toast.warning("停止任务失败，请检查开发机连接");
-    }
+    abortSessionTurn(this.id);
   }
 
   dispose() {

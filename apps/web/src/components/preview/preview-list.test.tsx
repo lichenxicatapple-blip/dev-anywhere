@@ -234,7 +234,7 @@ describe("PreviewList", () => {
   it("restores collapsed previews across remounts and new bindings of the same proxy only", () => {
     const target = devicePreview("ready");
     replaceDeviceSnapshot(target);
-    const header = () => screen.getByRole("button", { name: /预览 · 1/ });
+    const header = () => screen.getByRole("button", { name: /预览\s*1/ });
     const first = renderList();
     fireEvent.click(header());
     first.unmount();

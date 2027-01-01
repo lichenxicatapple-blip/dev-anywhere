@@ -1,15 +1,34 @@
 import type { ChatMessage } from "@/stores/chat-store";
+import type { ChatDisplayItem } from "@/components/chat/activity-group";
 
 interface ChatMessageSizeEstimateOptions {
   fontSize: number;
   touchEditingSurface: boolean;
 }
 
-const ARTICLE_PADDING_Y = 16;
-const BUBBLE_PADDING_Y = 16;
-const MIN_HEIGHT = 56;
-const ACTIVITY_CHROME_Y = 22;
-const ACTIVITY_MIN_ROW_HEIGHT = 20;
+const USER_ARTICLE_PADDING_Y = 28;
+const USER_BUBBLE_PADDING_Y = 22;
+const ASSISTANT_ARTICLE_PADDING_Y = 14;
+const ASSISTANT_ACTIONS_Y = 34;
+const MIN_HEIGHT = 48;
+const ACTIVITY_CHROME_Y = 12;
+const ACTIVITY_MIN_ROW_HEIGHT = 24;
+
+export function estimateChatDisplayItemHeight(
+  item: ChatDisplayItem | undefined,
+  expanded: boolean,
+  options: ChatMessageSizeEstimateOptions,
+): number {
+  if (!item) return MIN_HEIGHT;
+  if (item.kind === "message") return estimateChatMessageHeight(item.message, options);
+  const headerHeight = options.touchEditingSurface ? 48 : 36;
+  if (!expanded) return headerHeight;
+  const childrenHeight = item.messages.reduce(
+    (total, message) => total + estimateChatMessageHeight(message, options),
+    0,
+  );
+  return headerHeight + childrenHeight + 6;
+}
 
 export function estimateChatMessageHeight(
   message: ChatMessage | undefined,
@@ -43,10 +62,12 @@ export function estimateChatMessageHeight(
   const toolExtra = (message?.toolCalls.length ?? 0) * Math.max(56, fontSize * 3.5);
   const partialExtra = message?.isPartial ? fontSize * 0.5 : 0;
 
-  const lineHeight = fontSize * 1.55;
+  const lineHeight = fontSize * 1.75;
+  const isAssistant = message?.role === "assistant";
   const estimate =
-    ARTICLE_PADDING_Y +
-    BUBBLE_PADDING_Y +
+    (isAssistant
+      ? ASSISTANT_ARTICLE_PADDING_Y + ASSISTANT_ACTIONS_Y
+      : USER_ARTICLE_PADDING_Y + USER_BUBBLE_PADDING_Y) +
     visualLines * lineHeight +
     markdownExtra +
     toolExtra +
@@ -56,8 +77,8 @@ export function estimateChatMessageHeight(
 }
 
 function estimateBubbleWidth(role: ChatMessage["role"], touchEditingSurface: boolean): number {
-  if (touchEditingSurface) return role === "user" ? 280 : 310;
-  return role === "user" ? 720 : 900;
+  if (touchEditingSurface) return role === "user" ? 280 : 320;
+  return role === "user" ? 600 : 840;
 }
 
 function estimateVisualLines(text: string, visualLineWidth: number): number {

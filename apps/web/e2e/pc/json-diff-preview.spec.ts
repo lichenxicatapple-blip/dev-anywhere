@@ -30,9 +30,10 @@ test.describe("JSON diff preview", () => {
       });
     });
 
+    await page.locator('[data-slot="activity-group-toggle"]').click();
     const activity = page.locator('[data-slot="activity-bubble"]', { hasText: "编辑文件" });
     await expect(activity).toBeVisible();
-    await activity.getByRole("button", { name: "展开工具详情" }).click();
+    await activity.locator('[data-slot="activity-toggle"]').click();
 
     await expect(activity.locator('[data-slot="activity-diff-content"]')).toBeVisible();
     await expect(activity.locator('[data-slot="activity-detail-content"]')).toHaveCount(0);
@@ -66,9 +67,10 @@ test.describe("JSON diff preview", () => {
       });
     });
 
+    await page.locator('[data-slot="activity-group-toggle"]').click();
     const activity = page.locator('[data-slot="activity-bubble"]', { hasText: "使用工具：wait" });
     await expect(activity).toBeVisible();
-    await activity.getByRole("button", { name: "展开工具详情" }).click();
+    await activity.locator('[data-slot="activity-toggle"]').click();
     await expect(activity.locator('[data-slot="activity-detail-content"]')).toContainText(
       '"timeout_ms": 10000',
     );
@@ -106,11 +108,12 @@ test.describe("JSON diff preview", () => {
       });
     });
 
+    await page.locator('[data-slot="activity-group-toggle"]').click();
     const activity = page.locator('[data-slot="activity-bubble"]', {
       hasText: "应用补丁：/tmp/app.ts",
     });
     await expect(activity).toBeVisible();
-    await activity.getByRole("button", { name: "展开工具详情" }).click();
+    await activity.locator('[data-slot="activity-toggle"]').click();
     await expect(activity.locator('[data-slot="activity-detail"][data-kind="diff"]')).toBeVisible();
     await expect(activity.locator('[data-slot="activity-detail-content"]')).toHaveCount(0);
     await expect(
@@ -142,7 +145,7 @@ test.describe("JSON diff preview", () => {
 
     const card = page.locator('[data-slot="tool-approval-card"][data-status="pending"]');
     await expect(card).toBeVisible();
-    await card.getByRole("button", { name: "展开详情" }).click();
+    await card.locator("button[aria-expanded]").click();
 
     await expect(card.locator('[data-slot="tool-approval-preview"]')).toBeVisible();
     await expect(card.locator('[data-slot="tool-approval-json"]')).toHaveCount(0);
@@ -191,6 +194,7 @@ test.describe("JSON diff preview", () => {
       });
     });
 
+    await page.locator('[data-slot="activity-group-toggle"]').click();
     const indicators = page.locator('[data-slot="activity-status-indicator"]');
     await expect(indicators).toHaveCount(2);
     const geometry = await indicators.evaluateAll((elements) =>

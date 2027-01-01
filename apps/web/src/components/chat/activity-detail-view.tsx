@@ -23,12 +23,12 @@ function rowPrefix(type: UnifiedTextDiffRow["type"]): string {
 
 function rowClass(type: UnifiedTextDiffRow["type"]): string {
   if (type === "add") {
-    return "border-l-[3px] border-l-emerald-500/60 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100";
+    return "bg-emerald-500/12 text-emerald-950 dark:text-emerald-100";
   }
   if (type === "remove") {
-    return "border-l-[3px] border-l-red-500/60 bg-red-500/10 text-red-950 dark:text-red-100";
+    return "bg-red-500/12 text-red-950 dark:text-red-100";
   }
-  return "border-l-[3px] border-l-transparent text-foreground";
+  return "text-foreground";
 }
 
 function UnifiedDiffDetail({ detail }: { detail: ChatActivityDiffDetail }) {
@@ -58,7 +58,7 @@ function UnifiedDiffDetail({ detail }: { detail: ChatActivityDiffDetail }) {
       </div>
       <div
         data-slot="activity-diff-content"
-        className="max-h-[min(58vh,560px)] min-w-0 overflow-auto rounded border border-current/10 bg-background/90 font-mono text-[11px] leading-relaxed text-foreground"
+        className="max-h-[min(58vh,560px)] min-w-0 overflow-auto rounded-[10px] border border-[var(--border)] bg-[var(--dev-code-bg)] font-mono text-[11px] leading-relaxed text-foreground"
       >
         {rows.length > 0 ? (
           rows.map((row, index) => (
@@ -107,7 +107,7 @@ export function ActivityDetailView({ detail }: ActivityDetailViewProps) {
       <div className="mb-1 text-[11px] leading-none text-current/70">{detail.title}</div>
       <pre
         data-slot="activity-detail-content"
-        className="max-h-[min(55vh,520px)] overflow-auto rounded border border-current/10 bg-background/80 p-2 font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap break-words"
+        className="max-h-[min(55vh,520px)] overflow-auto rounded-[10px] border border-[var(--border)] bg-[var(--dev-code-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap break-words"
       >
         {detail.content}
       </pre>

@@ -48,7 +48,7 @@ function ImageAttachment({
 
   return (
     <div
-      className="group relative size-20 shrink-0 overflow-hidden rounded-md border bg-muted"
+      className="group relative size-16 shrink-0 overflow-hidden rounded-[12px] border border-[var(--border)] bg-muted"
       data-slot="input-image-attachment"
       title={attachment.file.name}
     >
@@ -63,7 +63,7 @@ function ImageAttachment({
         <img
           src={preview.src}
           alt={attachment.file.name}
-          className="size-full object-contain"
+          className="size-full object-cover"
           data-slot="input-image-attachment-preview"
           onError={preview.onError}
         />
@@ -90,11 +90,11 @@ function FileAttachment({
 }) {
   return (
     <div
-      className="relative flex h-16 w-56 shrink-0 items-center gap-2.5 rounded-md border bg-muted/50 px-3 pr-9"
+      className="relative flex h-14 w-56 shrink-0 items-center gap-2.5 rounded-[12px] border border-[var(--border)] bg-muted/70 px-3 pr-9"
       data-slot="input-file-attachment"
       title={attachment.file.name}
     >
-      <div className="flex size-9 shrink-0 items-center justify-center rounded-sm bg-background text-muted-foreground">
+      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-background text-muted-foreground">
         <File className="size-4" aria-hidden="true" />
       </div>
       <div className="min-w-0">
@@ -122,7 +122,7 @@ function RemoveAttachmentButton({
       type="button"
       variant="secondary"
       size="icon"
-      className="absolute right-1 top-1 size-7 border bg-background/90 shadow-xs hover:bg-background"
+      className="absolute right-1 top-1 size-6 rounded-full bg-foreground/80 text-background shadow-xs pointer-fine:hover:bg-foreground"
       aria-label={`移除附件 ${attachment.file.name}`}
       data-slot="input-attachment-remove"
       onClick={() => onRemove(attachment.id)}
