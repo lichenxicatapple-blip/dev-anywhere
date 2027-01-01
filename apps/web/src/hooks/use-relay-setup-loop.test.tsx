@@ -9,7 +9,12 @@ const setupMocks = vi.hoisted(() => {
     failPermanently:
       vi.fn<(reason: "page_outdated" | "service_outdated" | "protocol_mismatch") => void>(),
     onStatusChange: vi.fn(
-      (_handler: (connected: boolean, status: { sessionEnded?: string }) => void) => vi.fn(),
+      (
+        _handler: (
+          connected: boolean,
+          status: { sessionEnded?: string; willReconnect?: boolean },
+        ) => void,
+      ) => vi.fn(),
     ),
     onReconnect: (): boolean => false,
   };
