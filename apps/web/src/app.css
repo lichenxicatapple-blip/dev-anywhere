@@ -1382,10 +1382,7 @@ html[data-sidebar-resizing="true"] * {
 }
 
 .dev-chat-rail-floating-right {
-  right: max(
-    calc(var(--dev-chat-rail-inset) + var(--dev-chat-scrollbar-compensation)),
-    calc((100% - var(--dev-message-rail-width) + var(--dev-chat-scrollbar-compensation)) / 2)
-  );
+  right: calc(var(--dev-chat-rail-inset) + var(--dev-chat-scrollbar-compensation));
 }
 
 @media (min-width: 640px) {

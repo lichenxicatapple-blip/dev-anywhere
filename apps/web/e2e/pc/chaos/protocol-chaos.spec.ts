@@ -27,9 +27,9 @@ test.describe("protocol chaos", () => {
     await page.goto(`${BASE_URL}/#/chat/test-sess?mode=json`);
     await expect(page.getByText("正在加载消息…")).toBeVisible();
     await expect(page.getByText("消息加载失败")).toBeVisible();
-    await expect(page.getByText("开始对话")).toHaveCount(0);
+    await expect(page.getByText("有什么可以帮忙？")).toHaveCount(0);
     await page.getByRole("button", { name: "重试", exact: true }).click();
-    await expect(page.getByText("开始对话")).toBeVisible();
+    await expect(page.getByText("有什么可以帮忙？")).toBeVisible();
   });
 
   test("keeps cached messages while retrying a failed refresh on return", async ({ page }) => {

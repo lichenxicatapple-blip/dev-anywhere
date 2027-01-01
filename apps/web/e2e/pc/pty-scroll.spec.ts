@@ -83,8 +83,16 @@ test.describe("PTY scroll: back-to-bottom, new-message hint, approval, resize, t
     await expect(backToBottom(page)).toHaveJSProperty("inert", true);
     await expectPtyAtBottom(page);
 
-    const beforeApprovalStatusLine = await page.locator('[data-slot="status-line"]').boundingBox();
-    expect(beforeApprovalStatusLine).not.toBeNull();
+    const beforeApprovalStatusLine = await page
+      .locator('[data-slot="status-line"]')
+      .evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return Math.max(
+          0,
+          rect.height + Number.parseFloat(style.marginTop) + Number.parseFloat(style.marginBottom),
+        );
+      });
     const beforeApprovalChrome = await readPtyScrollMetrics(page);
     await setPtyState(page, "approval_wait");
     await expect(ptyApprovalHint(page)).toBeVisible();
@@ -92,8 +100,7 @@ test.describe("PTY scroll: back-to-bottom, new-message hint, approval, resize, t
     const approvalHintBox = await ptyApprovalHint(page).boundingBox();
     expect(approvalHintBox).not.toBeNull();
     const expectedApprovalClientHeight =
-      beforeApprovalChrome.clientHeight -
-      (approvalHintBox!.height - beforeApprovalStatusLine!.height);
+      beforeApprovalChrome.clientHeight - (approvalHintBox!.height - beforeApprovalStatusLine);
     await expect
       .poll(async () => (await readPtyScrollMetrics(page)).clientHeight)
       .toBeCloseTo(expectedApprovalClientHeight, 1);

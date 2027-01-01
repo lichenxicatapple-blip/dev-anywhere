@@ -45,8 +45,10 @@ export function BackToBottom({
         data-slot="back-to-bottom-new-indicator"
         className={cn(
           "absolute right-1 top-1 size-2 rounded-full bg-primary",
-          "transition-[opacity,transform] duration-[var(--duration-micro)] ease-[var(--ease-out)] motion-reduce:transition-opacity",
-          hasNewMessages ? "opacity-100 scale-100" : "opacity-0 scale-90 motion-reduce:scale-100",
+          "transition-[opacity,transform,visibility] duration-[var(--duration-micro)] ease-[var(--ease-out)] motion-reduce:transition-[opacity,visibility]",
+          hasNewMessages
+            ? "visible opacity-100 scale-100"
+            : "invisible opacity-0 scale-90 motion-reduce:scale-100",
         )}
       />
     </Button>
