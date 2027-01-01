@@ -377,7 +377,7 @@ export function ChatHeader({
       className="border-b border-border bg-card pt-[env(safe-area-inset-top)] shrink-0"
       data-slot="chat-header"
     >
-      <div className="dev-chat-shell-rail-inset max-md:px-2!" data-slot="chat-header-rail-inset">
+      <div className="dev-chat-shell-rail-inset" data-slot="chat-header-rail-inset">
         <div
           className={cn(
             "grid min-h-12 w-full items-center",
