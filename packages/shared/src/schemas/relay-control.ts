@@ -77,6 +77,19 @@ import {
   DevicePreviewTargetSchema,
 } from "./device-preview.js";
 import { PreviewScopeSchema } from "./preview-scope.js";
+import {
+  GitCommitOidSchema,
+  SOURCE_CONTROL_MAX_COMMITS,
+  SOURCE_CONTROL_MAX_FILES,
+  SourceControlBranchInfoSchema,
+  SourceControlCommitDetailSchema,
+  SourceControlCommitSummarySchema,
+  SourceControlDiffTargetSchema,
+  SourceControlFileDiffSchema,
+  SourceControlFileEntrySchema,
+  SourceControlFileStatusSchema,
+  SourceControlRepoPathSchema,
+} from "./source-control.js";
 
 // Web, Relay 与 Proxy 的控制协议版本。只在握手或消息协议不兼容时递增，
 // 不与任何组件的 npm 版本绑定。
@@ -1957,6 +1970,85 @@ const relayControlDefinitions = [
       commands: z.array(CommandEntrySchema),
       controls: SessionControlsStateSchema.optional(),
       groups: z.array(FileTreeGroupSchema),
+    },
+    "proxy_to_client",
+  ),
+
+  // 会话级 Git Source Control 只读查询（全程走私有 E2EE 通道，Relay 盲转发）
+  strictControl(
+    "source_control_status_request",
+    {
+      ...RequiredRequestIdShape,
+      sessionId: IdSchema,
+      includeStats: z.boolean().optional(),
+      commitLimit: z.number().int().min(0).max(SOURCE_CONTROL_MAX_COMMITS).optional(),
+    },
+    "client_to_proxy",
+  ),
+  control(
+    "source_control_status_response",
+    {
+      ...RequiredRequestIdShape,
+      ...RequestErrorShape,
+      sessionId: IdSchema,
+      available: z.boolean(),
+      repoRoot: z.string().max(4096).optional(),
+      repoName: z.string().max(256).optional(),
+      cwdRelativePath: z.string().max(4096).optional(),
+      branch: SourceControlBranchInfoSchema.optional(),
+      staged: z.array(SourceControlFileEntrySchema).max(SOURCE_CONTROL_MAX_FILES),
+      unstaged: z.array(SourceControlFileEntrySchema).max(SOURCE_CONTROL_MAX_FILES),
+      totalChangedCount: z.number().int().nonnegative(),
+      truncatedFiles: z.boolean().optional(),
+      commits: z.array(SourceControlCommitSummarySchema).max(SOURCE_CONTROL_MAX_COMMITS),
+    },
+    "proxy_to_client",
+  ),
+  strictControl(
+    "source_control_commit_files_request",
+    {
+      ...RequiredRequestIdShape,
+      sessionId: IdSchema,
+      oid: GitCommitOidSchema,
+    },
+    "client_to_proxy",
+  ),
+  control(
+    "source_control_commit_files_response",
+    {
+      ...RequiredRequestIdShape,
+      ...RequestErrorShape,
+      sessionId: IdSchema,
+      oid: GitCommitOidSchema,
+      commit: SourceControlCommitDetailSchema.optional(),
+      files: z.array(SourceControlFileEntrySchema).max(SOURCE_CONTROL_MAX_FILES),
+      truncatedFiles: z.boolean().optional(),
+    },
+    "proxy_to_client",
+  ),
+  strictControl(
+    "source_control_diff_request",
+    {
+      ...RequiredRequestIdShape,
+      sessionId: IdSchema,
+      target: SourceControlDiffTargetSchema,
+      path: SourceControlRepoPathSchema,
+      oldPath: SourceControlRepoPathSchema.optional(),
+      status: SourceControlFileStatusSchema.optional(),
+    },
+    "client_to_proxy",
+  ),
+  control(
+    "source_control_diff_response",
+    {
+      ...RequiredRequestIdShape,
+      ...RequestErrorShape,
+      sessionId: IdSchema,
+      target: SourceControlDiffTargetSchema,
+      path: SourceControlRepoPathSchema,
+      oldPath: SourceControlRepoPathSchema.optional(),
+      status: SourceControlFileStatusSchema.optional(),
+      diff: SourceControlFileDiffSchema.optional(),
     },
     "proxy_to_client",
   ),

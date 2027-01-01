@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import { WebSocket } from "ws";
 import { createRelayServer, type RelayServer } from "@dev-anywhere/relay/server";
 import {
   startE2ee,
+  ControlErrorCode,
   E2eeSelectionSchema,
   RELAY_CONTROL_PROTOCOL_VERSION,
   RelayCloseCode,
@@ -21,10 +22,12 @@ import { saveIdentity } from "#src/common/device-identity.js";
 import { localApprover } from "#src/common/local-pairing.js";
 import { pairDevice } from "#src/common/pair-device.js";
 import { RelayConnection } from "#src/serve/relay-connection.js";
+import { RelayRouter } from "#src/serve/relay-router.js";
 import { FileUploadReceiver } from "#src/serve/file-upload-receiver.js";
 import { SessionManager } from "#src/serve/session-manager.js";
 import { broadcastSessionList, broadcastSessionSync } from "#src/serve/session-broadcast.js";
 import { enrollBrowser, observeRelay, TestBrowser } from "./e2ee-fixture.js";
+import { gitIn, isolateGit } from "../source-control-fixture.js";
 
 const canary = {
   prompt: "CHAT-prompt_f6714fa3",
@@ -134,6 +137,112 @@ describe("blind Browser / Proxy Relay", () => {
     );
     return { identity, connect, incoming, session, enroll, relayUrl };
   }
+
+  it("routes Git RPCs through E2EE to the originating binding even with identical client request IDs", async () => {
+    const { session, connect, incoming } = await start(true);
+    const alice = await connect("git-a");
+    const bob = await connect("git-b");
+    isolateGit(root);
+    const repo = join(root, "PRIVATE_REPO_19549");
+    const path = "PRIVATE_FILE_a57ff.txt";
+    const subject = "PRIVATE_COMMIT_b61cb";
+    const oldText = "PRIVATE_BEFORE_fca11";
+    const newText = "PRIVATE_AFTER_cbbb4";
+    gitIn(root, "init", "-q", "-b", "main", repo);
+    writeFileSync(join(repo, path), oldText);
+    gitIn(repo, "add", "--", path);
+    gitIn(repo, "commit", "-qm", subject);
+    const oid = gitIn(repo, "rev-parse", "HEAD");
+    writeFileSync(join(repo, path), newText);
+    expect(sessions.updateSessionCwd(session.id, repo)).toBe(true);
+
+    const router = new RelayRouter({
+      sessionManager: sessions,
+      relayConnection: proxy,
+      relaySend: (raw: string) => proxy.sendRaw(raw),
+    } as ConstructorParameters<typeof RelayRouter>[0]);
+    const gitMessage = (msg: Record<string, unknown>) =>
+      String(msg.type).startsWith("source_control_");
+    const route = (msg: Record<string, unknown>) => {
+      if (gitMessage(msg)) router.handle(msg);
+    };
+    proxy.on("message", route);
+    try {
+      for (const [client, sessionId] of [
+        [alice, session.id],
+        [bob, "missing-git-session"],
+      ] as const) {
+        const rpc = { requestId: canary.rpc, sessionId };
+        client.send(
+          serializeControl({ type: "source_control_status_request", ...rpc, includeStats: true }),
+        );
+        client.send(serializeControl({ type: "source_control_commit_files_request", ...rpc, oid }));
+        client.send(
+          serializeControl({
+            type: "source_control_diff_request",
+            ...rpc,
+            target: { kind: "unstaged" },
+            path,
+          }),
+        );
+      }
+      await vi.waitFor(
+        () => {
+          for (const client of [alice, bob])
+            expect(client.received.filter(gitMessage)).toHaveLength(3);
+        },
+        { timeout: 5000 },
+      );
+      const tokens = incoming.filter(gitMessage).map((msg) => msg.requestId);
+      expect(new Set(tokens).size).toBe(6);
+      for (const token of tokens) expect(token).toMatch(/^e2-/u);
+      const replies = alice.received.filter(gitMessage).map((msg) => RelayControlSchema.parse(msg));
+      for (const reply of replies) {
+        expect(reply).toMatchObject({ requestId: canary.rpc, sessionId: session.id });
+      }
+      expect(replies).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: "source_control_status_response",
+            available: true,
+            unstaged: [expect.objectContaining({ path, additions: 1 })],
+          }),
+          expect.objectContaining({
+            type: "source_control_commit_files_response",
+            oid,
+            commit: expect.objectContaining({ subject }),
+          }),
+          expect.objectContaining({
+            type: "source_control_diff_response",
+            path,
+            diff: expect.objectContaining({ oldText, newText }),
+          }),
+        ]),
+      );
+      for (const reply of bob.received.filter(gitMessage)) {
+        expect(RelayControlSchema.parse(reply)).toMatchObject({
+          sessionId: "missing-git-session",
+          requestId: canary.rpc,
+          errorCode: ControlErrorCode.SESSION_NOT_FOUND,
+        });
+      }
+      expect(proxy.sendRawNow(JSON.stringify({ ...replies[0], requestId: tokens[0] }))).toBe(false);
+      expect(proxy.sendRawNow(JSON.stringify({ ...replies[0], requestId: undefined }))).toBe(false);
+      observed.assertBlind([
+        "source_control_",
+        canary.rpc,
+        "PRIVATE_REPO_19549",
+        path,
+        oid,
+        subject,
+        oldText,
+        newText,
+      ]);
+    } finally {
+      proxy.off("message", route);
+      router.destroy();
+    }
+  }, 15_000);
 
   it("retires a superseded live browser and its keys when restoring the same client ID", async () => {
     const { connect, enroll } = await start(true);
@@ -696,6 +805,8 @@ describe("blind Browser / Proxy Relay", () => {
     const assignedClientId = String(devTab1.received[0]?.clientId ?? "dev-unpaired-client");
     devTab1.socket.terminate();
     (unpaired as unknown as { ws: WebSocket | null }).ws?.terminate();
+    // Prevent an automatic redial before the browser restores its offline binding.
+    unpaired.close();
     await vi.waitFor(() => expect(relay.registry.isProxyOnline(unpairedId)).toBe(false));
 
     const socket2 = new WebSocket(relayUrl + "/client", { headers: browser.headers });
@@ -719,7 +830,6 @@ describe("blind Browser / Proxy Relay", () => {
       proxyId: unpairedId,
     });
 
-    unpaired.close();
     const unpaired2 = new RelayConnection(relayUrl, { proxyIdPath: unpairedIdPath });
     try {
       const ready2 = once(unpaired2, "connected", { signal: AbortSignal.timeout(5000) });

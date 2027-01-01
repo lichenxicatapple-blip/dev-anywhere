@@ -140,6 +140,46 @@ export type {
 export { PreviewScopeSchema } from "./schemas/preview-scope.js";
 export type { PreviewScope } from "./schemas/preview-scope.js";
 export {
+  SOURCE_CONTROL_MAX_FILES,
+  SOURCE_CONTROL_MAX_COMMITS,
+  SOURCE_CONTROL_MAX_FULL_TEXT_BYTES,
+  SOURCE_CONTROL_MAX_FULL_TEXT_CHARS,
+  SOURCE_CONTROL_MAX_PATCH_BYTES,
+  SOURCE_CONTROL_MAX_DIFF_LINES,
+  SOURCE_CONTROL_MAX_IMAGE_SIDE_BYTES,
+  GitCommitOidSchema,
+  isValidSourceControlRepoPath,
+  SourceControlRepoPathSchema,
+  sourceControlFileStatusValues,
+  SourceControlFileStatusSchema,
+  SourceControlFileEntrySchema,
+  SourceControlBranchInfoSchema,
+  SourceControlCommitSummarySchema,
+  SourceControlCommitDetailSchema,
+  SourceControlDiffTargetSchema,
+  SourceControlDiffLineSchema,
+  SourceControlDiffHunkSchema,
+  sourceControlImageMimeValues,
+  SourceControlImageMimeSchema,
+  SourceControlImageSideSchema,
+  SourceControlFileDiffSchema,
+} from "./schemas/source-control.js";
+export type {
+  GitCommitOid,
+  SourceControlRepoPath,
+  SourceControlFileStatus,
+  SourceControlFileEntry,
+  SourceControlBranchInfo,
+  SourceControlCommitSummary,
+  SourceControlCommitDetail,
+  SourceControlDiffTarget,
+  SourceControlDiffLine,
+  SourceControlDiffHunk,
+  SourceControlImageMime,
+  SourceControlImageSide,
+  SourceControlFileDiff,
+} from "./schemas/source-control.js";
+export {
   PROXY_UPGRADE_BOOTSTRAP_VERSION,
   ProxyUpgradeBootstrapResponseSchema,
 } from "./schemas/proxy-upgrade-bootstrap.js";

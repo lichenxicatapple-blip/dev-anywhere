@@ -279,6 +279,15 @@ export class RelayRouter {
       case "session_resources_request":
         this.resourceHandlers.onSessionResourcesRequest(msg);
         return;
+      case "source_control_status_request":
+        void this.resourceHandlers.onSourceControlStatusRequest(msg);
+        return;
+      case "source_control_commit_files_request":
+        void this.resourceHandlers.onSourceControlCommitFilesRequest(msg);
+        return;
+      case "source_control_diff_request":
+        void this.resourceHandlers.onSourceControlDiffRequest(msg);
+        return;
       case "agent_status_request":
         this.onAgentStatusRequest(msg);
         return;
