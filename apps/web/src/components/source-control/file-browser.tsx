@@ -25,7 +25,25 @@ interface FileGroup {
   target: SourceControlDiffTarget;
   name: string;
   count: number;
+  stats: { additions: number; deletions: number } | null;
   rows: FileTreeRow[];
+}
+
+function summarizeFileStats(
+  entries?: readonly SourceControlFileEntry[],
+): { additions: number; deletions: number } | null {
+  if (!entries?.length) return null;
+  let additions = 0;
+  let deletions = 0;
+  let counted = false;
+  for (const entry of entries) {
+    if (entry.additions !== undefined || entry.deletions !== undefined) {
+      additions += entry.additions ?? 0;
+      deletions += entry.deletions ?? 0;
+      counted = true;
+    }
+  }
+  return counted ? { additions, deletions } : null;
 }
 
 export function buildGroups(
@@ -39,7 +57,13 @@ export function buildGroups(
   function add(target: SourceControlDiffTarget, name: string, entries?: SourceControlFileEntry[]) {
     if (!entries?.length) return;
     const rows = buildFileRows(entries, view);
-    groups.push({ target, name, rows, count: entries.length });
+    groups.push({
+      target,
+      name,
+      rows,
+      count: entries.length,
+      stats: summarizeFileStats(entries),
+    });
     for (const row of rows) if (row.kind === "file") files.push({ target, file: row.file });
   }
   if (oid) add({ kind: "commit", oid }, "", commitFiles);
@@ -55,11 +79,13 @@ const Files = memo(function Files({
   selected,
   flat,
   sessionId,
+  truncated,
 }: {
   group: FileGroup;
   selected?: SelectedFile;
   flat: boolean;
   sessionId: string;
+  truncated?: boolean;
 }) {
   const selectFile = useSourceControlStore((s) => s.selectFile);
   const [closed, setClosed] = useState(new Set<string>());
@@ -74,6 +100,15 @@ const Files = memo(function Files({
             <ChevronRight className="sc-chevron size-4 shrink-0" data-open={!collapsed} />
             {group.name}
             <span className="sc-group-count">{group.count}</span>
+            {group.stats && (
+              <span
+                className="sc-group-stats"
+                data-slot="source-control-group-stats"
+                title={truncated ? "仅统计已显示文件" : undefined}
+              >
+                <Stats file={group.stats} />
+              </span>
+            )}
           </button>
         </h3>
       )}
@@ -252,6 +287,7 @@ export function FileBrowser({ sessionId: id, session, groups, wide }: BrowserPro
   if (!status) return <Notice>正在读取更改…</Notice>;
   if (!status.available) return <Notice>当前目录不是 Git 仓库</Notice>;
   const detail = commit?.commit ?? status.commits.find((c) => c.oid === oid);
+  const commitStats = oid ? summarizeFileStats(commit?.files) : null;
   return (
     <>
       {!wide && !oid && (
@@ -285,6 +321,15 @@ export function FileBrowser({ sessionId: id, session, groups, wide }: BrowserPro
           <span className="min-w-0 flex-1 truncate text-sm font-medium">
             {detail?.subject || oid.slice(0, 8)}
           </span>
+          {commitStats && (
+            <span
+              className="shrink-0 pr-2"
+              data-slot="source-control-commit-stats"
+              title={commit?.truncatedFiles ? "仅统计已显示文件" : undefined}
+            >
+              <Stats file={commitStats} />
+            </span>
+          )}
         </div>
       )}
       <div
@@ -304,6 +349,7 @@ export function FileBrowser({ sessionId: id, session, groups, wide }: BrowserPro
               flat={view === "list"}
               selected={selectedFile}
               sessionId={id}
+              truncated={oid ? commit?.truncatedFiles : status.truncatedFiles}
             />
           ))}
         {showFiles && !groups.length && (!oid || commit) && !errors.commit && (

@@ -171,4 +171,40 @@ describe("subagent links and termination", () => {
       expect(row).not.toBeInTheDocument();
     },
   );
+
+  it("opens foreign child sessions in a new tab from desktop sidebar while keeping mobile in-app", () => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    openRelatedSession.mockClear();
+    try {
+      const view = render(
+        <MemoryRouter>
+          <TooltipProvider>
+            <SessionList layout="sidebar" />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+      const desktopRow = screen.getByText("Beta").closest("li")!;
+      fireEvent.click(within(desktopRow).getByRole("button", { name: /Child/ }));
+      expect(openSpy).toHaveBeenCalledWith(
+        "#/chat/child?mode=json&proxy=beta",
+        "_blank",
+        "noopener,noreferrer",
+      );
+      expect(openRelatedSession).not.toHaveBeenCalled();
+
+      view.unmount();
+      renderList();
+      const mobileRow = screen.getByText("Beta").closest("li")!;
+      fireEvent.click(within(mobileRow).getByRole("button", { name: /Child/ }));
+      expect(openRelatedSession).toHaveBeenCalledWith(
+        expect.any(Function),
+        "beta",
+        "child",
+        "json",
+        "Beta",
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });

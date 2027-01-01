@@ -836,4 +836,41 @@ describe("routed source control refresh", () => {
       "/repo.wt/feat-wt/src/pages/a.ts:L2 ",
     );
   });
+
+  it("shows aggregated additions and deletions on file groups and commit headers", async () => {
+    relay.requestSourceControlStatus.mockResolvedValueOnce({
+      ...status,
+      staged: [
+        { path: "src/pages/a.ts", status: "modified", additions: 10, deletions: 3 },
+        { path: "src/pages/b.ts", status: "added", additions: 5, deletions: 0 },
+      ],
+      unstaged: [{ path: "bin.dat", status: "modified", binary: true }],
+      totalChangedCount: 3,
+    });
+    relay.requestSourceControlCommitFiles.mockResolvedValueOnce({
+      type: "source_control_commit_files_response",
+      requestId: "c",
+      sessionId: "s",
+      oid: commit.oid,
+      commit: { ...commit, parentOids: [] },
+      files: [
+        { path: "src/a.ts", status: "modified", additions: 7, deletions: 2 },
+        { path: "src/b.ts", status: "deleted", additions: 0, deletions: 9 },
+      ],
+    });
+
+    await open();
+    const groupStats = document.querySelectorAll('[data-slot="source-control-group-stats"]');
+    expect(groupStats).toHaveLength(1);
+    expect(groupStats[0].textContent).toBe("+15-3");
+
+    fireEvent.click(button("提交"));
+    await act(async () => fireEvent.click(screen.getByText(commit.subject)));
+    const commitStats = await waitFor(() => {
+      const node = document.querySelector('[data-slot="source-control-commit-stats"]');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(commitStats.textContent).toBe("+7-11");
+  });
 });

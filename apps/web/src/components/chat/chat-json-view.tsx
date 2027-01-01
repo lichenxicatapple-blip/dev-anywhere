@@ -149,6 +149,14 @@ export function ChatJsonView({
     previousScrollHeight: number;
     previousBottomClearance: number;
   } | null>(null);
+  const touchDismissRef = useRef<{
+    id: number;
+    x: number;
+    y: number;
+    time: number;
+    interactive: boolean;
+    moved: boolean;
+  } | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const [trayEl, setTrayEl] = useState<HTMLDivElement | null>(null);
@@ -1034,6 +1042,49 @@ export function ChatJsonView({
           style={{ overflowAnchor: "none" }}
           data-slot="message-list"
           onScroll={handleMessageListScroll}
+          onPointerDown={(event) => {
+            if (event.pointerType !== "touch") return;
+            const target = event.target instanceof Element ? event.target : null;
+            touchDismissRef.current = {
+              id: event.pointerId,
+              x: event.clientX,
+              y: event.clientY,
+              time: event.timeStamp,
+              interactive: Boolean(
+                target?.closest(
+                  'button, a, input, textarea, select, summary, label, [role="button"], [role="link"], [contenteditable="true"], [data-slot="activity-toggle"], [data-slot="activity-group-toggle"]',
+                ),
+              ),
+              moved: false,
+            };
+          }}
+          onPointerMove={(event) => {
+            const start = touchDismissRef.current;
+            if (!start || event.pointerType !== "touch" || start.id !== event.pointerId) return;
+            if (start.moved) return;
+            const dx = Math.abs(event.clientX - start.x);
+            const dy = Math.abs(event.clientY - start.y);
+            if (dy > 10 && dy >= dx) {
+              start.moved = true;
+              if (!hasActiveTextSelection()) blurChatComposer();
+            }
+          }}
+          onPointerUp={(event) => {
+            const start = touchDismissRef.current;
+            if (!start || event.pointerType !== "touch" || start.id !== event.pointerId) return;
+            touchDismissRef.current = null;
+            if (
+              !start.moved &&
+              !start.interactive &&
+              event.timeStamp - start.time < 350 &&
+              !hasActiveTextSelection()
+            ) {
+              blurChatComposer();
+            }
+          }}
+          onPointerCancel={(event) => {
+            if (touchDismissRef.current?.id === event.pointerId) touchDismissRef.current = null;
+          }}
         >
           {scrollEl && (
             // min-h-full + flex-1 filler 让 totalSize<clientHeight 时内容贴底显示,
@@ -1304,6 +1355,18 @@ function useExitingToolApprovals(
     ...exitingForSession.filter((e) => !activeIds.has(e.approval.requestId)),
   ];
   return { entries, hasAny: entries.length > 0 };
+}
+
+function hasActiveTextSelection(): boolean {
+  const selection = window.getSelection();
+  return Boolean(selection && !selection.isCollapsed);
+}
+
+function blurChatComposer(): void {
+  const active = document.activeElement;
+  if (active instanceof HTMLTextAreaElement && active.closest('[data-slot="input-card"]')) {
+    active.blur();
+  }
 }
 
 function JsonScrollTraceButton() {

@@ -419,4 +419,100 @@ describe("ChatJsonView output following", () => {
       container.querySelector("[data-animate-enter]")?.getAttribute("data-animate-enter"),
     ).toBe("false");
   });
+
+  it("blurs the focused chat composer on touch tap or vertical swipe inside the message list", () => {
+    const dispatchPointer = (
+      target: Element,
+      type: "pointerdown" | "pointermove" | "pointerup",
+      init: { pointerType: string; pointerId: number; clientX: number; clientY: number },
+    ) => {
+      const event = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX: init.clientX,
+        clientY: init.clientY,
+      });
+      Object.defineProperty(event, "pointerType", { value: init.pointerType });
+      Object.defineProperty(event, "pointerId", { value: init.pointerId });
+      fireEvent(target, event);
+    };
+
+    const composerCard = document.createElement("div");
+    composerCard.dataset.slot = "input-card";
+    const textarea = document.createElement("textarea");
+    composerCard.appendChild(textarea);
+    document.body.appendChild(composerCard);
+
+    try {
+      const { list } = mount();
+      const actionBtn = document.createElement("button");
+      list.appendChild(actionBtn);
+
+      // Non-touch mouse tap does not dismiss.
+      textarea.focus();
+      dispatchPointer(list, "pointerdown", {
+        pointerType: "mouse",
+        pointerId: 1,
+        clientX: 100,
+        clientY: 200,
+      });
+      dispatchPointer(list, "pointerup", {
+        pointerType: "mouse",
+        pointerId: 1,
+        clientX: 100,
+        clientY: 200,
+      });
+      expect(document.activeElement).toBe(textarea);
+
+      // Touch tap on an interactive child does not dismiss.
+      textarea.focus();
+      dispatchPointer(actionBtn, "pointerdown", {
+        pointerType: "touch",
+        pointerId: 2,
+        clientX: 100,
+        clientY: 200,
+      });
+      dispatchPointer(actionBtn, "pointerup", {
+        pointerType: "touch",
+        pointerId: 2,
+        clientX: 100,
+        clientY: 200,
+      });
+      expect(document.activeElement).toBe(textarea);
+
+      // Touch tap on blank message area blurs the composer.
+      textarea.focus();
+      dispatchPointer(list, "pointerdown", {
+        pointerType: "touch",
+        pointerId: 3,
+        clientX: 100,
+        clientY: 200,
+      });
+      dispatchPointer(list, "pointerup", {
+        pointerType: "touch",
+        pointerId: 3,
+        clientX: 100,
+        clientY: 202,
+      });
+      expect(document.activeElement).not.toBe(textarea);
+
+      // Touch vertical swipe > 10px blurs even if starting on an interactive element.
+      textarea.focus();
+      dispatchPointer(actionBtn, "pointerdown", {
+        pointerType: "touch",
+        pointerId: 4,
+        clientX: 100,
+        clientY: 200,
+      });
+      dispatchPointer(actionBtn, "pointermove", {
+        pointerType: "touch",
+        pointerId: 4,
+        clientX: 100,
+        clientY: 220,
+      });
+      expect(document.activeElement).not.toBe(textarea);
+    } finally {
+      composerCard.remove();
+    }
+  });
 });

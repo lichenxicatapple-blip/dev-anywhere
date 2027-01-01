@@ -158,8 +158,20 @@ export function SessionList({ layout }: SessionListProps) {
 
   function handleRowClick(sessionId: string, mode: "pty" | "json", remote?: RemoteSubagent) {
     if (remote) {
-      if (remote.proxyOnline && !remote.closing)
+      if (remote.proxyOnline && !remote.closing) {
+        const standalone =
+          window.matchMedia?.("(display-mode: standalone)").matches ||
+          Boolean((navigator as Navigator & { standalone?: boolean }).standalone);
+        if (layout === "sidebar" && !standalone) {
+          window.open(
+            `#${chatRoute(sessionId, mode, remote.proxyId)}`,
+            "_blank",
+            "noopener,noreferrer",
+          );
+          return;
+        }
         void openRelatedSession(navigate, remote.proxyId, sessionId, mode, remote.proxyName);
+      }
       return;
     }
     if (mode === "json" && sessionId !== activeSessionId) voice?.startOnEntry(sessionId, "gesture");
