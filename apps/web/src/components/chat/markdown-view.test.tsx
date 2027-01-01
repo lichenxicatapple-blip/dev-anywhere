@@ -816,4 +816,16 @@ describe("assistant Markdown images", () => {
       expect(el.dataset.scrollRight).toBeUndefined();
     }
   });
+
+  it("uses --dev-primary-ink instead of primary-foreground for links inside soft user bubbles", () => {
+    const { container } = render(
+      <MarkdownView tone="on-primary" text="查看 /tmp/shot.png 以及 https://example.com/demo" />,
+    );
+    const localLink = container.querySelector('[data-slot="inline-image-preview-link"]')!;
+    const webLink = container.querySelector('[data-slot="inline-web-link"]')!;
+    for (const el of [localLink, webLink]) {
+      expect(el).toHaveClass("text-[var(--dev-primary-ink)]");
+      expect(el).not.toHaveClass("text-primary-foreground");
+    }
+  });
 });

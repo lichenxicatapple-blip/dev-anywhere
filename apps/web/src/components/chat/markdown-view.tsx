@@ -498,7 +498,7 @@ function InlinePathAction({
           "inline [overflow-wrap:anywhere]",
           isExternalWebLink && "break-words",
           tone === "on-primary" &&
-            "text-primary-foreground underline decoration-current/50 underline-offset-2 hover:bg-primary-foreground/10",
+            "text-[var(--dev-primary-ink)] underline decoration-[color-mix(in_srgb,var(--dev-primary-ink)_55%,transparent)] underline-offset-2 hover:bg-foreground/[0.06]",
         )}
         onClick={(event) => {
           if (!shouldOpenExternalLink(event)) event.preventDefault();
@@ -530,7 +530,7 @@ function InlinePathAction({
         "inline cursor-pointer text-left align-baseline rounded-sm font-mono text-[0.95em] underline decoration-dotted underline-offset-2 transition-colors [overflow-wrap:anywhere]",
         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         tone === "on-primary"
-          ? "text-primary-foreground hover:bg-primary-foreground/10"
+          ? "text-[var(--dev-primary-ink)] decoration-[color-mix(in_srgb,var(--dev-primary-ink)_55%,transparent)] hover:bg-foreground/[0.06]"
           : "text-[var(--color-status-working)] hover:bg-accent/70",
       )}
       onClick={activate}

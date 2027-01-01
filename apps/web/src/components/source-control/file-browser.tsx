@@ -112,67 +112,74 @@ const Files = memo(function Files({
           </button>
         </h3>
       )}
-      {!collapsed &&
-        group.rows.map((row) => {
-          if (row.depth > hiddenDepth) return null;
-          hiddenDepth = Infinity;
-          const style = { paddingInlineStart: 10 + Math.min(row.depth, 6) * 12 };
-          if (row.kind === "folder") {
-            const collapsed = closed.has(row.path);
-            if (collapsed) hiddenDepth = row.depth;
+      {!collapsed && (
+        <div className={group.name ? "sc-group-items" : undefined}>
+          {group.rows.map((row) => {
+            if (row.depth > hiddenDepth) return null;
+            hiddenDepth = Infinity;
+            const style = {
+              paddingInlineStart: (group.name ? 26 : 10) + Math.min(row.depth, 6) * 12,
+            };
+            if (row.kind === "folder") {
+              const collapsed = closed.has(row.path);
+              if (collapsed) hiddenDepth = row.depth;
+              return (
+                <button
+                  type="button"
+                  key={"folder" + row.path}
+                  className="sc-row"
+                  style={style}
+                  aria-expanded={!collapsed}
+                  title={row.path}
+                  onClick={() => {
+                    const next = new Set(closed);
+                    if (collapsed) next.delete(row.path);
+                    else next.add(row.path);
+                    setClosed(next);
+                  }}
+                >
+                  <ChevronRight className="sc-chevron size-4 shrink-0" data-open={!collapsed} />
+                  <Folder className="size-4 shrink-0 sc-secondary" />
+                  <span className="truncate">{row.name}</span>
+                </button>
+              );
+            }
+            const item = { target: group.target, file: row.file };
+            const key = fileKey(item);
+            const { path, oldPath } = row.file;
+            const title = oldPath ? oldPath + " → " + path : path;
             return (
               <button
                 type="button"
-                key={"folder" + row.path}
+                key={key}
+                data-slot="source-control-file"
+                aria-current={key === active ? "true" : undefined}
                 className="sc-row"
                 style={style}
-                aria-expanded={!collapsed}
-                title={row.path}
-                onClick={() => {
-                  const next = new Set(closed);
-                  if (collapsed) next.delete(row.path);
-                  else next.add(row.path);
-                  setClosed(next);
-                }}
+                title={title}
+                aria-label={title}
+                onClick={() => void selectFile(sessionId, item)}
               >
-                <ChevronRight className="sc-chevron size-4 shrink-0" data-open={!collapsed} />
-                <Folder className="size-4 shrink-0 sc-secondary" />
-                <span className="truncate">{row.name}</span>
+                <StatusBadge status={row.file.status} />
+                <span className="flex min-w-0 flex-1 items-baseline gap-2">
+                  <bdi className="min-w-0 truncate">{row.name}</bdi>
+                  {oldPath ? (
+                    <bdi className="sc-secondary max-w-[45%] truncate text-xs">← {oldPath}</bdi>
+                  ) : (
+                    flat &&
+                    row.directory && (
+                      <bdi className="sc-secondary max-w-[45%] truncate text-xs">
+                        {row.directory}
+                      </bdi>
+                    )
+                  )}
+                </span>
+                <Stats file={row.file} />
               </button>
             );
-          }
-          const item = { target: group.target, file: row.file };
-          const key = fileKey(item);
-          const { path, oldPath } = row.file;
-          const title = oldPath ? oldPath + " → " + path : path;
-          return (
-            <button
-              type="button"
-              key={key}
-              data-slot="source-control-file"
-              aria-current={key === active ? "true" : undefined}
-              className="sc-row"
-              style={style}
-              title={title}
-              aria-label={title}
-              onClick={() => void selectFile(sessionId, item)}
-            >
-              <StatusBadge status={row.file.status} />
-              <span className="flex min-w-0 flex-1 items-baseline gap-2">
-                <bdi className="min-w-0 truncate">{row.name}</bdi>
-                {oldPath ? (
-                  <bdi className="sc-secondary max-w-[45%] truncate text-xs">← {oldPath}</bdi>
-                ) : (
-                  flat &&
-                  row.directory && (
-                    <bdi className="sc-secondary max-w-[45%] truncate text-xs">{row.directory}</bdi>
-                  )
-                )}
-              </span>
-              <Stats file={row.file} />
-            </button>
-          );
-        })}
+          })}
+        </div>
+      )}
     </section>
   );
 });

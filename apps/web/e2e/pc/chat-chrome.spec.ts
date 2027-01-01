@@ -50,38 +50,33 @@ test.describe("ChatHeader compact navigation controls", () => {
     await gotoWithFakeProxy(page, "/#/chat/d51-sess?mode=json");
   });
 
-  test("mobile header aligns side actions to the JSON user bubble rail", async ({ page }) => {
+  test("mobile header keeps compact symmetric outer margins and left-aligns the title", async ({
+    page,
+  }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByLabel("输入聊天消息").fill("标题栏边距测量");
-    await page.locator('[data-slot="send-button"][data-variant="send"]').click();
-
     const back = page.locator('[data-slot="chat-back-button"]');
     const overflow = page.locator('[data-slot="chat-overflow-trigger"]');
-    const userBubble = page
-      .locator('[data-slot="message-bubble"][data-role="user"]', {
-        hasText: "标题栏边距测量",
-      })
-      .locator('[data-slot="message-row"] > div');
+    const title = page.locator('[data-slot="chat-session-title"]');
     await expect(back).toBeVisible();
     await expect(overflow).toBeVisible();
-    await expect(userBubble).toBeVisible();
+    await expect(title).toBeVisible();
 
-    const [backBox, overflowBox, userBubbleBox, viewportWidth] = await Promise.all([
+    const [backBox, overflowBox, titleBox, viewportWidth] = await Promise.all([
       back.boundingBox(),
       overflow.boundingBox(),
-      userBubble.boundingBox(),
+      title.boundingBox(),
       page.evaluate(() => window.innerWidth),
     ]);
 
     expect(backBox).not.toBeNull();
     expect(overflowBox).not.toBeNull();
-    expect(userBubbleBox).not.toBeNull();
-    if (!backBox || !overflowBox || !userBubbleBox) return;
+    expect(titleBox).not.toBeNull();
+    if (!backBox || !overflowBox || !titleBox) return;
 
-    const bubbleRightGap = viewportWidth - (userBubbleBox.x + userBubbleBox.width);
     const overflowRightGap = viewportWidth - (overflowBox.x + overflowBox.width);
-    expect(Math.abs(overflowRightGap - bubbleRightGap)).toBeLessThanOrEqual(1);
-    expect(Math.abs(backBox.x - bubbleRightGap)).toBeLessThanOrEqual(1);
+    expect(Math.abs(backBox.x - 4)).toBeLessThanOrEqual(1);
+    expect(Math.abs(overflowRightGap - 4)).toBeLessThanOrEqual(1);
+    expect(Math.abs(titleBox.x - (backBox.x + backBox.width))).toBeLessThanOrEqual(1);
   });
 
   test("font controls are aligned without overlap", async ({ page }) => {

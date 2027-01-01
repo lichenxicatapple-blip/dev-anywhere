@@ -154,7 +154,10 @@ describe("ChatHeader PTY upload menu", () => {
     const trigger = screen.getByRole("button", { name: "源代码管理" });
     expect(trigger).toHaveAttribute("data-slot", "source-control-trigger");
     expect(trigger.nextElementSibling).toBe(screen.getByRole("button", { name: "会话操作" }));
-    expect(rail).toHaveClass("grid-cols-[5.5rem_minmax(0,1fr)_2.75rem_2.75rem]");
+    expect(rail).toHaveClass(
+      "grid-cols-[2.75rem_minmax(0,1fr)_2.75rem_2.75rem]",
+      "md:grid-cols-[5.5rem_minmax(0,1fr)_2.75rem_2.75rem]",
+    );
     expect(trigger.textContent).toBe("");
     function status(available: boolean, totalChangedCount: number) {
       act(() =>

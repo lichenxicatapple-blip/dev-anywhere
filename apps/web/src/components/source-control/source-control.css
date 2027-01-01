@@ -274,7 +274,23 @@ header.sc-bar {
   font-size: 12px;
   font-weight: 600;
   background: var(--sc-recessed);
-  border-block: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+section + section .sc-group {
+  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+.sc-group-items {
+  position: relative;
+}
+.sc-group-items::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 17.5px;
+  top: 0;
+  bottom: 6px;
+  width: 1px;
+  background: color-mix(in srgb, var(--border) 85%, transparent);
+  pointer-events: none;
 }
 .sc-group button {
   display: flex;

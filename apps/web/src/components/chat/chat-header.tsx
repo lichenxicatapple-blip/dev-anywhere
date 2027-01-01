@@ -384,12 +384,12 @@ export function ChatHeader({
       className="border-b border-border bg-background pt-[env(safe-area-inset-top)] shrink-0"
       data-slot="chat-header"
     >
-      <div className="dev-chat-shell-rail-inset" data-slot="chat-header-rail-inset">
+      <div className="px-1 md:px-[var(--dev-chat-rail-inset)]" data-slot="chat-header-rail-inset">
         <div
           className={cn(
             "grid min-h-12 w-full items-center",
             showSource
-              ? "grid-cols-[5.5rem_minmax(0,1fr)_2.75rem_2.75rem] md:pointer-fine:grid-cols-[4.5rem_minmax(0,1fr)_2.25rem_2.25rem]"
+              ? "grid-cols-[2.75rem_minmax(0,1fr)_2.75rem_2.75rem] md:grid-cols-[5.5rem_minmax(0,1fr)_2.75rem_2.75rem] md:pointer-fine:grid-cols-[4.5rem_minmax(0,1fr)_2.25rem_2.25rem]"
               : "grid-cols-[2.75rem_minmax(0,1fr)_2.75rem] md:pointer-fine:grid-cols-[2.25rem_minmax(0,1fr)_2.25rem]",
           )}
           data-slot="chat-header-rail"
@@ -407,9 +407,11 @@ export function ChatHeader({
               <ArrowLeft aria-hidden="true" />
             </Button>
           </div>
-          {/* 中间列 text-center + truncate: 长标题省略号, 短标题居中 */}
-          <div className="flex min-w-0 flex-col items-center px-2" data-slot="chat-session-title">
-            <span className="max-w-full text-sm font-semibold truncate text-center">
+          <div
+            className="flex min-w-0 flex-col items-start pl-1 pr-2 md:items-center md:px-2"
+            data-slot="chat-session-title"
+          >
+            <span className="max-w-full text-sm font-semibold truncate text-left md:text-center">
               <ChatSessionTitle title={title} isPtyTitle={isLivePtyTitle} />
             </span>
             {session && <SubagentLink session={session} />}
