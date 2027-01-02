@@ -1,4 +1,4 @@
-import type { Locator } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import {
   backgroundAndroidChrome,
   foregroundAndroidChrome,
@@ -9,17 +9,14 @@ import {
 } from "../fixtures/cdp";
 import { sentFakeRelayMessages } from "../helpers";
 import {
-  checkVoiceAcrossSessions,
-  visitSessionFromList,
   dispatchVoice,
   emitVoiceDialogue,
-  holdVoiceDraft,
   openVoiceChat,
-  startVoiceChat,
+  visitSessionFromList,
 } from "../voice-pilot-test-helper";
 
 // Android CDP attaches to an existing context, so Playwright's hasTouch flag is unavailable.
-async function touchControl(target: Locator, offsetX?: number) {
+async function touchControl(target: Locator, offsetX?: number, holdMs = 0) {
   await target.click({ trial: true });
   const page = target.page();
   const box = (await target.boundingBox())!;
@@ -29,45 +26,124 @@ async function touchControl(target: Locator, offsetX?: number) {
       type: "touchStart",
       touchPoints: [{ x: box.x + (offsetX ?? box.width / 2), y: box.y + box.height / 2 }],
     });
+    if (holdMs > 0) await page.waitForTimeout(holdMs);
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   } finally {
     await cdp.detach();
   }
 }
 
+async function startDrivingVoice(page: Page) {
+  await page.locator('[data-slot="input-voice-pilot-button"]').click();
+  const sheet = page.locator('[data-slot="voice-driving-sheet"]');
+  const stage = sheet.locator(".dev-driving-stage");
+  await expect(stage).toHaveAttribute("data-phase", "listening", { timeout: 15000 });
+  await expect(page.getByLabel("输入聊天消息")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__devAnywhereE2E?.voice.path())).toBe("/voice/realtime");
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        window.__devAnywhereE2E!.voice.sent.some(
+          (data) =>
+            data instanceof Uint8Array && data.length === 640 && data.some((value) => value !== 0),
+        ),
+      ),
+    )
+    .toBe(true);
+  return { sheet, stage };
+}
+
+async function goToSessionsFromDriving(page: Page, sheet: Locator) {
+  await touchControl(sheet.locator('[data-slot="voice-driving-peek-chat"]'));
+  await expect(page.locator('[data-slot="voice-driving-return"]')).toBeVisible();
+  await touchControl(page.getByRole("button", { name: "返回会话列表" }));
+  await expect(page).toHaveURL(/#\/sessions$/);
+}
+
+async function holdDrivingDraft(page: Page, sheet: Locator, text: string) {
+  await page.evaluate((text) => {
+    const voice = window.__devAnywhereE2E!.voice;
+    voice.emit({ type: "user_speech_started", interrupted: false });
+    voice.emit({ type: "user_transcript", text, final: false });
+  }, text);
+  const draft = sheet.locator('[data-slot="voice-driving-draft"]');
+  await expect(draft).toContainText(text);
+  await page.evaluate((text) => {
+    const voice = window.__devAnywhereE2E!.voice;
+    voice.emit({ type: "user_transcript", text, final: true });
+    voice.emit({ type: "user_speech_ended" });
+    voice.emit({ type: "copilot_action", action: { kind: "chat" } });
+  }, text);
+  await expect(draft.getByRole("button", { name: "发送" })).toBeVisible();
+  return draft;
+}
+
+async function checkDrivingAcrossSessions(page: Page) {
+  const capsule = page.locator('[data-slot="voice-pilot-floating"]');
+  const expand = capsule.locator('[data-slot="voice-pilot-expand"]');
+  await expect(page).toHaveURL(/#\/sessions$/);
+  await expect(expand).toContainText("voice-input-sess");
+  await visitSessionFromList(page, "test-sess");
+  await expect(capsule).toBeVisible();
+  const other = page.locator('[data-slot="input-voice-pilot-button"]');
+  await expect(other).toHaveAttribute("data-occupied", "true");
+  await other.click();
+  await expect(
+    page.getByText("正在「voice-input-sess」中实时语音，请先结束当前语音或点击浮窗返回"),
+  ).toBeVisible();
+  await expect(page.getByLabel("输入聊天消息")).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/sessions$/);
+  await visitSessionFromList(page, "voice-input-sess");
+  await expect(page.getByLabel("输入聊天消息")).toBeVisible();
+  await expect(page.locator('[data-slot="voice-driving-sheet"]')).toHaveCount(0);
+  await expect(capsule).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/sessions$/);
+  await expand.click();
+  await expect.poll(() => new URL(page.url()).hash.split("?")[0]).toBe("#/chat/voice-input-sess");
+  await expect(page.locator('[data-slot="voice-driving-sheet"]')).toBeVisible();
+  expect(
+    await page.evaluate(() =>
+      window.__devAnywhereE2E!.events.filter((s) => s === "voice:open" || s === "voice:send:stop"),
+    ),
+  ).toEqual(["voice:open"]);
+  expect(await page.evaluate(() => window.__voiceMic!.opens)).toBe(1);
+}
+
 test.describe("L4 mobile / Voice Pilot", () => {
-  test("opens in one tap, sends real PCM and pauses from the entire control without reacquisition", async ({
+  test("opens in one tap, sends real PCM and mutes from the driving sheet without reacquisition", async ({
     emuPage: page,
   }) => {
     await openVoiceChat(page, mobileBaseUrl);
-    const stage = await startVoiceChat(page);
-    const primary = stage.locator('[data-slot="voice-pilot-primary-toggle"]');
+    const { sheet, stage } = await startDrivingVoice(page);
+    const primary = sheet.locator('[data-slot="voice-pilot-primary-toggle"]');
     const bounds = await primary.boundingBox();
-    expect(bounds?.height).toBe(122);
-    await touchControl(primary, 12);
-    await expect(primary).toHaveText("已暂停");
+    expect(bounds?.width ?? 0).toBeGreaterThanOrEqual(72);
+    expect(bounds?.height ?? 0).toBeGreaterThanOrEqual(72);
     await touchControl(primary);
-    await expect(primary).toHaveText("正在聆听");
-    expect(bounds?.width).toBeGreaterThan(260);
+    await expect(stage).toHaveAttribute("data-phase", "paused");
+    await expect(primary).toHaveAttribute("aria-label", "取消静音");
+    await expect(stage).toContainText("已静音");
+    await touchControl(primary);
+    await expect(stage).toHaveAttribute("data-phase", "listening");
+    await expect(primary).toHaveAttribute("aria-label", "静音");
     await emitVoiceDialogue(page);
     await expect(stage).toHaveAttribute("data-phase", "speaking");
-    await expect(stage).toHaveAttribute("data-dock-mode", "draft");
-    await expect(primary).toHaveText("正在播报");
-    await expect(stage).toContainText("为什么没重连");
-    await primary.click({ position: { x: 9, y: 18 } });
-    await expect(primary).toHaveText("已暂停");
+    await expect(sheet).toContainText("为什么没重连");
+    await touchControl(primary);
+    await expect(stage).toHaveAttribute("data-phase", "paused");
     expect(await page.evaluate(() => window.__voiceMic!.track!.enabled)).toBe(false);
-    await stage.locator('[data-slot="voice-pilot-minimize"]').click();
+    await goToSessionsFromDriving(page, sheet);
     const capsule = page.locator('[data-slot="voice-pilot-floating"]');
-    await expect(page).toHaveURL(/#\/sessions$/);
-    await capsule.getByRole("button", { name: "继续" }).click();
+    await capsule.getByRole("button", { name: "取消静音" }).click();
     await expect(capsule).toHaveAttribute("data-phase", "listening");
     expect(await page.evaluate(() => window.__voiceMic!.track!.enabled)).toBe(true);
-    await checkVoiceAcrossSessions(page);
-    await expect(primary).toContainText("正在聆听");
+    await checkDrivingAcrossSessions(page);
+    await expect(stage).toHaveAttribute("data-phase", "listening");
     expect(await page.evaluate(() => window.__voiceMic!.opens)).toBe(1);
-    await stage.locator('[data-slot="voice-pilot-stop"]').click();
-    await expect(stage).toHaveCount(0);
+    await touchControl(sheet.locator('[data-slot="voice-pilot-stop"]'), undefined, 700);
+    await expect(sheet).toHaveCount(0);
     expect(await page.evaluate(() => window.__voiceMic!.track!.readyState)).toBe("ended");
     expect(
       (await sentFakeRelayMessages(page)).filter((msg) => msg.type === "user_input"),
@@ -78,13 +154,13 @@ test.describe("L4 mobile / Voice Pilot", () => {
     emuPage: page,
   }) => {
     await openVoiceChat(page, mobileBaseUrl, "voice-mic-sess");
-    const stage = await startVoiceChat(page);
+    const { sheet, stage } = await startDrivingVoice(page);
     await dispatchVoice(page, "检查重连，补上测试");
     await expect(stage).toHaveAttribute("data-phase", "listening");
+    await touchControl(sheet.locator('[data-slot="voice-driving-peek-chat"]'));
     await expect(
       page.locator('[data-slot="message-list"]').getByText("检查重连，补上测试", { exact: true }),
     ).toBeVisible();
-    await expect(stage.locator('[data-slot="voice-pilot-pending"]')).toHaveCount(0);
     await expect
       .poll(() =>
         page.evaluate(() =>
@@ -94,7 +170,7 @@ test.describe("L4 mobile / Voice Pilot", () => {
         ),
       )
       .toBe(true);
-    await stage.locator('[data-slot="voice-pilot-minimize"]').click();
+    await touchControl(page.getByRole("button", { name: "返回会话列表" }));
     await expect(page).toHaveURL(/#\/sessions$/);
     await visitSessionFromList(page, "voice-mic-sess");
     await expect(page.getByText("检查重连，补上测试", { exact: true }).first()).toBeVisible();
@@ -112,15 +188,14 @@ test.describe("L4 mobile / Voice Pilot", () => {
     emuPage: page,
   }) => {
     await openVoiceChat(page, mobileBaseUrl, "voice-recovery-sess");
-    const stage = await startVoiceChat(page);
+    const { sheet } = await startDrivingVoice(page);
     const text = "最近读到一份技术报告，帮我按工程实践的顺序梳理一下。".repeat(4);
-    await holdVoiceDraft(page, text);
+    const draft = await holdDrivingDraft(page, sheet, text);
     await page.evaluate(() => {
       const voice = window.__devAnywhereE2E!.voice;
       voice.emit({ type: "user_speech_started", interrupted: false });
       voice.emit({ type: "user_transcript", text: "喵", final: false });
     });
-    const draft = stage.locator('[data-slot="voice-pilot-user-transcript"]');
     await expect(draft).toContainText("喵");
     await page.evaluate(() => {
       const voice = window.__devAnywhereE2E!.voice;
@@ -129,10 +204,9 @@ test.describe("L4 mobile / Voice Pilot", () => {
       voice.emit({ type: "user_speech_ended" });
       voice.emit({ type: "copilot_action", action: { kind: "chat" } });
     });
-    await expect(stage).toHaveAttribute("data-dock-mode", "draft");
-    await expect(draft).toHaveText(text);
-    await expect(stage).not.toContainText(/环境音|喵/);
-    await touchControl(stage.locator('[data-slot="voice-pilot-send-held"]'));
+    await expect(draft.locator(".dev-driving-caption")).toHaveText(text);
+    await expect(sheet).not.toContainText(/环境音|喵/);
+    await touchControl(draft.getByRole("button", { name: "发送" }));
     await expect
       .poll(() =>
         page.evaluate(
@@ -143,7 +217,7 @@ test.describe("L4 mobile / Voice Pilot", () => {
         ),
       )
       .toBe(1);
-    await stage.getByRole("button", { name: "结束语音" }).click();
+    await touchControl(sheet.locator('[data-slot="voice-pilot-stop"]'), undefined, 700);
     expect((await sentFakeRelayMessages(page)).some((msg) => msg.type === "user_input")).toBe(
       false,
     );
@@ -154,8 +228,8 @@ test("touch drag snaps without opening the panel and the same media session surv
 }) => {
   test.setTimeout(60000);
   await openVoiceChat(page, mobileBaseUrl);
-  const stage = await startVoiceChat(page);
-  await stage.locator('[data-slot="voice-pilot-minimize"]').click();
+  const { sheet } = await startDrivingVoice(page);
+  await goToSessionsFromDriving(page, sheet);
   const capsule = page.locator('[data-slot="voice-pilot-floating"]');
   await expect(capsule).toBeVisible();
   const box = await capsule.boundingBox();
@@ -188,9 +262,9 @@ test("touch drag snaps without opening the panel and the same media session surv
     await expect.poll(isAndroidChromeForeground).toBe(true);
   }
   await expect(capsule).toHaveAttribute("data-phase", "listening");
-  await capsule.getByRole("button", { name: "暂停" }).click();
+  await capsule.getByRole("button", { name: "静音" }).click();
   await expect.poll(media).toEqual({ state: "paused", title: "voice-input-sess" });
-  await capsule.getByRole("button", { name: "继续" }).click();
+  await capsule.getByRole("button", { name: "取消静音" }).click();
   await expect.poll(media).toEqual({ state: "playing", title: "voice-input-sess" });
   expect(await page.evaluate(() => window.__voiceMic!.opens)).toBe(1);
   expect(

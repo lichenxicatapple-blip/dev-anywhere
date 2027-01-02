@@ -551,7 +551,7 @@ test("Voice Pilot desktop window follows live and held drafts and shares theme a
     "listening",
   );
 
-  const pause = panel.getByRole("button", { name: "暂停" });
+  const pause = panel.getByRole("button", { name: "静音" });
   const end = panel.getByRole("button", { name: "结束语音" });
   await expect(pause).toBeInViewport({ ratio: 0.99 });
   await expect(end).toBeInViewport({ ratio: 0.99 });
@@ -565,7 +565,7 @@ test("Voice Pilot desktop window follows live and held drafts and shares theme a
     .toHaveLength(1);
   await pause.click();
   await expect(panel).toHaveAttribute("data-phase", "paused");
-  await panel.getByRole("button", { name: "继续" }).click();
+  await panel.getByRole("button", { name: "取消静音" }).click();
   await expect(panel).toHaveAttribute("data-phase", "listening");
   await Promise.all([pip.waitForEvent("close"), end.click()]);
   await expect(capsule).toHaveCount(0);
