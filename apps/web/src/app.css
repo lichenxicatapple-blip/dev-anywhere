@@ -476,8 +476,20 @@ textarea,
     0 10px 28px -8px rgb(0 0 0 / 0.12);
 }
 
-.dev-composer-scrim {
-  background: linear-gradient(to top, var(--background) 62%, transparent);
+.dev-composer-scrim::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  top: -1.5rem;
+  bottom: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--background) 82%, transparent) 0%,
+    color-mix(in srgb, var(--background) 34%, transparent) 55%,
+    transparent 100%
+  );
 }
 
 /* 双主题代码块语法高亮（作用域隔离，完整覆盖 github-dark.css 避免浅色残留） */
@@ -585,7 +597,7 @@ textarea,
   top: auto;
   right: auto;
   left: 50%;
-  bottom: calc(0.75rem + var(--dev-chat-tray-clearance, 0px));
+  bottom: calc(0.75rem + var(--dev-composer-clearance, 0px) + var(--dev-chat-tray-clearance, 0px));
   transform: translateX(-50%) translateY(0) scale(1);
 }
 

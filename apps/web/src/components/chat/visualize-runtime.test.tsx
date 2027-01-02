@@ -98,3 +98,9 @@ it("initializes native tabs, icons, tooltips and restores state through the fram
   receive({ type: "result", id: 1, sent: false });
   expect(await response).toEqual({ sent: false });
 });
+
+it("emits initialLayout after DOMContentLoaded even when body height is 0", () => {
+  const { doc, win, sent, channel } = boot("<div>hello</div>");
+  doc.dispatchEvent(new win.Event("DOMContentLoaded"));
+  expect(sent).toHaveBeenCalledWith({ type: "initialLayout", channel, height: 0 }, "*");
+});

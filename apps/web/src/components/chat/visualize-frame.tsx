@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { createClientUuid } from "@/lib/client-operation-id";
 import runtime from "./visualize-runtime.js?raw";
 import styles from "./visualize-frame.css?raw";
+import { VisualizeSkeleton } from "./visualize-shell";
 
 const RESOURCES =
   "blob: data: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://esm.sh https://fonts.bunny.net https://fonts.googleapis.com https://fonts.gstatic.com https://unpkg.com";
@@ -64,11 +65,20 @@ function validState(json: unknown): json is string {
   }
 }
 
+const DEFAULT_HEIGHT = 180;
+const INITIAL_REVEAL_TIMEOUT_MS = 1500;
+
+function clampHeight(height: number): number {
+  return Math.max(120, Math.min(2400, Math.ceil(height)));
+}
+
 interface Props {
   html: string;
   title: string;
   state: string;
   expanded?: boolean;
+  initialHeight?: number;
+  onHeightCommit?: (height: number) => void;
   onState: (json: string) => void;
   onFollowUp: (request: FollowUp) => void;
   onEscape?: () => void;
@@ -79,6 +89,8 @@ export function VisualizeFrame({
   title,
   state,
   expanded,
+  initialHeight,
+  onHeightCommit,
   onState,
   onFollowUp,
   onEscape,
@@ -86,16 +98,56 @@ export function VisualizeFrame({
   const ref = useRef<HTMLIFrameElement>(null);
   const [{ channel, srcDoc, initial }] = useState(() => makeFrame(html, state));
   const port = useRef<MessagePort | null>(null);
-  const [height, setHeight] = useState(180);
+  const [height, setHeight] = useState(() =>
+    initialHeight !== undefined && Number.isFinite(initialHeight) && initialHeight > 0
+      ? clampHeight(initialHeight)
+      : DEFAULT_HEIGHT,
+  );
+  const [revealed, setRevealed] = useState(() => Boolean(expanded));
+  const revealedRef = useRef(revealed);
+  const initialCommittedRef = useRef(Boolean(expanded));
+  const pendingHeightRef = useRef<number | null>(null);
+  const revealRafRef = useRef(0);
   const current = useRef(state);
   const lastRequest = useRef(0);
-  const handlers = useRef({ onState, onFollowUp, onEscape });
+  const handlers = useRef({ onState, onFollowUp, onEscape, onHeightCommit });
   useLayoutEffect(() => {
-    handlers.current = { onState, onFollowUp, onEscape };
+    handlers.current = { onState, onFollowUp, onEscape, onHeightCommit };
   });
 
   useLayoutEffect(() => {
     const frame = ref.current!;
+    const revealAfterPaint = () => {
+      if (revealedRef.current) return;
+      if (revealRafRef.current) cancelAnimationFrame(revealRafRef.current);
+      revealRafRef.current = requestAnimationFrame(() => {
+        revealRafRef.current = 0;
+        revealedRef.current = true;
+        setRevealed(true);
+      });
+    };
+    const commitHeight = (raw: unknown, isInitial: boolean) => {
+      if (expanded || !Number.isFinite(raw)) return;
+      const numeric = Number(raw);
+      if (!isInitial && !initialCommittedRef.current) {
+        // Buffer early ResizeObserver reports that arrive while a blocking script
+        // delays DOMContentLoaded so the skeleton/cache does not jump to half-loaded sizes.
+        pendingHeightRef.current = numeric;
+        return;
+      }
+      if (isInitial) initialCommittedRef.current = true;
+      const resolved = numeric > 0 || !isInitial ? numeric : pendingHeightRef.current;
+      pendingHeightRef.current = null;
+      if (resolved !== null && (resolved > 0 || !isInitial)) {
+        const clamped = clampHeight(resolved);
+        setHeight(clamped);
+        if (resolved > 0) handlers.current.onHeightCommit?.(clamped);
+      } else {
+        // Keep the current fallback/hinted height when the first report is <= 0.
+        setHeight((prev) => clampHeight(prev));
+      }
+      if (isInitial) revealAfterPaint();
+    };
     const syncTheme = () => {
       const mode = theme();
       // The embedding element's color scheme also drives prefers-color-scheme
@@ -118,9 +170,11 @@ export function VisualizeFrame({
       }
       if (!port.current) return;
       switch (data.type) {
+        case "initialLayout":
+          commitHeight(data.height, true);
+          break;
         case "height":
-          if (!expanded && Number.isFinite(data.height))
-            setHeight(Math.max(120, Math.min(2400, Math.ceil(data.height))));
+          commitHeight(data.height, false);
           break;
         case "state":
           if (validState(data.json) && current.current !== data.json) {
@@ -165,8 +219,23 @@ export function VisualizeFrame({
     });
     const media = window.matchMedia?.("(prefers-color-scheme: dark)");
     media?.addEventListener("change", syncTheme);
+    const revealTimer = expanded
+      ? undefined
+      : window.setTimeout(() => {
+          initialCommittedRef.current = true;
+          if (pendingHeightRef.current !== null) {
+            const clamped = clampHeight(pendingHeightRef.current);
+            pendingHeightRef.current = null;
+            setHeight(clamped);
+            handlers.current.onHeightCommit?.(clamped);
+          }
+          revealedRef.current = true;
+          setRevealed(true);
+        }, INITIAL_REVEAL_TIMEOUT_MS);
     syncTheme();
     return () => {
+      if (revealRafRef.current) cancelAnimationFrame(revealRafRef.current);
+      if (revealTimer !== undefined) window.clearTimeout(revealTimer);
       window.removeEventListener("message", receive);
       port.current?.close();
       port.current = null;
@@ -182,17 +251,31 @@ export function VisualizeFrame({
     port.current?.postMessage({ channel, type: "state", json: state });
   }, [state, channel]);
 
-  return (
+  const frameElement = (
     <iframe
       ref={ref}
       data-slot="visualize-frame"
+      data-revealed={revealed ? "true" : "false"}
+      inert={!expanded && !revealed}
       title={title}
-      className="block w-full min-w-0 border-0"
-      style={{ height: expanded ? "100%" : height, colorScheme: theme() }}
+      className="block w-full min-w-0 border-0 transition-opacity duration-150 motion-reduce:transition-none"
+      style={{
+        height: expanded ? "100%" : height,
+        opacity: expanded || revealed ? 1 : 0,
+        colorScheme: theme(),
+      }}
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
       allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'; fullscreen 'none'; payment 'none'; usb 'none'; serial 'none'; hid 'none'"
       srcDoc={srcDoc}
     />
+  );
+
+  if (expanded) return frameElement;
+  return (
+    <span className="relative block w-full min-w-0">
+      {frameElement}
+      {!revealed && <VisualizeSkeleton height={height} overlay />}
+    </span>
   );
 }

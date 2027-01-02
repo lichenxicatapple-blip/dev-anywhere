@@ -174,4 +174,27 @@ describe("session history display metadata", () => {
       record({ mode: "pty", updatedAt: 2 }),
     ]);
   });
+
+  it("hides records marked hidden and retains the hidden flag across later upserts", () => {
+    upsertSessionHistoryMetadata(
+      metadataPath,
+      record({ provider: "grok", nativeSessionId: "grok-child", hidden: true, updatedAt: 1 }),
+    );
+    upsertSessionHistoryMetadata(
+      metadataPath,
+      record({ provider: "grok", nativeSessionId: "grok-child", mode: "pty", updatedAt: 2 }),
+    );
+    const records = readSessionHistoryMetadata(metadataPath);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ nativeSessionId: "grok-child", hidden: true, mode: "pty" });
+    expect(
+      applySessionHistoryMetadata(
+        [
+          { ...nativeSession(), provider: "grok", id: "grok-child" },
+          { ...nativeSession(), provider: "grok", id: "grok-main" },
+        ],
+        records,
+      ),
+    ).toEqual([{ ...nativeSession(), provider: "grok", id: "grok-main" }]);
+  });
 });

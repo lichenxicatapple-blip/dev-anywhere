@@ -567,7 +567,7 @@ describe("SettingsDialog", () => {
     expect(footer?.className).toContain("sm:px-5");
     expect(footer?.className).toContain("pt-0");
     expect(fields?.className).not.toContain("pb-");
-    expect(screen.getByText("火山引擎 · 豆包实时语音")).toBeVisible();
+    expect(screen.getByLabelText("AppID")).toBeVisible();
     expect(divider?.className).toContain("border-t");
     expect(divider?.className).toContain("mr-4");
     expect(footerDivider?.className).toContain("border-t");

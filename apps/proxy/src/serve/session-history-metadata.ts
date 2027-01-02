@@ -11,6 +11,7 @@ interface SessionHistoryMetadataRecord {
   cwd: string;
   title?: string;
   nameLocked?: boolean;
+  hidden?: boolean;
   updatedAt: number;
 }
 
@@ -48,6 +49,7 @@ function normalizeMetadataRecord(value: unknown): SessionHistoryMetadataRecord |
       ? { title: record.title.trim() }
       : {}),
     ...(record.nameLocked === true ? { nameLocked: true } : {}),
+    ...(record.hidden === true ? { hidden: true } : {}),
     updatedAt,
   };
 }
@@ -86,8 +88,14 @@ export function upsertSessionHistoryMetadata(
     (candidate) => metadataKey(candidate.provider, candidate.nativeSessionId) === key,
   );
   const title = explicitTitle(record) ?? explicitTitle(existing);
+  const hidden = record.hidden ?? existing?.hidden;
   const next = [
-    { ...record, title, nameLocked: title !== undefined ? true : undefined },
+    {
+      ...record,
+      title,
+      nameLocked: title !== undefined ? true : undefined,
+      ...(hidden === true ? { hidden: true } : {}),
+    },
     ...records.filter(
       (existing) => metadataKey(existing.provider, existing.nativeSessionId) !== key,
     ),
@@ -106,16 +114,19 @@ export function applySessionHistoryMetadata<T extends HistorySessionLike>(
     const existing = byNativeSession.get(key);
     if (!existing || existing.updatedAt < record.updatedAt) byNativeSession.set(key, record);
   }
-  return sessions.map((session) => {
+  return sessions.flatMap((session) => {
     const record = byNativeSession.get(metadataKey(session.provider, session.id));
+    if (record?.hidden === true) return [];
     const title = explicitTitle(record);
-    return record
-      ? {
-          ...session,
-          ...(title !== undefined ? { title } : {}),
-          preferredMode: record.mode,
-        }
-      : session;
+    return [
+      record
+        ? {
+            ...session,
+            ...(title !== undefined ? { title } : {}),
+            preferredMode: record.mode,
+          }
+        : session,
+    ];
   });
 }
 

@@ -67,7 +67,7 @@ interface PcmStreamPlayerEvent extends PcmStreamPlayerSnapshot {
   error?: string;
 }
 
-export const DEFAULT_SPEECH_GAIN = 0.32;
+export const DEFAULT_SPEECH_GAIN = 1;
 
 interface PcmStreamPlayerOptions {
   speechGain?: number;

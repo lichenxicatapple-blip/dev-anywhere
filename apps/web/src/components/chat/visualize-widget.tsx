@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Expand, LoaderCircle, RefreshCw, X } from "lucide-react";
+import { Download, Expand, RefreshCw, X } from "lucide-react";
 import { useRelayInteractionBlocked } from "@/components/shell/relay-interaction-boundary";
 import { toast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,12 @@ import { useMediaPreview } from "./media-preview";
 import type { Visualization } from "./remark-visualize";
 import { submitChatInput } from "./submit-chat-input";
 import { VisualizeFrame, type FollowUp } from "./visualize-frame";
+import {
+  DEFAULT_VISUALIZE_HEIGHT,
+  VisualizeCardShell,
+  visualizeHeightKey,
+  VisualizeSkeleton,
+} from "./visualize-shell";
 
 type Session = NonNullable<ReturnType<typeof useMediaPreview>["visualize"]>;
 type Props = { spec: Visualization; instance: string };
@@ -53,13 +59,20 @@ function WidgetContent({
   stateKey,
   owner,
   title,
+  initialHeight,
+  onHeightCommit,
+  expanded,
+  onExpandedChange,
 }: {
   file: VisualizeSource;
   stateKey: string;
   owner: Session;
   title: string;
+  initialHeight: number;
+  onHeightCommit: (height: number) => void;
+  expanded: boolean;
+  onExpandedChange: (open: boolean) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const [state, setState] = useState(() => owner.cache.state(stateKey));
   const [question, setQuestion] = useState<FollowUp>();
   const pending = useRef<FollowUp | null>(null);
@@ -97,21 +110,15 @@ function WidgetContent({
   };
   return (
     <>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        className="col-start-3 row-start-1 max-sm:size-11"
-        aria-label="全屏查看"
-        title="全屏查看"
-        onClick={() => setExpanded(true)}
-      >
-        <Expand />
-      </Button>
-      <span className="col-span-full block min-w-0 px-3 pb-3">
-        <VisualizeFrame {...shared} onFollowUp={(request) => ask(request, false)} />
+      <span className="block min-w-0">
+        <VisualizeFrame
+          {...shared}
+          initialHeight={initialHeight}
+          onHeightCommit={onHeightCommit}
+          onFollowUp={(request) => ask(request, false)}
+        />
       </span>
-      <Dialog open={expanded} onOpenChange={setExpanded}>
+      <Dialog open={expanded} onOpenChange={onExpandedChange}>
         <DialogContent
           showCloseButton={false}
           aria-describedby={undefined}
@@ -125,7 +132,7 @@ function WidgetContent({
               size="icon"
               className="max-sm:size-11"
               aria-label="退出全屏"
-              onClick={() => setExpanded(false)}
+              onClick={() => onExpandedChange(false)}
             >
               <X />
             </Button>
@@ -133,7 +140,7 @@ function WidgetContent({
           <VisualizeFrame
             {...shared}
             expanded
-            onEscape={() => setExpanded(false)}
+            onEscape={() => onExpandedChange(false)}
             onFollowUp={(request) => ask(request, true)}
           />
         </DialogContent>
@@ -168,11 +175,39 @@ function WidgetContent({
 
 function Widget({ spec, instance, owner }: Props & { owner?: Session }) {
   const { ref, near } = useNearViewport();
+  const contentRef = useRef<HTMLSpanElement | null>(null);
+  const slotWidthRef = useRef(0);
   const { download } = useFileDownload();
   const [revision, refresh] = useState(0);
+  const [expanded, setExpanded] = useState(false);
   const [file, setFile] = useState<VisualizeSource>();
   const [error, setError] = useState("");
   const title = spec.title ?? spec.path.split(/[\\/]/).at(-1)!;
+  const hintKey = owner
+    ? visualizeHeightKey(owner.sessionId, spec.path, instance, spec.mode)
+    : undefined;
+  const [placeholderHeight, setPlaceholderHeight] = useState(
+    () =>
+      (hintKey ? owner?.cache.heightHint(hintKey)?.height : undefined) ?? DEFAULT_VISUALIZE_HEIGHT,
+  );
+  useEffect(() => {
+    const node = contentRef.current;
+    if (!node) return;
+    const updateWidth = () => {
+      const nextWidth = Math.round(node.getBoundingClientRect().width);
+      slotWidthRef.current = nextWidth;
+      if (!hintKey || !owner || nextWidth <= 0) return;
+      const hint = owner.cache.heightHint(hintKey);
+      if (hint && hint.width > 0 && Math.abs(hint.width - nextWidth) > 16 && !file) {
+        setPlaceholderHeight(DEFAULT_VISUALIZE_HEIGHT);
+      }
+    };
+    updateWidth();
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [file, hintKey, owner]);
   useEffect(() => {
     if (!near) return;
     const relay = relayClientRef;
@@ -193,64 +228,86 @@ function Widget({ spec, instance, owner }: Props & { owner?: Session }) {
     return () => controller.abort();
   }, [near, owner, spec.path, revision]);
   const loading = !error && !file;
+  const handleHeightCommit = (height: number) => {
+    setPlaceholderHeight(height);
+    if (owner && hintKey && file) {
+      owner.cache.saveHeight(hintKey, {
+        width: slotWidthRef.current,
+        height,
+        fileKey: file.key,
+      });
+    }
+  };
   return (
-    <span
-      ref={ref}
-      data-slot="visualize-widget"
-      data-mode={spec.mode}
-      className="not-prose my-2 grid min-w-0 max-w-full grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-0.5 overflow-hidden rounded-xl border border-border/70 bg-card text-sm font-normal"
+    <VisualizeCardShell
+      shellRef={ref}
+      contentRef={contentRef}
+      mode={spec.mode}
+      title={title}
+      actions={
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="col-start-2 row-start-1 max-sm:size-11"
+            aria-label={error ? "重试" : "刷新"}
+            title={error ? "重试" : "刷新"}
+            disabled={loading || !owner}
+            onClick={() => {
+              setError("");
+              setExpanded(false);
+              setFile(undefined);
+              refresh((value) => value + 1);
+            }}
+          >
+            <RefreshCw />
+          </Button>
+          {owner && file && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="col-start-3 row-start-1 max-sm:size-11"
+              aria-label="全屏查看"
+              title="全屏查看"
+              onClick={() => setExpanded(true)}
+            >
+              <Expand />
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="col-start-4 row-start-1 max-sm:size-11"
+            aria-label="下载 HTML"
+            title="下载 HTML"
+            disabled={!owner}
+            onClick={() => download(spec.path)}
+          >
+            <Download />
+          </Button>
+        </>
+      }
     >
-      <span
-        className="min-w-0 truncate px-3 py-2.5 text-xs font-medium text-muted-foreground"
-        title={title}
-      >
-        {title}
-      </span>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        className="max-sm:size-11"
-        aria-label={error ? "重试" : "刷新"}
-        title={error ? "重试" : "刷新"}
-        disabled={loading || !owner}
-        onClick={() => {
-          setError("");
-          setFile(undefined);
-          refresh((value) => value + 1);
-        }}
-      >
-        <RefreshCw />
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        className="col-start-4 row-start-1 max-sm:size-11"
-        aria-label="下载 HTML"
-        title="下载 HTML"
-        disabled={!owner}
-        onClick={() => download(spec.path)}
-      >
-        <Download />
-      </Button>
       {owner && file ? (
         <WidgetContent
           owner={owner}
           file={file}
           title={title}
+          initialHeight={placeholderHeight}
+          onHeightCommit={handleHeightCommit}
+          expanded={expanded}
+          onExpandedChange={setExpanded}
           stateKey={JSON.stringify([file.key, instance])}
         />
+      ) : loading ? (
+        <VisualizeSkeleton height={placeholderHeight} label="正在加载可视化组件" />
       ) : (
-        <span className="col-span-full flex min-w-0 items-center gap-2 px-3 pb-3 text-xs text-muted-foreground">
-          {loading ? (
-            <LoaderCircle aria-label="正在加载可视化组件" className="size-4 animate-spin" />
-          ) : (
-            error
-          )}
-        </span>
+        <span className="flex min-w-0 items-center text-xs text-muted-foreground">{error}</span>
       )}
-    </span>
+    </VisualizeCardShell>
   );
 }
 

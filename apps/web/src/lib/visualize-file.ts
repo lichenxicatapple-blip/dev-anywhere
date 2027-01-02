@@ -99,12 +99,16 @@ async function readFile(relay: Relay, ticket: Ticket, size: number, signal: Abor
 }
 
 export type VisualizeSource = { key: string; html: string };
+type VisualizeHeightHint = { width: number; height: number; fileKey?: string };
+
+const MAX_HEIGHT_HINTS = 64;
 
 // One per active binding. Only completed UTF-8 fragments are reusable. Metadata
 // is resolved on every mount because the session cwd or file may have changed.
 export class VisualizeCache {
   private readonly files = new Map<string, VisualizeSource>();
   private readonly states = new Map<string, string>();
+  private readonly heights = new Map<string, VisualizeHeightHint>();
   private bytes = 0;
   private lifetime = new AbortController();
 
@@ -115,6 +119,7 @@ export class VisualizeCache {
     this.lifetime = new AbortController();
     this.files.clear();
     this.states.clear();
+    this.heights.clear();
     this.bytes = 0;
   }
 
@@ -131,6 +136,20 @@ export class VisualizeCache {
     this.states.delete(key);
     this.states.set(key, value);
     if (this.states.size > 64) this.states.delete(this.states.keys().next().value!);
+  }
+
+  heightHint(key: string): VisualizeHeightHint | undefined {
+    return this.heights.get(key);
+  }
+
+  saveHeight(key: string, hint: VisualizeHeightHint) {
+    if (!Number.isFinite(hint.height) || hint.height <= 0) return;
+    if (!Number.isFinite(hint.width) || hint.width < 0) return;
+    this.heights.delete(key);
+    this.heights.set(key, hint);
+    if (this.heights.size > MAX_HEIGHT_HINTS) {
+      this.heights.delete(this.heights.keys().next().value!);
+    }
   }
 
   async load(relay: Relay, sessionId: string, path: string, cancel: AbortSignal, refresh: boolean) {

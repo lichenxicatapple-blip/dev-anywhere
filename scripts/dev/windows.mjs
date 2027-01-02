@@ -423,6 +423,7 @@ async function restart(options) {
     PORT: options["relay-port"],
     PREVIEW_PORT: String(previewPort),
     PREVIEW_ORIGINS: previewOrigins,
+    RELAY_VOICE_DIAGNOSTICS: process.env.RELAY_VOICE_DIAGNOSTICS ?? "1",
   };
   for (const key of ["RELAY_PROXY_TOKEN", "RELAY_CLIENT_TOKEN", "ALLOWED_ORIGINS"])
     delete relayEnv[key];

@@ -7,6 +7,7 @@ import {
   getDoubaoSpeechStyles,
   resolveDoubaoSpeakerGender,
   voiceIdleTimeoutValues,
+  voiceProviderValues,
   voiceSpeakerGenderValues,
   DOUBAO_OFFICIAL_VOICES,
   isDoubaoOfficialVoice,
@@ -41,6 +42,13 @@ const selectTrigger =
   "min-h-11 w-full bg-background text-base shadow-none sm:min-h-10 sm:text-sm dark:bg-background dark:hover:bg-background";
 const manualId = "manual/";
 const unavailable = "暂时无法同步我的音色，仍可手动填写音色 ID。";
+const providerLabels: Record<(typeof voiceProviderValues)[number], string> = {
+  "volcengine-doubao": "火山引擎（豆包）",
+};
+const providerOptions = voiceProviderValues.map((value) => ({
+  value,
+  label: providerLabels[value],
+}));
 const idleTimeoutOptions = voiceIdleTimeoutValues.map((minutes) => ({
   minutes,
   label: minutes === 0 ? "关闭" : `${minutes} 分钟`,
@@ -119,6 +127,9 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
   const [feedback, setFeedback] = useState<Feedback>();
   const [syncOpen, setSyncOpen] = useState(false);
   const syncPanelId = useId();
+  const speakerLockLabelId = useId();
+  const speakerLockEnabled = useVoicePilotStore((s) => s.speakerLockEnabled);
+  const setSpeakerLockEnabled = useVoicePilotStore((s) => s.setSpeakerLockEnabled);
   const syncSectionRef = useRef<HTMLDivElement>(null);
   const mounted = useRef(false);
   const request = useRef(0);
@@ -358,11 +369,34 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
             disabled={!config || busy}
             data-slot="voice-settings-fields"
           >
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-base font-medium">火山引擎 · 豆包实时语音</h3>
-              {config?.credentialsFromEnv && (
-                <span className="dev-voice-secondary text-xs">服务器已配置</span>
-              )}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="voice-provider" className="text-sm font-medium">
+                  供应商
+                </label>
+                {config?.credentialsFromEnv && (
+                  <span className="dev-voice-secondary text-xs">服务器已配置</span>
+                )}
+              </div>
+              <Select
+                value={config?.provider ?? voiceProviderValues[0]}
+                disabled={!config || busy}
+                onValueChange={(value) => {
+                  const next = voiceProviderValues.find((item) => item === value);
+                  if (next && next !== config?.provider) edit({ provider: next });
+                }}
+              >
+                <SelectTrigger id="voice-provider" aria-label="供应商" className={selectTrigger}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent position="popper">
+                  {providerOptions.map(({ value, label }) => (
+                    <SelectItem key={value} value={value} className="min-h-11 sm:min-h-9">
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             <label className="block text-sm font-medium">
               AppID
@@ -397,8 +431,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                 保存后清空语音凭证{config?.credentialsFromEnv && "，服务器环境变量仍会生效"}
               </p>
             )}
-            <hr className="border-border" />
-            <div data-slot="voice-settings-voice" className="space-y-2">
+            <div data-slot="voice-settings-voice" className="space-y-2 pt-3">
               <div className="flex items-center justify-between gap-2">
                 <label htmlFor="doubao-speaker" className="text-sm font-medium">
                   语音音色
@@ -594,8 +627,7 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                 )}
               </div>
             </div>
-            <hr className="border-border" />
-            <div className="space-y-2">
+            <div className="space-y-2 pt-3">
               <label htmlFor="voice-idle-timeout" className="block text-sm font-medium">
                 无语音自动退出
               </label>
@@ -633,8 +665,40 @@ export function VoiceSettingsPanel({ scrollRef }: { scrollRef?: Ref<HTMLDivEleme
                 连续未识别到语音超过设定时长后自动退出；Agent 执行与播报期间不计时
               </p>
             </div>
-            <hr className="border-border" />
-            <div ref={syncSectionRef} className="text-sm">
+            <div className="relative flex min-h-11 items-center justify-between gap-3 pt-2">
+              <span id={speakerLockLabelId} className="text-sm font-medium">
+                仅响应主说话人
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={speakerLockEnabled}
+                aria-labelledby={speakerLockLabelId}
+                data-slot="voice-settings-speaker-lock"
+                onClick={() => setSpeakerLockEnabled(!speakerLockEnabled)}
+                className="shrink-0 rounded-full after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span
+                  className={cn(
+                    "relative block h-6 w-11 rounded-full border transition-colors",
+                    speakerLockEnabled
+                      ? "border-primary/65 bg-primary/70"
+                      : "border-border bg-muted/50",
+                  )}
+                  aria-hidden="true"
+                >
+                  <span
+                    className={cn(
+                      "absolute left-[3px] top-1/2 size-4 -translate-y-1/2 rounded-full shadow-sm transition-transform",
+                      speakerLockEnabled
+                        ? "translate-x-5 bg-primary-foreground"
+                        : "translate-x-0 bg-muted-foreground",
+                    )}
+                  />
+                </span>
+              </button>
+            </div>
+            <div ref={syncSectionRef} className="pt-2 text-sm">
               <button
                 type="button"
                 aria-expanded={syncOpen}

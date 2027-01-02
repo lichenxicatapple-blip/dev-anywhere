@@ -1,4 +1,4 @@
-import { Pause, Play, RotateCcw } from "lucide-react";
+import { Mic, MicOff, RotateCcw } from "lucide-react";
 import { useLayoutEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { cn } from "@/lib/utils";
@@ -14,7 +14,7 @@ const phaseLabels = {
   connecting: "连接中",
   listening: "正在聆听",
   speaking: "正在播报",
-  paused: "已暂停",
+  paused: "已静音",
   error: "连接中断",
 };
 
@@ -166,8 +166,8 @@ export function useVoiceDisplay(sessionId: string) {
     retry,
     error,
     awaiting,
-    toggle: retry ? "重试" : paused ? "继续" : "暂停",
-    ToggleIcon: retry ? RotateCcw : paused ? Play : Pause,
+    toggle: retry ? "重试" : paused ? "取消静音" : "静音",
+    ToggleIcon: retry ? RotateCcw : paused ? MicOff : Mic,
     caption: retry ? error || phaseLabel : awaiting ? "等待确认" : phaseLabel,
   };
 }

@@ -12,6 +12,7 @@ export const STORAGE_KEYS = {
   themePreference: "dev_anywhere_theme",
   latencyMonitorEnabled: "dev_anywhere_latencyMonitorEnabled",
   voicePilotAutoStartSessions: "dev_anywhere_voicePilotAutoStartSessions",
+  voicePilotSpeakerLock: "dev_anywhere_voicePilotSpeakerLock",
   voicePilotPosition: "dev_anywhere_voicePilotPosition",
   latencyMonitorPosition: "dev_anywhere_latencyMonitorPosition",
   sessionIdleNotificationsEnabled: "dev_anywhere_sessionIdleNotificationsEnabled",

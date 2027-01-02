@@ -20,6 +20,13 @@ type Start = Extract<VoiceRealtimeClientMessage, { type: "start" }>;
 
 interface Connection {
   turnTone?: VoiceTtsTone;
+  asrEpoch: number;
+  lastSpokenCandidate?: string;
+  lastSpokenReplyId?: string;
+  canceledStreamId?: string;
+  activeTtsBytes?: number;
+  lastContextKey?: string;
+  logSession?: { sessionId: string; sessionTitle?: string; dialogId?: string; wavFile?: string };
   capture?: VoiceCapture;
   asr?: VolcengineAsrClient;
   startAsr(): void;
@@ -79,12 +86,34 @@ export function handleVoiceRealtimeConnection(
     const tts = new VolcengineTtsClient(
       config,
       {
-        started: (replyId) => send({ type: "tts_started", replyId }),
-        audio: send,
+        started: (replyId) => {
+          if (active !== connection) return;
+          connection.activeTtsBytes = 0;
+          if (connection.lastSpokenReplyId === replyId && connection.lastSpokenCandidate) {
+            turns.recordSpokenText(connection.lastSpokenCandidate);
+          }
+          turnLogger?.(logSession, {
+            event: "tts_started",
+            replyId,
+            streamId: tts.currentStreamId(),
+          });
+          send({ type: "tts_started", replyId, playbackId: replyId });
+        },
+        audio: (pcm) => {
+          if (active !== connection) return;
+          connection.activeTtsBytes = (connection.activeTtsBytes ?? 0) + pcm.length;
+          send(pcm);
+        },
         finished: finishSpeech,
         error: (error, replyId) => {
           // Synthesis has its own connection. A failed readout must not end dictation.
           logger.warn({ code: error.code, reason: error.reason }, "Voice synthesis failed");
+          turnLogger?.(logSession, {
+            event: "tts_error",
+            replyId,
+            code: error.code,
+            ...(error.reason ? { reason: error.reason } : {}),
+          });
           finishSpeech(replyId);
         },
       },
@@ -104,16 +133,31 @@ export function handleVoiceRealtimeConnection(
         send(message);
       },
       cleaner,
-      () => {
-        const interrupted = tts.cancel();
+      (playbackId) => {
+        const currentStream = tts.currentStreamId();
+        const currentPlayback = tts.currentPlaybackId();
+        if (!playbackId || playbackId === currentPlayback) {
+          connection.canceledStreamId = currentStream ?? connection.canceledStreamId;
+        }
+        const interrupted = tts.cancel(playbackId);
+        turnLogger?.(logSession, {
+          event: "tts_cancel",
+          source: "turn_interrupt",
+          ...(playbackId ? { playbackId } : {}),
+          ...(currentStream ? { streamId: currentStream } : {}),
+          interrupted,
+        });
         syncIdle();
         return interrupted;
       },
       (entry) => turnLogger?.(logSession, entry),
       () => tts.isSpeaking(),
       syncIdle,
+      () => tts.currentPlaybackId(),
+      (state) => send({ type: "speaker_state", ...state }),
     );
     const connection: Connection = {
+      asrEpoch: 0,
       capture,
       tts,
       turns,
@@ -121,6 +165,7 @@ export function handleVoiceRealtimeConnection(
       syncIdle,
       paused: false,
       ready: false,
+      logSession,
       pending: [],
       pendingBytes: 0,
     };
@@ -128,7 +173,13 @@ export function handleVoiceRealtimeConnection(
 
     function finishSpeech(replyId: string) {
       if (active !== connection) return;
-      send({ type: "tts_finished", replyId });
+      turnLogger?.(logSession, {
+        event: "tts_finished",
+        replyId,
+        bytes: connection.activeTtsBytes ?? 0,
+      });
+      connection.activeTtsBytes = 0;
+      send({ type: "tts_finished", replyId, playbackId: replyId });
       syncIdle();
     }
 
@@ -153,6 +204,8 @@ export function handleVoiceRealtimeConnection(
     }
 
     function startAsr() {
+      const epoch = ++connection.asrEpoch;
+      turns.resetEpoch(epoch);
       const isCurrent = () => active === connection && connection.asr === asr;
       const asr = new VolcengineAsrClient(
         config,
@@ -162,7 +215,7 @@ export function handleVoiceRealtimeConnection(
             if (!isCurrent()) return;
             connection.ready = true;
             syncIdle(true);
-            send({ type: "ready", dialogId, speaker: config.speaker });
+            send({ type: "ready", dialogId, speaker: config.speaker, asrEpoch: epoch });
             for (const chunk of connection.pending) asr.sendPcm(chunk);
             connection.pending = [];
             connection.pendingBytes = 0;
@@ -172,6 +225,11 @@ export function handleVoiceRealtimeConnection(
           },
           onDefinite() {
             if (isCurrent()) capture?.checkpoint();
+          },
+          onFinalBatch(batch) {
+            if (!isCurrent()) return;
+            turns.onFinalBatch(batch);
+            syncIdle(batch.some((item) => item.text.trim().length > 0));
           },
           onResult(text, definite) {
             if (!isCurrent()) return;
@@ -230,16 +288,37 @@ export function handleVoiceRealtimeConnection(
         case "stop":
           disconnect();
           break;
-        case "session_context":
+        case "session_context": {
           active.turns.setContext(input);
+          const ctxKey = JSON.stringify([
+            input.agentBusy,
+            Boolean(input.ttsPlaying),
+            input.playbackId ?? null,
+            Boolean(input.speakerLockEnabled),
+            Boolean(input.pendingApproval),
+          ]);
+          if (ctxKey !== active.lastContextKey && active.logSession) {
+            active.lastContextKey = ctxKey;
+            turnLogger?.(active.logSession, {
+              event: "session_context",
+              agentBusy: input.agentBusy,
+              ttsPlaying: Boolean(input.ttsPlaying),
+              ...(input.playbackId ? { playbackId: input.playbackId } : {}),
+              speakerLockEnabled: Boolean(input.speakerLockEnabled),
+              hasApproval: Boolean(input.pendingApproval),
+              lastAssistantChars: input.lastAssistantText?.length ?? 0,
+            });
+          }
           active.syncIdle();
           break;
+        }
         case "pause": {
           if (active.paused) return;
           active.paused = true;
           active.pending = [];
           active.pendingBytes = 0;
           active.turns.setPaused(true);
+          active.turns.resetEpoch(active.asrEpoch);
           const asr = active.asr;
           active.asr = undefined;
           active.ready = false;
@@ -261,11 +340,78 @@ export function handleVoiceRealtimeConnection(
           break;
         case "discard_pending":
           active.turns.discardPending();
+          if (active.logSession) {
+            turnLogger?.(active.logSession, { event: "discard_pending" });
+          }
           active.syncIdle(true);
           break;
+        case "stop_playback": {
+          const currentStream = active.tts.currentStreamId();
+          if (!input.playbackId || input.playbackId === active.tts.currentPlaybackId()) {
+            active.canceledStreamId = currentStream ?? active.canceledStreamId;
+          }
+          const interrupted = active.tts.cancel(input.playbackId);
+          if (active.logSession) {
+            turnLogger?.(active.logSession, {
+              event: "tts_cancel",
+              source: "stop_playback",
+              ...(input.playbackId ? { playbackId: input.playbackId } : {}),
+              ...(currentStream ? { streamId: currentStream } : {}),
+              interrupted,
+            });
+          }
+          active.syncIdle();
+          break;
+        }
+        case "speak_stream": {
+          const dropped = active.paused || active.canceledStreamId === input.streamId;
+          if (dropped) {
+            if (active.logSession) {
+              turnLogger?.(active.logSession, {
+                event: "speak_stream",
+                streamId: input.streamId,
+                chunkChars: input.chunk.length,
+                final: input.final,
+                dropped: true,
+              });
+            }
+            break;
+          }
+          const isNewStream = input.streamId !== active.tts.currentStreamId();
+          if (isNewStream) active.canceledStreamId = undefined;
+          const { speechStyle, speakerGender } = store.readSecret();
+          let tone: VoiceTtsTone = speechStyle;
+          if (isNewStream && active.turnTone) {
+            tone = active.turnTone;
+            active.turnTone = undefined;
+          }
+          active.tts.pushStream(input.streamId, input.chunk, input.final, tone, speakerGender);
+          const replyId = active.tts.currentPlaybackId();
+          if (active.logSession) {
+            turnLogger?.(active.logSession, {
+              event: "speak_stream",
+              streamId: input.streamId,
+              ...(replyId ? { replyId } : {}),
+              chunkChars: input.chunk.length,
+              final: input.final,
+            });
+          }
+          if (replyId && input.chunk.trim()) {
+            if (isNewStream || active.lastSpokenReplyId !== replyId) {
+              active.lastSpokenCandidate = input.chunk;
+              active.lastSpokenReplyId = replyId;
+            } else {
+              active.lastSpokenCandidate = (active.lastSpokenCandidate ?? "") + input.chunk;
+              active.turns.recordSpokenText(active.lastSpokenCandidate);
+            }
+          }
+          active.syncIdle();
+          break;
+        }
         case "agent_event":
         case "speak_text": {
           if (active.paused) break;
+          active.canceledStreamId = active.tts.currentStreamId() ?? active.canceledStreamId;
           const { speechStyle, speakerGender } = store.readSecret();
           let tone: VoiceTtsTone = speechStyle;
           if (input.type === "agent_event" && input.kind === "result" && active.turnTone) {
@@ -273,6 +419,21 @@ export function handleVoiceRealtimeConnection(
             active.turnTone = undefined;
           }
           active.tts.speak(input.content, tone, speakerGender);
+          if (active.logSession) {
+            turnLogger?.(active.logSession, {
+              event: input.type,
+              replyId: active.tts.currentPlaybackId(),
+              contentChars: input.content.length,
+              ...(input.type === "agent_event" ? { kind: input.kind } : {}),
+            });
+          }
+          if (input.type === "agent_event" && input.kind === "result") {
+            active.lastSpokenCandidate = input.content;
+            active.lastSpokenReplyId = active.tts.currentPlaybackId();
+          } else {
+            active.lastSpokenCandidate = undefined;
+            active.lastSpokenReplyId = undefined;
+          }
           active.syncIdle();
           break;
         }

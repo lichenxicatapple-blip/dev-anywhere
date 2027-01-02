@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import {
   providerValues,
+  type ProviderId,
   type SubagentOperation,
   type SubagentRelation,
   type SubagentCloseReason,
@@ -15,6 +16,15 @@ import type { RelaySessionCreateHandler } from "./relay-session-create-handler.j
 
 type Create = Extract<SubagentOperation, { kind: "create" }>;
 
+export interface ClosedChildHistoryInfo {
+  provider: ProviderId;
+  nativeSessionId: string;
+  devAnywhereSessionId: string;
+  cwd: string;
+  workerPid?: number;
+  reason: SubagentCloseReason;
+}
+
 export interface TargetDeps {
   proxyId: string;
   sessions: SessionManager;
@@ -25,6 +35,7 @@ export interface TargetDeps {
   publishRoutes(): number | undefined;
   broadcast(): void;
   getProviderEnv(): NodeJS.ProcessEnv;
+  onChildClosed?: (info: ClosedChildHistoryInfo) => void;
 }
 
 export function sameRelation(a: SubagentRelation, b: SubagentRelation) {
@@ -257,17 +268,36 @@ export class SubagentTarget {
 
   closed(entry: SubagentEntry, reason: SubagentCloseReason) {
     if (entry.child.status === "closed") return;
+    const closeReason = entry.closing ?? reason;
+    const wasIdle = entry.child.status === "ready" && entry.child.state === "idle";
+    const session = this.deps.sessions.getSession(entry.child.relation.sessionId);
+    const ownsSession = Boolean(session && this.owns(entry) && session.provider === entry.provider);
+    const nativeSessionId = ownsSession
+      ? (session?.historySessionId ?? session?.claudeSessionId)
+      : undefined;
     this.journal.save(entry, {
       child: {
         ...entry.child,
         status: "closed",
         state: "terminated",
-        closeReason: entry.closing ?? reason,
+        closeReason,
         approvalSince: undefined,
         revision: entry.child.revision + 1,
       },
       closing: undefined,
     });
+    if (nativeSessionId && session && wasIdle && closeReason === "closed") {
+      queueMicrotask(() =>
+        this.deps.onChildClosed?.({
+          provider: entry.provider,
+          nativeSessionId,
+          devAnywhereSessionId: session.id,
+          cwd: session.cwd,
+          ...(session.pid > 0 ? { workerPid: session.pid } : {}),
+          reason: closeReason,
+        }),
+      );
+    }
     // SessionManager removes the writer and republishes routes synchronously.
     queueMicrotask(() => this.push(entry));
   }

@@ -46,7 +46,7 @@ describe("PcmStreamPlayer", () => {
       player.enqueue(pcm);
       player.playDispatchCue();
       vi.advanceTimersByTime(0);
-      expect(DEFAULT_SPEECH_GAIN).toBe(0.32);
+      expect(DEFAULT_SPEECH_GAIN).toBe(1);
       expect(context.createGain).toHaveBeenCalledOnce();
       expect(gain.gain.value).toBe(speechGain ?? DEFAULT_SPEECH_GAIN);
       expect(gain.connect).toHaveBeenCalledExactlyOnceWith(context.destination);

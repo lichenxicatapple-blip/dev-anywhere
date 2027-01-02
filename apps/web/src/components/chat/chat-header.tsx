@@ -566,7 +566,7 @@ export function ChatHeader({
               </DropdownMenuItem>
               {controls?.models.length ? (
                 <DropdownMenuItem
-                  className={menuItemClass}
+                  className={cn(menuItemClass, "items-start py-2")}
                   data-slot="chat-menu-model"
                   disabled={controlsDisabled}
                   onClick={(event) => {
@@ -575,12 +575,14 @@ export function ChatHeader({
                       setModelPicker({ sessionId, keyboard: event.detail === 0 });
                   }}
                 >
-                  <ChatMenuIcon>
+                  <ChatMenuIcon className="mt-0.5">
                     <Cpu aria-hidden="true" />
                   </ChatMenuIcon>
-                  <span className="shrink-0">模型</span>
-                  <span className="ml-auto max-w-[min(12rem,48vw)] truncate text-xs text-muted-foreground">
-                    {modelSummary(controls)}
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span>模型</span>
+                    <span className="truncate text-xs leading-tight text-muted-foreground">
+                      {modelSummary(controls)}
+                    </span>
                   </span>
                 </DropdownMenuItem>
               ) : null}

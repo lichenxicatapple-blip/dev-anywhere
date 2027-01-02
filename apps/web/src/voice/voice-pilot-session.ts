@@ -50,12 +50,15 @@ class VoicePilotSession {
   private paused = false;
   private playing = false;
   private playingReply?: string;
+  private playbackGen = 0;
+  private asrEpoch = 0;
   private firstAudio = false;
   private started = false;
   private currentQuestion?: string;
   private readonly discardedQuestions = new Set<string>();
   private discardUntilSpeech = false;
   private turnPrefix = "";
+  private prefixBeforeSegment = "";
   private currentSegment = "";
   private dialogId?: string;
   private readonly handledReplies = new Set<string>();
@@ -76,6 +79,7 @@ class VoicePilotSession {
       (message) =>
         Boolean(this.ready && this.capture && !this.paused && this.socket?.send(message)),
       () => this.player?.playDispatchCue(),
+      (playbackId) => this.stopSpeaking(playbackId),
     );
   }
 
@@ -131,6 +135,7 @@ class VoicePilotSession {
           }
           if (!this.firstAudio) {
             this.firstAudio = true;
+            this.agent.confirmPlaybackStarted();
             this.trace("first-pcm");
           }
         },
@@ -174,12 +179,33 @@ class VoicePilotSession {
     if (!resuming) this.agent.sync(true);
   }
 
-  private silence() {
+  private silence(targetPlaybackId?: string) {
+    if (targetPlaybackId && this.playingReply && targetPlaybackId !== this.playingReply) return;
+    this.playbackGen++;
     clearTimeout(this.playbackTimer);
     this.playing = false;
     this.playingReply = undefined;
     this.player?.stop();
-    this.patch({ activityLevel: 0, waveform: [] });
+    this.patch({
+      activityLevel: 0,
+      waveform: [],
+      playbackId: null,
+      ...(this.ready && !this.paused ? { phase: "listening" } : {}),
+    });
+  }
+
+  stopSpeaking(targetPlaybackId?: string) {
+    if (this.lifetime.signal.aborted) return;
+    const id = targetPlaybackId ?? this.playingReply;
+    if (id && this.playingReply && id !== this.playingReply) return;
+    this.agent.notePlaybackStopped();
+    this.silence(id);
+    if (this.ready && id) this.socket?.send({ type: "stop_playback", playbackId: id });
+  }
+
+  replayLast() {
+    if (this.lifetime.signal.aborted || this.paused || !this.ready) return;
+    this.agent.replayLast();
   }
 
   private appendToPrefix(segment: string) {
@@ -234,18 +260,35 @@ class VoicePilotSession {
       this.fail(message.error);
       return;
     }
+    if (message.type === "speaker_state") {
+      if (message.asrEpoch >= this.asrEpoch) {
+        this.asrEpoch = message.asrEpoch;
+        this.patch({ speakerLocked: message.locked });
+      }
+      return;
+    }
     if (message.type === "ready") {
       const sameDialogue = this.ready && this.dialogId === message.dialogId;
+      if (message.asrEpoch !== undefined) {
+        this.asrEpoch = message.asrEpoch;
+        this.patch({ speakerLocked: false });
+      }
       clearTimeout(this.reconnectTimer);
       clearTimeout(this.reconnectResetTimer);
       if (this.hasBeenReady && message.dialogId !== this.dialogId) {
         this.currentQuestion = undefined;
         this.turnPrefix = "";
+        this.prefixBeforeSegment = "";
         this.currentSegment = "";
         this.handledReplies.clear();
         this.discardedQuestions.clear();
         this.discardUntilSpeech = false;
-        this.patch({ silentHold: false, userTranscript: "", userTranscriptFinal: false });
+        this.patch({
+          silentHold: false,
+          userTranscript: "",
+          userTranscriptFinal: false,
+          speakerLocked: false,
+        });
       }
       this.dialogId = message.dialogId;
       this.ready = true;
@@ -262,13 +305,18 @@ class VoicePilotSession {
       return;
     }
     if (this.paused || !this.ready) return;
+    const isPlaybackControl =
+      message.type === "copilot_action" &&
+      (message.action.kind === "stop_speaking" || message.action.kind === "replay_last");
     if (
+      !isPlaybackControl &&
       "questionId" in message &&
       message.questionId &&
       this.discardedQuestions.has(message.questionId)
     )
       return;
     if (
+      !isPlaybackControl &&
       this.discardUntilSpeech &&
       (message.type === "user_transcript" ||
         message.type === "user_speech_ended" ||
@@ -278,12 +326,13 @@ class VoicePilotSession {
     switch (message.type) {
       case "user_speech_started": {
         this.discardUntilSpeech = false;
+        this.prefixBeforeSegment = this.turnPrefix;
         this.currentSegment = "";
-        this.silence();
+        if (message.interrupted) this.silence();
         this.currentQuestion = message.questionId;
         this.agent.interrupt();
         this.patch({
-          phase: "listening",
+          ...(message.interrupted ? { phase: "listening" } : {}),
           userTranscript: this.turnPrefix,
           userTranscriptFinal: false,
           silentHold: false,
@@ -307,49 +356,96 @@ class VoicePilotSession {
       case "user_speech_ended":
         this.patch({ userTranscriptFinal: true });
         break;
-      case "tts_started":
-        if (this.playing && this.playingReply !== message.replyId) this.silence();
+      case "tts_started": {
+        const nextPlaybackId = message.playbackId ?? message.replyId;
+        if (this.playing && this.playingReply !== nextPlaybackId) this.silence();
+        this.playbackGen++;
         clearTimeout(this.playbackTimer);
         this.playing = true;
-        this.playingReply = message.replyId;
+        this.playingReply = nextPlaybackId;
         this.firstAudio = false;
         this.trace("tts-started");
         this.patch({
           phase: "speaking",
+          playbackId: nextPlaybackId ?? null,
           waveform: [],
           activityLevel: 0,
         });
         break;
+      }
       case "tts_finished": {
-        if (
-          !this.playing ||
-          (this.playingReply && message.replyId && this.playingReply !== message.replyId)
-        )
+        const targetId = message.playbackId ?? message.replyId;
+        if (!this.playing || (this.playingReply && targetId && this.playingReply !== targetId))
           return;
         this.trace("tts-finished");
-        // The network can finish well before the last sample reaches the speaker.
+        const gen = this.playbackGen;
+        // The network can finish well before the last sample reaches the speaker,
+        // and a suspended AudioContext pauses playback without draining queuedMs.
         clearTimeout(this.playbackTimer);
-        const finished = () => {
+        const checkDrain = () => {
+          if (gen !== this.playbackGen || !this.playing) return;
+          const snap = this.player?.snapshot();
+          const queued = snap?.queuedMs ?? 0;
+          if (
+            snap &&
+            (snap.contextState === "suspended" || snap.contextState === "interrupted") &&
+            queued > 0
+          ) {
+            this.playbackTimer = setTimeout(checkDrain, 250);
+            return;
+          }
+          if (
+            snap &&
+            snap.contextState === "running" &&
+            Number.isFinite(snap.contextTime) &&
+            queued > 0
+          ) {
+            this.playbackTimer = setTimeout(checkDrain, Math.max(16, queued));
+            return;
+          }
           this.playing = false;
           this.playingReply = undefined;
-          this.patch({ phase: "listening", waveform: [], activityLevel: 0 });
+          this.patch({
+            phase: "listening",
+            playbackId: null,
+            waveform: [],
+            activityLevel: 0,
+          });
         };
         const queued = this.player?.snapshot().queuedMs ?? 0;
-        if (queued > 0) this.playbackTimer = setTimeout(finished, queued);
-        else finished();
+        if (queued > 0) this.playbackTimer = setTimeout(checkDrain, queued);
+        else checkDrain();
         break;
       }
-      case "copilot_action":
+      case "copilot_action": {
+        if (message.replyId) {
+          if (this.handledReplies.has(message.replyId)) return;
+          this.handledReplies.add(message.replyId);
+        }
+        // Local playback controls never wipe an older held draft or get blocked by questionId filters.
+        if (message.action.kind === "stop_speaking" || message.action.kind === "replay_last") {
+          this.agent.handle(message.action);
+          if (message.questionId && message.questionId === this.currentQuestion) {
+            this.turnPrefix = this.prefixBeforeSegment;
+            this.currentSegment = "";
+            const kept = this.turnPrefix.trim();
+            this.patch({
+              silentHold: Boolean(kept),
+              userTranscript: this.turnPrefix,
+              userTranscriptFinal: Boolean(kept),
+            });
+          }
+          break;
+        }
+        const isPinnedApproval =
+          message.action.kind === "resolve_approval" && Boolean(message.action.approvalId);
         if (
+          !isPinnedApproval &&
           message.questionId &&
           this.currentQuestion &&
           message.questionId !== this.currentQuestion
         )
           return;
-        if (message.replyId) {
-          if (this.handledReplies.has(message.replyId)) return;
-          this.handledReplies.add(message.replyId);
-        }
         if (message.action.kind === "chat") {
           this.appendToPrefix(this.currentSegment);
           this.patch({
@@ -357,13 +453,29 @@ class VoicePilotSession {
             userTranscript: this.turnPrefix,
             userTranscriptFinal: true,
           });
+        } else if (message.action.kind === "resolve_approval") {
+          if (isPinnedApproval) {
+            const unrelated =
+              Boolean(message.questionId) &&
+              Boolean(this.currentQuestion) &&
+              message.questionId !== this.currentQuestion;
+            this.agent.handle(message.action, unrelated);
+            break;
+          }
+          this.patch({
+            silentHold: Boolean(this.turnPrefix.trim()),
+            userTranscript: this.turnPrefix,
+            userTranscriptFinal: Boolean(this.turnPrefix),
+          });
         } else {
           this.turnPrefix = "";
+          this.prefixBeforeSegment = "";
           this.patch({ silentHold: false, userTranscript: "", userTranscriptFinal: false });
         }
         this.currentSegment = "";
         this.agent.handle(message.action);
         break;
+      }
     }
   }
 
@@ -377,6 +489,7 @@ class VoicePilotSession {
     this.discardUntilSpeech = true;
     this.currentQuestion = undefined;
     this.turnPrefix = "";
+    this.prefixBeforeSegment = "";
     this.currentSegment = "";
     this.agent.discardDraft();
     this.patch({
@@ -595,6 +708,12 @@ export function createVoicePilotControls(dispatchGraceMs: number) {
     },
     discardDraft() {
       session?.discardDraft();
+    },
+    stopSpeaking() {
+      session?.stopSpeaking();
+    },
+    replayLast() {
+      session?.replayLast();
     },
   };
 }

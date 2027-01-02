@@ -516,7 +516,7 @@ describe("one-click duplex session and stage", () => {
   it("toggles from the whole target or floating capsule and restores listening without a second microphone", async () => {
     await start();
     fireEvent.click(slot("waveform"));
-    expect(slot("primary-toggle")).toHaveTextContent("已暂停");
+    expect(slot("primary-toggle")).toHaveTextContent("已静音");
     expect(mock.pause).toHaveBeenLastCalledWith(true);
     expect(mock.send).toHaveBeenCalledWith({ type: "pause" });
     act(() => {
@@ -527,8 +527,8 @@ describe("one-click duplex session and stage", () => {
     expect(mock.play).not.toHaveBeenCalled();
     fireEvent.click(slot("minimize"));
     expect(slot("stage")).toBeNull();
-    expect(slot("floating")).toHaveTextContent("已暂停");
-    fireEvent.click(screen.getByRole("button", { name: "继续" }));
+    expect(slot("floating")).toHaveTextContent("已静音");
+    fireEvent.click(screen.getByRole("button", { name: "取消静音" }));
     expect(mock.pause).toHaveBeenLastCalledWith(false);
     expect(mock.send).toHaveBeenCalledWith({ type: "resume" });
     emit(ready);
@@ -1027,7 +1027,7 @@ describe("voice commands", () => {
     expect(mock.control).toHaveBeenCalledWith({ type: "session_worker_abort", sessionId: "s1" });
   });
 
-  it("only summarizes new completed turns, omits large code blocks and keeps conclusions within 3600 characters", async () => {
+  it("only summarizes new completed turns, omits large code blocks and preserves long replies", async () => {
     chat().appendAssistantText("s1", "历史回复");
     chat().markTurnComplete("s1");
     await start();
@@ -1035,7 +1035,9 @@ describe("voice commands", () => {
       type: "session_context",
       agentBusy: false,
       pendingApproval: null,
+      approvalId: null,
       ttsPlaying: false,
+      playbackId: null,
       lastAssistantText: "历史回复",
     });
     mock.send.mockClear();
@@ -1053,24 +1055,32 @@ describe("voice commands", () => {
           "  ",
       ),
     );
-    expect(mock.send).not.toHaveBeenCalled();
+    expect(mock.send).toHaveBeenCalledTimes(1);
+    const partial = mock.send.mock.calls[0][0];
+    expect(partial).toMatchObject({ type: "speak_stream", streamId: "s-1", final: false });
+    expect(partial.chunk).toContain("src/chat.ts");
+    expect(partial.chunk).toContain("详细说明".repeat(1100));
+    expect(partial.chunk).toContain("测试全部通过");
+    expect(partial.chunk).not.toContain("x".repeat(120));
     act(() => chat().markTurnComplete("s1"));
-    expect(mock.send).toHaveBeenCalledTimes(2);
-    expect(mock.send).toHaveBeenNthCalledWith(1, {
+    expect(mock.send).toHaveBeenCalledTimes(3);
+    expect(mock.send).toHaveBeenNthCalledWith(2, {
       type: "session_context",
       agentBusy: false,
       pendingApproval: null,
+      approvalId: null,
       ttsPlaying: false,
+      playbackId: null,
       lastAssistantText: head + "\n…\n" + tail,
     });
-    const result = mock.send.mock.calls[1][0];
-    expect(result).toMatchObject({ type: "agent_event", kind: "result" });
-    expect(result.content.length).toBeLessThanOrEqual(3600);
-    expect(result.content).toContain("src/chat.ts");
-    expect(result.content).toContain("测试全部通过");
-    expect(result.content).not.toContain("x".repeat(120));
+    expect(mock.send).toHaveBeenNthCalledWith(3, {
+      type: "speak_stream",
+      streamId: "s-1",
+      chunk: "",
+      final: true,
+    });
     act(() => chat().markTurnComplete("s1"));
-    expect(mock.send).toHaveBeenCalledTimes(2);
+    expect(mock.send).toHaveBeenCalledTimes(3);
   });
 
   it("announces approvals present at connect and reports results completed while paused on resume", async () => {
@@ -1089,9 +1099,10 @@ describe("voice commands", () => {
     expect(mock.send).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "result" }));
     fireEvent.click(slot("primary-toggle"));
     expect(mock.send).toHaveBeenCalledWith({
-      type: "agent_event",
-      kind: "result",
-      content: "已经完成",
+      type: "speak_stream",
+      streamId: "s-1",
+      chunk: "已经完成",
+      final: true,
     });
   });
 });
@@ -1116,6 +1127,14 @@ describe("spoken approvals", () => {
       );
       action({ kind: "resolve_approval", decision });
       action({ kind: "resolve_approval", decision });
+      if (decision === "approve_always") {
+        expect(mock.control).not.toHaveBeenCalled();
+        expect(mock.send).toHaveBeenLastCalledWith({
+          type: "speak_text",
+          content: "永久授权请在屏幕上确认。",
+        });
+        return;
+      }
       expect(mock.control.mock.calls).toEqual([
         [
           {
@@ -1123,7 +1142,7 @@ describe("spoken approvals", () => {
             sessionId: "s1",
             payload: {
               toolId: "request",
-              ...(decision === "deny" ? {} : { whitelistTool: decision === "approve_always" }),
+              ...(decision === "deny" ? {} : { whitelistTool: false }),
             },
           },
         ],
@@ -1159,13 +1178,21 @@ describe("spoken approvals", () => {
         expect.objectContaining({ content: expect.stringContaining("第2项：始终允许") }),
       );
       approve(index);
+      if (index === 2) {
+        expect(mock.control).not.toHaveBeenCalled();
+        expect(mock.send).toHaveBeenLastCalledWith({
+          type: "speak_text",
+          content: "永久授权请在屏幕上确认。",
+        });
+        return;
+      }
       expect(mock.control).toHaveBeenCalledWith({
         type: index === 3 ? "tool_deny" : "tool_approve",
         sessionId: "s1",
         payload: {
           toolId: "request",
           optionId: options[index - 1].optionId,
-          ...(index === 3 ? {} : { whitelistTool: index === 2 }),
+          ...(index === 3 ? {} : { whitelistTool: false }),
         },
       });
     },
@@ -1199,6 +1226,14 @@ describe("spoken approvals", () => {
     approve(3);
     expect(mock.control).not.toHaveBeenCalled();
     approve(choice);
+    if (choice === undefined) {
+      expect(mock.control).not.toHaveBeenCalled();
+      expect(mock.send).toHaveBeenLastCalledWith({
+        type: "speak_text",
+        content: "请说明要选第几项。",
+      });
+      return;
+    }
     expect(mock.control).toHaveBeenCalledWith({
       type: "tool_approve",
       sessionId: "s1",
@@ -1207,7 +1242,7 @@ describe("spoken approvals", () => {
         cursorAnswer: {
           type: "ask_question",
           outcome: "answered",
-          answers: { q: { selectedOptionIds: [choice === 2 ? "local" : "cloud"] } },
+          answers: { q: { selectedOptionIds: ["local"] } },
         },
       },
     });
@@ -1331,17 +1366,26 @@ describe("AppShell voice ownership", () => {
         type: "session_context",
         agentBusy: false,
         pendingApproval: null,
+        approvalId: null,
         ttsPlaying: false,
+        playbackId: null,
         lastAssistantText: null,
       },
       {
         type: "session_context",
         agentBusy: false,
         pendingApproval: null,
+        approvalId: null,
         ttsPlaying: false,
+        playbackId: null,
         lastAssistantText: "本次测试都已通过",
       },
-      { type: "agent_event", kind: "result", content: "本次测试都已通过" },
+      {
+        type: "speak_stream",
+        streamId: "s-1",
+        chunk: "本次测试都已通过",
+        final: true,
+      },
     ]);
     showApproval();
     expect(mock.send).toHaveBeenCalledWith({
@@ -1639,9 +1683,9 @@ describe("document picture in picture", () => {
     expect(child.document.body.textContent).toContain("正在聆听");
     act(() => pip("primary-toggle").click());
     expect(pilot().phase).toBe("paused");
-    expect(pip("primary-toggle").textContent).toContain("继续");
+    expect(pip("primary-toggle").textContent).toContain("取消静音");
     act(() => pip("primary-toggle").click());
-    expect(pip("primary-toggle").textContent).toContain("暂停");
+    expect(pip("primary-toggle").textContent).toContain("静音");
     action(dispatch);
     expect(child.document.body.textContent).toContain("检查重连");
     expect(child.document.body.textContent).toContain("正在聆听");
@@ -1844,5 +1888,119 @@ describe("in-place voice dock", () => {
     act(() => chat().updateApprovalStatus("s1", "request", "approved"));
     expect(slot("stage")).toHaveAttribute("data-dock-mode", "pad");
     expect(screen.getByRole("button", { name: "重试" })).toHaveTextContent("连接中断");
+  });
+
+  it("clears the current utterance when replay_last supersedes chat, without wiping older drafts", async () => {
+    await start();
+    // Same-question replay_last after provisional chat must clear the stuck caption + silentHold.
+    emit({ type: "user_speech_started", interrupted: false, questionId: "q-replay" });
+    emit({ type: "user_transcript", questionId: "q-replay", text: "重新播报。", final: true });
+    emit({ type: "copilot_action", questionId: "q-replay", action: { kind: "chat" } });
+    expect(pilot()?.userTranscript).toBe("重新播报。");
+    expect(pilot()?.silentHold).toBe(true);
+    emit({ type: "copilot_action", questionId: "q-replay", action: { kind: "replay_last" } });
+    expect(pilot()?.userTranscript).toBe("");
+    expect(pilot()?.silentHold).toBe(false);
+
+    // A prior held draft must stay intact when a new utterance resolves to replay_last.
+    emit({ type: "user_speech_started", interrupted: false, questionId: "q-draft" });
+    emit({ type: "user_transcript", questionId: "q-draft", text: "先帮我看看", final: true });
+    emit({ type: "copilot_action", questionId: "q-draft", action: { kind: "chat" } });
+    emit({ type: "user_speech_started", interrupted: false, questionId: "q-replay-2" });
+    emit({ type: "user_transcript", questionId: "q-replay-2", text: "再念一遍", final: true });
+    emit({ type: "copilot_action", questionId: "q-replay-2", action: { kind: "chat" } });
+    emit({ type: "copilot_action", questionId: "q-replay-2", action: { kind: "replay_last" } });
+    expect(pilot()?.userTranscript).toBe("先帮我看看");
+    expect(pilot()?.silentHold).toBe(true);
+  });
+
+  it("falls back to the latest completed reply on replay_last and speaks a hint when none exists", async () => {
+    await start();
+    emit({ type: "copilot_action", questionId: "q-empty", action: { kind: "replay_last" } });
+    expect(mock.send).toHaveBeenLastCalledWith({
+      type: "speak_text",
+      content: "还没有可重播的回复。",
+    });
+    expect(pilot()?.canReplayLast).toBe(false);
+
+    act(() =>
+      chat().upsertAssistantSnapshot("s1", {
+        turnId: "hist-1",
+        revision: 1,
+        text: "昨天已经修好了。",
+        status: "completed",
+      }),
+    );
+    mock.send.mockClear();
+    emit({ type: "copilot_action", questionId: "q-hist", action: { kind: "replay_last" } });
+    expect(mock.send).toHaveBeenLastCalledWith({
+      type: "speak_text",
+      content: "昨天已经修好了。",
+    });
+    emit({ type: "tts_started", replyId: "r-hist" });
+    act(() => events().onAudio(new Uint8Array([1, 0, 2, 0])));
+    expect(pilot()?.canReplayLast).toBe(true);
+  });
+
+  it("blocks swapped deferred approvalId and replays active stream text without reopening the stream", async () => {
+    await start();
+    showApproval({ requestId: "req-b" });
+    emit({ type: "user_speech_started", interrupted: false, questionId: "q-prior" });
+    mock.control.mockClear();
+    // Stale approvalId from card A must never approve card B, even with a different questionId.
+    emit({
+      type: "copilot_action",
+      questionId: "q-deferred",
+      action: { kind: "resolve_approval", decision: "approve", approvalId: "req-a:0" },
+    });
+    expect(mock.control).not.toHaveBeenCalled();
+
+    // Matching approvalId passes straight through even if another utterance held currentQuestion.
+    emit({
+      type: "copilot_action",
+      questionId: "q-deferred-2",
+      action: { kind: "resolve_approval", decision: "approve", approvalId: "req-b:0" },
+    });
+    expect(mock.control).toHaveBeenCalledOnce();
+
+    // Active stream replay speaks stream's spoken chunks and suppresses subsequent chunks of that stream.
+    mock.send.mockClear();
+    act(() => chat().appendAssistantText("s1", "第一句。"));
+    emit({ type: "tts_started", replyId: "r-stream" });
+    act(() => events().onAudio(new Uint8Array([1, 0, 2, 0])));
+    mock.send.mockClear();
+    emit({ type: "copilot_action", questionId: "q-r", action: { kind: "replay_last" } });
+    expect(mock.send).toHaveBeenCalledWith({ type: "speak_text", content: "第一句。" });
+    mock.send.mockClear();
+    act(() => chat().appendAssistantText("s1", "第二句。"));
+    expect(mock.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: "speak_stream" }));
+
+    // A non-deferred utterance keeps its local target even if Relay echoes the new card's approvalId.
+    showApproval({ requestId: "req-c" });
+    emit({ type: "user_speech_started", interrupted: false, questionId: "q-local" });
+    showApproval({ requestId: "req-d" });
+    mock.control.mockClear();
+    emit({
+      type: "copilot_action",
+      questionId: "q-local",
+      action: { kind: "resolve_approval", decision: "approve", approvalId: "req-d:0" },
+    });
+    expect(mock.control).not.toHaveBeenCalled();
+
+    // After a newer non-stream reply plays, replay_last reads that reply instead of a closed old stream.
+    act(() => {
+      chat().upsertAssistantSnapshot("s1", {
+        turnId: "final-b",
+        revision: 1,
+        text: "本轮执行失败。",
+        status: "completed",
+      });
+      chat().markTurnComplete("s1");
+    });
+    emit({ type: "tts_started", replyId: "r-final-b" });
+    act(() => events().onAudio(new Uint8Array([3, 0, 4, 0])));
+    mock.send.mockClear();
+    emit({ type: "copilot_action", questionId: "q-r2", action: { kind: "replay_last" } });
+    expect(mock.send).toHaveBeenCalledWith({ type: "speak_text", content: "本轮执行失败。" });
   });
 });

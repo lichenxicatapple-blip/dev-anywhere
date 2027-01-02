@@ -217,4 +217,19 @@ describe("visualization file snapshots", () => {
     await expect(load()).rejects.toThrow("切换");
     expect(request).not.toHaveBeenCalled();
   });
+
+  it("caches up to 64 height hints with LRU eviction and clears them on scope reset", () => {
+    const { cache } = setup();
+    cache.saveHeight("k0", { width: 320, height: 420, fileKey: "v1" });
+    for (let i = 1; i <= 64; i++) {
+      cache.saveHeight(`k${i}`, { width: 320, height: 180 + i });
+    }
+    expect(cache.heightHint("k0")).toBeUndefined();
+    expect(cache.heightHint("k1")).toEqual({ width: 320, height: 181 });
+    expect(cache.heightHint("k64")).toEqual({ width: 320, height: 244 });
+    cache.saveHeight("bad", { width: 320, height: 0 });
+    expect(cache.heightHint("bad")).toBeUndefined();
+    cache.clear();
+    expect(cache.heightHint("k64")).toBeUndefined();
+  });
 });

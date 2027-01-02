@@ -299,13 +299,20 @@ async function pasteGeneratedImage(
 async function measureComposerLayout(inputRegion: import("@playwright/test").Locator) {
   return inputRegion.evaluate((region) => {
     const inputRect = region.getBoundingClientRect();
-    const contentRect = region.previousElementSibling?.getBoundingClientRect();
-    if (!contentRect) throw new Error("Chat content region not found");
+    const contentNode = region.previousElementSibling;
+    const contentRect = contentNode?.getBoundingClientRect();
+    if (!contentNode || !contentRect) throw new Error("Chat content region not found");
+    const messageList = contentNode.querySelector<HTMLElement>('[data-slot="message-list"]');
+    const scrollContent = messageList?.firstElementChild as HTMLElement | null;
+    const clearanceNode = scrollContent ?? (contentNode.firstElementChild as HTMLElement | null);
+    const paddingBottom = clearanceNode
+      ? Number.parseFloat(getComputedStyle(clearanceNode).paddingBottom) || 0
+      : 0;
     return {
       inputTop: inputRect.top,
       inputHeight: inputRect.height,
-      contentBottom: contentRect.bottom,
-      contentHeight: contentRect.height,
+      contentBottom: contentRect.bottom - paddingBottom,
+      contentHeight: contentRect.height - paddingBottom,
     };
   });
 }

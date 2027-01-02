@@ -56,6 +56,7 @@ import { AttachHub, startAttachServer } from "./serve/attach-server.js";
 import { handleTerminalConnection } from "./serve/terminal-ipc.js";
 import { createTerminalIpcAdmissionController } from "./serve/terminal-ipc-admission.js";
 import { createProviderHookRuntime } from "./serve/provider-hook-runtime.js";
+import { cleanupClosedSubagentHistory } from "./serve/history/cleanup.js";
 import { RemoteDesktopManager } from "./serve/remote-desktop/manager.js";
 import { createDesktopAdapter } from "./serve/remote-desktop/platform.js";
 import { createServeShutdown } from "./serve/shutdown.js";
@@ -455,6 +456,30 @@ export async function startService(options?: ServiceOptions): Promise<void> {
       },
       publishRoutes: () => broadcastSessionSync(relayConnection, sessionManager),
       broadcast: () => broadcastSessionList(relayConnection, sessionManager),
+      onChildClosed: (info) => {
+        void relayRouter
+          .runWithHistoryLock(info.provider, info.nativeSessionId, async () => {
+            await cleanupClosedSubagentHistory({
+              ...info,
+              env: getProviderEnv(),
+              metadataPath: HISTORY_METADATA_PATH,
+              isActive: ({ provider, id }) =>
+                sessionManager
+                  .listSessions()
+                  .some(
+                    (session) =>
+                      session.provider === provider &&
+                      (session.historySessionId === id || session.claudeSessionId === id),
+                  ),
+            });
+          })
+          .catch((error) => {
+            serviceLogger.warn(
+              { provider: info.provider, error: String(error) },
+              "Unexpected error during closed subagent history cleanup",
+            );
+          });
+      },
     });
   } catch {
     relayConnection.subagentsEnabled = false;

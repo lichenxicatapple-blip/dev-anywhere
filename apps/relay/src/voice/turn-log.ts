@@ -4,17 +4,50 @@ import type { VoiceTurnDiagnosticEntry } from "./realtime-turns.js";
 
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
-interface VoiceTurnLogRecord extends VoiceTurnDiagnosticEntry {
+type VoiceRuntimeDiagnosticEntry =
+  | VoiceTurnDiagnosticEntry
+  | {
+      event:
+        | "speak_stream"
+        | "speak_text"
+        | "agent_event"
+        | "tts_started"
+        | "tts_finished"
+        | "tts_error"
+        | "tts_cancel"
+        | "discard_pending"
+        | "session_context";
+      streamId?: string;
+      replyId?: string;
+      playbackId?: string;
+      chunkChars?: number;
+      contentChars?: number;
+      final?: boolean;
+      dropped?: boolean;
+      bytes?: number;
+      kind?: string;
+      source?: string;
+      interrupted?: boolean;
+      code?: string;
+      reason?: string;
+      agentBusy?: boolean;
+      ttsPlaying?: boolean;
+      speakerLockEnabled?: boolean;
+      hasApproval?: boolean;
+      lastAssistantChars?: number;
+    };
+
+type VoiceTurnLogRecord = VoiceRuntimeDiagnosticEntry & {
   timestamp: string;
   sessionId: string;
   sessionTitle?: string;
   dialogId?: string;
   wavFile?: string;
-}
+};
 
 type VoiceTurnLogger = (
   session: Pick<VoiceTurnLogRecord, "sessionId" | "sessionTitle" | "dialogId" | "wavFile">,
-  entry: VoiceTurnDiagnosticEntry,
+  entry: VoiceRuntimeDiagnosticEntry,
 ) => void;
 
 export function createVoiceTurnLogger(dataDir?: string): VoiceTurnLogger | undefined {

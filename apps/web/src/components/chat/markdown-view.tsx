@@ -34,9 +34,31 @@ import { useFileDownload } from "./file-download-link";
 import { useMediaPreview } from "./media-preview";
 import { remarkCjkFriendly } from "./remark-cjk-friendly";
 import { remarkChatMath } from "./remark-chat-math";
-import { parseVisualization, remarkVisualize } from "./remark-visualize";
+import { parseVisualization, remarkVisualize, type Visualization } from "./remark-visualize";
+import {
+  DEFAULT_VISUALIZE_HEIGHT,
+  VisualizeCardShell,
+  visualizeHeightKey,
+  VisualizeSkeleton,
+} from "./visualize-shell";
 
 const VisualizeWidget = lazy(() => import("./visualize-widget"));
+
+function VisualizeLazyFallback({ spec, instance }: { spec: Visualization; instance: string }) {
+  const { visualize } = useMediaPreview();
+  const title = spec.title ?? spec.path.split(/[\\/]/).at(-1)!;
+  const height =
+    (visualize
+      ? visualize.cache.heightHint(
+          visualizeHeightKey(visualize.sessionId, spec.path, instance, spec.mode),
+        )?.height
+      : undefined) ?? DEFAULT_VISUALIZE_HEIGHT;
+  return (
+    <VisualizeCardShell mode={spec.mode} title={title}>
+      <VisualizeSkeleton height={height} label="正在加载可视化组件" />
+    </VisualizeCardShell>
+  );
+}
 
 interface MarkdownViewProps {
   text: string;
@@ -761,12 +783,10 @@ export const MarkdownView = memo(function MarkdownView({
             if (!widget)
               return <span className="text-xs text-muted-foreground">无法解析可视化组件</span>;
             if (isPartial) return placeholder;
+            const instance = JSON.stringify([assistantMessageId, node?.properties.dataOffset]);
             return (
-              <Suspense fallback={placeholder}>
-                <VisualizeWidget
-                  spec={widget}
-                  instance={JSON.stringify([assistantMessageId, node?.properties.dataOffset])}
-                />
+              <Suspense fallback={<VisualizeLazyFallback spec={widget} instance={instance} />}>
+                <VisualizeWidget spec={widget} instance={instance} />
               </Suspense>
             );
           },

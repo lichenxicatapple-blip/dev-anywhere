@@ -293,6 +293,7 @@ RELAY_LOG="$(prepare_run_log "$LOG_DIR/relay-dev.log")"
 # 避免从部署命令或长期存活的终端会话中误继承后，网页突然要求 client token。
 start_detached "$ROOT/apps/relay" "$RELAY_LOG" env -u RELAY_PROXY_TOKEN -u RELAY_CLIENT_TOKEN -u ALLOWED_ORIGINS \
   PORT="$RELAY_PORT" PREVIEW_PORT="$PREVIEW_PORT" PREVIEW_ORIGINS="$PREVIEW_ORIGINS" \
+  RELAY_VOICE_DIAGNOSTICS="${RELAY_VOICE_DIAGNOSTICS:-1}" \
   "$ROOT/node_modules/.bin/tsx" src/index.ts
 for _ in $(seq 1 50); do
   if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$RELAY_PORT/api/status" >/dev/null 2>&1; then

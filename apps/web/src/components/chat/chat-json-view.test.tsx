@@ -180,11 +180,13 @@ describe("ChatJsonView output following", () => {
     expect(tray).toHaveClass(
       "pointer-events-none",
       "absolute",
-      "max-h-[55%]",
       "overflow-y-auto",
       "bg-transparent",
     );
     expect(tray.style.bottom).toContain("--dev-voice-dock-clearance");
+    expect(tray.style.bottom).toContain("--dev-composer-clearance");
+    expect(tray.style.maxHeight).toContain("--dev-composer-clearance");
+    expect(tray.style.maxHeight).toContain("min(55%");
     const content = list.firstElementChild as HTMLElement;
     expect(content.style.paddingBottom).toContain("--dev-chat-tray-clearance");
     expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);

@@ -17,6 +17,11 @@ import { MediaPreviewProvider } from "@/components/chat/media-preview";
 import { StatusLine } from "@/components/chat/status-line";
 import { PtyApprovalHint } from "@/components/chat/pty-approval-hint";
 import { VoicePilotStage } from "@/components/chat/voice-pilot-stage";
+import {
+  isPhoneDrivingVoice,
+  VoiceDrivingReturnHandle,
+  VoiceDrivingSheet,
+} from "@/components/chat/voice-driving-sheet";
 import { useVoicePilotControls } from "@/voice/voice-pilot-context";
 import { useVoicePilotStore } from "@/voice/voice-pilot-store";
 import { EmptyState } from "@/components/shell/empty-state";
@@ -111,6 +116,9 @@ function ChatPageInner({
     const pilot = s.bySessionId[id];
     return mode === "json" && s.activeSessionId === id && pilot?.viewMode === "expanded";
   });
+  const voiceSurface = useVoicePilotStore((s) =>
+    s.activeSessionId === id ? (s.bySessionId[id]?.surface ?? "driving") : "driving",
+  );
   const [scrollbarWidth, setScrollbarWidth] = useState(0);
   const findRequestSequenceRef = useRef(0);
   const [findRequest, setFindRequest] = useState<{
@@ -173,10 +181,48 @@ function ChatPageInner({
   const isIpadClient = clientDevice.osName === "iPad";
   const isAndroidClient = clientDevice.osName === "Android";
   const floatingKeyboardHintShownRef = useRef(false);
+  const chatStageHostRef = useRef<HTMLDivElement | null>(null);
+  const composerHostRef = useRef<HTMLDivElement | null>(null);
   const effectiveKbOffset = hardwareInputActive ? 0 : kbOffset;
   // layoutKbInset is already zero when the browser resizes the layout viewport and
   // non-zero only when the soft keyboard overlays it.
   const effectiveLayoutKbInset = hardwareInputActive ? 0 : layoutKbInset;
+  const mobileDrivingEligible = isPhoneDrivingVoice(clientDevice.deviceKind);
+  const showDrivingSheet =
+    mode === "json" &&
+    presentation === "ok" &&
+    voiceExpanded &&
+    mobileDrivingEligible &&
+    voiceSurface === "driving";
+  const showVoiceChatPeek =
+    mode === "json" &&
+    presentation === "ok" &&
+    voiceExpanded &&
+    mobileDrivingEligible &&
+    voiceSurface === "chat";
+  const showVoiceDock =
+    mode === "json" && presentation === "ok" && voiceExpanded && !mobileDrivingEligible;
+  const showFloatingComposer =
+    mode === "json" && presentation === "ok" && (!voiceExpanded || showVoiceChatPeek);
+
+  useLayoutEffect(() => {
+    const stage = chatStageHostRef.current;
+    const composer = composerHostRef.current;
+    if (!stage) return;
+    if (!showFloatingComposer || !composer) {
+      stage.style.setProperty("--dev-composer-clearance", "0px");
+      return;
+    }
+    const sync = () => {
+      const height = Math.ceil(composer.getBoundingClientRect().height);
+      stage.style.setProperty("--dev-composer-clearance", `${height}px`);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(composer, { box: "border-box" });
+    return () => observer.disconnect();
+  }, [showFloatingComposer]);
 
   useEffect(() => {
     const keyboardOpen = effectiveKbOffset > 0;
@@ -269,7 +315,7 @@ function ChatPageInner({
     <MediaPreviewProvider sessionId={id}>
       <FileDownloadProvider sessionId={id}>
         <div
-          className="flex flex-col h-full transition-[padding-bottom] duration-200 ease-out motion-reduce:transition-none"
+          className="flex flex-col h-full"
           style={
             {
               paddingBottom: effectiveLayoutKbInset || undefined,
@@ -304,6 +350,7 @@ function ChatPageInner({
             />
           )}
           <div
+            ref={chatStageHostRef}
             className="relative flex min-h-0 flex-1 flex-col"
             onClickCapture={(event) => {
               // A restored URL has no activation. Wait for a click inside this
@@ -326,9 +373,7 @@ function ChatPageInner({
                 return;
               voice?.startOnEntry(id, "gesture");
             }}
-            data-voice-dock-host={
-              voiceExpanded && mode === "json" && presentation === "ok" ? "" : undefined
-            }
+            data-voice-dock-host={showVoiceDock ? "" : undefined}
           >
             <div className="flex-1 min-h-0 relative">
               {presentation === "session-ended" ? (
@@ -360,10 +405,10 @@ function ChatPageInner({
                 <ChatJsonView
                   sessionId={id}
                   findRequest={activeFindRequest}
-                  showInlineStop={voiceExpanded}
+                  showInlineStop={showVoiceDock}
                   onScrollbarWidthChange={setScrollbarWidth}
                   onReadHistory={
-                    voiceExpanded
+                    showVoiceDock
                       ? () => useVoicePilotStore.getState().setCompact(id, true)
                       : undefined
                   }
@@ -377,29 +422,29 @@ function ChatPageInner({
                 />
               )}
             </div>
-            {mode === "json" &&
-              presentation === "ok" &&
-              (voiceExpanded ? (
-                <VoicePilotStage sessionId={id} />
-              ) : (
-                <div
-                  className={`dev-chat-input-rail-inset dev-composer-scrim relative z-20 overflow-visible pt-2 transition-[padding-bottom] duration-200 ease-out motion-reduce:transition-none ${
-                    effectiveLayoutKbInset > 0
-                      ? "pb-2"
-                      : "pb-[max(env(safe-area-inset-bottom),0.75rem)] md:pb-[max(env(safe-area-inset-bottom),1rem)]"
-                  }`}
-                  data-slot="input-bar-region"
-                  // Android 输入法工具栏会侵入 visual viewport 边缘；layout inset 只负责
-                  // 键盘覆盖区，不能替代这段 Android 专属的可见安全间距。
-                  data-keyboard-edge-guard={
-                    isAndroidClient && effectiveKbOffset > 0 ? "true" : undefined
-                  }
-                >
-                  <div className="dev-message-rail mx-auto w-full">
-                    <InputBar sessionId={id} />
-                  </div>
+            {showDrivingSheet && <VoiceDrivingSheet sessionId={id} />}
+            {showVoiceDock && <VoicePilotStage sessionId={id} />}
+            {showFloatingComposer && (
+              <div
+                ref={composerHostRef}
+                className={`dev-chat-input-rail-inset dev-composer-scrim pointer-events-none absolute inset-x-0 bottom-0 z-20 overflow-visible pt-2 ${
+                  effectiveLayoutKbInset > 0
+                    ? "pb-2"
+                    : "pb-[max(env(safe-area-inset-bottom),0.75rem)] md:pb-[max(env(safe-area-inset-bottom),1rem)]"
+                }`}
+                data-slot="input-bar-region"
+                // Android 输入法工具栏会侵入 visual viewport 边缘；layout inset 只负责
+                // 键盘覆盖区，不能替代这段 Android 专属的可见安全间距。
+                data-keyboard-edge-guard={
+                  isAndroidClient && effectiveKbOffset > 0 ? "true" : undefined
+                }
+              >
+                <div className="dev-message-rail pointer-events-auto mx-auto w-full">
+                  {showVoiceChatPeek && <VoiceDrivingReturnHandle sessionId={id} />}
+                  <InputBar sessionId={id} />
                 </div>
-              ))}
+              </div>
+            )}
           </div>
         </div>
       </FileDownloadProvider>

@@ -42,7 +42,11 @@ interface TtsEvents {
 }
 interface Task {
   id: string;
+  streamId?: string;
+  replacedPlayingId?: string;
   text: string;
+  queue?: string[];
+  ended?: boolean;
   tone: VoiceTtsTone;
   speakerGender: VoiceSpeakerGender;
   state: "waiting" | "starting" | "synthesizing";
@@ -83,6 +87,14 @@ export class VolcengineTtsClient {
     return Boolean(this.task);
   }
 
+  currentPlaybackId(): string | undefined {
+    return this.task?.id;
+  }
+
+  currentStreamId(): string | undefined {
+    return this.task?.streamId;
+  }
+
   prewarm() {
     if (this.socket) return;
     this.socket = new VolcengineSocket({
@@ -118,15 +130,19 @@ export class VolcengineTtsClient {
           if (!pcm.length) return;
           if (!task.playing) {
             task.playing = true;
+            task.replacedPlayingId = undefined;
             this.events.started(task.id);
           }
           this.events.audio(pcm);
         } else if (frame.event === Event.SessionStarted && task.state === "starting") {
           task.state = "synthesizing";
           const socket = this.socket;
-          for (const text of sentences(task.text))
-            socket?.send(request(task.id, Event.TaskRequest, { text }));
-          socket?.send(packSessionFrame(Event.FinishSession, task.id));
+          const items = task.streamId ? (task.queue ?? []) : Array.from(sentences(task.text));
+          task.queue = undefined;
+          for (const text of items) socket?.send(request(task.id, Event.TaskRequest, { text }));
+          if (!task.streamId || task.ended) {
+            socket?.send(packSessionFrame(Event.FinishSession, task.id));
+          }
         } else if (frame.event === Event.SessionFinished) {
           clearTimeout(this.timer);
           this.task = undefined;
@@ -138,10 +154,61 @@ export class VolcengineTtsClient {
 
   speak(text: string, tone?: VoiceTtsTone, speakerGender = this.config.speakerGender) {
     if (!text.trim()) return;
-    this.cancel();
+    const prev = this.task;
+    const replacedPlayingId = this.cancel() ? prev?.id : prev?.replacedPlayingId;
     this.task = {
       id: randomUUID(),
+      replacedPlayingId,
       text,
+      speakerGender,
+      tone: tone ?? this.config.speechStyle,
+      state: "waiting",
+      playing: false,
+      retried: false,
+    };
+    this.prewarm();
+    this.startTask();
+  }
+
+  pushStream(
+    streamId: string,
+    chunk: string,
+    final: boolean,
+    tone?: VoiceTtsTone,
+    speakerGender = this.config.speakerGender,
+  ) {
+    const pieces = chunk.trim() ? Array.from(sentences(chunk)) : [];
+    const active = this.task;
+    if (active && active.streamId === streamId) {
+      if (active.ended) return;
+      if (pieces.length) {
+        if (!active.playing) active.text += chunk;
+        if (active.state === "synthesizing") {
+          this.watchTask();
+          for (const text of pieces)
+            this.socket?.send(request(active.id, Event.TaskRequest, { text }));
+        } else {
+          active.queue = [...(active.queue ?? []), ...pieces];
+        }
+      }
+      if (final) {
+        active.ended = true;
+        if (active.state === "synthesizing") {
+          this.socket?.send(packSessionFrame(Event.FinishSession, active.id));
+        }
+      }
+      return;
+    }
+    if (!pieces.length) return;
+    const prev = this.task;
+    const replacedPlayingId = this.cancel() ? prev?.id : prev?.replacedPlayingId;
+    this.task = {
+      id: randomUUID(),
+      streamId,
+      replacedPlayingId,
+      text: chunk,
+      queue: pieces,
+      ended: final,
       speakerGender,
       tone: tone ?? this.config.speechStyle,
       state: "waiting",
@@ -194,21 +261,26 @@ export class VolcengineTtsClient {
     if (!task.playing && !task.retried && error.code !== "auth_failed") {
       task.retried = true;
       task.state = "waiting";
+      if (task.streamId && task.text.trim()) task.queue = Array.from(sentences(task.text));
       task.odd = undefined;
       this.prewarm();
       return;
     }
     this.task = undefined;
+    if (task.replacedPlayingId) {
+      this.events.finished(task.replacedPlayingId);
+    }
     this.events.error(error, task.id);
   }
 
-  cancel(): boolean {
+  cancel(playbackId?: string): boolean {
     const task = this.task;
+    if (!task) return false;
+    if (playbackId && task.id !== playbackId) return false;
     this.task = undefined;
     clearTimeout(this.timer);
-    if (task && task.state !== "waiting")
-      this.socket?.send(packSessionFrame(Event.CancelSession, task.id));
-    return !!task?.playing;
+    if (task.state !== "waiting") this.socket?.send(packSessionFrame(Event.CancelSession, task.id));
+    return !!task.playing;
   }
 
   close() {

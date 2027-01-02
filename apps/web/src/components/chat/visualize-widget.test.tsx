@@ -288,7 +288,7 @@ describe("sandboxed widgets", () => {
     post(frame, height, "null", window);
     post(frame, { type: "height", height: NaN });
     expect(frame.style.height).toBe("180px");
-    post(frame, height);
+    post(frame, { type: "initialLayout", height: 455 });
     expect(frame.style.height).toBe("455px");
     const source = frame.srcdoc;
     post(frame, { type: "height", height: 100000 });
@@ -456,5 +456,65 @@ describe("sandboxed widgets", () => {
     fireEvent.click(old);
     expect(mocks.send).not.toHaveBeenCalled();
     expect(useChatStore.getState().bySessionId.s.messages).toHaveLength(1);
+  });
+
+  it("keeps the skeleton until initialLayout, reuses cached height on remount, and never lets fullscreen overwrite it", async () => {
+    const view = render(
+      <MediaPreviewHost scope={mocks.scope}>
+        <MediaPreviewProvider sessionId="s">
+          <MessageBubble
+            message={{
+              id: "m1",
+              role: "assistant",
+              text: directive(),
+              isPartial: false,
+              timestamp: 0,
+              toolCalls: [],
+            }}
+          />
+        </MediaPreviewProvider>
+      </MediaPreviewHost>,
+    );
+    await screen.findByLabelText("全屏查看");
+    const frame = view.container.querySelector("iframe")!;
+    expect(frame).toHaveAttribute("data-revealed", "false");
+    expect(frame).toHaveAttribute("inert");
+    expect(frame.style.height).toBe("180px");
+    connect(frame);
+    post(frame, { type: "initialLayout", height: 420 });
+    await waitFor(() => expect(frame).toHaveAttribute("data-revealed", "true"));
+    expect(frame.style.height).toBe("420px");
+    expect(frame).not.toHaveAttribute("inert");
+
+    // Fullscreen dialog must not overwrite the cached inline height.
+    fireEvent.click(screen.getByLabelText("全屏查看"));
+    const frames = within(document.body).getAllByTitle("test.html");
+    const expanded = frames.at(-1) as HTMLIFrameElement;
+    connect(expanded);
+    post(expanded, { type: "initialLayout", height: 900 });
+    expect(frame.style.height).toBe("420px");
+
+    // Refresh keeps the last measured height instead of falling back to 180px.
+    fireEvent.click(screen.getByLabelText("退出全屏"));
+    fireEvent.click(screen.getByLabelText("刷新"));
+    const skeleton = await waitFor(() => {
+      const node = view.container.querySelector<HTMLElement>('[data-slot="visualize-skeleton"]');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(skeleton.style.height).toBe("420px");
+  });
+
+  it("buffers early height reports before initialLayout so skeleton height does not jump", async () => {
+    const view = render(content());
+    await screen.findByLabelText("全屏查看");
+    const frame = view.container.querySelector("iframe")!;
+    connect(frame);
+    post(frame, { type: "height", height: 120 });
+    expect(frame.style.height).toBe("180px");
+    expect(frame).toHaveAttribute("data-revealed", "false");
+    post(frame, { type: "initialLayout", height: 640 });
+    await waitFor(() => expect(frame).toHaveAttribute("data-revealed", "true"));
+    expect(frame.style.height).toBe("640px");
   });
 });

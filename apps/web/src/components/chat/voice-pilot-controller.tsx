@@ -122,7 +122,7 @@ function FloatingRoute({ chatId }: { chatId: string | null }) {
       sessionId={id}
       onExpand={() => {
         if (!atChat) void navigate(route);
-        useVoicePilotStore.getState().patch(id, { viewMode: "expanded" });
+        useVoicePilotStore.getState().patch(id, { viewMode: "expanded", surface: "driving" });
       }}
     />
   );

@@ -280,7 +280,12 @@ describe("Doubao settings", () => {
 
   it("shows the main fields, echoes AppID and masks both saved secrets", async () => {
     await open({ ...syncConfig, speaker: "ICL_zh_sample" });
-    expect(screen.getByText("火山引擎 · 豆包实时语音")).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "供应商" })).toHaveTextContent("火山引擎（豆包）");
+    const speakerLock = screen.getByRole("switch", { name: "仅响应主说话人" });
+    expect(speakerLock).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(speakerLock);
+    expect(speakerLock).toHaveAttribute("aria-checked", "true");
+    expect(window.localStorage.getItem("dev_anywhere_voicePilotSpeakerLock")).toBe("1");
     expect(screen.getByLabelText("AppID")).toHaveValue("demo");
     expect(screen.getByLabelText("Access Token")).toHaveValue("");
     expect(screen.getByLabelText("Access Token")).toHaveAttribute("placeholder", "••••••••");

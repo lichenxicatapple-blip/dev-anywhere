@@ -143,10 +143,10 @@ describe("Voice Pilot idle expiry", () => {
   it("holds for speech, then counts from completion of transcript cleanup", async () => {
     vi.spyOn(ArkCleaner.prototype, "prewarm").mockImplementation(() => {});
     let release!: () => void;
-    const clean = vi.spyOn(ArkCleaner.prototype, "clean").mockImplementation(
+    const clean = vi.spyOn(ArkCleaner.prototype, "cleanDetailed").mockImplementation(
       () =>
         new Promise((resolve) => {
-          release = () => resolve({ kind: "chat" });
+          release = () => resolve({ action: { kind: "chat" }, status: "ok" });
         }),
     );
     const { asr, client, expectEndIn } = fixture(5, true, true);
@@ -213,10 +213,12 @@ describe("Voice Pilot idle expiry", () => {
     send(Buffer.alloc(3200, 2));
     asr.asr("旧语音", true);
     asr.emit("error", new Error("late"));
-    expect(messages()).toEqual([]);
+    expect(messages().filter((m) => m.type !== "speaker_state")).toEqual([]);
     expect(next.send).toHaveBeenCalledOnce();
     next.asr();
-    expect(messages()).toMatchObject([{ type: "ready" }]);
+    expect(messages().filter((m) => m.type !== "speaker_state")).toMatchObject([
+      { type: "ready", asrEpoch: 2 },
+    ]);
     expect(next.send).toHaveBeenCalledTimes(2);
     expect(gunzipSync((next.send.mock.calls[1][0] as Buffer).subarray(8))).toEqual(
       Buffer.alloc(3200, 2),
@@ -243,5 +245,36 @@ describe("Voice Pilot idle expiry", () => {
     expect(client.close).not.toHaveBeenCalled();
     client.emit("close");
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("streams incremental speak_stream chunks in one TTS session and ignores late canceled chunks", () => {
+    const { send, tts } = fixture();
+    const sentEvents = () =>
+      tts.send.mock.calls.map(([buf]) => {
+        const b = buf as Buffer;
+        return b.readInt32BE(4);
+      });
+    send({ type: "speak_stream", streamId: "st-1", chunk: "第一句。", final: false });
+    const startReq = tts.send.mock.calls.at(-1)![0] as Buffer;
+    const sessionId = startReq.toString("utf8", 12, 12 + startReq.readUInt32BE(8));
+    tts.tts(VolcengineEvent.SessionStarted, sessionId);
+    expect(sentEvents()).toContain(VolcengineEvent.TaskRequest);
+    expect(sentEvents()).not.toContain(VolcengineEvent.FinishSession);
+
+    const beforeSecond = tts.send.mock.calls.length;
+    send({ type: "speak_stream", streamId: "st-1", chunk: "第二句。", final: false });
+    expect(tts.send.mock.calls.length).toBe(beforeSecond + 1);
+    expect((tts.send.mock.calls.at(-1)![0] as Buffer).readInt32BE(4)).toBe(
+      VolcengineEvent.TaskRequest,
+    );
+
+    send({ type: "speak_stream", streamId: "st-1", chunk: "收尾。", final: true });
+    expect(sentEvents()).toContain(VolcengineEvent.FinishSession);
+
+    send({ type: "speak_stream", streamId: "st-2", chunk: "会被打断。", final: false });
+    send({ type: "stop_playback" });
+    const afterStop = tts.send.mock.calls.length;
+    send({ type: "speak_stream", streamId: "st-2", chunk: "迟到的句子。", final: false });
+    expect(tts.send.mock.calls.length).toBe(afterStop);
   });
 });

@@ -83,6 +83,22 @@ export class RelayRouter {
   private readonly historyHandlers: RelayHistoryHandlers;
   private readonly historyOperations = new Set<string>();
   readonly inputHandlers: RelayInputHandlers;
+
+  async runWithHistoryLock(
+    provider: ControlMessage<"session_history_trash_request">["sessions"][number]["provider"],
+    nativeSessionId: string,
+    task: () => Promise<void>,
+  ): Promise<boolean> {
+    const key = nativeSessionKey({ provider, id: nativeSessionId });
+    if (this.historyOperations.has(key)) return false;
+    this.historyOperations.add(key);
+    try {
+      await task();
+      return true;
+    } finally {
+      this.historyOperations.delete(key);
+    }
+  }
   private readonly permissionHandlers: RelayPermissionHandlers;
   private readonly resourceHandlers: RelayResourceHandlers;
   readonly sessionCreateHandler: RelaySessionCreateHandler;

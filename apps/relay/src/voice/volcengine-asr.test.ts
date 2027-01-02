@@ -75,7 +75,7 @@ describe("SAUC transport", () => {
     ws.ready();
     expect(JSON.parse(gunzipSync(ws.send.mock.calls[0][0].subarray(8)).toString())).toMatchObject({
       audio: { codec: "raw" },
-      request: { enable_nonstream: true },
+      request: { enable_nonstream: true, enable_speaker_info: true },
     });
     const utterances = [{ text: "定稿。", definite: true, additions: { source: "two_pass" } }];
     ws.result(utterances, "定稿。");
@@ -184,6 +184,57 @@ describe("SAUC transport", () => {
       ["第二句。", true],
       ["新句。", true],
     ]);
+    client.close();
+  });
+
+  it("delivers newly finalized utterances atomically with speakerId and duration when onFinalBatch is set", () => {
+    const sockets: TestSocket[] = [];
+    const factory: VoiceSocketFactory = () => {
+      const socket = new TestSocket();
+      sockets.push(socket);
+      return socket as unknown as WebSocket;
+    };
+    const config = createVoiceConfigStore().readSecret({ appId: "batch", accessToken: "fixture" });
+    const onFinalBatch = vi.fn();
+    const onResult = vi.fn();
+    const client = new VolcengineAsrClient(
+      config,
+      "s",
+      { onReady: vi.fn(), onResult, onFinalBatch, onError: vi.fn() },
+      { socketFactory: factory },
+    );
+    client.start();
+    sockets[0].ready();
+    const body = Buffer.from(
+      JSON.stringify({
+        result: {
+          utterances: [
+            {
+              text: "停。",
+              definite: true,
+              start_time: 100,
+              end_time: 900,
+              additions: { speaker_id: "2" },
+            },
+            {
+              text: "那边走。",
+              definite: true,
+              start_time: 950,
+              end_time: 2400,
+              additions: { speaker_id: "1" },
+            },
+          ],
+        },
+      }),
+    );
+    const header = Buffer.from([0x11, 0x90, 0x10, 0, 0, 0, 0, 0]);
+    header.writeUInt32BE(body.length, 4);
+    sockets[0].emit("message", Buffer.concat([header, body]));
+    expect(onFinalBatch).toHaveBeenCalledExactlyOnceWith([
+      { text: "停。", speakerId: "2", startTime: 100, endTime: 900, durationMs: 800 },
+      { text: "那边走。", speakerId: "1", startTime: 950, endTime: 2400, durationMs: 1450 },
+    ]);
+    expect(onResult).not.toHaveBeenCalled();
     client.close();
   });
 

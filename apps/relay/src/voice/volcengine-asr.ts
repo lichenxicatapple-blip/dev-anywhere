@@ -17,11 +17,53 @@ const SILENCE = Buffer.alloc(3200);
 interface AsrUtterance {
   text?: string;
   definite?: boolean;
+  start_time?: number;
+  end_time?: number;
+  additions?: { speaker_id?: unknown };
+}
+
+export interface AsrFinalUtterance {
+  text: string;
+  speakerId?: string;
+  startTime?: number;
+  endTime?: number;
+  durationMs?: number;
+}
+
+function readSpeakerId(utterance: AsrUtterance): string | undefined {
+  const raw = utterance.additions?.speaker_id;
+  if (typeof raw === "string" || typeof raw === "number") {
+    const trimmed = String(raw).trim();
+    return trimmed || undefined;
+  }
+  return undefined;
+}
+
+function toFinalUtterance(part: AsrUtterance): AsrFinalUtterance {
+  const speakerId = readSpeakerId(part);
+  const startTime =
+    typeof part.start_time === "number" && Number.isFinite(part.start_time)
+      ? part.start_time
+      : undefined;
+  const endTime =
+    typeof part.end_time === "number" && Number.isFinite(part.end_time) ? part.end_time : undefined;
+  const durationMs =
+    startTime !== undefined && endTime !== undefined && endTime >= startTime
+      ? endTime - startTime
+      : undefined;
+  return {
+    text: part.text?.trim() ?? "",
+    ...(speakerId ? { speakerId } : {}),
+    ...(startTime !== undefined ? { startTime } : {}),
+    ...(endTime !== undefined ? { endTime } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
 }
 
 interface AsrEvents {
   onReady(): void;
   onResult(text: string, definite: boolean): void;
+  onFinalBatch?(batch: AsrFinalUtterance[]): void;
   onRawFrame?(payload: Record<string, unknown>): void;
   onDefinite?(): void;
   onError(error: VoiceError): void;
@@ -70,6 +112,7 @@ export class VolcengineAsrClient {
         enable_ddc: enableDdc,
         result_type: "full",
         show_utterances: true,
+        enable_speaker_info: true,
         end_window_size: 800,
       },
     });
@@ -112,14 +155,25 @@ export class VolcengineAsrClient {
         }
         if (Array.isArray(utterances) && utterances.length) {
           // Full snapshots repeat the finalized prefix. Never skip a gap in that prefix.
+          const finalized: AsrFinalUtterance[] = [];
           while (this.committed < utterances.length && utterances[this.committed]?.definite) {
             const part = utterances[this.committed];
-            const text = part.text?.trim() ?? "";
             this.committed++;
-            this.events.onDefinite?.();
-            if (text || this.hasInterim) {
+            finalized.push(toFinalUtterance(part));
+          }
+          if (finalized.length) {
+            if (this.events.onFinalBatch) {
+              this.events.onDefinite?.();
               this.hasInterim = false;
-              this.events.onResult(text, true);
+              this.events.onFinalBatch(finalized);
+            } else {
+              for (const item of finalized) {
+                this.events.onDefinite?.();
+                if (item.text || this.hasInterim) {
+                  this.hasInterim = false;
+                  this.events.onResult(item.text, true);
+                }
+              }
             }
           }
           for (let i = this.committed; i < utterances.length; i++) {

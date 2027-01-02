@@ -885,6 +885,27 @@ export function ChatJsonView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findOpen, findQuery, messages.length, lastMsg?.text, followIfPinned, scrollToBottom]);
 
+  const virtualTotalSize = virtualizer.getTotalSize();
+  const prevTotalSizeRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const previous = prevTotalSizeRef.current;
+    prevTotalSizeRef.current = virtualTotalSize;
+    if (previous === null || previous === virtualTotalSize) return;
+    if (!scrollEl || !initialScrollDoneRef.current || messages.length === 0) return;
+    if (restoringReadingPositionRef.current || isUserInteracting()) return;
+    if (findOpen && findQuery) return;
+    if (preservePrependRef.current) return;
+    if (followIfPinned()) traceJsonScrollRef.current("follow-total-size");
+  }, [
+    findOpen,
+    findQuery,
+    followIfPinned,
+    isUserInteracting,
+    messages.length,
+    scrollEl,
+    virtualTotalSize,
+  ]);
+
   const hasPendingApprovals = pendingApprovalQueue.length > 0;
   const hasTray = hasPendingApprovals || hasApprovalCards || cursorTodos.length > 0;
 
@@ -985,7 +1006,10 @@ export function ChatJsonView({
 
   if (messages.length === 0 && !hasTray) {
     return (
-      <div className="relative h-full">
+      <div
+        className="relative h-full"
+        style={{ paddingBottom: "var(--dev-composer-clearance, 0px)" }}
+      >
         {historyError ? (
           <div className="grid h-full place-items-center">{historyError}</div>
         ) : !historyInitialized || historyLoading ? (
@@ -1094,8 +1118,8 @@ export function ChatJsonView({
               className="flex flex-col min-h-full"
               style={{
                 paddingBottom: hasTray
-                  ? "calc(var(--dev-voice-dock-clearance, 0px) + var(--dev-chat-tray-clearance, 0px))"
-                  : "var(--dev-voice-dock-clearance, 0px)",
+                  ? "calc(var(--dev-voice-dock-clearance, 0px) + var(--dev-chat-tray-clearance, 0px) + var(--dev-composer-clearance, 0px))"
+                  : "calc(var(--dev-voice-dock-clearance, 0px) + var(--dev-composer-clearance, 0px))",
               }}
             >
               <div className="flex-1" aria-hidden />
@@ -1113,7 +1137,7 @@ export function ChatJsonView({
               )}
               <div
                 style={{
-                  height: virtualizer.getTotalSize(),
+                  height: virtualTotalSize,
                   position: "relative",
                   width: "100%",
                 }}
@@ -1198,8 +1222,13 @@ export function ChatJsonView({
           <div
             ref={setTrayEl}
             data-slot="chat-tray"
-            style={{ bottom: "var(--dev-voice-dock-clearance, 0px)" }}
-            className="dev-render-scroll dev-chat-rail-inset pointer-events-none absolute inset-x-0 z-10 flex max-h-[55%] flex-col gap-3 overflow-x-hidden overflow-y-auto bg-transparent pt-6 pb-4"
+            style={{
+              bottom:
+                "calc(var(--dev-voice-dock-clearance, 0px) + var(--dev-composer-clearance, 0px))",
+              maxHeight:
+                "min(55%, max(0px, calc(100% - var(--dev-voice-dock-clearance, 0px) - var(--dev-composer-clearance, 0px) - 0.75rem)))",
+            }}
+            className="dev-render-scroll dev-chat-rail-inset pointer-events-none absolute inset-x-0 z-10 flex flex-col gap-3 overflow-x-hidden overflow-y-auto bg-transparent pt-6 pb-4"
             aria-live="polite"
           >
             {cursorTodos.length > 0 ? (

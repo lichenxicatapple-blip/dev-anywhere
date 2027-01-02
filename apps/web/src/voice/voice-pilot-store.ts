@@ -1,11 +1,17 @@
 import { create } from "zustand";
+import { readStorageValue, STORAGE_KEYS, writeStorageValue } from "@/lib/storage-keys";
 import { VOICE_WAVEFORM_BIN_CAPACITY, type PcmWaveformBin } from "./pcm-waveform";
+
+function readSpeakerLockEnabled(): boolean {
+  return readStorageValue("local", STORAGE_KEYS.voicePilotSpeakerLock) === "1";
+}
 
 export type VoicePilotPhase = "idle" | "connecting" | "listening" | "speaking" | "paused" | "error";
 
 export interface VoicePilotState {
   enabled: boolean;
   viewMode: "expanded" | "minimized";
+  surface: "driving" | "chat";
   phase: VoicePilotPhase;
   userTranscript: string;
   userTranscriptFinal: boolean;
@@ -15,11 +21,15 @@ export interface VoicePilotState {
   activityLevel: number;
   waveform: PcmWaveformBin[];
   error: string | null;
+  speakerLocked: boolean;
+  canReplayLast: boolean;
+  playbackId: string | null;
 }
 
 export const DEFAULT_VOICE_PILOT_STATE: VoicePilotState = {
   enabled: false,
   viewMode: "expanded",
+  surface: "driving",
   phase: "idle",
   userTranscript: "",
   userTranscriptFinal: false,
@@ -29,13 +39,18 @@ export const DEFAULT_VOICE_PILOT_STATE: VoicePilotState = {
   activityLevel: 0,
   waveform: [],
   error: null,
+  speakerLocked: false,
+  canReplayLast: false,
+  playbackId: null,
 };
 
 interface VoicePilotStore {
   activeSessionId: string | null;
   bySessionId: Record<string, VoicePilotState>;
   configured: boolean | null;
+  speakerLockEnabled: boolean;
   setConfigured(value: boolean | null): void;
+  setSpeakerLockEnabled(value: boolean): void;
   patch(sessionId: string, changes: Partial<VoicePilotState>): void;
   setCompact(sessionId: string, compact: boolean): void;
   meter(sessionId: string, level: number, bins: PcmWaveformBin[]): void;
@@ -51,7 +66,16 @@ export const useVoicePilotStore = create<VoicePilotStore>((set, get) => {
     activeSessionId: null,
     bySessionId: {},
     configured: null,
+    speakerLockEnabled: readSpeakerLockEnabled(),
     setConfigured: (configured) => set({ configured }),
+    setSpeakerLockEnabled: (speakerLockEnabled) => {
+      writeStorageValue(
+        "local",
+        STORAGE_KEYS.voicePilotSpeakerLock,
+        speakerLockEnabled ? "1" : "0",
+      );
+      set({ speakerLockEnabled });
+    },
     patch: (id, changes) =>
       set((state) => {
         // Only a start may claim the slot. Late callbacks cannot revive a closed session.
@@ -95,6 +119,12 @@ export const useVoicePilotStore = create<VoicePilotStore>((set, get) => {
       set((state) =>
         state.activeSessionId === id ? { bySessionId: {}, activeSessionId: null } : state,
       ),
-    resetAll: () => set({ activeSessionId: null, bySessionId: {}, configured: null }),
+    resetAll: () =>
+      set({
+        activeSessionId: null,
+        bySessionId: {},
+        configured: null,
+        speakerLockEnabled: readSpeakerLockEnabled(),
+      }),
   };
 });

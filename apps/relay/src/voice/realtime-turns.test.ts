@@ -28,18 +28,32 @@ describe("streaming dictation", () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it("waits for a second spoken code point during playback and skips withdrawn noise", () => {
+  const defaultCtx = {
+    agentBusy: false,
+    pendingApproval: null,
+    approvalId: null,
+    lastAssistantText: null,
+    ttsPlaying: false,
+    playbackId: null,
+    speaker: "unknown",
+    lastPrimaryCommand: null,
+  };
+
+  it("defers all interim speech during playback until definite + Ark verdict", async () => {
     const { turns, messages, cancel, clean } = fixture(true);
-    turns.setContext({ ...context, ttsPlaying: true });
+    turns.setContext({ ...context, ttsPlaying: true, playbackId: "pb-1" });
     turns.onResult("啊！", false);
     turns.onResult("", true);
     turns.onResult("𠮷。", false);
+    turns.onResult("𠮷野", false);
     expect(messages).toEqual([]);
     expect(cancel).not.toHaveBeenCalled();
     expect(clean).not.toHaveBeenCalled();
-    turns.onResult("𠮷野", false);
-    expect(cancel).toHaveBeenCalledOnce();
-    expect(messages.map((m) => m.type)).toEqual(["user_speech_started", "user_transcript"]);
+    clean.mockResolvedValueOnce({ kind: "ignore", transcript: "𠮷野" });
+    turns.onResult("𠮷野", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(messages).toEqual([]);
   });
 
   it("classifies single finals silently and interrupts only for valid speech", async () => {
@@ -148,7 +162,7 @@ describe("streaming dictation", () => {
       turns.onResult("检查重连逻辑。", true);
       expect(clean).toHaveBeenCalledExactlyOnceWith(
         "检查重连逻辑。",
-        context,
+        defaultCtx,
         expect.any(AbortSignal),
         true,
       );
@@ -168,7 +182,7 @@ describe("streaming dictation", () => {
     turns.onResult(tail, true);
     expect(clean).toHaveBeenCalledExactlyOnceWith(
       tail ? "检查文件，再跑测试" : "检查文件",
-      context,
+      defaultCtx,
       expect.any(AbortSignal),
       true,
     );
@@ -196,7 +210,7 @@ describe("streaming dictation", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(clean).toHaveBeenCalledExactlyOnceWith(
       "下一句",
-      context,
+      defaultCtx,
       expect.any(AbortSignal),
       false,
     );
@@ -399,7 +413,7 @@ describe("streaming dictation", () => {
     turns.setContext({ ...context, lastAssistantText: "要继续吗？", ttsPlaying: false });
     await turns.flushPending();
     expect(clean.mock.calls[0][1]).toEqual({
-      ...context,
+      ...defaultCtx,
       lastAssistantText: "要继续吗？",
       ttsPlaying: false,
     });
@@ -407,7 +421,7 @@ describe("streaming dictation", () => {
     turns.onResult("嗯。", true);
     await turns.flushPending();
     expect(clean.mock.calls[1][1]).toEqual({
-      ...context,
+      ...defaultCtx,
       lastAssistantText: null,
       ttsPlaying: false,
     });
@@ -437,7 +451,7 @@ describe("streaming dictation", () => {
     await vi.advanceTimersByTimeAsync(550);
     expect(clean).toHaveBeenCalledExactlyOnceWith(
       "保留这句",
-      context,
+      defaultCtx,
       expect.any(AbortSignal),
       false,
     );
@@ -472,5 +486,406 @@ describe("streaming dictation", () => {
     await pending;
     expect(clean.mock.calls[1][2].aborted).toBe(true);
     expect(finals()).toHaveLength(1);
+  });
+
+  it("blocks same-text approval card swaps via approvalId and suppresses late user_speech_started", async () => {
+    const { turns, messages, clean, finals } = fixture(true);
+    let resolve!: (action: VoiceCopilotAction) => void;
+    clean.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    turns.setContext({
+      ...context,
+      pendingApproval: "是否允许执行？",
+      approvalId: "req-A:0",
+      ttsPlaying: true,
+      playbackId: "pb-1",
+    });
+    turns.onFinalBatch([{ text: "好", speakerId: "2", durationMs: 700 }]);
+    await vi.advanceTimersByTimeAsync(0);
+    turns.setContext({
+      ...context,
+      pendingApproval: "是否允许执行？",
+      approvalId: "req-B:0",
+      ttsPlaying: true,
+      playbackId: "pb-1",
+    });
+    resolve({ kind: "resolve_approval", decision: "approve" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(finals()).toEqual([]);
+    expect(messages).toEqual([]);
+  });
+
+  it("drops an entire discarded batch, splits mixed speakers, and guards playback on Ark errors", async () => {
+    const { turns, clean, cancel, finals } = fixture(true);
+    turns.onResult("杂音", false);
+    turns.discardPending();
+    turns.onFinalBatch([
+      { text: "第一段", speakerId: "1" },
+      { text: "第二段", speakerId: "1" },
+    ]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(clean).not.toHaveBeenCalled();
+
+    cancel.mockClear();
+    turns.setContext({ ...context, ttsPlaying: true, playbackId: "pb-2" });
+    clean.mockRejectedValueOnce(new Error("timeout"));
+    turns.onFinalBatch([{ text: "啊。", speakerId: "2", durationMs: 500 }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(finals()).toEqual([]);
+
+    clean
+      .mockResolvedValueOnce({
+        kind: "dispatch",
+        text: "帮我检查手机布局问题",
+        rawTranscript: "帮我检查手机布局问题",
+      })
+      .mockResolvedValueOnce({ kind: "ignore", transcript: "前方右转" });
+    turns.setContext({ ...context, ttsPlaying: false, speakerLockEnabled: true });
+    turns.onFinalBatch([
+      { text: "帮我检查手机布局问题", speakerId: "2", durationMs: 2000 },
+      { text: "前方右转", speakerId: "1", durationMs: 1500 },
+    ]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(clean.mock.calls[1][0]).toBe("帮我检查手机布局问题");
+    expect(clean.mock.calls[1][1].speaker).toBe("unknown");
+    await vi.advanceTimersByTimeAsync(600);
+    expect(clean.mock.calls[2][0]).toBe("前方右转");
+    expect(clean.mock.calls[2][1].speaker).toBe("other");
+  });
+
+  it("handles stop_speaking with targeted playbackId and soft-lock 2-streak switch", async () => {
+    const states: Array<{ asrEpoch: number; locked: boolean }> = [];
+    const messages: VoiceRealtimeServerMessage[] = [];
+    const cancel = vi.fn(() => true);
+    const clean = vi.fn<ArkCleaner["clean"]>(async (text) => ({
+      kind: "dispatch",
+      text,
+      rawTranscript: text,
+    }));
+    const turns = new RealtimeTurns(
+      (msg) => messages.push(msg),
+      { clean, enabled: true },
+      cancel,
+      undefined,
+      undefined,
+      undefined,
+      () => "pb-9",
+      (s) => states.push(s),
+    );
+    turns.resetEpoch(1);
+    turns.setContext({ ...context, speakerLockEnabled: true });
+    turns.onFinalBatch([{ text: "帮我检查手机端键盘布局", speakerId: "2", durationMs: 2000 }]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(states.at(-1)).toEqual({ asrEpoch: 1, locked: true });
+
+    // First command from "other" passes immediately without flipping lock.
+    turns.onFinalBatch([{ text: "帮我查看一下登录接口", speakerId: "3", durationMs: 2000 }]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(clean.mock.calls.at(-1)?.[1].speaker).toBe("other");
+
+    // Second consecutive strong command promotes "3" to primary.
+    turns.onFinalBatch([{ text: "顺便运行一下单元测试吧", speakerId: "3", durationMs: 2000 }]);
+    await vi.advanceTimersByTimeAsync(600);
+    turns.onFinalBatch([{ text: "好", speakerId: "3", durationMs: 600 }]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(clean.mock.calls.at(-1)?.[1].speaker).toBe("primary");
+
+    // Targeted stop_speaking during playback cancels pb-9 and leaves pending intact.
+    turns.setContext({
+      ...context,
+      ttsPlaying: true,
+      playbackId: "pb-9",
+      speakerLockEnabled: true,
+    });
+    clean.mockResolvedValueOnce({ kind: "stop_speaking", playbackId: "pb-9" });
+    turns.onFinalBatch([{ text: "闭嘴", speakerId: "3", durationMs: 700 }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancel).toHaveBeenCalledWith("pb-9");
+    expect(messages.at(-1)).toMatchObject({
+      type: "copilot_action",
+      action: { kind: "stop_speaking", playbackId: "pb-9" },
+    });
+
+    // Epoch reset clears soft-lock.
+    turns.resetEpoch(2);
+    expect(states.at(-1)).toEqual({ asrEpoch: 2, locked: false });
+  });
+
+  it("leaves speaker role unknown when speakerLockEnabled is off and clears lock on disable", async () => {
+    const states: Array<{ asrEpoch: number; locked: boolean }> = [];
+    const clean = vi.fn<ArkCleaner["clean"]>(async (text) => ({
+      kind: "dispatch",
+      text,
+      rawTranscript: text,
+    }));
+    const turns = new RealtimeTurns(
+      () => {},
+      { clean, enabled: true },
+      () => false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (s) => states.push(s),
+    );
+    turns.resetEpoch(1);
+    turns.onFinalBatch([{ text: "帮我检查手机端键盘布局", speakerId: "2", durationMs: 2000 }]);
+    await vi.advanceTimersByTimeAsync(600);
+    turns.onFinalBatch([{ text: "前方右转", speakerId: "3", durationMs: 1500 }]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(clean.mock.calls.at(-1)?.[1].speaker).toBe("unknown");
+    expect(states.some((s) => s.locked)).toBe(false);
+
+    turns.setContext({ ...context, speakerLockEnabled: true });
+    turns.onFinalBatch([{ text: "帮我检查手机端键盘布局", speakerId: "2", durationMs: 2000 }]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(states.at(-1)).toEqual({ asrEpoch: 1, locked: true });
+    turns.setContext({ ...context, speakerLockEnabled: false });
+    expect(states.at(-1)).toEqual({ asrEpoch: 1, locked: false });
+  });
+
+  it("pins approvalId on first interim during playback, allows Ark-disabled barge-in, advances speaker-split incomplete drafts, and preserves draft on playback controls", async () => {
+    // 1. P0: freeze approvalId on first non-empty interim during playback.
+    const approvalMsgs: VoiceRealtimeServerMessage[] = [];
+    const approvalClean = vi.fn<ArkCleaner["clean"]>(async () => ({
+      kind: "resolve_approval",
+      decision: "approve",
+    }));
+    const t0 = new RealtimeTurns(
+      (msg) => approvalMsgs.push(msg),
+      { clean: approvalClean, enabled: true },
+      () => true,
+    );
+    t0.setContext({
+      ...context,
+      ttsPlaying: true,
+      playbackId: "pb-a",
+      pendingApproval: "Run A",
+      approvalId: "req-a:0",
+    });
+    t0.onResult("允", false);
+    // Card swaps to B before definite arrives.
+    t0.setContext({
+      ...context,
+      ttsPlaying: true,
+      playbackId: "pb-a",
+      pendingApproval: "Run B",
+      approvalId: "req-b:0",
+    });
+    t0.onResult("允许", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(approvalMsgs).toEqual([]);
+
+    // 2. P1: Ark disabled during playback allows valid definite speech (non-echo).
+    const disabledMsgs: VoiceRealtimeServerMessage[] = [];
+    const disabledCancel = vi.fn(() => true);
+    const t1 = new RealtimeTurns(
+      (msg) => disabledMsgs.push(msg),
+      {
+        clean: async (raw) => ({ kind: "dispatch", text: raw, rawTranscript: raw }),
+        cleanDetailed: async (raw) => ({
+          action: { kind: "dispatch", text: raw, rawTranscript: raw },
+          status: "disabled",
+        }),
+        enabled: false,
+      },
+      disabledCancel,
+    );
+    t1.setContext({ ...context, ttsPlaying: true, playbackId: "pb-d" });
+    t1.onResult("请检查第二个文件", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(disabledCancel).toHaveBeenCalledWith("pb-d");
+    expect(disabledMsgs.at(-1)).toMatchObject({
+      type: "copilot_action",
+      action: { kind: "dispatch", text: "请检查第二个文件" },
+    });
+
+    // 3. P1: speaker-boundary incomplete draft advances queue without spinning and restores on ignore.
+    const splitClean = vi
+      .fn<ArkCleaner["clean"]>()
+      .mockResolvedValueOnce({ kind: "chat" })
+      .mockResolvedValueOnce({ kind: "ignore", transcript: "旁白" })
+      .mockResolvedValueOnce({
+        kind: "dispatch",
+        text: "先看一下登录页",
+        rawTranscript: "先看一下登录页",
+      });
+    const splitMsgs: VoiceRealtimeServerMessage[] = [];
+    const t2 = new RealtimeTurns(
+      (msg) => splitMsgs.push(msg),
+      { clean: splitClean, enabled: true },
+      () => false,
+    );
+    t2.onFinalBatch([
+      { text: "先看一下", speakerId: "1" },
+      { text: "旁白", speakerId: "2" },
+    ]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(splitClean).toHaveBeenCalledTimes(2);
+    t2.onFinalBatch([{ text: "登录页", speakerId: "1" }]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(splitMsgs.at(-1)).toMatchObject({
+      type: "copilot_action",
+      action: { kind: "dispatch", text: "先看一下登录页" },
+    });
+
+    // 4. P1: replay_last preserves prior draft on Relay side.
+    const replayClean = vi
+      .fn<ArkCleaner["clean"]>()
+      .mockResolvedValueOnce({ kind: "chat" })
+      .mockResolvedValueOnce({ kind: "replay_last" })
+      .mockResolvedValueOnce({
+        kind: "dispatch",
+        text: "先看一下",
+        rawTranscript: "先看一下",
+      });
+    const replayMsgs: VoiceRealtimeServerMessage[] = [];
+    const t3 = new RealtimeTurns(
+      (msg) => replayMsgs.push(msg),
+      { clean: replayClean, enabled: true },
+      () => false,
+    );
+    t3.onFinalBatch([{ text: "先看一下", speakerId: "1" }]);
+    await vi.advanceTimersByTimeAsync(600);
+    t3.onFinalBatch([{ text: "再念一遍", speakerId: "1" }]);
+    await vi.advanceTimersByTimeAsync(600);
+    t3.flushPending(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replayMsgs.at(-1)).toMatchObject({
+      type: "copilot_action",
+      action: { kind: "dispatch", text: "先看一下" },
+    });
+  });
+
+  it("clears empty-retracted approval snapshot, freezes non-deferred approvalId, restores draft to web, and clears deferred control words", async () => {
+    // 1. Empty definite retraction clears prior deferred approval snapshot before card B arrives.
+    const rMsgs: VoiceRealtimeServerMessage[] = [];
+    const rClean = vi.fn<ArkCleaner["clean"]>(async () => ({
+      kind: "resolve_approval",
+      decision: "approve",
+    }));
+    const tA = new RealtimeTurns(
+      (msg) => rMsgs.push(msg),
+      { clean: rClean, enabled: true },
+      () => true,
+    );
+    tA.setContext({
+      ...context,
+      ttsPlaying: true,
+      playbackId: "pb-1",
+      pendingApproval: "Run A",
+      approvalId: "req-a:0",
+    });
+    tA.onResult("啊", false);
+    tA.onResult("", true);
+    tA.setContext({
+      ...context,
+      ttsPlaying: true,
+      playbackId: "pb-1",
+      pendingApproval: "Run B",
+      approvalId: "req-b:0",
+    });
+    tA.onResult("允许", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rMsgs.at(-1)).toMatchObject({
+      type: "copilot_action",
+      action: { kind: "resolve_approval", decision: "approve", approvalId: "req-b:0" },
+    });
+
+    // 2. Non-deferred utterance freezes approvalId from first speech frame even if card swaps during settle.
+    const ndMsgs: VoiceRealtimeServerMessage[] = [];
+    const tB = new RealtimeTurns(
+      (msg) => ndMsgs.push(msg),
+      { clean: rClean, enabled: true },
+      () => false,
+    );
+    tB.setContext({
+      ...context,
+      ttsPlaying: false,
+      pendingApproval: "Run",
+      approvalId: "req-1:0",
+    });
+    tB.onResult("允许", true);
+    tB.setContext({
+      ...context,
+      ttsPlaying: false,
+      pendingApproval: "Run",
+      approvalId: "req-2:0",
+    });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(ndMsgs.at(-1)).toMatchObject({
+      type: "copilot_action",
+      action: { kind: "ignore" },
+    });
+
+    // 2b. Speaking when no card is visible freezes null, so a card arriving before flush is rejected.
+    const ncMsgs: VoiceRealtimeServerMessage[] = [];
+    const tNull = new RealtimeTurns(
+      (msg) => ncMsgs.push(msg),
+      { clean: rClean, enabled: true },
+      () => false,
+    );
+    tNull.setContext({ ...context, ttsPlaying: false, pendingApproval: null, approvalId: null });
+    tNull.onResult("允许", true);
+    tNull.setContext({
+      ...context,
+      ttsPlaying: false,
+      pendingApproval: "Run B",
+      approvalId: "req-b:0",
+    });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(ncMsgs.at(-1)).toMatchObject({
+      type: "copilot_action",
+      action: { kind: "ignore" },
+    });
+
+    // 3. Deferred stop_speaking drops control phrase instead of leaking into next utterance.
+    const dClean = vi
+      .fn<ArkCleaner["clean"]>()
+      .mockResolvedValueOnce({ kind: "stop_speaking", playbackId: "pb-2" })
+      .mockResolvedValueOnce({
+        kind: "dispatch",
+        text: "查看新日志",
+        rawTranscript: "查看新日志",
+      });
+    const dMsgs: VoiceRealtimeServerMessage[] = [];
+    const tC = new RealtimeTurns(
+      (msg) => dMsgs.push(msg),
+      { clean: dClean, enabled: true },
+      () => true,
+    );
+    tC.setContext({ ...context, ttsPlaying: true, playbackId: "pb-2" });
+    tC.onResult("停", true);
+    await vi.advanceTimersByTimeAsync(0);
+    tC.setContext({ ...context, ttsPlaying: false });
+    tC.onResult("查看新日志", true);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(dClean.mock.calls[1][0]).toBe("查看新日志");
+
+    // 4. Restored savedDraft after ignored split utterance re-emits transcript + chat for Web sync.
+    const sClean = vi
+      .fn<ArkCleaner["clean"]>()
+      .mockResolvedValueOnce({ kind: "chat" })
+      .mockResolvedValueOnce({ kind: "ignore", transcript: "旁白" });
+    const sMsgs: VoiceRealtimeServerMessage[] = [];
+    const tD = new RealtimeTurns(
+      (msg) => sMsgs.push(msg),
+      { clean: sClean, enabled: true },
+      () => false,
+    );
+    tD.onFinalBatch([
+      { text: "先看一下", speakerId: "1" },
+      { text: "旁白", speakerId: "2" },
+    ]);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(sMsgs.slice(-2)).toMatchObject([
+      { type: "user_transcript", text: "先看一下", final: true },
+      { type: "copilot_action", action: { kind: "chat" } },
+    ]);
   });
 });

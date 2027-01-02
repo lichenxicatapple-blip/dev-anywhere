@@ -206,9 +206,23 @@
       }
     },
   };
-  document.addEventListener("DOMContentLoaded", () => {
+  let initialLayoutSent = false;
+  const sendInitialLayout = () => {
+    if (initialLayoutSent) return;
+    initialLayoutSent = true;
+    const height = Math.ceil(document.body.getBoundingClientRect().height);
+    lastHeight = height;
+    send("initialLayout", { height });
+  };
+  const scheduleInitialLayout = () => {
     window.lucide.createIcons();
     measure();
-  });
+    requestAnimationFrame(() => sendInitialLayout());
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", scheduleInitialLayout, { once: true });
+  } else {
+    scheduleInitialLayout();
+  }
   parent.postMessage({ channel, type: "ready" }, "*", [inbox.port2]);
 })();

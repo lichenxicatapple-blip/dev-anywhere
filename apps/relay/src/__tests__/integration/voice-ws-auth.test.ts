@@ -96,7 +96,13 @@ describe("voice websocket endpoints", () => {
       await ready(path);
       expect(ws.extensions).toBe("");
       expect(received).toEqual([
-        { type: "ready", dialogId: expect.any(String), speaker: DOUBAO_DEFAULT_SPEAKER },
+        { type: "speaker_state", asrEpoch: 1, locked: false },
+        {
+          type: "ready",
+          dialogId: expect.any(String),
+          speaker: DOUBAO_DEFAULT_SPEAKER,
+          asrEpoch: 1,
+        },
       ]);
     },
   );
@@ -151,6 +157,7 @@ describe("voice websocket endpoints", () => {
           enable_ddc: true,
           result_type: "full",
           show_utterances: true,
+          enable_speaker_info: true,
           end_window_size: 800,
         },
       },
@@ -163,9 +170,15 @@ describe("voice websocket endpoints", () => {
     asr.result("  ", false);
     asr.respond({ result: { text: "我就感觉" } });
     asr.result(rawTranscript, true);
-    await vi.waitFor(() => expect(received).toHaveLength(6));
+    await vi.waitFor(() =>
+      expect(
+        received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state").length,
+      ).toBeGreaterThanOrEqual(6),
+    );
     const questionId = expect.any(String);
-    expect(received.slice(1)).toEqual([
+    expect(
+      received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state").slice(1, 6),
+    ).toEqual([
       { type: "user_speech_started", questionId, interrupted: false },
       { type: "user_transcript", questionId, text: "我就感觉", final: false },
       { type: "user_transcript", questionId, text: rawTranscript, final: true },
@@ -175,7 +188,11 @@ describe("voice websocket endpoints", () => {
     send({ type: "flush_pending" });
     send({ type: "flush_pending" });
     await syncSocket(ws);
-    await vi.waitFor(() => expect(received).toHaveLength(7));
+    await vi.waitFor(() =>
+      expect(
+        received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state"),
+      ).toHaveLength(7),
+    );
     expect(received.at(-1)).toMatchObject({
       type: "copilot_action",
       questionId,
@@ -292,7 +309,11 @@ describe("voice websocket endpoints", () => {
     const offsets = records.slice(1).map((record) => record.offsetMs);
     expect(offsets.every((n) => Number.isFinite(n) && n >= 0)).toBe(true);
     expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
-    expect(readLog(join(dir, "voice-turns.ndjson"))).toMatchObject([
+    expect(
+      readLog(join(dir, "voice-turns.ndjson")).filter(
+        (r) => r.event === "asr_final" || r.event === "copilot_action",
+      ),
+    ).toMatchObject([
       { event: "asr_final", dialogId, wavFile },
       { event: "copilot_action", dialogId, wavFile },
     ]);
@@ -341,7 +362,11 @@ describe("voice websocket endpoints", () => {
     await syncSocket(ws);
     asr.result("他们那个，不对，他们家那个", true);
     asr.result("帮我看看", true);
-    await vi.waitFor(() => expect(received).toHaveLength(9));
+    await vi.waitFor(() =>
+      expect(
+        received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state"),
+      ).toHaveLength(9),
+    );
     const provisional = received.at(-1) as { questionId: string };
     send({ type: "flush_pending" });
     await vi.waitFor(() =>
@@ -355,7 +380,7 @@ describe("voice websocket endpoints", () => {
     expect(request).toHaveBeenCalledTimes(2);
     const payload = JSON.parse(String(request.mock.calls[1][1]?.body));
     expect(payload.messages[1].content).toBe(
-      '<context>{"agentBusy":true,"pendingApproval":null,"lastAssistantText":"需要再看看吗？","ttsPlaying":false,"forceDispatch":true}</context>\n<transcript>' +
+      '<context>{"agentBusy":true,"pendingApproval":null,"lastAssistantText":"需要再看看吗？","ttsPlaying":false,"forceDispatch":true,"speaker":"unknown","lastPrimaryCommand":null}</context>\n<transcript>' +
         raw +
         "</transcript>",
     );
@@ -398,7 +423,7 @@ describe("voice websocket endpoints", () => {
     );
     const prompt = JSON.parse(String(request.mock.calls[2][1]?.body)).messages[1].content;
     expect(prompt).toBe(
-      '<context>{"agentBusy":true,"pendingApproval":null,"lastAssistantText":"继续吗？","ttsPlaying":false,"forceDispatch":false}</context>\n<transcript>嗯。</transcript>',
+      '<context>{"agentBusy":true,"pendingApproval":null,"lastAssistantText":"继续吗？","ttsPlaying":false,"forceDispatch":false,"speaker":"unknown","lastPrimaryCommand":null}</context>\n<transcript>嗯。</transcript>',
     );
     asr.result("别跑了", true);
     await vi.waitFor(() =>
@@ -447,11 +472,13 @@ describe("voice websocket endpoints", () => {
     tts.event(152);
     tts.event(152);
     await vi.waitFor(() =>
-      expect(received.slice(1)).toEqual([
-        { type: "tts_started", replyId: id },
+      expect(
+        received.filter((m) => Buffer.isBuffer(m) || m.type !== "speaker_state").slice(1),
+      ).toEqual([
+        { type: "tts_started", replyId: id, playbackId: id },
         Buffer.from([1, 2]),
         Buffer.from([3, 4, 5, 6]),
-        { type: "tts_finished", replyId: id },
+        { type: "tts_finished", replyId: id, playbackId: id },
       ]),
     );
   });
@@ -470,9 +497,17 @@ describe("voice websocket endpoints", () => {
       await syncSocket(asr.ws);
       expect(tts.frames.at(-1)?.event).toBe(102);
       if (reason === "barge-in") {
+        // Definite speech (Ark disabled) barges in; interim alone never cancels playback.
         asr.result("等等", false);
+        await syncSocket(asr.ws);
+        expect(tts.frames.at(-1)?.event).toBe(102);
+        asr.result("等等", true);
         await vi.waitFor(() =>
-          expect(received.at(-2)).toMatchObject({ type: "user_speech_started", interrupted: true }),
+          expect(
+            received.some(
+              (m) => !Buffer.isBuffer(m) && m.type === "user_speech_started" && m.interrupted,
+            ),
+          ).toBe(true),
         );
       } else if (reason === "pause") {
         send({ type: "pause" });
@@ -492,7 +527,11 @@ describe("voice websocket endpoints", () => {
         expect(received.at(-1)).toMatchObject({ type: "tts_finished", replyId: tts.id }),
       );
       expect(received.filter(Buffer.isBuffer)).toEqual([Buffer.from([1, 2]), Buffer.from([4, 5])]);
-      expect(received).not.toContainEqual({ type: "tts_finished", replyId: first });
+      expect(received).not.toContainEqual({
+        type: "tts_finished",
+        replyId: first,
+        playbackId: first,
+      });
     },
   );
 
@@ -507,7 +546,9 @@ describe("voice websocket endpoints", () => {
     await vi.waitFor(() => expect(upstream.synthesizers[1]?.frames.at(-1)?.event).toBe(102));
     expect(upstream.synthesizers[1].frames[2].body).toMatchObject({ req_params: { text: "继续" } });
     expect(upstream.recognizers).toHaveLength(1);
-    expect(received).toHaveLength(1);
+    expect(received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state")).toHaveLength(
+      1,
+    );
   });
 
   it("reissues an expired prewarmed TTS task before its first sample without losing a sentence", async () => {
@@ -523,14 +564,18 @@ describe("voice websocket endpoints", () => {
     const fresh = upstream.synthesizers[1];
     expect(fresh.frames).toEqual(stale.frames);
     expect(fresh.headers["x-api-connect-id"]).not.toBe(stale.headers["x-api-connect-id"]);
-    expect(received).toHaveLength(1);
+    expect(received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state")).toHaveLength(
+      1,
+    );
     fresh.event(352, Buffer.from([4, 5]));
     fresh.event(152);
     await vi.waitFor(() =>
-      expect(received.slice(1)).toEqual([
-        { type: "tts_started", replyId: fresh.id },
+      expect(
+        received.filter((m) => Buffer.isBuffer(m) || m.type !== "speaker_state").slice(1),
+      ).toEqual([
+        { type: "tts_started", replyId: fresh.id, playbackId: fresh.id },
         Buffer.from([4, 5]),
-        { type: "tts_finished", replyId: fresh.id },
+        { type: "tts_finished", replyId: fresh.id, playbackId: fresh.id },
       ]),
     );
     expect(upstream.recognizers).toHaveLength(1);
@@ -548,7 +593,11 @@ describe("voice websocket endpoints", () => {
       tts.ws.terminate();
     }
     await vi.waitFor(() =>
-      expect(received.at(-1)).toEqual({ type: "tts_finished", replyId: tts.id }),
+      expect(received.at(-1)).toEqual({
+        type: "tts_finished",
+        replyId: tts.id,
+        playbackId: tts.id,
+      }),
     );
     expect(received.filter(Buffer.isBuffer)).toHaveLength(reason === "auth" ? 0 : 1);
     expect(upstream.synthesizers).toHaveLength(1);
@@ -565,10 +614,24 @@ describe("voice websocket endpoints", () => {
     expect(asr.frames).toHaveLength(2);
     expect(asr.frames[1]).toEqual({ header: [0x11, 0x22, 1, 0], body: Buffer.alloc(0) });
     expect(upstream.synthesizers[0].ws.readyState).toBe(WebSocket.OPEN);
-    expect(received).toHaveLength(1);
+    expect(received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state")).toHaveLength(
+      1,
+    );
     send({ type: "resume" });
-    await vi.waitFor(() => expect(received).toHaveLength(2));
-    expect(received[1]).toEqual(received[0]);
+    await vi.waitFor(() =>
+      expect(
+        received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state"),
+      ).toHaveLength(2),
+    );
+    expect(
+      received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state")[1],
+    ).toMatchObject({
+      type: "ready",
+      dialogId: (
+        received.find((m) => !Buffer.isBuffer(m) && m.type === "ready") as { dialogId: string }
+      ).dialogId,
+      asrEpoch: 2,
+    });
     expect(upstream.recognizers).toHaveLength(2);
     send({ type: "stop" });
     send({ type: "resume" });
@@ -591,9 +654,9 @@ describe("voice websocket endpoints", () => {
       if (code === "connection_lost") asr.ws.terminate();
       await error;
       await syncSocket(ws);
-      expect(received.slice(1)).toMatchObject([
-        { type: "error", errorCode: code, recoverable: code !== "auth_failed" },
-      ]);
+      expect(
+        received.filter((m) => !Buffer.isBuffer(m) && m.type !== "speaker_state").slice(1),
+      ).toMatchObject([{ type: "error", errorCode: code, recoverable: code !== "auth_failed" }]);
       expect(JSON.stringify(received)).not.toContain("test-only-token");
     },
   );
